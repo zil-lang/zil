@@ -341,7 +341,18 @@ fn evaluate_refactor_roots(
             d
         };
         let rng = selection(&doc, start..end)?;
-        Some((path.display().to_string(), rng))
+        let display_path = snap
+            .sources
+            .values()
+            .find(|s| normalize_input_path(&s.path.with_extension("zilp")) == norm)
+            .map(|s| {
+                Path::new(&s.display_path)
+                    .with_extension("zilp")
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| path.display().to_string());
+        Some((display_path, rng))
     };
 
     match &q.kind {
@@ -657,16 +668,9 @@ fn evaluate_refactor_roots(
             // Project merged edits to UTF-16 LSP ranges (covering both `.zil` and `.zilp` files).
             let mut projected = Vec::with_capacity(merged_edits.len());
             for ((_, start, end), (_, new_text, orig_path, fid, snap)) in merged_edits {
-                let (display_path, range) = project_path_range(
-                    docs,
-                    &mut sidecar_docs,
-                    &snap,
-                    fid,
-                    &orig_path,
-                    start,
-                    end,
-                )
-                .ok_or(ErrorCode::ContentModified)?;
+                let (display_path, range) =
+                    project_path_range(docs, &mut sidecar_docs, &snap, fid, &orig_path, start, end)
+                        .ok_or(ErrorCode::ContentModified)?;
                 projected.push(ProjectedTextEdit {
                     path: display_path,
                     range,
@@ -724,7 +728,10 @@ fn evaluate_refactor_roots(
                 let mut projected_plans = Vec::new();
                 for plan in plans {
                     if plan.applicability != QuickFixApplicability::MachineApplicable
-                        || !crate::protocol::navigation::code_action_kind_allowed(plan.kind, only.as_deref())
+                        || !crate::protocol::navigation::code_action_kind_allowed(
+                            plan.kind,
+                            only.as_deref(),
+                        )
                     {
                         continue;
                     }

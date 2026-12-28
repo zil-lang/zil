@@ -364,20 +364,32 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "    return out;\n",
         "}\n",
     );
-    let unit_dom = SourceUnit::new(FileId(0), ModuleId(0), "domain_contract.zil", domain_src.to_owned());
+    let unit_dom = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "domain_contract.zil",
+        domain_src.to_owned(),
+    );
     let rep_dom = compile_source(&unit_dom, &opts);
     assert_eq!(rep_dom.status, ResultCategory::SafeReject);
     let dom_diag = rep_dom
         .diagnostics
         .iter()
         .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
-        .unwrap_or_else(|| panic!("expected domain-contract diagnostic: {:?}", rep_dom.diagnostics));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected domain-contract diagnostic: {:?}",
+                rep_dom.diagnostics
+            )
+        });
     let contract_rel = dom_diag
         .related
         .iter()
         .find(|r| r.role == DiagnosticRole::Contract)
         .unwrap_or_else(|| panic!("expected Contract related location: {:?}", dom_diag.related));
-    let contract_span = contract_rel.span.expect("Contract related location must carry AST span");
+    let contract_span = contract_rel
+        .span
+        .expect("Contract related location must carry AST span");
     let contract_slice = &domain_src[contract_span.start..contract_span.end];
     assert!(
         contract_slice.contains("@D^"),
@@ -408,14 +420,24 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "    return out;\n",
         "}\n",
     );
-    let unit_mc = SourceUnit::new(FileId(0), ModuleId(0), "method_contract.zil", method_contract_src.to_owned());
+    let unit_mc = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "method_contract.zil",
+        method_contract_src.to_owned(),
+    );
     let rep_mc = compile_source(&unit_mc, &opts);
     assert_eq!(rep_mc.status, ResultCategory::SafeReject);
     let mc_diag = rep_mc
         .diagnostics
         .iter()
         .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
-        .unwrap_or_else(|| panic!("expected domain-contract diagnostic on method: {:?}", rep_mc.diagnostics));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected domain-contract diagnostic on method: {:?}",
+                rep_mc.diagnostics
+            )
+        });
     let mc_rel = mc_diag
         .related
         .iter()
@@ -443,14 +465,24 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "}\n",
         "pub fn main() -> i32 { return check_early(false); }\n",
     );
-    let unit_ey = SourceUnit::new(FileId(0), ModuleId(0), "early_yield.zil", early_yield_src.to_owned());
+    let unit_ey = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "early_yield.zil",
+        early_yield_src.to_owned(),
+    );
     let rep_ey = compile_source(&unit_ey, &opts);
     assert_eq!(rep_ey.status, ResultCategory::SafeReject);
     let ey_diag = rep_ey
         .diagnostics
         .iter()
         .find(|d| d.notes.iter().any(|n| n == "rule: borrow-conflict"))
-        .unwrap_or_else(|| panic!("expected borrow-conflict diagnostic: {:?}", rep_ey.diagnostics));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected borrow-conflict diagnostic: {:?}",
+                rep_ey.diagnostics
+            )
+        });
     assert!(
         ey_diag
             .related
@@ -472,19 +504,34 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "}\n",
         "pub fn main() -> i32 { return check_real(); }\n",
     );
-    let unit_ry = SourceUnit::new(FileId(0), ModuleId(0), "real_yield.zil", real_yield_src.to_owned());
+    let unit_ry = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "real_yield.zil",
+        real_yield_src.to_owned(),
+    );
     let rep_ry = compile_source(&unit_ry, &opts);
     assert_eq!(rep_ry.status, ResultCategory::SafeReject);
     let ry_diag = rep_ry
         .diagnostics
         .iter()
         .find(|d| d.notes.iter().any(|n| n == "rule: borrow-conflict"))
-        .unwrap_or_else(|| panic!("expected borrow-conflict diagnostic: {:?}", rep_ry.diagnostics));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected borrow-conflict diagnostic: {:?}",
+                rep_ry.diagnostics
+            )
+        });
     let susp = ry_diag
         .related
         .iter()
         .find(|r| r.role == DiagnosticRole::SuspensionPoint)
-        .unwrap_or_else(|| panic!("expected SuspensionPoint on real borrow->yield->conflict path: {:?}", ry_diag.related));
+        .unwrap_or_else(|| {
+            panic!(
+                "expected SuspensionPoint on real borrow->yield->conflict path: {:?}",
+                ry_diag.related
+            )
+        });
     let susp_sp = susp.span.expect("expected span on real SuspensionPoint");
     let susp_slice = &real_yield_src[susp_sp.start..susp_sp.end];
     assert!(
@@ -492,5 +539,3 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "SuspensionPoint span must point at yield_now, got `{susp_slice}`"
     );
 }
-
-

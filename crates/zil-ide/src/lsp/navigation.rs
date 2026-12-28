@@ -40,8 +40,7 @@ pub fn code_action_kind_allowed(kind: &str, only: Option<&[String]>) -> bool {
     list.iter().any(|req| {
         req.is_empty()
             || kind == req
-            || (kind.starts_with(req.as_str())
-                && kind.as_bytes().get(req.len()) == Some(&b'.'))
+            || (kind.starts_with(req.as_str()) && kind.as_bytes().get(req.len()) == Some(&b'.'))
     })
 }
 

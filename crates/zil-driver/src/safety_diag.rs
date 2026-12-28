@@ -22,6 +22,8 @@ use zil_solve::SolveError;
 /// Formats all solver errors into structured diagnostics, preserving compatible
 /// error codes (`E-SAFETY-SOLVE` / `E-RESOURCE-LIMIT` / `E-CANCELLED`), exact primary spans,
 /// rule notes, related locations, and raw fallback evidence.
+#[cold]
+#[inline(never)]
 pub(crate) fn format_solve_errors(
     errors: &[SolveError],
     module: &Module,
@@ -85,6 +87,8 @@ fn format_resource_limit(function: FnId, module: &Module, source_map: &SourceMap
     .with_note("increase the analysis budget via `--work-profile` or split the function into smaller helpers")
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn format_violation(
     function: FnId,
     violation: &Violation,

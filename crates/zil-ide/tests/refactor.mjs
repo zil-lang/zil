@@ -1,9 +1,32 @@
 // node refactor.mjs /path/to/zil-lsp
 import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
 import {test} from 'node:test'
 import {withServer} from './lsp-client.mjs'
 
 const exe = process.argv[2]
+
+function hasZ3() {
+  const res = spawnSync('z3', ['--version'], {stdio: 'ignore'})
+  return res.status === 0
+}
+
+function assertProvedOrMissingZ3(prove, renamedSymbol) {
+  assert(!prove.error, JSON.stringify(prove))
+  if (hasZ3()) {
+    assert.equal(prove.result.status, 'Proved', JSON.stringify(prove.result))
+  } else {
+    assert(
+      prove.result.obligations.some(o => o.name.includes(renamedSymbol)),
+      `expected lowered obligation for renamed symbol ${renamedSymbol}: ${JSON.stringify(prove.result)}`,
+    )
+    assert(
+      prove.result.failures.length > 0
+        && prove.result.failures.every(f => String(f.reason ?? '').includes('tool unavailable')),
+      `expected only z3 tool-unavailable failures when z3 is absent: ${JSON.stringify(prove.result)}`,
+    )
+  }
+}
 
 async function verify(s, revision, file, status) {
   const job = await s.wait(() => s.jobs.find(j => j.kind === 'verify'
@@ -280,10 +303,7 @@ test('safe rename updates open .zilp, unopened disk .zilp, and inline #spec cont
       level: 'smt',
       solver: 'z3'
     })
-    assert(!prove.error, JSON.stringify(prove))
-    if (prove.result.status !== 'ToolMissing') {
-      assert.equal(prove.result.status, 'Proved', JSON.stringify(prove.result))
-    }
+    assertProvedOrMissingZ3(prove, 'bump_pos')
   }, ['main.zil'])
 
   // Case B: Open `.zilp` overlay updated with versioned TextDocumentEdit!
@@ -332,10 +352,7 @@ test('safe rename updates open .zilp, unopened disk .zilp, and inline #spec cont
       level: 'smt',
       solver: 'z3'
     })
-    assert(!prove.error, JSON.stringify(prove))
-    if (prove.result.status !== 'ToolMissing') {
-      assert.equal(prove.result.status, 'Proved', JSON.stringify(prove.result))
-    }
+    assertProvedOrMissingZ3(prove, 'bump_pos')
   }, ['main.zil'])
 })
 
@@ -406,5 +423,3 @@ test('quick fixes reject new/shifted errors, place semicolons at statement end, 
     await verify(s, 5, 'main.zil', 'Success')
   }, ['main.zil'])
 })
-
-

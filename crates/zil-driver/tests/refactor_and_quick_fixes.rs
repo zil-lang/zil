@@ -426,12 +426,14 @@ fn rename_updates_open_unopened_and_inline_formal_contracts_and_rejects_corrupt_
         panic!("expected safe rename with open .zilp to succeed");
     };
     let zilp_edits: Vec<_> = plan1.edits.iter().filter(|e| e.path == zilp1).collect();
-    assert_eq!(zilp_edits.len(), 1, "expected 1 edit in open math.zilp: {plan1:?}");
-    let updated_zilp = apply_verified_edits_to_text(
-        zilp,
-        &zilp_edits.into_iter().cloned().collect::<Vec<_>>(),
-    )
-    .expect("apply open .zilp edit");
+    assert_eq!(
+        zilp_edits.len(),
+        1,
+        "expected 1 edit in open math.zilp: {plan1:?}"
+    );
+    let updated_zilp =
+        apply_verified_edits_to_text(zilp, &zilp_edits.into_iter().cloned().collect::<Vec<_>>())
+            .expect("apply open .zilp edit");
     assert!(updated_zilp.contains("#spec bump_pos {"));
     assert!(
         updated_zilp.contains("// inc_pos comment must stay unchanged"),
@@ -565,7 +567,8 @@ fn rename_rejects_default_main_entrypoint_and_external_linkage_attributes() {
 }
 
 #[test]
-fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and_places_semicolon_cleanly() {
+fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and_places_semicolon_cleanly()
+ {
     let helper = "pub fn ok() -> i32 { return 1; }\npub fn flag() -> bool { return true; }\n";
     let opts = CompileOptions::default();
 
@@ -584,9 +587,15 @@ fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and
     let mut s1 = CompilationSession::new();
     let d1 = s1.diagnose(&entry1, &view1, &opts);
     let off1 = find_offset(main_new_type_err, "helper.ok()");
-    let RefactorOutcome::Ready { result: acts1, .. } =
-        s1.code_actions_at(&entry1, &view1, &entry1, off1, off1 + 6, d1.diagnostics(), &opts)
-    else {
+    let RefactorOutcome::Ready { result: acts1, .. } = s1.code_actions_at(
+        &entry1,
+        &view1,
+        &entry1,
+        off1,
+        off1 + 6,
+        d1.diagnostics(),
+        &opts,
+    ) else {
         panic!("expected code action outcome");
     };
     assert!(
@@ -608,9 +617,15 @@ fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and
     let mut s2 = CompilationSession::new();
     let d2 = s2.diagnose(&entry2, &view2, &opts);
     let off2 = find_offset(main_missing_fn, "helper.missing()");
-    let RefactorOutcome::Ready { result: acts2, .. } =
-        s2.code_actions_at(&entry2, &view2, &entry2, off2, off2 + 14, d2.diagnostics(), &opts)
-    else {
+    let RefactorOutcome::Ready { result: acts2, .. } = s2.code_actions_at(
+        &entry2,
+        &view2,
+        &entry2,
+        off2,
+        off2 + 14,
+        d2.diagnostics(),
+        &opts,
+    ) else {
         panic!("expected code action outcome");
     };
     assert!(
@@ -636,9 +651,15 @@ fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and
         .find(|d| d.code == "E-PARSE-TERMINATOR")
         .expect("expected E-PARSE-TERMINATOR");
     let sp = term_diag.span.expect("span");
-    let RefactorOutcome::Ready { result: acts3, .. } =
-        s3.code_actions_at(&entry3, &view3, &entry3, sp.start, sp.end, d3.diagnostics(), &opts)
-    else {
+    let RefactorOutcome::Ready { result: acts3, .. } = s3.code_actions_at(
+        &entry3,
+        &view3,
+        &entry3,
+        sp.start,
+        sp.end,
+        d3.diagnostics(),
+        &opts,
+    ) else {
         panic!("expected semicolon code action");
     };
     let semi_act = acts3
@@ -655,5 +676,3 @@ fn quick_fix_differential_verifier_rejects_new_errors_and_shifted_unresolved_and
         "semicolon must NOT be placed before next statement:\n{patched}"
     );
 }
-
-

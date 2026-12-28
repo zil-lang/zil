@@ -3833,10 +3833,7 @@ impl CompilationSession {
                                     .map(|(sm, _, _, _)| sm)
                                     .unwrap_or(&lowered.source_map);
                                 let (cat, diags) = safety_diag::format_solve_errors(
-                                    &se,
-                                    &fresh_mod,
-                                    smap_ref,
-                                    &ast_pairs,
+                                    &se, &fresh_mod, smap_ref, &ast_pairs,
                                 );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
