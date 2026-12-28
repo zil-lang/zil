@@ -62,6 +62,7 @@ pub(super) fn emit_stackless_async_runtime_decls(
     out.push_str("declare void @__zil_async_task_finish_wait(ptr)\n");
     out.push_str("declare void @__zil_async_task_drop_result(ptr)\n");
     out.push_str("declare void @__zil_async_scope_cancel_all(ptr)\n");
+    out.push_str("declare i1 @__zil_async_scope_has_unfinished(ptr)\n");
     out.push_str("declare i1 @__zil_async_scope_poll_drain(ptr, ptr)\n");
     out.push_str("declare ptr @__zil_async_blocking_spawn(ptr, ptr, ptr, ptr)\n");
     out.push_str("declare i1 @__zil_async_blocking_poll(ptr, ptr)\n");

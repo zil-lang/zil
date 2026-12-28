@@ -569,7 +569,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn emit_task_scope_exit(&mut self, ts_local: Local, cancel: bool, span: Span) {
+    pub(super) fn emit_task_scope_exit(
+        &mut self,
+        ts_local: Local,
+        cancel: bool,
+        cancel_frame_limit: usize,
+        span: Span,
+    ) {
         let pointee = self.locals[ts_local.index()].ty;
         let ref_ty = self.mono.module.tys.intern(TyKind::Ref {
             region: Region::Static,
@@ -595,7 +601,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             IntrinsicOp::TaskScopeWait
         };
         let cancel_blk = if !cancel && !self.in_defer_unwind {
-            Some(self.build_cancel_block(span))
+            Some(self.build_cancel_block_below(cancel_frame_limit, span))
         } else {
             None
         };
@@ -774,7 +780,8 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     hoisted_tasks.insert(l);
                 }
             }
-            self.emit_task_scope_exit(ts, false, span);
+            let frame_limit = self.frames.len();
+            self.emit_task_scope_exit(ts, false, frame_limit, span);
         }
         if let Some(frame) = self.frames.pop() {
             let remaining_frames = self.frames.len();
@@ -879,10 +886,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         hoisted_tasks.insert(*l);
                     }
                 }
-                let saved_defer = self.in_defer_unwind;
-                self.in_defer_unwind = true;
-                self.emit_task_scope_exit(ts, cancel_tasks, span);
-                self.in_defer_unwind = saved_defer;
+                self.emit_task_scope_exit(ts, cancel_tasks, frame_idx + 1, span);
             }
             for t in temps.into_iter().rev() {
                 if !hoisted_tasks.contains(&t) {
