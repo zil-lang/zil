@@ -145,7 +145,7 @@ pub fn check_module_shared_with_cancel(
             ),
         });
     }
-    if let Err((function, _region, _write, _place)) =
+    if let Err((function, _region, _write, _place, _at)) =
         zil_semantics::verify_scope_access_contracts(&module)
     {
         return Err(CheckError {
@@ -218,7 +218,6 @@ pub fn check_module_shared_with_cancel(
         return Ok(VerifiedModule { module });
     }
 
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     struct CheckSlot {
@@ -227,72 +226,106 @@ pub fn check_module_shared_with_cancel(
         budget_at_start: u64,
     }
 
+    const CHUNK: usize = 16;
     let n = ordered_ids.len();
     let shared_budget = AtomicU64::new(budget.steps);
     let any_failed = AtomicBool::new(false);
     let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<CheckSlot>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let mut slots: Vec<Option<CheckSlot>> = (0..n).map(|_| None).collect();
+
+    let run_worker = || -> Vec<(usize, CheckSlot)> {
+        let mut local_out: Vec<(usize, CheckSlot)> = Vec::with_capacity((n / workers) + CHUNK);
+        loop {
+            if any_failed.load(Ordering::Relaxed) || is_cancelled() {
+                break;
+            }
+            let start = next_idx.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= n {
+                break;
+            }
+            let end = (start + CHUNK).min(n);
+            let mut avail = shared_budget.load(Ordering::Relaxed);
+            if avail == 0 {
+                break;
+            }
+            let mut chunk_used = 0u64;
+            for (offset, &id) in ordered_ids[start..end].iter().enumerate() {
+                if any_failed.load(Ordering::Relaxed) || is_cancelled() {
+                    break;
+                }
+                if avail == 0 {
+                    break;
+                }
+                let pos = start + offset;
+                let function = &module.functions[id.index()];
+                let cert = &certificate.functions[id.index()];
+                let mut local_budget = CheckBudget { steps: avail };
+                let result = check_function_with_cancel(
+                    &function.body,
+                    &module.tys,
+                    sigs,
+                    id,
+                    cert,
+                    &mut local_budget,
+                    cancel,
+                );
+                if matches!(
+                    result,
+                    Err(CheckError {
+                        kind: CheckErrorKind::Cancelled,
+                        ..
+                    })
+                ) {
+                    any_failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let used = avail.saturating_sub(local_budget.steps);
+                chunk_used = chunk_used.saturating_add(used);
+                let budget_at_start = avail;
+                avail = local_budget.steps;
+                let failed = result.is_err();
+                local_out.push((
+                    pos,
+                    CheckSlot {
+                        result,
+                        used,
+                        budget_at_start,
+                    },
+                ));
+                if failed {
+                    any_failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            if chunk_used > 0 {
+                let mut cur = shared_budget.load(Ordering::Relaxed);
+                while let Err(next) = shared_budget.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(chunk_used),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    cur = next;
+                }
+            }
+        }
+        local_out
+    };
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    if any_failed.load(Ordering::Relaxed) || is_cancelled() {
-                        break;
-                    }
-                    let pos = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if pos >= n {
-                        break;
-                    }
-                    let avail = shared_budget.load(Ordering::Relaxed);
-                    if avail == 0 {
-                        break;
-                    }
-                    let id = ordered_ids[pos];
-                    let function = &module.functions[id.index()];
-                    let cert = &certificate.functions[id.index()];
-                    let mut local_budget = CheckBudget { steps: avail };
-                    let result = check_function_with_cancel(
-                        &function.body,
-                        &module.tys,
-                        sigs,
-                        id,
-                        cert,
-                        &mut local_budget,
-                        cancel,
-                    );
-                    if matches!(
-                        result,
-                        Err(CheckError {
-                            kind: CheckErrorKind::Cancelled,
-                            ..
-                        })
-                    ) {
-                        any_failed.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let used = avail.saturating_sub(local_budget.steps);
-                    let mut cur = shared_budget.load(Ordering::Relaxed);
-                    while let Err(next) = shared_budget.compare_exchange_weak(
-                        cur,
-                        cur.saturating_sub(used),
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        cur = next;
-                    }
-                    if result.is_err() {
-                        any_failed.store(true, Ordering::Relaxed);
-                    }
-                    if let Ok(mut guard) = slots[pos].lock() {
-                        *guard = Some(CheckSlot {
-                            result,
-                            used,
-                            budget_at_start: avail,
-                        });
-                    }
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
+        }
+        for (pos, slot) in run_worker() {
+            slots[pos] = Some(slot);
+        }
+        for handle in handles {
+            if let Ok(local_out) = handle.join() {
+                for (pos, slot) in local_out {
+                    slots[pos] = Some(slot);
                 }
-            });
+            }
         }
     });
 
@@ -302,12 +335,11 @@ pub fn check_module_shared_with_cancel(
 
     // Deterministic replay in exact SCC order so the first failing function and
     // budget exhaustion match sequential execution bit-for-bit.
-    for (pos, slot_mutex) in slots.into_iter().enumerate() {
+    for (pos, slot) in slots.into_iter().enumerate() {
         if is_cancelled() {
             return Err(cancelled_err());
         }
         let id = ordered_ids[pos];
-        let slot = slot_mutex.into_inner().ok().flatten();
         match slot {
             Some(CheckSlot {
                 result: Ok(()),

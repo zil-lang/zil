@@ -229,28 +229,32 @@ impl Parser<'_> {
             let name = self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?;
             if self.name_spans.is_some() {
                 let sp = self.last;
-                self.record_scope_ref(vec![name.clone()], vec![sp]);
+                self.record_single_scope_ref_cold(&name, sp);
             }
             Ok(Some(ScopeRef { path: vec![name] }))
         } else {
             Ok(None)
         }
     }
-    pub(super) fn dotted_scope_path(&mut self) -> P<Vec<String>> {
+    #[cold]
+    #[inline(never)]
+    fn dotted_scope_path_with_spans(&mut self) -> P<Vec<String>> {
         let mut path = vec![self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?];
-        let mut spans = if self.name_spans.is_some() {
-            vec![self.last]
-        } else {
-            Vec::new()
-        };
+        let mut spans = vec![self.last];
         while self.eat(Symbol::Dot) {
             path.push(self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?);
-            if self.name_spans.is_some() {
-                spans.push(self.last);
-            }
+            spans.push(self.last);
         }
+        self.record_scope_ref(path.clone(), spans);
+        Ok(path)
+    }
+    pub(super) fn dotted_scope_path(&mut self) -> P<Vec<String>> {
         if self.name_spans.is_some() {
-            self.record_scope_ref(path.clone(), spans);
+            return self.dotted_scope_path_with_spans();
+        }
+        let mut path = vec![self.ident_kind(QuoteNameNamespace::Label, QuoteNameRole::Reference)?];
+        while self.eat(Symbol::Dot) {
+            path.push(self.ident_kind(QuoteNameNamespace::Member, QuoteNameRole::Reference)?);
         }
         Ok(path)
     }

@@ -1021,40 +1021,56 @@ pub fn check_fidelity_with_modules(
             check_one(fn_map)?;
         }
     } else {
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+        const CHUNK: usize = 16;
         let next_idx = AtomicUsize::new(0);
         let any_failed = AtomicBool::new(false);
-        let errors: Vec<Mutex<Option<FidelityError>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        if any_failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        if let Err(err) = check_one(&source_map.functions[i]) {
-                            any_failed.store(true, Ordering::Relaxed);
-                            if let Ok(mut guard) = errors[i].lock() {
-                                *guard = Some(err);
-                            }
-                        }
+        let run_worker = || -> Option<(usize, FidelityError)> {
+            let mut first_err: Option<(usize, FidelityError)> = None;
+            loop {
+                if any_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = next_idx.fetch_add(CHUNK, Ordering::Relaxed);
+                if start >= n {
+                    break;
+                }
+                let end = (start + CHUNK).min(n);
+                for (offset, fn_map) in source_map.functions[start..end].iter().enumerate() {
+                    if any_failed.load(Ordering::Relaxed) {
+                        break;
                     }
-                });
+                    if let Err(err) = check_one(fn_map) {
+                        any_failed.store(true, Ordering::Relaxed);
+                        first_err = Some((start + offset, err));
+                        break;
+                    }
+                }
+            }
+            first_err
+        };
+        let mut first_err: Option<(usize, FidelityError)> = None;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(run_worker));
+            }
+            first_err = run_worker();
+            for handle in handles {
+                if let Ok(Some(cand)) = handle.join() {
+                    let take = first_err.as_ref().is_none_or(|cur| cand.0 < cur.0);
+                    if take {
+                        first_err = Some(cand);
+                    }
+                }
             }
         });
-        if any_failed.load(Ordering::Relaxed) {
-            for (i, slot) in errors.into_iter().enumerate() {
-                if let Some(err) = slot.into_inner().ok().flatten() {
-                    return Err(err);
-                }
-                check_one(&source_map.functions[i])?;
+        if let Some((err_idx, err)) = first_err {
+            for fn_map in &source_map.functions[..err_idx] {
+                check_one(fn_map)?;
             }
+            return Err(err);
         }
     }
 

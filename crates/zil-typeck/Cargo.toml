@@ -13,3 +13,7 @@ zil-base.workspace = true
 zil-syntax.workspace = true
 zil-ir.workspace = true
 
+[features]
+default = ["ide"]
+ide = []
+

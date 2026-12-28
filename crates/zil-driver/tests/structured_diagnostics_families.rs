@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use zil_base::{DiagnosticRole, FileId, ModuleId, ResultCategory, SourceUnit};
 use zil_driver::{
     CompilationSession, CompileOptions, DiagnosticOutcome, OverlayEntry, OverlayInputView,
-    SemanticQueryOptions, SemanticQueryOutcome, compile_source,
+    compile_source,
 };
+#[cfg(feature = "ide")]
+use zil_driver::{SemanticQueryOptions, SemanticQueryOutcome};
 
 fn compile_str(src: &str) -> zil_driver::CompileReport {
     let unit = SourceUnit::new(FileId(0), ModuleId(0), "diag_family.zil", src);
@@ -326,20 +328,23 @@ pub fn main() -> i32 {
         diag_report.diagnostics()
     );
 
-    let q_opts = SemanticQueryOptions::fast(CompileOptions::default());
-    let SemanticQueryOutcome::Ready { snapshot, .. } =
-        session.semantic_query_snapshot(&entry, &view, &q_opts)
-    else {
-        panic!("expected partial semantic snapshot on multi-error file");
-    };
-    let fid = snapshot.file_id_for_path(&entry).unwrap();
-    let off = multi.find("doubled;").unwrap();
-    let hover = snapshot.hover_at(fid, off).expect("hover in healthy fn");
-    assert!(hover.ty.contains("i32"), "got {}", hover.ty);
-    let refs = snapshot
-        .references_at(fid, off, true)
-        .expect("refs in healthy fn");
-    assert_eq!(refs.references.len(), 2);
+    #[cfg(feature = "ide")]
+    {
+        let q_opts = SemanticQueryOptions::fast(CompileOptions::default());
+        let SemanticQueryOutcome::Ready { snapshot, .. } =
+            session.semantic_query_snapshot(&entry, &view, &q_opts)
+        else {
+            panic!("expected partial semantic snapshot on multi-error file");
+        };
+        let fid = snapshot.file_id_for_path(&entry).unwrap();
+        let off = multi.find("doubled;").unwrap();
+        let hover = snapshot.hover_at(fid, off).expect("hover in healthy fn");
+        assert!(hover.ty.contains("i32"), "got {}", hover.ty);
+        let refs = snapshot
+            .references_at(fid, off, true)
+            .expect("refs in healthy fn");
+        assert_eq!(refs.references.len(), 2);
+    }
 }
 
 #[test]
@@ -400,6 +405,116 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
         "Contract related span must NEVER point to first body statement `let n`: `{contract_slice}`"
     );
 
+    let dom_primary = dom_diag
+        .span
+        .expect("expected primary span on domain-contract");
+    let dom_primary_slice = &domain_src[dom_primary.start..dom_primary.end];
+    assert!(
+        dom_primary_slice.contains("c.*.v = n") && !dom_primary_slice.contains("return"),
+        "domain-contract primary span must point to offending write `c.*.v = n`, got `{dom_primary_slice}`"
+    );
+
+    // 1b. Boss exact snippet `c.*.v = 9; return 0;` — primary span MUST mark `c.*.v = 9`, NEVER `return 0`.
+    let boss_domain_src = concat!(
+        "struct Cell { v: i32 }\n",
+        "fn bad_write<@D>(c: Cell@D) -> i32 with @D^ {\n",
+        "    c.*.v = 9;\n",
+        "    return 0;\n",
+        "}\n",
+        "pub fn main() -> i32 {\n",
+        "    var out: i32 = 0;\n",
+        "    d: {\n",
+        "        let c = Cell { v: 1 }@d;\n",
+        "        out = bad_write(c);\n",
+        "    }\n",
+        "    return out;\n",
+        "}\n",
+    );
+    let rep_boss = compile_source(
+        &SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            "boss_domain_write.zil",
+            boss_domain_src.to_owned(),
+        ),
+        &opts,
+    );
+    assert_eq!(rep_boss.status, ResultCategory::SafeReject);
+    let boss_diag = rep_boss
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected domain-contract diagnostic: {:?}",
+                rep_boss.diagnostics
+            )
+        });
+    let boss_primary = boss_diag.span.expect("expected primary span");
+    let boss_primary_slice = &boss_domain_src[boss_primary.start..boss_primary.end];
+    assert!(
+        boss_primary_slice.contains("c.*.v = 9") && !boss_primary_slice.contains("return 0"),
+        "primary span for `c.*.v = 9; return 0;` must point to `c.*.v = 9`, got `{boss_primary_slice}`"
+    );
+    let boss_contract_span = boss_diag
+        .related
+        .iter()
+        .find(|r| r.role == DiagnosticRole::Contract)
+        .and_then(|r| r.span)
+        .expect("expected Contract related span");
+    let boss_contract_slice = &boss_domain_src[boss_contract_span.start..boss_contract_span.end];
+    assert!(
+        boss_contract_slice.contains("@D^"),
+        "Contract related span must point to `with @D^`, got `{boss_contract_slice}`"
+    );
+
+    // 1c. Indirect unauthorized write via helper call `mutate_cell(c); return 0;`:
+    //     primary span MUST point to the offending call `mutate_cell(c)`, NEVER `return 0`.
+    let indirect_domain_src = concat!(
+        "struct Cell { v: i32 }\n",
+        "fn mutate_cell<@D>(c: Cell@D) with @D~ { c.*.v = 9; }\n",
+        "fn bad_caller<@D>(c: Cell@D) -> i32 with @D^ {\n",
+        "    mutate_cell(c);\n",
+        "    return 0;\n",
+        "}\n",
+        "pub fn main() -> i32 {\n",
+        "    var out: i32 = 0;\n",
+        "    d: {\n",
+        "        let c = Cell { v: 1 }@d;\n",
+        "        out = bad_caller(c);\n",
+        "    }\n",
+        "    return out;\n",
+        "}\n",
+    );
+    let rep_ind = compile_source(
+        &SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            "indirect_domain_write.zil",
+            indirect_domain_src.to_owned(),
+        ),
+        &opts,
+    );
+    assert_eq!(rep_ind.status, ResultCategory::SafeReject);
+    let ind_diag = rep_ind
+        .diagnostics
+        .iter()
+        .find(|d| d.notes.iter().any(|n| n == "rule: domain-contract"))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected domain-contract diagnostic: {:?}",
+                rep_ind.diagnostics
+            )
+        });
+    let ind_primary = ind_diag
+        .span
+        .expect("expected primary span on indirect call");
+    let ind_primary_slice = &indirect_domain_src[ind_primary.start..ind_primary.end];
+    assert!(
+        ind_primary_slice.contains("mutate_cell") && !ind_primary_slice.contains("return 0"),
+        "indirect domain-contract primary span must point to `mutate_cell(c)`, got `{ind_primary_slice}`"
+    );
+
     // 2. Domain contract violation on an `impl` method declaring `with @D^`:
     //    Contract related span MUST point to the method's `with @D^`, not the method body!
     let method_contract_src = concat!(
@@ -438,6 +553,12 @@ fn domain_contract_points_to_real_with_clause_and_suspension_checks_cfg_reachabi
                 rep_mc.diagnostics
             )
         });
+    let mc_primary = mc_diag.span.expect("expected method primary span");
+    let mc_primary_slice = &method_contract_src[mc_primary.start..mc_primary.end];
+    assert!(
+        mc_primary_slice.contains("c.*.v = n") && !mc_primary_slice.contains("return"),
+        "method domain-contract primary span must point to `c.*.v = n`, got `{mc_primary_slice}`"
+    );
     let mc_rel = mc_diag
         .related
         .iter()

@@ -521,14 +521,29 @@ impl Parser<'_> {
             ns.pattern_path_spans.insert(pat_span, seg_spans);
         }
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(super) fn record_scope_ref(&mut self, path: Vec<String>, spans: Vec<Span>) {
         if let Some(ns) = self.name_spans.as_mut() {
             ns.scope_refs.push((path, spans));
         }
     }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn record_single_scope_ref_cold(&mut self, name: &str, span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.scope_refs.push((vec![name.to_owned()], vec![span]));
+        }
+    }
     #[inline]
     pub(super) fn record_shorthand_pun(&mut self, name_span: Span) {
+        if self.name_spans.is_some() {
+            self.record_shorthand_pun_cold(name_span);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn record_shorthand_pun_cold(&mut self, name_span: Span) {
         if let Some(ns) = self.name_spans.as_mut() {
             ns.shorthand_puns.insert(name_span);
         }

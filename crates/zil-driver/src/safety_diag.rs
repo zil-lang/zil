@@ -101,7 +101,7 @@ pub(crate) fn format_violation(
         .map(|f| f.name.as_str())
         .unwrap_or("<unknown-function>");
     let fmap = source_map.functions.iter().find(|m| m.function == function);
-    let primary_span = fmap.and_then(|m| lookup_span(m, violation.at));
+    let mut primary_span = fmap.and_then(|m| lookup_span(m, violation.at));
     let primary_ir = ir_location(function, violation.at);
     let ast_fn = find_ast_function(fn_name, primary_span, fmap, ast_modules);
 
@@ -409,6 +409,21 @@ pub(crate) fn format_violation(
         ViolationKind::Constraint(ConstraintError::Operator { reason }) => {
             let mut rels = Vec::new();
             let contract_span = ast_fn.and_then(|f| f.with_contract.as_ref().map(|c| c.span));
+            let is_non_offending_terminator = violation.at.block.0 == u32::MAX
+                || (violation.at.instruction.is_none()
+                    && func
+                        .and_then(|f| f.body.blocks.get(violation.at.block.index()))
+                        .is_none_or(|b| {
+                            matches!(
+                                b.terminator,
+                                zil_ir::body::Terminator::Goto { .. }
+                                    | zil_ir::body::Terminator::Unreachable
+                            ) || (matches!(b.terminator, zil_ir::body::Terminator::Return { .. })
+                                && b.terminator
+                                    .accesses()
+                                    .iter()
+                                    .all(|a| a.place.first_deref().is_none()))
+                        }));
             let rule = if reason.contains("with @") || reason.contains("scope contract") {
                 if let Some(sp) = contract_span {
                     rels.push(DiagnosticRelatedLocation {
@@ -417,6 +432,9 @@ pub(crate) fn format_violation(
                         ir: None,
                         message: format!("declared domain access contract on `{fn_name}`"),
                     });
+                }
+                if primary_span.is_none() || is_non_offending_terminator {
+                    primary_span = contract_span.or_else(|| ast_fn.map(|f| f.span));
                 }
                 extra_notes.push(
                     "declare the required domain capability (`with @D^` or `with @D~`) on the function or remove the unauthorized domain access"
@@ -431,6 +449,9 @@ pub(crate) fn format_violation(
                         ir: None,
                         message: format!("declared receiver field contract on `{fn_name}`"),
                     });
+                }
+                if primary_span.is_none() || is_non_offending_terminator {
+                    primary_span = contract_span.or_else(|| ast_fn.map(|f| f.span));
                 }
                 "receiver-field-contract"
             } else if reason.contains("suspend")

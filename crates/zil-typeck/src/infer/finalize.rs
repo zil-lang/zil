@@ -468,7 +468,7 @@ impl Finalizer<'_, '_> {
     #[cold]
     #[inline(never)]
     fn report_copy_bound_error(&mut self, arg: Ty, param_name: &str, span: Span) {
-        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let arg_str = crate::ty_fmt::format_ty(self.items, self.types, arg, self.generics);
         self.diags.push(
             diag::error(
                 diag::GENERIC_BOUND,
@@ -484,7 +484,7 @@ impl Finalizer<'_, '_> {
     #[cold]
     #[inline(never)]
     fn report_linear_bound_error(&mut self, arg: Ty, param_name: &str, span: Span) {
-        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let arg_str = crate::ty_fmt::format_ty(self.items, self.types, arg, self.generics);
         self.diags.push(
             diag::error(
                 diag::GENERIC_BOUND,
@@ -509,7 +509,7 @@ impl Finalizer<'_, '_> {
         bound_name: &'static str,
         note: &'static str,
     ) {
-        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let arg_str = crate::ty_fmt::format_ty(self.items, self.types, arg, self.generics);
         self.diags.push(
             diag::error(
                 diag::GENERIC_BOUND,
@@ -529,7 +529,7 @@ impl Finalizer<'_, '_> {
         want_k: ClosureKind,
         span: Span,
     ) {
-        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let arg_str = crate::ty_fmt::format_ty(self.items, self.types, arg, self.generics);
         let label = match want_k {
             ClosureKind::Fn => "Fn^",
             ClosureKind::FnMut => "Fn~",
@@ -556,7 +556,7 @@ impl Finalizer<'_, '_> {
         trait_ref: crate::ty::TraitRef,
         span: Span,
     ) {
-        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let arg_str = crate::ty_fmt::format_ty(self.items, self.types, arg, self.generics);
         let tr_decl = self.items.trait_decl(trait_ref);
         let tname = tr_decl.name.clone();
         let tr_span = tr_decl.span;

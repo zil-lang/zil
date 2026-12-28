@@ -687,6 +687,7 @@ impl RecordedObservations {
     /// - Never trusts OS metadata (`len`/`mtime`/`ctime`/`ino`) alone to skip
     ///   content verification, because shared memory mappings (`MAP_SHARED` `mmap`)
     ///   can mutate file bytes without changing stat metadata.
+    #[cfg(feature = "ide")]
     pub(crate) fn verify_for_cache_reuse_with_cancel(
         &self,
         input: &dyn InputView,
@@ -826,6 +827,7 @@ impl RecordedObservations {
         }
     }
 
+    #[cfg(feature = "ide")]
     pub(crate) fn with_updated_versions(&self, updated: &BTreeMap<PathBuf, Option<i32>>) -> Self {
         let mut next = self.clone();
         for (path, ver) in updated {
@@ -839,6 +841,7 @@ impl RecordedObservations {
     /// Returns every observed path whose canonical alias, existence, directory status,
     /// or non-overlay file content drifted against `input`, paired with whether the path
     /// currently exists (`true`) or is missing (`false`).
+    #[cfg(feature = "ide")]
     pub(crate) fn drifted_disk_paths(&self, input: &dyn InputView) -> Vec<(PathBuf, bool)> {
         let mut drifted: BTreeMap<PathBuf, bool> = BTreeMap::new();
         for (path, expected) in &self.canon {
@@ -892,6 +895,7 @@ impl RecordedObservations {
     }
 }
 
+#[cfg(feature = "ide")]
 pub(crate) enum CacheReuseCheck {
     Exact,
     ContentMatchVersions(BTreeMap<PathBuf, Option<i32>>),
