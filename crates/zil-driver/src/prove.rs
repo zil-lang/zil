@@ -17,7 +17,6 @@
 //!   unconditionally refusing `SmtTrusted` and serialized `SAT(H)` on disk.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,15 +38,19 @@ use zil_prove::{
 use zil_syntax::ast::FormalItem;
 use zil_syntax::formal::parse_zilp_source;
 
+use crate::input_view::{FsInputView, InputError, InputView};
 use crate::{CompilationSession, CompileOptions, FrontendResult, Stage, VerifiedProgram};
+
+const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
 #[derive(Clone, Debug, Default)]
 pub struct ProveCliOptions {
     pub prove: ProveOptions,
     pub compile: CompileOptions,
     /// Optional on-disk cross-process cache directory for independently replayable
-    /// proof artifacts (`AletheProof` and `LeanExternal` only; never `SmtTrusted`
-    /// or `SAT(H)`).
+    /// proof artifacts (`AletheProof`; never `SmtTrusted`, never `SAT(H)`, and disk
+    /// `LeanExternal` entries are integrity-checked hints only that ALWAYS trigger live
+    /// `lean` re-verification before granting `ProvedLeanExternal`).
     pub proof_cache_dir: Option<PathBuf>,
 }
 
@@ -59,6 +62,9 @@ pub struct ProveReport {
     pub status: ResultCategory,
     pub seconds: f64,
     pub sidecar_files: Vec<PathBuf>,
+    /// Canonical `.zil` and `.zilp` paths observed during this prove request (`Some(fp)` when
+    /// present, `None` when probed and absent), enabling late-reply staleness validation in LSP.
+    pub observed_inputs: BTreeMap<PathBuf, Option<Fingerprint>>,
     /// Number of Layer-1 `zil_check::check_module` runs performed when preparing the input.
     pub verification_runs: usize,
     /// Real Layer-2 prover invocations observed during this prove request.
@@ -72,6 +78,10 @@ impl ProveReport {
         self.proved.as_ref().map(ProvedModule::verdict)
     }
 
+    pub fn policy_verdict(&self) -> Option<zil_prove::ProveVerdict> {
+        self.proved.as_ref().map(ProvedModule::policy_verdict)
+    }
+
     pub fn is_proved(&self) -> bool {
         self.status == ResultCategory::Success
             && self.proved.as_ref().is_some_and(ProvedModule::is_proved)
@@ -82,11 +92,18 @@ impl ProveReport {
 /// [`SessionProofCache`] over a cross-process [`ArtifactCache`].
 ///
 /// Trust boundaries:
-/// - Disk entries ALWAYS decode through [`decode_replayable_artifact`] (which
+/// - Disk VC entries ALWAYS decode through [`decode_replayable_artifact`] (which
 ///   unconditionally rejects `SmtTrusted`, bad magic, version mismatches, and
 ///   corrupted SHA-256 checksums) and ALWAYS return `in_memory_trusted = false`,
-///   forcing live `SAT(H)` anti-vacuity checks and full semantic Alethe/Lean
-///   re-verification.
+///   forcing live `SAT(H)` anti-vacuity checks and full semantic Alethe
+///   re-verification against the live VC.
+/// - Disk `LeanExternal` entries are NEVER trusted on their serialized `exit_code`,
+///   `used_axioms`, or `executed_lean_binary` flags across processes: corrupt/forged
+///   blobs are evicted and counted in `take_corrupt_lean_rejections`, while well-formed
+///   disk entries act strictly as non-authoritative hints returning `None` so live
+///   `lean` execution ALWAYS re-verifies the theorem fresh before granting
+///   `ProvedLeanExternal`! (Same-process `SessionProofCache` hits remain trusted
+///   because this process itself executed `lean`.)
 /// - `SAT(H)` premise entries are NEVER read from or written to disk.
 /// - Corrupted disk blobs are evicted immediately and counted in
 ///   `take_corrupt_vc_rejections` / `take_corrupt_lean_rejections`.
@@ -114,7 +131,7 @@ impl DiskProofReuseCache {
         b.digest()
     }
 
-    fn disk_lean_key(key: Fingerprint) -> Fingerprint {
+    pub(crate) fn disk_lean_key(key: Fingerprint) -> Fingerprint {
         let mut b = FingerprintBuilder::new();
         b.update(b"zil.prove.disk.lean.v1\0");
         b.update(&key.0);
@@ -160,7 +177,9 @@ impl ProofReuseCache for DiskProofReuseCache {
         }
         // Only independently replayable artifacts (`AletheProof`) serialize;
         // `SmtTrusted` is unconditionally rejected by `encode_replayable_artifact`.
-        if let Ok(bytes) = encode_replayable_artifact(&artifact) {
+        if artifact.is_disk_replayable_without_live_recheck()
+            && let Ok(bytes) = encode_replayable_artifact(&artifact)
+        {
             let _ = self.disk.write_candidate(Self::disk_vc_key(key), &bytes);
         }
     }
@@ -205,11 +224,18 @@ impl ProofReuseCache for DiskProofReuseCache {
         key: Fingerprint,
         lean_version: &str,
     ) -> Option<LeanProofReceipt> {
+        // Same-process trusted in-memory session cache may replay receipts produced by
+        // this process's own live `lean` execution.
         if let Some(sess) = &self.session
             && let Some(rec) = sess.get_lean_for_version(key, lean_version)
         {
             return Some(rec);
         }
+        // Cross-process disk Lean entries MUST NEVER be trusted on their serialized
+        // `exit_code` / `used_axioms` / digest fields alone! Validate wire integrity so
+        // tampered/corrupt/forged entries are evicted and accounted in `lean_replay_rejections`,
+        // and ALWAYS return `None` so `run_lean_verifier_with_bin_and_cache` executes the real
+        // `lean` binary fresh before granting `ProvedLeanExternal`.
         let dk = Self::disk_lean_key(key);
         match self.disk.inspect_candidate(dk) {
             Ok(CacheRead::Candidate(bytes)) => match decode_replayable_artifact(&bytes) {
@@ -217,13 +243,21 @@ impl ProofReuseCache for DiskProofReuseCache {
                     receipt,
                     lean_version: cached_ver,
                 }) => {
-                    if cached_ver == lean_version {
-                        Some(receipt)
-                    } else {
+                    let axioms_ok = receipt
+                        .used_axioms
+                        .iter()
+                        .all(|ax| ALLOWED_LEAN_AXIOMS.contains(&ax.as_str()));
+                    if cached_ver != lean_version
+                        || receipt.exit_code != 0
+                        || !receipt.executed_lean_binary
+                        || !axioms_ok
+                    {
                         let _ = self.disk.remove_candidate(dk);
                         self.corrupt_lean_rejections.fetch_add(1, Ordering::Relaxed);
-                        None
                     }
+                    // Even for a well-formed disk hint, NEVER grant `ProvedLeanExternal`
+                    // across processes without fresh live `lean` re-verification.
+                    None
                 }
                 Ok(_) | Err(_) => {
                     let _ = self.disk.remove_candidate(dk);
@@ -289,21 +323,57 @@ impl ProofReuseCache for DiskProofReuseCache {
     }
 }
 
-/// Runs Layer-1 safety verification (via the shared [`CompilationSession`] frontend)
-/// followed by Layer-2 formal verification (`zil prove`) on a filesystem `.zil`
-/// entrypoint, loading transitive imports and per-module sibling `.zilp` sidecars.
-pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
+/// Runs the unified Layer-1 + Layer-2 formal verification pipeline exclusively through
+/// `input: &dyn InputView` (reading `.zil` entry/imports AND `.zilp` sidecars — including
+/// unsaved editor overlays and masked/deleted sidecars — from the same immutable snapshot)
+/// with cooperative cancellation.
+pub fn prove_input_view(
+    entry_path: &Path,
+    input: &dyn InputView,
+    opts: &ProveOptions,
+    reuse_cache: Option<&dyn ProofReuseCache>,
+) -> Result<ProvedModule, ProveReport> {
+    let cli_opts = ProveCliOptions {
+        prove: opts.clone(),
+        compile: CompileOptions::default(),
+        proof_cache_dir: None,
+    };
+    let report = prove_input_view_report(entry_path, input, &cli_opts, reuse_cache);
+    if let Some(proved) = report.proved {
+        Ok(proved)
+    } else {
+        Err(report)
+    }
+}
+
+/// Full-report variant of [`prove_input_view`] carrying diagnostics, telemetry, sidecar paths,
+/// and exact `observed_inputs` fingerprints for CLI and LSP callers.
+pub fn prove_input_view_report(
+    entry_path: &Path,
+    input: &dyn InputView,
+    options: &ProveCliOptions,
+    reuse_cache: Option<&dyn ProofReuseCache>,
+) -> ProveReport {
     let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let mut compile_opts = options.compile.clone();
     compile_opts.stop_after = Stage::Verify;
-    let mod_name = path
+    let mut prove_opts = options.prove.clone();
+    // Unify cooperative cancellation token across Layer-1 and Layer-2.
+    if let Some(tok) = &prove_opts.cancellation {
+        compile_opts.cancellation = tok.clone();
+    } else {
+        prove_opts.cancellation = Some(compile_opts.cancellation.clone());
+    }
+
+    let mod_name = entry_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("main")
         .to_owned();
     let mut session = CompilationSession::new();
-    let mut res = match session.prepare_verified_path(path, &compile_opts, true) {
+    let mut res = match session.prepare_verified_input_view(entry_path, input, &compile_opts, true)
+    {
         FrontendResult::Stopped(report) => ProveReport {
             proved: None,
             diagnostics: report.diagnostics,
@@ -311,19 +381,31 @@ pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
             status: report.status,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            observed_inputs: BTreeMap::new(),
             verification_runs: report.verification_runs,
             prover_calls: report.prover_calls,
             external_solver_invocations: report.external_solver_invocations,
         },
         FrontendResult::Ready { program, report } => {
-            let disk_cache = options
-                .proof_cache_dir
-                .as_ref()
-                .map(|dir| DiskProofReuseCache::new(None, dir));
+            let disk_cache = if reuse_cache.is_none() {
+                options
+                    .proof_cache_dir
+                    .as_ref()
+                    .map(|dir| DiskProofReuseCache::new(None, dir))
+            } else {
+                None
+            };
             let cache_ref: Option<&dyn ProofReuseCache> =
-                disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache);
-            let mut res =
-                prove_verified_with_cache(&mod_name, &program, None, &options.prove, cache_ref);
+                reuse_cache.or_else(|| disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache));
+            let mut res = prove_verified_with_cache_and_input(
+                &mod_name,
+                &program,
+                None,
+                &prove_opts,
+                cache_ref,
+                input,
+                compile_opts.limits.max_source_bytes,
+            );
             res.verification_runs = report.verification_runs;
             res.seconds = start.elapsed().as_secs_f64();
             res
@@ -333,6 +415,14 @@ pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
     res.prover_calls = counts.prover_calls;
     res.external_solver_invocations = counts.external_solver_invocations;
     res
+}
+
+/// Runs Layer-1 safety verification (via the shared [`CompilationSession`] frontend)
+/// followed by Layer-2 formal verification (`zil prove`) on a filesystem `.zil`
+/// entrypoint, delegating directly to [`prove_input_view_report`] with [`FsInputView`]
+/// so CLI and Editor execute the exact same single pipeline.
+pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
+    prove_input_view_report(path, &FsInputView, options, None)
 }
 
 /// Runs Layer-1 safety verification followed by Layer-2 formal verification on an
@@ -347,6 +437,12 @@ pub fn prove_source(
     let start = Instant::now();
     let mut compile_opts = options.compile.clone();
     compile_opts.stop_after = Stage::Verify;
+    let mut prove_opts = options.prove.clone();
+    if let Some(tok) = &prove_opts.cancellation {
+        compile_opts.cancellation = tok.clone();
+    } else {
+        prove_opts.cancellation = Some(compile_opts.cancellation.clone());
+    }
     let unit = SourceUnit::new(
         FileId(0),
         ModuleId(0),
@@ -367,6 +463,7 @@ pub fn prove_source(
             status: report.status,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            observed_inputs: BTreeMap::new(),
             verification_runs: report.verification_runs,
             prover_calls: report.prover_calls,
             external_solver_invocations: report.external_solver_invocations,
@@ -378,12 +475,14 @@ pub fn prove_source(
                 .map(|dir| DiskProofReuseCache::new(None, dir));
             let cache_ref: Option<&dyn ProofReuseCache> =
                 disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache);
-            let mut res = prove_verified_with_cache(
+            let mut res = prove_verified_with_cache_and_input(
                 module_name,
                 &program,
                 sidecar_text,
-                &options.prove,
+                &prove_opts,
                 cache_ref,
+                &FsInputView,
+                compile_opts.limits.max_source_bytes,
             );
             res.verification_runs = report.verification_runs;
             res.seconds = start.elapsed().as_secs_f64();
@@ -418,6 +517,28 @@ pub fn prove_verified_with_cache(
     options: &ProveOptions,
     cache: Option<&dyn ProofReuseCache>,
 ) -> ProveReport {
+    prove_verified_with_cache_and_input(
+        module_name,
+        program,
+        inline_sidecar,
+        options,
+        cache,
+        &FsInputView,
+        CompileOptions::default().limits.max_source_bytes,
+    )
+}
+
+/// Runs Layer-2 formal verification on an already-prepared [`VerifiedProgram`] while reading
+/// all sibling `.zilp` sidecars exclusively through `input: &dyn InputView`.
+pub(crate) fn prove_verified_with_cache_and_input(
+    module_name: &str,
+    program: &VerifiedProgram,
+    inline_sidecar: Option<&str>,
+    options: &ProveOptions,
+    cache: Option<&dyn ProofReuseCache>,
+    input: &dyn InputView,
+    max_source_bytes: usize,
+) -> ProveReport {
     let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let Some(sources) = program.sources() else {
@@ -434,6 +555,7 @@ pub fn prove_verified_with_cache(
             status: ResultCategory::SafeReject,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            observed_inputs: BTreeMap::new(),
             verification_runs: 0,
             prover_calls: counts.prover_calls,
             external_solver_invocations: counts.external_solver_invocations,
@@ -447,6 +569,7 @@ pub fn prove_verified_with_cache(
         .collect();
 
     let mut sidecar_files: Vec<PathBuf> = Vec::new();
+    let mut observed_inputs: BTreeMap<PathBuf, Option<Fingerprint>> = BTreeMap::new();
     let mut per_mod_sidecars: Vec<Vec<FormalItem>> = vec![Vec::new(); user_modules.len()];
     let mut sidecar_errors: Vec<Diagnostic> = Vec::new();
 
@@ -488,15 +611,19 @@ pub fn prove_verified_with_cache(
         }
 
         if let Some(fs_path) = m.fs_path.as_deref() {
-            let sidecar_path = fs_path.with_extension("zilp");
-            if sidecar_path.is_file() {
-                match fs::read_to_string(&sidecar_path) {
-                    Ok(text) => {
+            let canon_mod = input.canonicalize(fs_path);
+            observed_inputs.insert(canon_mod, Some(Fingerprint::of(m.text.as_bytes())));
+
+            let sidecar_path = input.canonicalize(&fs_path.with_extension("zilp"));
+            if input.file_state(&sidecar_path).exists() {
+                match input.read_file(&sidecar_path, max_source_bytes) {
+                    Ok(src) => {
+                        observed_inputs.insert(sidecar_path.clone(), Some(src.fingerprint));
                         let sidecar_unit = SourceUnit::new(
                             FileId(10_000 + idx as u32),
                             m.module_id,
                             sidecar_path.display().to_string(),
-                            text,
+                            src.text.as_ref().to_owned(),
                         );
                         match parse_zilp_source(&sidecar_unit) {
                             Ok(items) => {
@@ -519,15 +646,16 @@ pub fn prove_verified_with_cache(
                             Err(diags) => sidecar_errors.extend(diags),
                         }
                     }
+                    Err(InputError::NotFound) => {
+                        observed_inputs.insert(sidecar_path, None);
+                    }
                     Err(err) => {
-                        sidecar_errors.push(Diagnostic::error(
-                            Phase::Driver,
-                            "E-PROVE-SIDECAR-IO",
-                            None,
-                            format!("cannot read {}: {err}", sidecar_path.display()),
-                        ));
+                        observed_inputs.insert(sidecar_path.clone(), None);
+                        sidecar_errors.push(err.into_diagnostic(&sidecar_path));
                     }
                 }
+            } else {
+                observed_inputs.insert(sidecar_path, None);
             }
         }
     }
@@ -541,6 +669,7 @@ pub fn prove_verified_with_cache(
             diagnostics: sidecar_errors,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files,
+            observed_inputs,
             verification_runs: 0,
             prover_calls: counts.prover_calls,
             external_solver_invocations: counts.external_solver_invocations,
@@ -573,16 +702,21 @@ pub fn prove_verified_with_cache(
         &effective_opts,
         cache,
     );
-    let status = match proved.verdict() {
+    let eff_verdict = if effective_opts.policy.is_some() {
+        proved.policy_verdict()
+    } else {
+        proved.verdict()
+    };
+    let status = match eff_verdict {
         zil_prove::ProveVerdict::Proved
         | zil_prove::ProveVerdict::ProvedWithAssumptions
         | zil_prove::ProveVerdict::BoundedPass => ResultCategory::Success,
+        zil_prove::ProveVerdict::Cancelled => ResultCategory::Cancelled,
         zil_prove::ProveVerdict::NoGoals
         | zil_prove::ProveVerdict::Incomplete
         | zil_prove::ProveVerdict::Refuted
         | zil_prove::ProveVerdict::CandidateCounterexample
         | zil_prove::ProveVerdict::SpecError
-        | zil_prove::ProveVerdict::Cancelled
         | zil_prove::ProveVerdict::Stale
         | zil_prove::ProveVerdict::Failed => ResultCategory::SafeReject,
     };
@@ -595,6 +729,7 @@ pub fn prove_verified_with_cache(
         status,
         seconds: start.elapsed().as_secs_f64(),
         sidecar_files,
+        observed_inputs,
         verification_runs: 0,
         prover_calls: counts.prover_calls,
         external_solver_invocations: counts.external_solver_invocations,

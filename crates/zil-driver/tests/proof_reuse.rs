@@ -649,7 +649,8 @@ pub fn main() -> i32 {
 }
 
 // ============================================================================
-// 6. Real Lean 4 cross-process disk receipt replay & disk tamper rejection
+// 6. Real Lean 4 cross-process disk soundness, forged-receipt rejection, &
+//    same-process session replay
 // ============================================================================
 
 #[test]
@@ -688,19 +689,101 @@ pub fn main() -> i32 {
         assert_eq!(m1.reuse_stats.lean_fresh_runs, 1);
         assert_eq!(m1.reuse_stats.lean_replayed_receipts, 0);
 
-        // Second standalone process replays verified Lean receipt from disk with 0 fresh Lean runs!
+        // Second standalone process MUST NEVER blindly trust the disk Lean receipt's
+        // serialized exit_code/axioms — it re-verifies fresh via the real `lean` binary!
         let r2 = prove_path(&main_zil, &opts);
         assert_eq!(r2.verdict(), Some(ProveVerdict::Proved));
         let m2 = r2.proved.as_ref().expect("m2");
-        assert_eq!(m2.reuse_stats.lean_replayed_receipts, 1);
-        assert_eq!(m2.reuse_stats.lean_fresh_runs, 0);
+        assert_eq!(
+            m2.reuse_stats.lean_replayed_receipts, 0,
+            "cross-process disk Lean cache MUST NOT trust persisted receipts without live `lean`: {:?}",
+            m2.reuse_stats
+        );
+        assert_eq!(m2.reuse_stats.lean_fresh_runs, 1);
         assert_eq!(
             m2.trust_ledger.lean_checked_theorems[0].origin,
+            ProofOrigin::Fresh
+        );
+
+        // Same-process trusted `CompilationSession` CAN replay receipts produced by its own
+        // live `lean` execution without re-running `lean`.
+        let mut sess = CompilationSession::with_capacity(16);
+        let s1 = sess.prove_path(&main_zil, &opts);
+        assert_eq!(s1.verdict(), Some(ProveVerdict::Proved));
+        assert_eq!(s1.proved.as_ref().unwrap().reuse_stats.lean_fresh_runs, 1);
+        let s2 = sess.prove_path(&main_zil, &opts);
+        assert_eq!(s2.verdict(), Some(ProveVerdict::Proved));
+        let sm2 = s2.proved.as_ref().unwrap();
+        assert_eq!(sm2.reuse_stats.lean_replayed_receipts, 1);
+        assert_eq!(sm2.reuse_stats.lean_fresh_runs, 0);
+        assert_eq!(
+            sm2.trust_ledger.lean_checked_theorems[0].origin,
             ProofOrigin::Replayed
         );
 
-        // Corrupt ALL candidate files on disk -> MUST reject (`lean_replay_rejections >= 1`)
-        // and re-run real `lean` fresh!
+        // Adversarial attack: forge a valid-checksum `LeanExternal` disk receipt claiming
+        // `exit_code: 0, executed_lean_binary: true, used_axioms: []` for a FALSE theorem!
+        let false_zil = dir.join("false_thm.zil");
+        let false_lean_dir = dir.join("false-lean-out");
+        let forged_cache = dir.join("forged-proof-cache");
+        let false_src = r#"#lemma false_add_sub(a: i64, b: i64) {
+    ensures a + b == a - b
+    #proof { smt }
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+        write_file(&false_zil, false_src);
+        let mut false_opts = strict_prove_opts();
+        false_opts.prove.level = VerificationLevel::Lean;
+        false_opts.prove.export_lean_dir = Some(false_lean_dir.clone());
+        false_opts.proof_cache_dir = Some(forged_cache.clone());
+
+        // First run exports the `.lean` file and fails legitimately.
+        let f1 = prove_path(&false_zil, &false_opts);
+        assert_eq!(f1.verdict(), Some(ProveVerdict::Failed));
+        let exported_false = &f1.proved.as_ref().unwrap().exported_lean[0];
+
+        // Plant a checksum-valid forged `LeanExternal` artifact directly in the disk cache!
+        let live_ver = zil_prove::live_lean_version();
+        let lkey = zil_prove::lean_cache_key(exported_false, live_ver);
+        let mut kb = zil_base::FingerprintBuilder::new();
+        kb.update(b"zil.prove.disk.lean.v1\0");
+        kb.update(&lkey.0);
+        let disk_key = kb.digest();
+        let forged_artifact = zil_prove::CachedProofArtifact::LeanExternal {
+            receipt: zil_prove::LeanProofReceipt {
+                theorem_name: exported_false.name.clone(),
+                checked_statement: exported_false.canonical_statement.clone(),
+                checked_defs_fp: exported_false.transitive_defs_fp.clone(),
+                checked_file_sha256: exported_false.lean_source_sha256.clone(),
+                used_axioms: Vec::new(),
+                exit_code: 0,
+                executed_lean_binary: true,
+            },
+            lean_version: live_ver.to_owned(),
+        };
+        let forged_bytes =
+            zil_prove::encode_replayable_artifact(&forged_artifact).expect("encode forged blob");
+        let disk = zil_db::ArtifactCache::new(&forged_cache);
+        disk.write_candidate(disk_key, &forged_bytes)
+            .expect("write forged disk artifact");
+
+        // Running in a fresh process MUST REJECT the forged disk receipt and fail closed!
+        let f2 = prove_path(&false_zil, &false_opts);
+        assert_eq!(
+            f2.verdict(),
+            Some(ProveVerdict::Failed),
+            "forged disk Lean receipt MUST NEVER bypass live `lean` verification!"
+        );
+        let fm2 = f2.proved.as_ref().unwrap();
+        assert_eq!(fm2.reuse_stats.lean_replayed_receipts, 0);
+        assert_eq!(fm2.reuse_stats.lean_fresh_runs, 1);
+
+        // Corrupt ALL candidate files on disk -> MUST detect corruption (`lean_replay_rejections >= 1`),
+        // evict corrupt blobs, and re-run real `lean` fresh!
         let cands = collect_candidate_files(&proof_cache);
         assert!(!cands.is_empty());
         for c in &cands {

@@ -27,7 +27,7 @@
 //!      target `pointer_width`.
 
 use crate::lean_comparator::{LeanProofReceipt, live_lean_version};
-use crate::ledger::ObligationStatus;
+use crate::ledger::{ObligationStatus, ProofPolicy};
 use crate::protocol::{
     collect_host_written_scopes, compute_may_suspend_fns, extract_domain_read_footprint,
 };
@@ -62,6 +62,8 @@ pub const PROOF_CACHE_ABI_VERSION: u32 = 1;
 pub const PROOF_KERNEL_VERSION: u32 = 1;
 /// SMT / Typed Logic IR encoder version; bumped when VC encoding semantics change.
 pub const PROOF_ENCODER_VERSION: u32 = 1;
+/// Formal language / specification semantic version; bumped whenever proof semantics change.
+pub const PROOF_SEMANTIC_VERSION: u32 = 1;
 
 const WIRE_MAGIC: &[u8; 12] = b"ZILP_CACHE\0\0";
 const WIRE_TAG_ALETHE: u8 = 1;
@@ -162,6 +164,7 @@ impl ProofCacheKey {
         let mut b = FingerprintBuilder::new();
         fp_write_str(&mut b, "zil.prove.cache_key.v1");
         fp_write_u32(&mut b, PROOF_CACHE_ABI_VERSION);
+        fp_write_u32(&mut b, PROOF_SEMANTIC_VERSION);
         fp_write_str(&mut b, &goal.owner_def);
         fp_write_str(&mut b, &goal.program_point);
         fp_write_str(&mut b, &goal.obligation_kind);
@@ -184,6 +187,31 @@ impl ProofCacheKey {
         fp_write_fp(&mut b, base.0);
         fp_write_str(&mut b, ctx.solver.name());
         fp_write_bool(&mut b, ctx.strict);
+        Self(b.digest())
+    }
+
+    /// Derives a complete v3 content key binding [`ProofPolicy`], optional `#spec` `block_id`,
+    /// pointer width, bound proposition + dependency slice fingerprint, kernel/encoder/semantic
+    /// versions, and strictness — NEVER packing unrelated workspace files into the key.
+    pub fn from_goal_context_and_policy(
+        goal: &ProofGoalKey,
+        ctx: &ProofValueContext,
+        policy: ProofPolicy,
+        block_id: Option<usize>,
+    ) -> Self {
+        let base = Self::from_goal_and_context(goal, ctx);
+        let mut b = FingerprintBuilder::new();
+        fp_write_str(&mut b, "zil.prove.cache_key.v3");
+        fp_write_fp(&mut b, base.0);
+        fp_write_str(&mut b, policy.as_str());
+        fp_write_bool(&mut b, ctx.strict || policy.is_strict());
+        match block_id {
+            Some(id) => {
+                b.update(&[1]);
+                b.update(&(id as u64).to_le_bytes());
+            }
+            None => b.update(&[0]),
+        }
         Self(b.digest())
     }
 }
@@ -225,11 +253,27 @@ pub enum CachedProofArtifact {
         solver_version: String,
         vacuity: VacuityStatus,
     },
-    /// Independently re-verifiable external Lean 4 proof receipt.
+    /// External Lean 4 proof receipt.
+    ///
+    /// Soundness rule: same-process [`SessionProofCache`] may replay receipts produced by this
+    /// process's own live `lean` execution, whereas untrusted cross-process disk caches MUST
+    /// NEVER trust a persisted receipt's `exit_code` / `used_axioms` without re-invoking the
+    /// live `lean` binary.
     LeanExternal {
         receipt: LeanProofReceipt,
         lean_version: String,
     },
+}
+
+impl CachedProofArtifact {
+    /// Returns `true` ONLY for artifacts that contain a self-contained proof object checked
+    /// step-by-step in-process against the live VC (i.e. `AletheProof`).
+    ///
+    /// Returns `false` for `SmtTrusted` (never persisted) AND `LeanExternal` (cross-process
+    /// disk receipts cannot be trusted on `exit_code`/digest alone without re-running `lean`).
+    pub const fn is_disk_replayable_without_live_recheck(&self) -> bool {
+        matches!(self, Self::AletheProof { .. })
+    }
 }
 
 /// Error returned by the deterministic cross-process replay wire codec.
@@ -4791,5 +4835,89 @@ mod tests {
             "cross-process hits MUST set in_memory_trusted = false"
         );
         assert!(matches!(art, CachedProofArtifact::AletheProof { .. }));
+    }
+
+    #[test]
+    fn v3_cache_key_binds_policy_block_id_and_rejects_unverified_disk_lean() {
+        let base_ctx = ProofValueContext {
+            canonical_vc_fp: Fingerprint::of(b"vc_v3"),
+            premise_fp: Fingerprint::of(b"prem_v3"),
+            pointer_width: 64,
+            solver: SmtSolver::Cvc5,
+            strict: true,
+            kernel_version: PROOF_KERNEL_VERSION,
+            encoder_version: PROOF_ENCODER_VERSION,
+            dependency_slice_fp: Fingerprint::of(b"slice_v3"),
+        };
+        let goal = sample_goal("fn_math", "ensures_0");
+        let k_smt_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::Smt,
+            Some(0),
+        );
+        let k_strict_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            Some(0),
+        );
+        let k_lean_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictLean,
+            Some(0),
+        );
+        let k_strict_b1 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            Some(1),
+        );
+        let k_strict_none = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            None,
+        );
+        assert_ne!(k_smt_b0, k_strict_b0, "policy change must invalidate key");
+        assert_ne!(
+            k_strict_b0, k_lean_b0,
+            "StrictHybrid vs StrictLean must differ"
+        );
+        assert_ne!(
+            k_strict_b0, k_strict_b1,
+            "block_id change must invalidate key"
+        );
+        assert_ne!(
+            k_strict_b0, k_strict_none,
+            "Some(0) vs None block_id must differ"
+        );
+
+        let alethe = CachedProofArtifact::AletheProof {
+            proof_text: "unsat".to_owned(),
+            expected_asserts_fp: Fingerprint::of(b"a"),
+            retried_no_arith_rewrite: false,
+        };
+        let smt_trusted = CachedProofArtifact::SmtTrusted {
+            solver: SmtSolver::Z3,
+            solver_version: "Z3".to_owned(),
+            vacuity: VacuityStatus::Satisfiable,
+        };
+        let lean_ext = CachedProofArtifact::LeanExternal {
+            receipt: LeanProofReceipt {
+                theorem_name: "t".to_owned(),
+                checked_statement: "theorem t : True".to_owned(),
+                checked_defs_fp: "00".to_owned(),
+                checked_file_sha256: "11".to_owned(),
+                used_axioms: Vec::new(),
+                exit_code: 0,
+                executed_lean_binary: true,
+            },
+            lean_version: "Lean 4".to_owned(),
+        };
+        assert!(alethe.is_disk_replayable_without_live_recheck());
+        assert!(!smt_trusted.is_disk_replayable_without_live_recheck());
+        assert!(!lean_ext.is_disk_replayable_without_live_recheck());
     }
 }

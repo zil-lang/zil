@@ -20,6 +20,7 @@ pub mod kernel;
 pub mod lean_comparator;
 pub mod ledger;
 pub mod protocol;
+pub mod release;
 pub mod reuse;
 pub mod smt;
 pub mod spec_ir;
@@ -54,11 +55,19 @@ pub use protocol::{
     DomainReadFootprint, ProtocolCheckOptions, check_domain_stability,
     extract_domain_read_footprint,
 };
+pub use release::{
+    BlockVisibility, CandidateEvidence, CandidateReleaseView, CompatJustification, CompatVerdict,
+    PublicContractSummary, RELEASE_BASELINE_SCHEMA_VERSION, ReleaseBaseline, ReleaseReconciliation,
+    ReleaseViolationKind, RequiredObligation, achieved_policy_from_status,
+    check_public_compatibility, evidence_satisfies_policy, parse_proof_policy,
+    policy_strength_rank, prove_metrics_to_json, reconcile_release_set,
+    reconcile_release_set_with_reviewed_baseline, render_prove_cli_json, verify_baseline_unchanged,
+};
 pub use reuse::{
     CachedProofArtifact, CrossProcessReplayCache, LemmaDepSummary, ObservedProofDep,
     ObservedProofGoal, OwnerDependencySlice, PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION,
-    PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey, ProofOrigin, ProofReuseCache,
-    ProofReuseStats, ProofValueContext, ProofWireError, SessionProofCache,
+    PROOF_KERNEL_VERSION, PROOF_SEMANTIC_VERSION, ProofCacheKey, ProofGoalKey, ProofOrigin,
+    ProofReuseCache, ProofReuseStats, ProofValueContext, ProofWireError, SessionProofCache,
     aggregate_unbounded_proved_goals, canonical_premise_fp, canonical_vc_fp,
     compute_fn_dependency_slice, compute_law_dependency_slice, compute_lean_dependency_slice,
     compute_lemma_dependency_slice, compute_protocol_dependency_slice, count_revoked_goals,
