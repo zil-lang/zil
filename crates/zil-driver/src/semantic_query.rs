@@ -29,8 +29,11 @@ pub use zil_typeck::semantic_completion::{
     CompletionVisibility,
 };
 pub use zil_typeck::semantic_index::{
-    DefinitionResult, GenericInstantiation, HoverResult, SymbolId, SymbolKind, SymbolLocation,
-    SymbolRecord, TypeQueryResult,
+    DefinitionResult, DocumentSymbolInfo, DocumentSymbolKind, GenericInstantiation, HoverResult,
+    InlayHint, InlayHintKind, InlayHintOptions, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
+    SemanticToken, SemanticTokenType, SignatureHelpResult, SignatureInfo, SignatureParamInfo,
+    SymbolId, SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult, WorkspaceSymbolMatch,
+    semantic_token_modifier,
 };
 
 use crate::input_view::{
@@ -287,6 +290,75 @@ impl SemanticQuerySnapshot {
         };
         self.index
             .complete_at(file, &src.text, byte_offset, trigger, max_items)
+    }
+
+    /// Resolves call signature help at `(file, byte_offset)` directly on this
+    /// immutable snapshot with zero recompilation and zero Layer-1 verification.
+    pub fn signature_help_at(
+        &self,
+        file: FileId,
+        byte_offset: usize,
+    ) -> Option<SignatureHelpResult> {
+        let src = self.sources.get(&file)?;
+        self.index.signature_help_at(file, &src.text, byte_offset)
+    }
+
+    /// Collects range-scoped inlay hints for `file` within `start_byte..=end_byte`.
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn inlay_hints_in_range(
+        &self,
+        file: FileId,
+        start_byte: usize,
+        end_byte: usize,
+        options: InlayHintOptions,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<Vec<InlayHint>, bool> {
+        self.index
+            .inlay_hints_in_range(file, start_byte, end_byte, options, cancel)
+    }
+
+    /// Returns the hierarchical document outline for `file`.
+    pub fn document_symbols(&self, file: FileId) -> Vec<DocumentSymbolInfo> {
+        self.index.document_symbols(file)
+    }
+
+    /// Searches non-embedded-std workspace declarations in this snapshot matching
+    /// `query`, deduplicated and bounded to `max_results`.
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn workspace_symbols(
+        &self,
+        query: &str,
+        max_results: usize,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<Vec<WorkspaceSymbolMatch>, bool> {
+        if max_results == 0 {
+            return Ok(Vec::new());
+        }
+        let mut all = self.index.workspace_symbols(query, usize::MAX, cancel)?;
+        all.retain(|m| {
+            self.sources
+                .get(&m.location.file)
+                .is_some_and(|src| src.origin != SourceOrigin::EmbeddedStd)
+        });
+        if all.len() > max_results {
+            all.truncate(max_results);
+        }
+        Ok(all)
+    }
+
+    /// Collects sorted, non-overlapping semantic tokens for `file` (optionally
+    /// restricted to spans intersecting `range = Some((start_byte, end_byte))`).
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn semantic_tokens_for_file(
+        &self,
+        file: FileId,
+        range: Option<(usize, usize)>,
+        cancel: Option<&zil_base::CancellationToken>,
+    ) -> Result<Vec<SemanticToken>, bool> {
+        self.index.semantic_tokens_for_file(file, range, cancel)
     }
 
     /// Looks up a declared symbol record by its stable [`SymbolId`].
