@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签；后续二层形式化架构重构与编辑器证明接入单列推进 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.16** | 普通 LSP 与错误诊断专项独立收口（跨文件引用/安全重命名含纯前端合同绑定校验/验证式快速修复/全家族结构化诊断/真实编辑器联验，与二层 `zil-prove` 彻底解耦） | [zil-lang/zil#302](https://github.com/zil-lang/zil/pull/302)（`feat/e11-lsp-diagnostics-closeout`） | 🔄 独立收口候选已提交（`e64933f02`，Tree `0985eaece`），`zil-ide`/`zil-lsp` 零 `zil-prove` 依赖，双平台门禁与真实编辑器联验已过，待 Boss 终审批准合入；历史联合 PR [#301](https://github.com/zil-lang/zil/pull/301)（`9cf0baca5`）原样保留作后续形式化专项参考资产 | Boss 终审批准合入 #302，正式结束普通 LSP 与错误诊断专项 |
+| **G10.16** | 普通 LSP 与错误诊断专项独立收口（跨文件引用/安全重命名含纯前端合同绑定校验/验证式快速修复/全家族结构化诊断/真实编辑器联验，与二层 `zil-prove` 彻底解耦） | [zil-lang/zil#302](https://github.com/zil-lang/zil/pull/302)（`feat/e11-lsp-diagnostics-closeout`） | 🔄 终轮返工已提交（`2e3268d35`，Tree `1d06348a0`）：契约调用目标与值命名空间分离、普通编译器 `ide` 特性隔离与 `zil-check` 并行核验提速、一等域越权主诊断定位修复均已落地；`zil-ide`/`zil-lsp` 零 `zil-prove` 依赖，双平台门禁、性能复验与真实编辑器联验均已通过，待 Boss 终审批准合入；历史联合 PR [#301](https://github.com/zil-lang/zil/pull/301)（`9cf0baca5`）原样保留作后续形式化专项参考资产 | Boss 终审批准合入 #302，正式结束普通 LSP 与错误诊断专项 |
 
 ---
 
