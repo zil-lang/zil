@@ -70,9 +70,18 @@ pub fn main() -> i32 {
     let overlay_bad = OverlayInputView::memory_only(
         1,
         [
-            (main_path.clone(), OverlayEntry::text(Arc::from(main_src), Some(1))),
-            (math_path.clone(), OverlayEntry::text(Arc::from(math_src), Some(1))),
-            (math_zilp.clone(), OverlayEntry::text(Arc::from(bad_zilp), Some(1))),
+            (
+                main_path.clone(),
+                OverlayEntry::text(Arc::from(main_src), Some(1)),
+            ),
+            (
+                math_path.clone(),
+                OverlayEntry::text(Arc::from(math_src), Some(1)),
+            ),
+            (
+                math_zilp.clone(),
+                OverlayEntry::text(Arc::from(bad_zilp), Some(1)),
+            ),
         ],
     );
 
@@ -136,9 +145,18 @@ pub fn main() -> i32 {
     let overlay_good = OverlayInputView::memory_only(
         2,
         [
-            (main_path.clone(), OverlayEntry::text(Arc::from(main_src), Some(1))),
-            (math_path.clone(), OverlayEntry::text(Arc::from(math_src), Some(1))),
-            (math_zilp.clone(), OverlayEntry::text(Arc::from(good_zilp), Some(2))),
+            (
+                main_path.clone(),
+                OverlayEntry::text(Arc::from(main_src), Some(1)),
+            ),
+            (
+                math_path.clone(),
+                OverlayEntry::text(Arc::from(math_src), Some(1)),
+            ),
+            (
+                math_zilp.clone(),
+                OverlayEntry::text(Arc::from(good_zilp), Some(2)),
+            ),
         ],
     );
     let good_report = session.prove_with_input(&main_path, &overlay_good, &opts);
@@ -146,7 +164,10 @@ pub fn main() -> i32 {
         good_report.verdict(),
         Some(ProveVerdict::Proved),
         "expected fixed unsaved .zilp to prove cleanly, got {:?}",
-        good_report.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        good_report
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -175,10 +196,8 @@ pub fn main() -> i32 {
     fs::write(&main_zilp, failing_disk_zilp).expect("write failing disk main.zilp");
 
     // Overlay marks main.zilp as Deleted -> must NOT read failing disk sidecar.
-    let overlay = OverlayInputView::with_disk_fallback(
-        1,
-        [(main_zilp.clone(), OverlayEntry::Deleted)],
-    );
+    let overlay =
+        OverlayInputView::with_disk_fallback(1, [(main_zilp.clone(), OverlayEntry::Deleted)]);
     let mut session = CompilationSession::new();
     let opts = z3_prove_opts();
     let report = session.prove_with_input(&main_path, &overlay, &opts);
@@ -211,7 +230,10 @@ pub fn main() -> i32 {
 "#;
     let overlay = OverlayInputView::memory_only(
         1,
-        [(main_path.clone(), OverlayEntry::text(Arc::from(main_src), Some(1)))],
+        [(
+            main_path.clone(),
+            OverlayEntry::text(Arc::from(main_src), Some(1)),
+        )],
     );
 
     let mut session = CompilationSession::new();
@@ -234,7 +256,10 @@ pub fn main() -> i32 {
     opts_l2_cancel.prove.cancel = Some(prove_cancel);
     let rep_l2 = session.prove_with_input(&main_path, &overlay, &opts_l2_cancel);
     assert_eq!(rep_l2.status, ResultCategory::Cancelled);
-    assert!(matches!(rep_l2.verdict(), None | Some(ProveVerdict::Cancelled)));
+    assert!(matches!(
+        rep_l2.verdict(),
+        None | Some(ProveVerdict::Cancelled)
+    ));
     assert_eq!(rep_l2.external_solver_invocations, 0);
 
     // 3. Subsequent normal prove in the same session still succeeds cleanly.
@@ -268,7 +293,10 @@ pub fn main() -> i32 {
 "#;
     let overlay = OverlayInputView::memory_only(
         1,
-        [(main_path.clone(), OverlayEntry::text(Arc::from(main_src), Some(1)))],
+        [(
+            main_path.clone(),
+            OverlayEntry::text(Arc::from(main_src), Some(1)),
+        )],
     );
     let mut session = CompilationSession::new();
 

@@ -2072,7 +2072,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let exp_str =
                 crate::semantic_index::format_ty(self.items, self.types, exp, &self.decl.generics);
             let is_placeholder = |s: &str| s.as_bytes() == [b'?'];
-            let msg = if got_str != exp_str && !is_placeholder(&got_str) && !is_placeholder(&exp_str)
+            let msg = if got_str != exp_str
+                && !is_placeholder(&got_str)
+                && !is_placeholder(&exp_str)
             {
                 format!(
                     "the value does not have the expected type: expected `{exp_str}`, found `{got_str}`"

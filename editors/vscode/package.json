@@ -1,0 +1,72 @@
+{
+  "name": "zil-language",
+  "displayName": "ZIL Language Support",
+  "description": "Language Server Protocol (zil-lsp) integration for ZIL (.zil) and formal proof sidecars (.zilp).",
+  "version": "0.10.0",
+  "publisher": "zil-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:zil",
+    "onLanguage:zilp",
+    "workspaceContains:Zil.toml"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zil",
+        "aliases": ["ZIL", "zil"],
+        "extensions": [".zil"],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zilp",
+        "aliases": ["ZIL Proof", "zilp"],
+        "extensions": [".zilp"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "zil.prove",
+        "title": "ZIL: Prove Current File / Project"
+      },
+      {
+        "command": "zil.proveStrict",
+        "title": "ZIL: Prove Strict (Checked Proof Objects)"
+      },
+      {
+        "command": "zil.cancelProve",
+        "title": "ZIL: Cancel Active Proof"
+      }
+    ],
+    "configuration": {
+      "title": "ZIL",
+      "properties": {
+        "zil.server.path": {
+          "type": "string",
+          "default": "zil-lsp",
+          "description": "Path to the compiled `zil-lsp` executable."
+        },
+        "zil.prove.level": {
+          "type": "string",
+          "enum": ["bounded", "smt", "lean"],
+          "default": "smt",
+          "description": "Default verification level for explicit `ZIL: Prove` invocations."
+        },
+        "zil.prove.solver": {
+          "type": "string",
+          "enum": ["z3", "cvc5"],
+          "default": "z3",
+          "description": "Default SMT solver for explicit `ZIL: Prove` invocations."
+        }
+      }
+    }
+  }
+}

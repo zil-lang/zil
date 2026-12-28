@@ -867,53 +867,48 @@ impl CompilationSession {
                 ..DiagnosisMeta::default()
             };
 
-            let entry_src =
-                match recorded.read_file(&canon_entry, compile_opts.limits.max_source_bytes) {
-                    Ok(src) => src,
-                    Err(err) => {
-                        let (status, code, msg) = match err {
-                            InputError::NotFound => (
-                                ResultCategory::InfraError,
-                                "E-INPUT-NOT-FOUND",
-                                format!("cannot read `{}`: file not found", canon_entry.display()),
-                            ),
-                            InputError::ResourceLimit(m) => (
-                                ResultCategory::ResourceLimit,
-                                "E-RESOURCE-LIMIT",
-                                format!("{}: {m}", canon_entry.display()),
-                            ),
-                            InputError::NotUtf8 => (
-                                ResultCategory::SafeReject,
-                                "E-INPUT-UTF8",
-                                format!("`{}` is not valid UTF-8", canon_entry.display()),
-                            ),
-                            InputError::Io(m) => (
-                                ResultCategory::InfraError,
-                                "E-INPUT-IO",
-                                format!("cannot read `{}`: {m}", canon_entry.display()),
-                            ),
-                        };
-                        let counts = telemetry.elapsed();
-                        return ProveReport {
-                            proved: None,
-                            diagnostics: vec![Diagnostic::new(
-                                Phase::Driver,
-                                status,
-                                code,
-                                msg,
-                                None,
-                            )],
-                            phase: Phase::Driver,
-                            status,
-                            seconds: start.elapsed().as_secs_f64(),
-                            sidecar_files: Vec::new(),
-                            sources: meta.sources,
-                            verification_runs: 0,
-                            prover_calls: counts.prover_calls,
-                            external_solver_invocations: counts.external_solver_invocations,
-                        };
-                    }
-                };
+            let entry_src = match recorded
+                .read_file(&canon_entry, compile_opts.limits.max_source_bytes)
+            {
+                Ok(src) => src,
+                Err(err) => {
+                    let (status, code, msg) = match err {
+                        InputError::NotFound => (
+                            ResultCategory::InfraError,
+                            "E-INPUT-NOT-FOUND",
+                            format!("cannot read `{}`: file not found", canon_entry.display()),
+                        ),
+                        InputError::ResourceLimit(m) => (
+                            ResultCategory::ResourceLimit,
+                            "E-RESOURCE-LIMIT",
+                            format!("{}: {m}", canon_entry.display()),
+                        ),
+                        InputError::NotUtf8 => (
+                            ResultCategory::SafeReject,
+                            "E-INPUT-UTF8",
+                            format!("`{}` is not valid UTF-8", canon_entry.display()),
+                        ),
+                        InputError::Io(m) => (
+                            ResultCategory::InfraError,
+                            "E-INPUT-IO",
+                            format!("cannot read `{}`: {m}", canon_entry.display()),
+                        ),
+                    };
+                    let counts = telemetry.elapsed();
+                    return ProveReport {
+                        proved: None,
+                        diagnostics: vec![Diagnostic::new(Phase::Driver, status, code, msg, None)],
+                        phase: Phase::Driver,
+                        status,
+                        seconds: start.elapsed().as_secs_f64(),
+                        sidecar_files: Vec::new(),
+                        sources: meta.sources,
+                        verification_runs: 0,
+                        prover_calls: counts.prover_calls,
+                        external_solver_invocations: counts.external_solver_invocations,
+                    };
+                }
+            };
 
             let display_entry = canon_entry.to_string_lossy().into_owned();
             meta.sources.insert(
@@ -957,10 +952,7 @@ impl CompilationSession {
             match frontend {
                 FrontendResult::Stopped(report) => {
                     if report.status == ResultCategory::InfraError
-                        && report
-                            .diagnostics
-                            .iter()
-                            .any(|d| d.code == "E-INPUT-DRIFT")
+                        && report.diagnostics.iter().any(|d| d.code == "E-INPUT-DRIFT")
                         && attempt < MAX_DRIFT_RETRIES
                         && !is_cancelled()
                     {
@@ -982,8 +974,10 @@ impl CompilationSession {
                 }
                 FrontendResult::Ready { program, report } => {
                     let mut res = if let Some(dir) = &options.proof_cache_dir {
-                        let layered =
-                            prove::DiskProofReuseCache::new(Some(Arc::clone(&self.proof_cache)), dir);
+                        let layered = prove::DiskProofReuseCache::new(
+                            Some(Arc::clone(&self.proof_cache)),
+                            dir,
+                        );
                         prove::prove_verified_with_input_and_cache(
                             &mod_name,
                             &program,

@@ -103,6 +103,23 @@ PRODUCT_SUITES: tuple[SuiteSpec, ...] = (
         min_passed_other=9,
     ),
     SuiteSpec(
+        name="refactor",
+        script="crates/zil-ide/tests/refactor.mjs",
+        kind="tap",
+        min_executed=2,
+        min_passed_linux_nonroot=2,
+        min_passed_other=2,
+    ),
+    SuiteSpec(
+        name="formal-prove",
+        script="crates/zil-ide/tests/formal-prove.mjs",
+        kind="tap",
+        min_executed=3,
+        min_passed_linux_nonroot=3,
+        min_passed_other=2,
+        allow_skip_on_non_linux=True,
+    ),
+    SuiteSpec(
         name="interrupt",
         script="crates/zil-ide/tests/interrupt.mjs",
         kind="interrupt_json",

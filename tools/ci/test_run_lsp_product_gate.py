@@ -184,6 +184,27 @@ class LspProductGateValidationTests(unittest.TestCase):
             self.assertEqual(receipt["suites"][1]["details"]["returncode"], 2)
             self.assertTrue(receipt["suites"][2]["ok"])
 
+    def test_refactor_and_formal_prove_suites_registered_with_platform_skip_policy(self):
+        names = {s.name: s for s in gate.PRODUCT_SUITES}
+        self.assertIn("refactor", names)
+        self.assertIn("formal-prove", names)
+        self.assertFalse(names["refactor"].allow_skip_on_non_linux)
+        self.assertTrue(names["formal-prove"].allow_skip_on_non_linux)
+        win_formal_tap = (
+            "TAP version 13\n"
+            "# tests 3\n# suites 0\n# pass 2\n# fail 0\n"
+            "# cancelled 0\n# skipped 1\n# todo 0\n"
+        )
+        ok_win, _, err_win = gate.validate_suite_output(
+            names["formal-prove"], 0, win_formal_tap, "", False
+        )
+        self.assertTrue(ok_win, err_win)
+        ok_linux, _, err_linux = gate.validate_suite_output(
+            names["formal-prove"], 0, win_formal_tap, "", True
+        )
+        self.assertFalse(ok_linux)
+        self.assertTrue(any("skipped" in e for e in err_linux))
+
 
 if __name__ == "__main__":
     unittest.main()

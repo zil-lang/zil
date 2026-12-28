@@ -441,7 +441,9 @@ fn serve_event_loop(
                     let cancel_prove = note
                         .params
                         .get("id")
-                        .and_then(|v| serde_json::from_value::<lsp_server::RequestId>(v.clone()).ok())
+                        .and_then(|v| {
+                            serde_json::from_value::<lsp_server::RequestId>(v.clone()).ok()
+                        })
                         .is_some_and(|id| active_prove.as_ref().is_some_and(|a| a.id == id));
                     if cancel_prove {
                         let _ = prover::cancel_active_prove(&mut active_prove, send)?;

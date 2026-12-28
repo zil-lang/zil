@@ -87,7 +87,9 @@ fn scan_formal_lenses(text: &str, uri: &Uri) -> Vec<CodeLens> {
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
-        let body = trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start);
+        let body = trimmed
+            .strip_prefix("pub ")
+            .map_or(trimmed, str::trim_start);
         let Some(kind) = match_formal_anchor(body) else {
             continue;
         };
@@ -166,7 +168,10 @@ pub fn prepare_prove_job(client: &Client, req: Request) -> Result<ProveJob, Resp
 
     let obj = raw_params.as_object();
     let target_uri = obj
-        .and_then(|m| m.get("uri").or_else(|| m.get("textDocument").and_then(|d| d.get("uri"))))
+        .and_then(|m| {
+            m.get("uri")
+                .or_else(|| m.get("textDocument").and_then(|d| d.get("uri")))
+        })
         .and_then(Value::as_str);
 
     let target_path = if let Some(raw_uri) = target_uri {
@@ -349,7 +354,10 @@ pub fn spawn_prover_worker(
                         elapsed_ms: 0,
                         cancelled: true,
                     };
-                    if event_tx.send(super::Event::ProveDone(Box::new(completed))).is_err() {
+                    if event_tx
+                        .send(super::Event::ProveDone(Box::new(completed)))
+                        .is_err()
+                    {
                         return;
                     }
                     continue;
@@ -428,7 +436,10 @@ pub fn spawn_prover_worker(
                     elapsed_ms,
                     cancelled,
                 };
-                if event_tx.send(super::Event::ProveDone(Box::new(completed))).is_err() {
+                if event_tx
+                    .send(super::Event::ProveDone(Box::new(completed)))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -442,9 +453,7 @@ pub fn finish_prove(
     completed: ProveCompleted,
     send: &mut SendMessage,
 ) -> io::Result<()> {
-    let is_current_id = active
-        .as_ref()
-        .is_some_and(|a| a.id == completed.id);
+    let is_current_id = active.as_ref().is_some_and(|a| a.id == completed.id);
     if is_current_id {
         *active = None;
     }
@@ -562,7 +571,9 @@ fn build_prove_output(
         let sp = span?;
         let src = report.sources.get(&sp.file)?;
         let path_str = src.path.to_string_lossy().into_owned();
-        let uri = client.resolve_uri(&path_str).or_else(|| disk_uri(&path_str))?;
+        let uri = client
+            .resolve_uri(&path_str)
+            .or_else(|| disk_uri(&path_str))?;
         let table = line_tables.get(&sp.file)?;
         let range = table.span_to_range(sp.start as usize, sp.end as usize)?;
         Some((path_str, uri, range))
@@ -639,15 +650,18 @@ fn build_prove_output(
                     ob.phase,
                     ob.detail
                 );
-                diags_by_file.entry(primary_path).or_default().push(Diagnostic {
-                    range: primary_range,
-                    severity: Some(DiagnosticSeverity::WARNING),
-                    code: Some(NumberOrString::String(code.into())),
-                    source: Some("zil-prove".into()),
-                    message: msg,
-                    related_information: (!related.is_empty()).then_some(related),
-                    ..Diagnostic::default()
-                });
+                diags_by_file
+                    .entry(primary_path)
+                    .or_default()
+                    .push(Diagnostic {
+                        range: primary_range,
+                        severity: Some(DiagnosticSeverity::WARNING),
+                        code: Some(NumberOrString::String(code.into())),
+                        source: Some("zil-prove".into()),
+                        message: msg,
+                        related_information: (!related.is_empty()).then_some(related),
+                        ..Diagnostic::default()
+                    });
             }
         }
 
@@ -692,15 +706,18 @@ fn build_prove_output(
                 msg.push_str("\ncounterexample: ");
                 msg.push_str(ce);
             }
-            diags_by_file.entry(primary_path).or_default().push(Diagnostic {
-                range: primary_range,
-                severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String(code.into())),
-                source: Some("zil-prove".into()),
-                message: msg,
-                related_information: (!related.is_empty()).then_some(related),
-                ..Diagnostic::default()
-            });
+            diags_by_file
+                .entry(primary_path)
+                .or_default()
+                .push(Diagnostic {
+                    range: primary_range,
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: Some(NumberOrString::String(code.into())),
+                    source: Some("zil-prove".into()),
+                    message: msg,
+                    related_information: (!related.is_empty()).then_some(related),
+                    ..Diagnostic::default()
+                });
         }
     }
 
@@ -800,7 +817,10 @@ impl<'a> LineTable<'a> {
         while byte > 0 && !self.text.is_char_boundary(byte) {
             byte -= 1;
         }
-        let line_idx = self.starts.partition_point(|&s| s <= byte).saturating_sub(1);
+        let line_idx = self
+            .starts
+            .partition_point(|&s| s <= byte)
+            .saturating_sub(1);
         let line_start = *self.starts.get(line_idx)?;
         let line_end = self
             .starts

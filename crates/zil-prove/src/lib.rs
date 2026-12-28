@@ -651,9 +651,7 @@ pub fn prove_program_with_cache(
         }
     }
 
-    if !cancelled
-        && let Some(c) = cache
-    {
+    if !cancelled && let Some(c) = cache {
         if let Some(prev_proved) = c.get_module_goals(module_name) {
             reuse_stats.revoked_obligations += count_revoked_goals(&prev_proved, &observed_goals);
         }
@@ -823,24 +821,19 @@ fn attach_source_spans(
             })
             .unwrap_or_default();
 
-        let inline_span = spec
-            .fn_stmt_records
-            .get(&owner_key)
-            .and_then(|recs| {
-                if name.contains("assert") {
-                    recs.iter()
-                        .find(|r| matches!(r.node, zil_syntax::formal::FormalStmtNode::Assert(_)))
-                        .map(|r| r.span)
-                } else if name.contains("invariant") {
-                    recs.iter()
-                        .find(|r| {
-                            matches!(r.node, zil_syntax::formal::FormalStmtNode::Invariant(_))
-                        })
-                        .map(|r| r.span)
-                } else {
-                    None
-                }
-            });
+        let inline_span = spec.fn_stmt_records.get(&owner_key).and_then(|recs| {
+            if name.contains("assert") {
+                recs.iter()
+                    .find(|r| matches!(r.node, zil_syntax::formal::FormalStmtNode::Assert(_)))
+                    .map(|r| r.span)
+            } else if name.contains("invariant") {
+                recs.iter()
+                    .find(|r| matches!(r.node, zil_syntax::formal::FormalStmtNode::Invariant(_)))
+                    .map(|r| r.span)
+            } else {
+                None
+            }
+        });
 
         let clause_span = inline_span
             .or_else(|| clause_by_owner.get(&owner_key).copied())
