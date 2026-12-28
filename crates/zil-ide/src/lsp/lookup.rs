@@ -1,14 +1,19 @@
-use super::protocol::navigation::{Answer, Hit, Kind, Query, completion, selection};
+use super::protocol::navigation::{
+    Answer, Hit, Kind, ProjectedCodeAction, ProjectedTextEdit, Query, QueryError, completion,
+    selection,
+};
 use super::scheduler::ActiveJobKind;
 use lsp_server::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use zil_base::{FileId, Fingerprint};
+use zil_base::{FileId, Fingerprint, Span};
 use zil_driver::{
     ActiveVerifyPhase, CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation,
-    InputView, MemoizedInputView, OverlayInputView, SemanticQueryOptions, SemanticQueryOutcome,
-    SemanticQuerySnapshot, SnapshotFreshness, SourceIdentity,
+    InputView, MemoizedInputView, OverlayInputView, QuickFixApplicability, RenameRejectReason,
+    SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot, SnapshotFreshness,
+    SourceIdentity, VerifiedTextEdit, code_actions_for_snapshot, normalize_input_path,
+    verify_rename_plan,
 };
 use zil_ide::{DiskChange, Document, EditorSession};
 
@@ -64,6 +69,23 @@ enum RootOutcome {
     Hit(Candidate),
 }
 
+fn required_roots(q: &Query) -> Option<&BTreeSet<String>> {
+    match q.kind {
+        Kind::References { .. } | Kind::Rename { .. } => q.entries.as_deref(),
+        _ => q
+            .entries
+            .as_deref()
+            .filter(|roots| !roots.contains(&q.path)),
+    }
+}
+
+fn is_refactor_query(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::References { .. } | Kind::Rename { .. } | Kind::CodeAction { .. }
+    )
+}
+
 fn cached_document<'a>(
     docs: &'a mut DocCache,
     q: &Query,
@@ -83,36 +105,52 @@ fn lookup_in_snapshot(
     docs: &mut DocCache,
     q: &Query,
     file: FileId,
-) -> Option<Candidate> {
-    let (hit, target, ty, instance) = match q.kind {
-        Kind::Completion(_) => return None,
+) -> Result<Option<Candidate>, QueryError> {
+    let (hit, target, ty, instance) = match &q.kind {
+        Kind::Completion(_)
+        | Kind::References { .. }
+        | Kind::Rename { .. }
+        | Kind::CodeAction { .. } => return Ok(None),
         Kind::Definition => {
-            let d = snapshot.definition_at(file, q.offset)?;
+            let Some(d) = snapshot.definition_at(file, q.offset) else {
+                return Ok(None);
+            };
             if d.origin_span.file != file {
-                return None;
+                return Ok(None);
             }
             let span = d.target.selection_span;
-            let range = selection(
-                cached_document(docs, q, snapshot, span.file)?,
-                span.start..span.end,
-            )?;
-            let path = snapshot.source(span.file)?.display_path.clone();
+            let Some(doc) = cached_document(docs, q, snapshot, span.file) else {
+                return Ok(None);
+            };
+            let Some(range) = selection(doc, span.start..span.end) else {
+                return Ok(None);
+            };
+            let Some(src) = snapshot.source(span.file) else {
+                return Ok(None);
+            };
             (
-                Hit::Definition { path, range },
+                Hit::Definition {
+                    path: src.display_path.clone(),
+                    range,
+                },
                 Some(d.target),
                 None,
                 d.instantiation,
             )
         }
         Kind::Hover => {
-            let h = snapshot.hover_at(file, q.offset)?;
+            let Some(h) = snapshot.hover_at(file, q.offset) else {
+                return Ok(None);
+            };
             if h.span.file != file {
-                return None;
+                return Ok(None);
             }
-            let range = selection(
-                cached_document(docs, q, snapshot, file)?,
-                h.span.start..h.span.end,
-            )?;
+            let Some(doc) = cached_document(docs, q, snapshot, file) else {
+                return Ok(None);
+            };
+            let Some(range) = selection(doc, h.span.start..h.span.end) else {
+                return Ok(None);
+            };
             (
                 Hit::Hover {
                     label: h.label,
@@ -123,13 +161,57 @@ fn lookup_in_snapshot(
                 h.instantiation,
             )
         }
+        Kind::PrepareRename => {
+            let prep = match snapshot.prepare_rename_at(file, q.offset) {
+                Ok(p) => p,
+                Err(
+                    RenameRejectReason::NoSymbolAtCursor
+                    | RenameRejectReason::ReadOnlySymbol(_)
+                    | RenameRejectReason::TargetFileNotInProject,
+                ) => return Ok(None),
+                Err(RenameRejectReason::Cancelled) => {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                Err(other) => {
+                    return Err(QueryError::new(ErrorCode::InvalidParams, other.message()));
+                }
+            };
+            let Some(doc) = cached_document(docs, q, snapshot, file) else {
+                return Ok(None);
+            };
+            let Some(range) = selection(doc, prep.span.start..prep.span.end) else {
+                return Ok(None);
+            };
+            let decl = snapshot
+                .source(prep.target.record.location.file)
+                .map(|src| {
+                    let sel = prep.target.record.location.selection_span;
+                    (
+                        src.display_path.clone(),
+                        src.fingerprint,
+                        sel.start,
+                        sel.end,
+                    )
+                });
+            return Ok(Some(Candidate {
+                hit: Hit::PrepareRename {
+                    range,
+                    placeholder: prep.placeholder,
+                },
+                declaration: decl,
+                ty: None,
+                instance: None,
+            }));
+        }
     };
     let declaration = if let Some(target) = target {
         let span = target.selection_span;
         if target.file != span.file {
-            return None;
+            return Ok(None);
         }
-        let source = snapshot.source(span.file)?;
+        let Some(source) = snapshot.source(span.file) else {
+            return Ok(None);
+        };
         Some((
             source.display_path.clone(),
             source.fingerprint,
@@ -139,19 +221,19 @@ fn lookup_in_snapshot(
     } else {
         None
     };
-    Some(Candidate {
+    Ok(Some(Candidate {
         hit,
         declaration,
         ty,
         instance,
-    })
+    }))
 }
 
 fn evaluate_root(
     snapshot: &SemanticQuerySnapshot,
     docs: &mut DocCache,
     q: &Query,
-) -> Result<RootOutcome, ErrorCode> {
+) -> Result<RootOutcome, QueryError> {
     let Some(file) = snapshot.file_id_for_path(Path::new(&q.path)) else {
         return Ok(RootOutcome::NotInRoot);
     };
@@ -160,7 +242,7 @@ fn evaluate_root(
         .source(file)
         .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
     {
-        return Err(ErrorCode::ContentModified);
+        return Err(ErrorCode::ContentModified.into());
     }
     let doc = cached_document(docs, q, snapshot, file)
         .ok_or(ErrorCode::ContentModified)?
@@ -168,7 +250,7 @@ fn evaluate_root(
     let candidate = if let Kind::Completion(trigger) = q.kind {
         let projected = completion::project(q, snapshot, file, &doc, trigger)?;
         if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-            return Err(ErrorCode::RequestCanceled);
+            return Err(ErrorCode::RequestCanceled.into());
         }
         projected.map(|result| Candidate {
             hit: Hit::Completion(result),
@@ -177,7 +259,7 @@ fn evaluate_root(
             instance: None,
         })
     } else {
-        lookup_in_snapshot(snapshot, docs, q, file)
+        lookup_in_snapshot(snapshot, docs, q, file)?
     };
     Ok(match candidate {
         Some(hit) => RootOutcome::Hit(hit),
@@ -193,6 +275,485 @@ fn combine_candidate(answer: &mut Option<Candidate>, hit: Candidate) -> bool {
     }
     *answer = Some(hit);
     true
+}
+
+fn project_verified_edits(
+    snapshot: &SemanticQuerySnapshot,
+    docs: &mut DocCache,
+    q: &Query,
+    edits: &[VerifiedTextEdit],
+) -> Result<Vec<ProjectedTextEdit>, QueryError> {
+    let mut projected = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let src = snapshot
+            .source(edit.file)
+            .ok_or(ErrorCode::ContentModified)?;
+        let doc =
+            cached_document(docs, q, snapshot, edit.file).ok_or(ErrorCode::ContentModified)?;
+        let range =
+            selection(doc, edit.span.start..edit.span.end).ok_or(ErrorCode::ContentModified)?;
+        projected.push(ProjectedTextEdit {
+            path: src.display_path.clone(),
+            range,
+            new_text: edit.new_text.clone(),
+        });
+    }
+    Ok(projected)
+}
+
+fn evaluate_refactor_roots(
+    snap_pairs: &[(String, Arc<SemanticQuerySnapshot>)],
+    view: &dyn InputView,
+    docs: &mut DocCache,
+    q: &Query,
+) -> Answer {
+    let max_source_bytes = q.config.limits.max_source_bytes;
+    let mut sidecar_docs: BTreeMap<PathBuf, Arc<Document>> = BTreeMap::new();
+    let project_path_range = |docs: &mut DocCache,
+                              sidecars: &mut BTreeMap<PathBuf, Arc<Document>>,
+                              snap: &SemanticQuerySnapshot,
+                              fid: FileId,
+                              path: &Path,
+                              start: usize,
+                              end: usize|
+     -> Option<(String, lsp_types::Range)> {
+        let norm = normalize_input_path(path);
+        if let Some(src) = snap
+            .source(fid)
+            .filter(|s| normalize_input_path(&s.path) == norm)
+        {
+            let doc = cached_document(docs, q, snap, fid)?;
+            let rng = selection(doc, start..end)?;
+            return Some((src.display_path.clone(), rng));
+        }
+        let doc = if let Some(existing) = sidecars.get(&norm) {
+            Arc::clone(existing)
+        } else {
+            let loaded = view
+                .read_file(path, max_source_bytes)
+                .or_else(|_| view.read_file(&norm, max_source_bytes))
+                .ok()?;
+            let d = Arc::new(Document::detached(
+                loaded.version.unwrap_or(0),
+                loaded.text.to_string(),
+            ));
+            sidecars.insert(norm.clone(), Arc::clone(&d));
+            d
+        };
+        let rng = selection(&doc, start..end)?;
+        let display_path = snap
+            .sources
+            .values()
+            .find(|s| normalize_input_path(&s.path.with_extension("zilp")) == norm)
+            .map(|s| {
+                Path::new(&s.display_path)
+                    .with_extension("zilp")
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| path.display().to_string());
+        Some((display_path, rng))
+    };
+
+    match &q.kind {
+        Kind::References {
+            include_declaration,
+        } => {
+            let mut decl_key: Option<(PathBuf, Fingerprint, usize, usize)> = None;
+            type OccKey = (String, u32, u32, u32, u32);
+            let mut occ_map: BTreeMap<OccKey, (String, lsp_types::Range)> = BTreeMap::new();
+            let mut participating_indices = BTreeSet::new();
+
+            for (idx, (_, snap)) in snap_pairs.iter().enumerate() {
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                let Some(file) = snap.file_id_for_path(Path::new(&q.path)) else {
+                    continue;
+                };
+                if !snap
+                    .source(file)
+                    .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
+                {
+                    return Err(ErrorCode::ContentModified.into());
+                }
+                participating_indices.insert(idx);
+                let Some(res) = snap.references_with_input(
+                    view,
+                    max_source_bytes,
+                    file,
+                    q.offset,
+                    *include_declaration,
+                ) else {
+                    return Ok(None);
+                };
+                let sel = res.target.record.location.selection_span;
+                let key = (
+                    normalize_input_path(&res.declaration_path),
+                    res.declaration_fingerprint,
+                    sel.start,
+                    sel.end,
+                );
+                if let Some(prev) = &decl_key {
+                    if prev != &key {
+                        return Ok(None);
+                    }
+                } else {
+                    decl_key = Some(key);
+                }
+                for r in res.references {
+                    let Some((display_path, rng)) = project_path_range(
+                        docs,
+                        &mut sidecar_docs,
+                        snap,
+                        r.file,
+                        &r.path,
+                        r.span.start,
+                        r.span.end,
+                    ) else {
+                        continue;
+                    };
+                    let dedup_key = (
+                        display_path.clone(),
+                        rng.start.line,
+                        rng.start.character,
+                        rng.end.line,
+                        rng.end.character,
+                    );
+                    occ_map.insert(dedup_key, (display_path, rng));
+                }
+            }
+
+            // Cross-entry reachability: if the symbol is declared in a shared dependency
+            // `decl_path`, also collect references in sibling entries that import `decl_path`
+            // even if they do not import `q.path`.
+            if let Some((ref decl_path, decl_fp, decl_start, decl_end)) = decl_key {
+                for (idx, (_, snap)) in snap_pairs.iter().enumerate() {
+                    if participating_indices.contains(&idx) {
+                        continue;
+                    }
+                    if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
+                    let Some(dfid) = snap.file_id_for_path(decl_path) else {
+                        continue;
+                    };
+                    if snap.source(dfid).is_none_or(|s| s.fingerprint != decl_fp) {
+                        continue;
+                    }
+                    let Some(res) = snap.references_with_input(
+                        view,
+                        max_source_bytes,
+                        dfid,
+                        decl_start,
+                        *include_declaration,
+                    ) else {
+                        continue;
+                    };
+                    let sel = res.target.record.location.selection_span;
+                    if normalize_input_path(&res.declaration_path) != *decl_path
+                        || res.declaration_fingerprint != decl_fp
+                        || sel.start != decl_start
+                        || sel.end != decl_end
+                    {
+                        continue;
+                    }
+                    for r in res.references {
+                        let Some((display_path, rng)) = project_path_range(
+                            docs,
+                            &mut sidecar_docs,
+                            snap,
+                            r.file,
+                            &r.path,
+                            r.span.start,
+                            r.span.end,
+                        ) else {
+                            continue;
+                        };
+                        let dedup_key = (
+                            display_path.clone(),
+                            rng.start.line,
+                            rng.start.character,
+                            rng.end.line,
+                            rng.end.character,
+                        );
+                        occ_map.insert(dedup_key, (display_path, rng));
+                    }
+                }
+            }
+
+            if decl_key.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(Hit::References(occ_map.into_values().collect())))
+        }
+        Kind::Rename { new_name } => {
+            let mut decl_key: Option<(PathBuf, Fingerprint, usize, usize)> = None;
+            let mut root_plans: Vec<(String, Arc<SemanticQuerySnapshot>, zil_driver::RenamePlan)> =
+                Vec::new();
+            let mut participating_indices = BTreeSet::new();
+
+            for (idx, (root, snap)) in snap_pairs.iter().enumerate() {
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                let Some(file) = snap.file_id_for_path(Path::new(&q.path)) else {
+                    continue;
+                };
+                if !snap
+                    .source(file)
+                    .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
+                {
+                    return Err(ErrorCode::ContentModified.into());
+                }
+                participating_indices.insert(idx);
+                let plan = match snap.plan_rename_with_input(
+                    view,
+                    max_source_bytes,
+                    file,
+                    q.offset,
+                    new_name,
+                ) {
+                    Ok(p) => p,
+                    Err(RenameRejectReason::Cancelled) => {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
+                    Err(reason) => {
+                        return Err(QueryError::new(ErrorCode::InvalidParams, reason.message()));
+                    }
+                };
+                let sel = plan.target.record.location.selection_span;
+                let key = (
+                    normalize_input_path(&plan.declaration_path),
+                    plan.declaration_fingerprint,
+                    sel.start,
+                    sel.end,
+                );
+                if let Some(prev) = &decl_key {
+                    if prev != &key {
+                        return Err(QueryError::new(
+                            ErrorCode::InvalidParams,
+                            RenameRejectReason::CrossFileAmbiguity(
+                                "entries disagree on symbol declaration".into(),
+                            )
+                            .message(),
+                        ));
+                    }
+                } else {
+                    decl_key = Some(key);
+                }
+                root_plans.push((root.clone(), Arc::clone(snap), plan));
+            }
+
+            let Some((decl_path, decl_fp, decl_start, decl_end)) = decl_key else {
+                return Err(QueryError::new(
+                    ErrorCode::InvalidParams,
+                    RenameRejectReason::TargetFileNotInProject.message(),
+                ));
+            };
+
+            // Also include any sibling entry root that imports the declaration file so
+            // cross-entry callers are renamed AND verified atomically.
+            for (idx, (root, snap)) in snap_pairs.iter().enumerate() {
+                if participating_indices.contains(&idx) {
+                    continue;
+                }
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                let Some(dfid) = snap.file_id_for_path(&decl_path) else {
+                    continue;
+                };
+                if snap.source(dfid).is_none_or(|s| s.fingerprint != decl_fp) {
+                    return Err(ErrorCode::ContentModified.into());
+                }
+                let plan = match snap.plan_rename_with_input(
+                    view,
+                    max_source_bytes,
+                    dfid,
+                    decl_start,
+                    new_name,
+                ) {
+                    Ok(p) => p,
+                    Err(RenameRejectReason::Cancelled) => {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
+                    Err(reason) => {
+                        return Err(QueryError::new(ErrorCode::InvalidParams, reason.message()));
+                    }
+                };
+                let sel = plan.target.record.location.selection_span;
+                if normalize_input_path(&plan.declaration_path) != decl_path
+                    || plan.declaration_fingerprint != decl_fp
+                    || sel.start != decl_start
+                    || sel.end != decl_end
+                {
+                    return Err(QueryError::new(
+                        ErrorCode::InvalidParams,
+                        RenameRejectReason::CrossFileAmbiguity(
+                            "sibling entry resolves declaration differently".into(),
+                        )
+                        .message(),
+                    ));
+                }
+                root_plans.push((root.clone(), Arc::clone(snap), plan));
+            }
+
+            // Merge & conflict-check edits across all affected roots.
+            type EditKey = (PathBuf, usize, usize);
+            type EditVal = (String, String, PathBuf, FileId, Arc<SemanticQuerySnapshot>);
+            let mut merged_edits: BTreeMap<EditKey, EditVal> = BTreeMap::new();
+            for (_, snap, plan) in &root_plans {
+                for edit in &plan.edits {
+                    let key = (
+                        normalize_input_path(&edit.path),
+                        edit.span.start,
+                        edit.span.end,
+                    );
+                    if let Some((prev_exp, prev_new, _, _, _)) = merged_edits.get(&key) {
+                        if prev_exp != &edit.expected_text || prev_new != &edit.new_text {
+                            return Err(QueryError::new(
+                                ErrorCode::InvalidParams,
+                                RenameRejectReason::CrossFileAmbiguity(
+                                    "entries produced conflicting rename edits".into(),
+                                )
+                                .message(),
+                            ));
+                        }
+                    } else {
+                        merged_edits.insert(
+                            key,
+                            (
+                                edit.expected_text.clone(),
+                                edit.new_text.clone(),
+                                edit.path.clone(),
+                                edit.file,
+                                Arc::clone(snap),
+                            ),
+                        );
+                    }
+                }
+            }
+            // Check no overlapping spans within any file.
+            let mut prev_by_file: BTreeMap<&PathBuf, usize> = BTreeMap::new();
+            for (path, start, end) in merged_edits.keys() {
+                if let Some(&prev_end) = prev_by_file.get(path)
+                    && *start < prev_end
+                {
+                    return Err(QueryError::new(
+                        ErrorCode::InvalidParams,
+                        RenameRejectReason::CrossFileAmbiguity(
+                            "overlapping edits across entries".into(),
+                        )
+                        .message(),
+                    ));
+                }
+                prev_by_file.insert(path, *end);
+            }
+
+            // Temporary-snapshot re-verification on EVERY affected entry root (fail closed).
+            let opts = q.options();
+            for (root, snap, plan) in &root_plans {
+                match verify_rename_plan(snap, Path::new(root), view, &opts, plan) {
+                    Ok(()) => {}
+                    Err(RenameRejectReason::Cancelled) => {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
+                    Err(reason) => {
+                        return Err(QueryError::new(ErrorCode::InvalidParams, reason.message()));
+                    }
+                }
+            }
+
+            // Project merged edits to UTF-16 LSP ranges (covering both `.zil` and `.zilp` files).
+            let mut projected = Vec::with_capacity(merged_edits.len());
+            for ((_, start, end), (_, new_text, orig_path, fid, snap)) in merged_edits {
+                let (display_path, range) =
+                    project_path_range(docs, &mut sidecar_docs, &snap, fid, &orig_path, start, end)
+                        .ok_or(ErrorCode::ContentModified)?;
+                projected.push(ProjectedTextEdit {
+                    path: display_path,
+                    range,
+                    new_text,
+                });
+            }
+            Ok(Some(Hit::Rename(projected)))
+        }
+        Kind::CodeAction {
+            end_offset,
+            diagnostics,
+            only,
+        } => {
+            if !crate::protocol::navigation::code_action_kind_allowed("quickfix", only.as_deref()) {
+                return Ok(Some(Hit::CodeActions(Vec::new())));
+            }
+            let opts = q.options();
+            let mut common_actions: Option<Vec<ProjectedCodeAction>> = None;
+            for (root, snap) in snap_pairs {
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                let Some(file) = snap.file_id_for_path(Path::new(&q.path)) else {
+                    continue;
+                };
+                if !snap
+                    .source(file)
+                    .is_some_and(|src| src.path == Path::new(&q.path) && src.display_path == q.path)
+                {
+                    return Err(ErrorCode::ContentModified.into());
+                }
+                let remapped_diags: Vec<zil_base::Diagnostic> = diagnostics
+                    .iter()
+                    .map(|d| {
+                        let mut cloned = d.clone();
+                        if let Some(s) = cloned.span {
+                            cloned.span = Some(Span::new(file, s.start, s.end));
+                        }
+                        cloned
+                    })
+                    .collect();
+                let range = Span::new(file, q.offset, (*end_offset).max(q.offset));
+                let plans = code_actions_for_snapshot(
+                    snap,
+                    Path::new(root),
+                    view,
+                    &opts,
+                    file,
+                    range,
+                    &remapped_diags,
+                );
+                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                    return Err(ErrorCode::RequestCanceled.into());
+                }
+                let mut projected_plans = Vec::new();
+                for plan in plans {
+                    if plan.applicability != QuickFixApplicability::MachineApplicable
+                        || !crate::protocol::navigation::code_action_kind_allowed(
+                            plan.kind,
+                            only.as_deref(),
+                        )
+                    {
+                        continue;
+                    }
+                    let edits = project_verified_edits(snap, docs, q, &plan.edits)?;
+                    projected_plans.push(ProjectedCodeAction {
+                        title: plan.title,
+                        kind: plan.kind,
+                        is_preferred: plan.is_preferred,
+                        edits,
+                    });
+                }
+                match &mut common_actions {
+                    None => common_actions = Some(projected_plans),
+                    Some(prev) => {
+                        prev.retain(|a| projected_plans.contains(a));
+                    }
+                }
+            }
+            Ok(Some(Hit::CodeActions(common_actions.unwrap_or_default())))
+        }
+        _ => Ok(None),
+    }
 }
 
 // Compare only paths observed by both entries. File IDs are local to one snapshot.
@@ -475,7 +1036,7 @@ impl SharedSnapshots {
         if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
             return true;
         }
-        let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
+        let roots = required_roots(q);
         let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if store.revision != q.input.revision()
             || !store
@@ -507,9 +1068,9 @@ impl SharedSnapshots {
         activity: QueryActivity,
     ) -> Option<Answer> {
         if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-            return Some(Err(ErrorCode::RequestCanceled));
+            return Some(Err(ErrorCode::RequestCanceled.into()));
         }
-        let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
+        let roots = required_roots(q);
         let snapshots: Vec<(String, Arc<SemanticQuerySnapshot>, bool)> = {
             let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if store.revision != q.input.revision()
@@ -550,7 +1111,7 @@ impl SharedSnapshots {
             match snap.check_freshness(view, Some(&q.cancel)) {
                 SnapshotFreshness::Fresh => {}
                 SnapshotFreshness::Cancelled => {
-                    return Some(Err(ErrorCode::RequestCanceled));
+                    return Some(Err(ErrorCode::RequestCanceled.into()));
                 }
                 SnapshotFreshness::Drifted => {
                     stale.push((path.clone(), Arc::clone(snap)));
@@ -599,24 +1160,28 @@ impl SharedSnapshots {
             }
         }
 
-        let mut answer = None;
-        let result = (|| -> Answer {
-            for (_, snapshot) in &snap_pairs {
-                if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-                    return Err(ErrorCode::RequestCanceled);
-                }
-                match evaluate_root(snapshot, docs, q)? {
-                    RootOutcome::NotInRoot => continue,
-                    RootOutcome::Empty => return Ok(None),
-                    RootOutcome::Hit(hit) => {
-                        if !combine_candidate(&mut answer, hit) {
-                            return Ok(None);
+        let result = if is_refactor_query(&q.kind) {
+            evaluate_refactor_roots(&snap_pairs, view, docs, q)
+        } else {
+            let mut answer = None;
+            (|| -> Answer {
+                for (_, snapshot) in &snap_pairs {
+                    if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
+                    match evaluate_root(snapshot, docs, q)? {
+                        RootOutcome::NotInRoot => continue,
+                        RootOutcome::Empty => return Ok(None),
+                        RootOutcome::Hit(hit) => {
+                            if !combine_candidate(&mut answer, hit) {
+                                return Ok(None);
+                            }
                         }
                     }
                 }
-            }
-            Ok(answer.map(|a| a.hit))
-        })();
+                Ok(answer.map(|a| a.hit))
+            })()
+        };
         if trace {
             emit_query_trace(q, &stats, activity);
         }
@@ -685,18 +1250,20 @@ impl Lookups {
             self.config = Some(q.config.clone());
         }
         self.shared.advance(q.input.revision(), q.config.clone());
-        // A configured entry owns its own file. Shared dependencies need agreement.
-        let roots = q.entries.as_ref().filter(|roots| !roots.contains(&q.path));
+        // A configured entry owns its own file for point queries; references & rename scan all entries.
+        let roots = required_roots(q);
         let paths = roots
             .into_iter()
             .flat_map(|r| r.iter())
             .chain(roots.is_none().then_some(&q.path));
         let mut answer = None;
+        let refactor = is_refactor_query(&q.kind);
+        let mut collected_snaps: Vec<(String, Arc<SemanticQuerySnapshot>)> = Vec::new();
         let base_view = self.view.get_or_insert_with(|| q.input.view()).clone();
         let memo_view = MemoizedInputView::new(&base_view);
         for path in paths {
             if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-                return Err(ErrorCode::RequestCanceled);
+                return Err(ErrorCode::RequestCanceled.into());
             }
             let cached_entry = {
                 let store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -706,7 +1273,7 @@ impl Lookups {
                         .as_ref()
                         .is_some_and(|c| Arc::ptr_eq(c, &q.config))
                 {
-                    return Err(ErrorCode::ContentModified);
+                    return Err(ErrorCode::ContentModified.into());
                 }
                 stats.published_snapshots = store.entries.len();
                 store
@@ -731,7 +1298,7 @@ impl Lookups {
                         }
                         Some(snap)
                     }
-                    SnapshotFreshness::Cancelled => return Err(ErrorCode::RequestCanceled),
+                    SnapshotFreshness::Cancelled => return Err(ErrorCode::RequestCanceled.into()),
                     SnapshotFreshness::Drifted => {
                         self.shared.evict_matching(
                             self.revision,
@@ -764,25 +1331,27 @@ impl Lookups {
                 stats.verify_requests += usize::from(options.verify);
                 let result = session.semantic_snapshot(Path::new(path), &memo_view, &options);
                 if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
-                    return Err(ErrorCode::RequestCanceled);
+                    return Err(ErrorCode::RequestCanceled.into());
                 }
                 let snapshot = match result {
                     SemanticQueryOutcome::Ready { snapshot, reused } => {
                         stats.driver_reuses += usize::from(reused);
                         snapshot
                     }
-                    SemanticQueryOutcome::Cancelled => return Err(ErrorCode::RequestCanceled),
+                    SemanticQueryOutcome::Cancelled => {
+                        return Err(ErrorCode::RequestCanceled.into());
+                    }
                     SemanticQueryOutcome::NonCommittable { outcome, .. }
                         if matches!(q.kind, Kind::Completion(_)) =>
                     {
-                        return completion::failure(outcome);
+                        return Err(completion::failure::<()>(outcome).unwrap_err().into());
                     }
                     SemanticQueryOutcome::NonCommittable { .. } => {
-                        return Err(ErrorCode::RequestFailed);
+                        return Err(ErrorCode::RequestFailed.into());
                     }
                 };
                 if snapshot.revision != self.revision || snapshot.entry != Path::new(path) {
-                    return Err(ErrorCode::ContentModified);
+                    return Err(ErrorCode::ContentModified.into());
                 }
                 let earlier_changed = {
                     let mut store = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -792,7 +1361,7 @@ impl Lookups {
                             .as_ref()
                             .is_some_and(|c| Arc::ptr_eq(c, &q.config))
                     {
-                        return Err(ErrorCode::ContentModified);
+                        return Err(ErrorCode::ContentModified.into());
                     }
                     let earlier = reconcile_shared_entries(
                         &mut store.entries,
@@ -812,21 +1381,34 @@ impl Lookups {
                 };
                 // An earlier root in this ordered query may have contributed an obsolete hit.
                 if roots.is_some() && earlier_changed {
-                    return Err(ErrorCode::ContentModified);
+                    return Err(ErrorCode::ContentModified.into());
                 }
                 snapshot
             };
-            match evaluate_root(&snapshot, &mut self.documents, q)? {
-                RootOutcome::NotInRoot => continue,
-                RootOutcome::Empty => return Ok(None),
-                RootOutcome::Hit(hit) => {
-                    if !combine_candidate(&mut answer, hit) {
-                        return Ok(None);
+            if refactor {
+                collected_snaps.push((path.clone(), snapshot));
+            } else {
+                match evaluate_root(&snapshot, &mut self.documents, q)? {
+                    RootOutcome::NotInRoot => continue,
+                    RootOutcome::Empty => return Ok(None),
+                    RootOutcome::Hit(hit) => {
+                        if !combine_candidate(&mut answer, hit) {
+                            return Ok(None);
+                        }
                     }
                 }
             }
         }
-        Ok(answer.map(|a| a.hit))
+        if refactor {
+            if !snapshots_mutually_consistent(&collected_snaps) {
+                self.shared
+                    .evict_matching(self.revision, &q.config, &collected_snaps);
+                return Err(ErrorCode::ContentModified.into());
+            }
+            evaluate_refactor_roots(&collected_snaps, &memo_view, &mut self.documents, q)
+        } else {
+            Ok(answer.map(|a| a.hit))
+        }
     }
 }
 

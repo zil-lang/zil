@@ -1,0 +1,46 @@
+{
+  "name": "zil-language",
+  "displayName": "ZIL Language Support",
+  "description": "Language Server Protocol (zil-lsp) integration for ZIL (.zil) and sidecar contract files (.zilp).",
+  "version": "0.10.0",
+  "publisher": "zil-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:zil",
+    "onLanguage:zilp",
+    "workspaceContains:Zil.toml"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zil",
+        "aliases": ["ZIL", "zil"],
+        "extensions": [".zil"],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zilp",
+        "aliases": ["ZIL Contract Sidecar", "zilp"],
+        "extensions": [".zilp"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "configuration": {
+      "title": "ZIL",
+      "properties": {
+        "zil.server.path": {
+          "type": "string",
+          "default": "zil-lsp",
+          "description": "Path to the compiled `zil-lsp` executable."
+        }
+      }
+    }
+  }
+}

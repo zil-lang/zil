@@ -54,7 +54,7 @@ cargo build --locked --no-default-features -p zil-cli
 | **容器与标准库** | `Vec<T>` / `Vec<u8>`（含 `.get()`/`.get_mut()`/`.at()`/`.at_mut()`/`.as_slice()`/`.as_mut_slice()`）、`Pool<T>` / `Key<@p>`、`Cell<T>`、`std.cmp`（`Eq`/`Ord`/`Hash`）、`std.string`、`std.utf8`、`std.int`/`std.float`、`std.iter`（`Map`/`Filter`/`LendingIterator`）、POD/owning `HashMap`/`HashSet`、`std.graph`、`std.io`/`std.buffered_io`/`std.fs`/`std.path`/`std.env`/`std.time`/`std.net` | **Post-0.10**：完整 Unicode 排版/locale、TLS |
 | **并发、异步与 FFI** | 无色无栈异步、`serial @w { ... }` 词法串行执行器、`go`/`go@s`、`select`、`sync { ... }` / `with sync`、`SyncOnly`、协作取消、`for` 自动 `close`、`std.task` 原语、仿射 `Mutex<T>`/`MutexGuard`、硬件原子原语与 C FFI（普通 `extern` 要求 `trust`，完整合同允许 `trust extern`） | — |
 | **编译期计算、扩展与形式化接口** | `#(expr)` / `#{ ... }` 纯编译期求值、常量泛型 `#N: Type`、`#name { ... }` 语法扩展；`[pub] #spec [assume]` / `#proof` 形式化接口锚点（私有 `#proof` 不改运行期 ABI/跨包指纹，`trust` 不自动成公理，缺失/未知/超时/后端不可用严格报未核验） | **0.10 显式未支持**：声明级与语句级 `#if` 选支物化；**Post-0.10**：`#emit`/`#splice`/`#for` 宏展开、`#[cfg]` 条件编译、完整 Lean 证明后端 |
-| **工程工具与原生交付** | `Zil.toml`、`zil check`/`build`/`run`/`test`/`fix`（默认模式不变义，支持 `--from-09` 显式迁移 `::<T>`/`unsafe`/旧写法）、具名 AST 往返打印与独立核验器 `zil-check`、细粒度增量失效与域擦除泛型代码共享、Linux x86_64 与 Windows x64 原生 O0/O2 代码生成 | **Post-0.10**：LSP/格式化器、集中式包注册表、macOS / ARM64 发布 |
+| **工程工具与原生交付** | `Zil.toml`、`zil check`/`build`/`run`/`test`/`fix`（默认模式不变义，支持 `--from-09` 显式迁移 `::<T>`/`unsafe`/旧写法）、[`zil-lsp`](editors.md)（多文件未保存增量诊断、跳转、悬停、补全、语义引用、安全重命名、验证后快速修复与 `.zilp` 伴随文件编辑，零 `zil-prove` 依赖）、具名 AST 往返打印与独立核验器 `zil-check`、细粒度增量失效与域擦除泛型代码共享、Linux x86_64 与 Windows x64 原生 O0/O2 代码生成 | **Post-0.10**：独立代码格式化器、集中式包注册表、macOS / ARM64 发布 |
 
 ---
 

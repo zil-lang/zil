@@ -1,9 +1,13 @@
 use super::{Client, disk_uri, point, range};
 use lsp_server::{ErrorCode, Request, RequestId, Response};
-use lsp_types::{Location, Range, TextDocumentPositionParams};
+use lsp_types::{
+    CodeActionParams, Location, OptionalVersionedTextDocumentIdentifier, Range, ReferenceParams,
+    RenameParams, TextDocumentEdit, TextDocumentPositionParams, TextEdit,
+};
 use serde_json::json;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use zil_base::Diagnostic;
 use zil_driver::{CancellationToken, CompileOptions};
 use zil_ide::{Document, ProjectSnapshot};
 
@@ -12,6 +16,32 @@ pub enum Kind {
     Definition,
     Hover,
     Completion(lsp_types::CompletionTriggerKind),
+    References {
+        include_declaration: bool,
+    },
+    PrepareRename,
+    Rename {
+        new_name: String,
+    },
+    CodeAction {
+        end_offset: usize,
+        diagnostics: Arc<Vec<Diagnostic>>,
+        only: Option<Vec<String>>,
+    },
+}
+
+pub fn code_action_kind_allowed(kind: &str, only: Option<&[String]>) -> bool {
+    let Some(list) = only else {
+        return true;
+    };
+    if list.is_empty() {
+        return true;
+    }
+    list.iter().any(|req| {
+        req.is_empty()
+            || kind == req
+            || (kind.starts_with(req.as_str()) && kind.as_bytes().get(req.len()) == Some(&b'.'))
+    })
 }
 
 pub struct Query {
@@ -35,14 +65,57 @@ impl Query {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedTextEdit {
+    pub path: String,
+    pub range: Range,
+    pub new_text: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedCodeAction {
+    pub title: String,
+    pub kind: &'static str,
+    pub is_preferred: bool,
+    pub edits: Vec<ProjectedTextEdit>,
+}
+
 #[derive(PartialEq, Debug)]
 pub enum Hit {
     Definition { path: String, range: Range },
     Hover { label: String, range: Range },
     Completion(completion::Projected),
+    References(Vec<(String, Range)>),
+    PrepareRename { range: Range, placeholder: String },
+    Rename(Vec<ProjectedTextEdit>),
+    CodeActions(Vec<ProjectedCodeAction>),
 }
 
-pub type Answer = Result<Option<Hit>, ErrorCode>;
+#[derive(Clone, Debug)]
+pub struct QueryError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl QueryError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<ErrorCode> for QueryError {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            message: "navigation unavailable".into(),
+        }
+    }
+}
+
+pub type Answer = Result<Option<Hit>, QueryError>;
 
 #[derive(Default)]
 pub struct Pending(VecDeque<Arc<Query>>);
@@ -101,6 +174,93 @@ fn cursor(client: &Client, params: TextDocumentPositionParams) -> Result<(String
     Ok((path, offset))
 }
 
+fn cursor_range(
+    client: &Client,
+    uri: &lsp_types::Uri,
+    r: Range,
+) -> Result<(String, usize, usize), String> {
+    let (path, doc) =
+        open_document(client, uri, super::decoded_path(uri)?).ok_or("invalid document range")?;
+    let start = doc
+        .offset_lsp(point(r.start))
+        .ok_or("invalid range start")?;
+    let end = doc.offset_lsp(point(r.end)).ok_or("invalid range end")?;
+    Ok((path, start.min(end), start.max(end)))
+}
+
+fn open_buffer_for_path<'a>(
+    client: &'a Client,
+    path: &'a str,
+) -> Option<(&'a str, &'a lsp_types::Uri)> {
+    if let Some(buf) = client.scheduler.buffers.get(path) {
+        return Some((path, &buf.uri));
+    }
+    if let Some(uri) = client.scheduler.sidecar_uris.get(path) {
+        return Some((path, uri));
+    }
+    let norm = zil_driver::normalize_input_path(std::path::Path::new(path));
+    let canon = std::fs::canonicalize(path).ok();
+    for (key, buf) in &client.scheduler.buffers {
+        if zil_driver::normalize_input_path(std::path::Path::new(key)) == norm {
+            return Some((key.as_str(), &buf.uri));
+        }
+        if let Some(ref c) = canon
+            && std::fs::canonicalize(key).ok().as_ref() == Some(c)
+        {
+            return Some((key.as_str(), &buf.uri));
+        }
+    }
+    for (key, uri) in &client.scheduler.sidecar_uris {
+        if zil_driver::normalize_input_path(std::path::Path::new(key)) == norm {
+            return Some((key.as_str(), uri));
+        }
+        if let Some(ref c) = canon
+            && std::fs::canonicalize(key).ok().as_ref() == Some(c)
+        {
+            return Some((key.as_str(), uri));
+        }
+    }
+    None
+}
+
+fn resolve_uri(client: &Client, path: &str) -> Option<lsp_types::Uri> {
+    open_buffer_for_path(client, path)
+        .map(|(_, uri)| uri.clone())
+        .or_else(|| disk_uri(path))
+}
+
+fn build_workspace_edit(
+    client: &Client,
+    edits: Vec<ProjectedTextEdit>,
+) -> Option<serde_json::Value> {
+    let mut by_path: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
+    for edit in edits {
+        by_path
+            .entry(edit.path)
+            .or_default()
+            .push(TextEdit::new(edit.range, edit.new_text));
+    }
+    let mut document_changes: Vec<TextDocumentEdit> = Vec::with_capacity(by_path.len());
+    for (path, file_edits) in by_path {
+        let (uri, version) = if let Some((buf_key, buf_uri)) = open_buffer_for_path(client, &path) {
+            let ver = client
+                .scheduler
+                .workspace
+                .snapshot(buf_key)
+                .ok()
+                .map(|doc| doc.version());
+            (buf_uri.clone(), ver)
+        } else {
+            (disk_uri(&path)?, None)
+        };
+        document_changes.push(TextDocumentEdit {
+            text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
+            edits: file_edits.into_iter().map(lsp_types::OneOf::Left).collect(),
+        });
+    }
+    Some(json!({ "documentChanges": document_changes }))
+}
+
 impl Pending {
     pub fn len(&self) -> usize {
         self.0.len()
@@ -113,26 +273,75 @@ impl Pending {
     pub fn start(&mut self, client: &Client, req: Request) -> Result<Arc<Query>, Response> {
         let error =
             |code: ErrorCode, msg: &str| Response::new_err(req.id.clone(), code as i32, msg.into());
-        let (kind, params) = match req.method.as_str() {
+        let (kind, path, offset) = match req.method.as_str() {
             "textDocument/completion" if client.completion.is_some() => {
                 let (trigger, params) = completion::params(req.params)
                     .ok_or_else(|| error(ErrorCode::InvalidParams, "invalid completion request"))?;
-                (Kind::Completion(trigger), params)
+                let (path, offset) =
+                    cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (Kind::Completion(trigger), path, offset)
             }
-            "textDocument/definition" | "textDocument/hover" => {
-                let kind = if req.method == "textDocument/hover" {
-                    Kind::Hover
-                } else {
-                    Kind::Definition
+            "textDocument/definition" | "textDocument/hover" | "textDocument/prepareRename" => {
+                let kind = match req.method.as_str() {
+                    "textDocument/hover" => Kind::Hover,
+                    "textDocument/prepareRename" => Kind::PrepareRename,
+                    _ => Kind::Definition,
                 };
                 let params = serde_json::from_value(req.params)
                     .map_err(|_| error(ErrorCode::InvalidParams, "invalid document position"))?;
-                (kind, params)
+                let (path, offset) =
+                    cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (kind, path, offset)
+            }
+            "textDocument/references" => {
+                let params: ReferenceParams = serde_json::from_value(req.params)
+                    .map_err(|_| error(ErrorCode::InvalidParams, "invalid references request"))?;
+                let (path, offset) = cursor(client, params.text_document_position)
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (
+                    Kind::References {
+                        include_declaration: params.context.include_declaration,
+                    },
+                    path,
+                    offset,
+                )
+            }
+            "textDocument/rename" => {
+                let params: RenameParams = serde_json::from_value(req.params)
+                    .map_err(|_| error(ErrorCode::InvalidParams, "invalid rename request"))?;
+                let (path, offset) = cursor(client, params.text_document_position)
+                    .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                (
+                    Kind::Rename {
+                        new_name: params.new_name,
+                    },
+                    path,
+                    offset,
+                )
+            }
+            "textDocument/codeAction" => {
+                let params: CodeActionParams = serde_json::from_value(req.params)
+                    .map_err(|_| error(ErrorCode::InvalidParams, "invalid codeAction request"))?;
+                let (path, start, end) =
+                    cursor_range(client, &params.text_document.uri, params.range)
+                        .map_err(|e| error(ErrorCode::InvalidParams, &e))?;
+                let diagnostics = Arc::new(client.scheduler.workspace.active_diagnostics(&path));
+                let only = params
+                    .context
+                    .only
+                    .map(|kinds| kinds.into_iter().map(|k| k.as_str().to_owned()).collect());
+                (
+                    Kind::CodeAction {
+                        end_offset: end,
+                        diagnostics,
+                        only,
+                    },
+                    path,
+                    start,
+                )
             }
             _ => return Err(error(ErrorCode::MethodNotFound, "unsupported query")),
         };
-        let (path, offset) =
-            cursor(client, params).map_err(|e| error(ErrorCode::InvalidParams, &e))?;
         let ws = &client.scheduler.workspace;
         if self.0.iter().any(|q| q.id == req.id) {
             return Err(error(ErrorCode::InvalidRequest, "request ID in use"));
@@ -203,16 +412,11 @@ impl Pending {
             ));
         }
         Some(match answer {
-            Err(code) => Response::new_err(id, code as i32, "navigation unavailable".into()),
+            Err(err) => Response::new_err(id, err.code as i32, err.message),
             Ok(None) => Response::new_ok(id, ()),
             Ok(Some(Hit::Completion(result))) => Response::new_ok(id, result.list),
             Ok(Some(Hit::Definition { path, range })) => {
-                let uri = client
-                    .scheduler
-                    .buffers
-                    .get(&path)
-                    .map(|b| b.uri.clone())
-                    .or_else(|| disk_uri(&path));
+                let uri = resolve_uri(client, &path);
                 Response::new_ok(id, uri.map(|uri| Location::new(uri, range)))
             }
             Ok(Some(Hit::Hover { label, range })) => Response::new_ok(
@@ -221,6 +425,45 @@ impl Pending {
                     "contents":{"kind":"plaintext","value":label},"range":range
                 }),
             ),
+            Ok(Some(Hit::References(locs))) => {
+                let items: Vec<Location> = locs
+                    .into_iter()
+                    .filter_map(|(path, range)| {
+                        resolve_uri(client, &path).map(|uri| Location::new(uri, range))
+                    })
+                    .collect();
+                Response::new_ok(id, items)
+            }
+            Ok(Some(Hit::PrepareRename { range, placeholder })) => Response::new_ok(
+                id,
+                json!({
+                    "range": range,
+                    "placeholder": placeholder,
+                }),
+            ),
+            Ok(Some(Hit::Rename(edits))) => match build_workspace_edit(client, edits) {
+                Some(ws_edit) => Response::new_ok(id, ws_edit),
+                None => Response::new_err(
+                    id,
+                    ErrorCode::RequestFailed as i32,
+                    "failed to resolve URI for workspace edit".into(),
+                ),
+            },
+            Ok(Some(Hit::CodeActions(actions))) => {
+                let items: Vec<serde_json::Value> = actions
+                    .into_iter()
+                    .filter_map(|action| {
+                        let edit = build_workspace_edit(client, action.edits)?;
+                        Some(json!({
+                            "title": action.title,
+                            "kind": action.kind,
+                            "isPreferred": action.is_preferred,
+                            "edit": edit,
+                        }))
+                    })
+                    .collect();
+                Response::new_ok(id, items)
+            }
         })
     }
 }

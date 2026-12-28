@@ -170,6 +170,13 @@ pub enum DiagnosticRole {
     LaterUse,
     Input,
     Result,
+    DefinedHere,
+    RequiredBy,
+    Expected,
+    Found,
+    CapturedHere,
+    SuspensionPoint,
+    Contract,
 }
 
 impl DiagnosticRole {
@@ -180,6 +187,13 @@ impl DiagnosticRole {
             Self::LaterUse => "later_use",
             Self::Input => "input",
             Self::Result => "result",
+            Self::DefinedHere => "defined_here",
+            Self::RequiredBy => "required_by",
+            Self::Expected => "expected",
+            Self::Found => "found",
+            Self::CapturedHere => "captured_here",
+            Self::SuspensionPoint => "suspension_point",
+            Self::Contract => "contract",
         }
     }
 }

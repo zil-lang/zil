@@ -2067,11 +2067,33 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
         if self.types.coerce(got, exp).is_err() {
-            let mut d = diag::error(
-                diag::TYPE_MISMATCH,
-                span,
-                "the value does not have the expected type",
-            );
+            let got_str =
+                crate::semantic_index::format_ty(self.items, self.types, got, &self.decl.generics);
+            let exp_str =
+                crate::semantic_index::format_ty(self.items, self.types, exp, &self.decl.generics);
+            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
+            let msg = if got_str != exp_str
+                && !is_placeholder(&got_str)
+                && !is_placeholder(&exp_str)
+            {
+                format!(
+                    "the value does not have the expected type: expected `{exp_str}`, found `{got_str}`"
+                )
+            } else {
+                "the value does not have the expected type".to_string()
+            };
+            let mut d = diag::error(diag::TYPE_MISMATCH, span, msg);
+            if self.normalize(self.decl.result) == exp
+                && let Some(ret_ast) = &self.decl.ast.return_type
+                && ret_ast.span != span
+            {
+                d.relate(
+                    zil_base::DiagnosticRole::Expected,
+                    Some(ret_ast.span),
+                    None,
+                    format!("expected `{exp_str}` because of return type"),
+                );
+            }
             if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
                 let pt = self.normalize(pointee);
                 if self.types.can_unify(pt, exp) {
@@ -2265,11 +2287,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     | (ClosureKind::FnOnce, ClosureKind::FnOnce)
             );
             if !kind_ok || gp.len() != wp.len() {
-                self.error(
+                let mut d = diag::error(
                     diag::TYPE_MISMATCH,
                     span,
                     "closure does not satisfy the declared `#Fn` callable return type",
-                );
+                )
+                .with_note("callable hierarchy is `Fn^` (shared) <: `Fn~` (mut) <: `Fn` (once)");
+                if let Some(ret_ast) = &self.decl.ast.return_type {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(ret_ast.span),
+                        None,
+                        "expected callable return contract declared here",
+                    );
+                }
+                self.diags.push(d);
                 return value;
             }
             for (g, w) in gp.iter().zip(wp) {
@@ -2279,11 +2311,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if let Some(prev) = self.opaque_return
                 && prev != *id
             {
-                self.error(
+                let mut d = diag::error(
                     diag::TYPE_MISMATCH,
                     span,
                     "opaque return type `#Fn` requires a single concrete closure across all return paths",
                 );
+                if let Some(ret_ast) = &self.decl.ast.return_type {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(ret_ast.span),
+                        None,
+                        "opaque `#Fn` return type declared here",
+                    );
+                }
+                self.diags.push(d);
             } else {
                 self.opaque_return = Some(*id);
             }
@@ -2303,39 +2344,83 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         .items
                         .is_copy_in_env(vt, &self.decl.generics, self.types)
                 {
-                    self.error(
+                    let mut d = diag::error(
                         diag::GENERIC_BOUND,
                         span,
                         "returned value does not satisfy `Copy` bound on `#Trait` return type",
                     );
+                    if let Some(ret_ast) = &self.decl.ast.return_type {
+                        d.relate(
+                            zil_base::DiagnosticRole::RequiredBy,
+                            Some(ret_ast.span),
+                            None,
+                            "bound required by `#Trait` return type here",
+                        );
+                    }
+                    self.diags.push(d);
                 }
                 if bounds_info.send && !self.items.is_send(vt, &self.decl.generics, self.types) {
-                    self.error(
+                    let mut d = diag::error(
                         diag::GENERIC_BOUND,
                         span,
                         "returned value does not satisfy `Send` bound on `#Trait` return type",
                     );
+                    if let Some(ret_ast) = &self.decl.ast.return_type {
+                        d.relate(
+                            zil_base::DiagnosticRole::RequiredBy,
+                            Some(ret_ast.span),
+                            None,
+                            "bound required by `#Trait` return type here",
+                        );
+                    }
+                    self.diags.push(d);
                 }
                 if bounds_info.share && !self.items.is_share(vt, &self.decl.generics, self.types) {
-                    self.error(
+                    let mut d = diag::error(
                         diag::GENERIC_BOUND,
                         span,
                         "returned value does not satisfy `Share` bound on `#Trait` return type",
                     );
+                    if let Some(ret_ast) = &self.decl.ast.return_type {
+                        d.relate(
+                            zil_base::DiagnosticRole::RequiredBy,
+                            Some(ret_ast.span),
+                            None,
+                            "bound required by `#Trait` return type here",
+                        );
+                    }
+                    self.diags.push(d);
                 }
                 for b in &bounds_info.traits {
                     if !self
                         .items
                         .satisfies_trait_bound(vt, b, &self.decl.generics, self.types)
                     {
-                        let tname = &self.items.trait_decl(b.trait_ref).name;
-                        self.error(
+                        let tr_decl = self.items.trait_decl(b.trait_ref);
+                        let tname = tr_decl.name.clone();
+                        let tr_span = tr_decl.span;
+                        let mut d = diag::error(
                             diag::GENERIC_BOUND,
                             span,
                             format!(
                                 "returned value does not satisfy `{tname}` bound on `#Trait` return type"
                             ),
                         );
+                        d.relate(
+                            zil_base::DiagnosticRole::DefinedHere,
+                            Some(tr_span),
+                            None,
+                            format!("trait `{tname}` declared here"),
+                        );
+                        if let Some(ret_ast) = &self.decl.ast.return_type {
+                            d.relate(
+                                zil_base::DiagnosticRole::RequiredBy,
+                                Some(ret_ast.span),
+                                None,
+                                "required by `#Trait` return type here",
+                            );
+                        }
+                        self.diags.push(d);
                     }
                 }
             }
@@ -2382,18 +2467,24 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             && (*w_trust != *g_trust || *w_sync != *g_sync)
         {
             if *g_trust && !*w_trust {
-                self.error(
-                    diag::TYPE_MISMATCH,
-                    span,
-                    "cannot erase `with trust` contract from function pointer",
+                self.diags.push(
+                    diag::error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot erase `with trust` contract from function pointer",
+                    )
+                    .with_note("a `with trust` function pointer can only coerce to another `with trust` function pointer"),
                 );
                 return value;
             }
             if !*g_sync && *w_sync {
-                self.error(
-                    diag::TYPE_MISMATCH,
-                    span,
-                    "cannot pass non-`with sync` function where `with sync` function pointer is required",
+                self.diags.push(
+                    diag::error(
+                        diag::TYPE_MISMATCH,
+                        span,
+                        "cannot pass non-`with sync` function where `with sync` function pointer is required",
+                    )
+                    .with_note("mark the target function `with sync` or relax the expected function pointer contract"),
                 );
                 return value;
             }
@@ -2430,11 +2521,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 && let Some(cdef) = self.closures.get(id.0 as usize)
                 && finalize::expr_contains_suspend(&cdef.body)
             {
-                self.error(
+                let mut d = diag::error(
                     diag::TYPE_MISMATCH,
                     span,
                     "closure that may suspend cannot coerce to `with sync` function pointer",
+                )
+                .with_note("remove suspending calls inside the closure or drop `with sync` on the target function pointer");
+                d.relate(
+                    zil_base::DiagnosticRole::SuspensionPoint,
+                    Some(cdef.body.span),
+                    None,
+                    "closure body contains a potential suspension point",
                 );
+                self.diags.push(d);
                 return value;
             }
             for (g, w) in gp.iter().zip(wp) {
@@ -2476,7 +2575,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     this.items
                         .check_dyn_object_safe(*tr, trait_args, assoc_bindings, this.types)
                 {
-                    this.error(diag::GENERIC_BOUND, err_span, msg);
+                    let tr_span = this.items.trait_decl(*tr).span;
+                    let mut d = diag::error(diag::GENERIC_BOUND, err_span, msg);
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(tr_span),
+                        None,
+                        "trait declared here",
+                    );
+                    this.diags.push(d);
                     return false;
                 }
                 let bound = crate::items::TraitBound {
@@ -2490,12 +2597,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     &this.decl.generics,
                     this.types,
                 ) {
-                    let trait_name = this.items.trait_decl(*tr).name.clone();
-                    this.error(
-                            diag::GENERIC_BOUND,
-                            err_span,
-                            format!("value does not satisfy trait `{trait_name}` required by `dyn {trait_name}`"),
-                        );
+                    let tr_decl = this.items.trait_decl(*tr);
+                    let trait_name = tr_decl.name.clone();
+                    let tr_span = tr_decl.span;
+                    let concrete_str = crate::semantic_index::format_ty(
+                        this.items,
+                        this.types,
+                        concrete,
+                        &this.decl.generics,
+                    );
+                    let mut d = diag::error(
+                        diag::GENERIC_BOUND,
+                        err_span,
+                        format!(
+                            "value of type `{concrete_str}` does not satisfy trait `{trait_name}` required by `dyn {trait_name}`"
+                        ),
+                    );
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(tr_span),
+                        None,
+                        format!("trait `{trait_name}` declared here"),
+                    );
+                    this.diags.push(d);
                     return false;
                 }
                 true
@@ -2519,10 +2643,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         ClosureKind::FnMut => "Fn~",
                         ClosureKind::FnOnce => "Fn",
                     };
-                    this.error(
-                        diag::GENERIC_BOUND,
-                        err_span,
-                        format!("callable does not satisfy `dyn {label}` protocol"),
+                    this.diags.push(
+                        diag::error(
+                            diag::GENERIC_BOUND,
+                            err_span,
+                            format!("callable does not satisfy `dyn {label}` protocol"),
+                        )
+                        .with_note("check closure capture mode (`Fn^` shared, `Fn~` mutable, `Fn` consuming) and parameter/return types"),
                     );
                     return false;
                 }
@@ -2859,7 +2986,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let a = self.normalize(a);
         let b = self.normalize(b);
         if self.types.unify(a, b).is_err() {
-            self.error(diag::TYPE_MISMATCH, span, "mismatched types");
+            let ta =
+                crate::semantic_index::format_ty(self.items, self.types, a, &self.decl.generics);
+            let tb =
+                crate::semantic_index::format_ty(self.items, self.types, b, &self.decl.generics);
+            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
+            let msg = if ta != tb && !is_placeholder(&ta) && !is_placeholder(&tb) {
+                format!("mismatched types: found `{ta}`, expected `{tb}`")
+            } else {
+                "mismatched types".to_string()
+            };
+            self.error(diag::TYPE_MISMATCH, span, msg);
         }
     }
 

@@ -144,7 +144,7 @@ async function inspect(s, docs, revision, entries, expected, missing) {
     if (p.diagnostics.length) assert.equal(p.version, docs.get(file)?.version)
     for (const {code, range, severity, message, relatedInformation = []} of p.diagnostics) {
       const related = relatedInformation.map(r => {
-        const source = [...docs.keys()].find(f => s.uri(f) === r.location.uri)
+        const source = [...new Set([...docs.keys(), ...Object.keys(disk)])].find(f => s.uri(f) === r.location.uri)
         assert(source, 'unrecognized related source ' + r.location.uri)
         return {file: source, range: r.location.range, message: r.message}
       })

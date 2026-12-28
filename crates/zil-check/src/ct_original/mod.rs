@@ -391,9 +391,13 @@ impl<'a, 'l, 'm> Checker<'a, 'l, 'm> {
         {
             return Err(Diagnostic::limit(
                 Phase::Ct,
-                "CT original verification work exhausted",
+                format!(
+                    "CT original verification work exhausted (max_analysis_steps={})",
+                    self.limits.max_analysis_steps
+                ),
                 Some(span),
-            ));
+            )
+            .with_note("increase analysis budget via `--work-profile`"));
         }
         self.meter.charge(n, Some(span)).map_err(|errors| {
             errors.into_iter().next().unwrap_or_else(|| {

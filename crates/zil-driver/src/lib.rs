@@ -13,6 +13,8 @@ pub mod input_view;
 mod project_manifest;
 #[cfg(feature = "formal")]
 pub mod prove;
+pub mod refactor;
+mod refactor_formal;
 mod safety_diag;
 mod semantic_cache;
 pub mod semantic_query;
@@ -31,6 +33,12 @@ pub use prove::{
     ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
     prove_verified_with_cache,
 };
+pub use refactor::{
+    CodeActionPlan, FileReference, PrepareRenameResult, QuickFixApplicability, RefactorOutcome,
+    ReferencesResult, RenamePlan, RenameRejectReason, VerifiedTextEdit,
+    apply_verified_edits_to_text, code_actions_for_snapshot, is_zil_keyword,
+    validate_new_identifier, verify_rename_plan,
+};
 pub use semantic_query::{
     CompletionCandidate, CompletionOptions, CompletionOutcome, CompletionResult, CompletionTrigger,
     CompletionUnavailableReason, CompletionVisibility, DefinitionResult, GenericInstantiation,
@@ -38,6 +46,7 @@ pub use semantic_query::{
     SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SnapshotFreshness, SymbolId,
     SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
+pub use zil_typeck::semantic_index::{ReferenceKind, ResolvedSymbolTarget, SemanticReference};
 
 /// Real-time execution phase of an active [`CompilationSession::diagnose`] run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3286,6 +3295,7 @@ impl CompilationSession {
                                     &se,
                                     &lowered.module,
                                     &lowered.source_map,
+                                    &ast_pairs,
                                 );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
@@ -3299,6 +3309,7 @@ impl CompilationSession {
                             &e,
                             &lowered.module,
                             &lowered.source_map,
+                            &ast_pairs,
                         );
                         report.phase = Phase::Analyze;
                         report.status = cat;
@@ -3559,8 +3570,9 @@ impl CompilationSession {
                                     .as_ref()
                                     .map(|(sm, _, _, _)| sm)
                                     .unwrap_or(&lowered.source_map);
-                                let (cat, diags) =
-                                    safety_diag::format_solve_errors(&se, &fresh_mod, smap_ref);
+                                let (cat, diags) = safety_diag::format_solve_errors(
+                                    &se, &fresh_mod, smap_ref, &ast_pairs,
+                                );
                                 report.phase = Phase::Analyze;
                                 report.status = cat;
                                 report.diagnostics.extend(diags);
@@ -4042,6 +4054,9 @@ pub(crate) fn classify_solve_errors(
                 Phase::Analyze,
                 format!("safety solver exhausted analysis step budget in {function:?}"),
                 None,
+            )
+            .with_note(
+                "increase the analysis budget via `--work-profile` or split the function into smaller helpers",
             ),
         );
     }
@@ -4077,6 +4092,9 @@ pub(crate) fn classify_check_error(error: &zil_check::CheckError) -> (ResultCate
                     error.function
                 ),
                 None,
+            )
+            .with_note(
+                "increase the verification budget via `--work-profile` or simplify the function control flow",
             ),
         ),
         _ => (

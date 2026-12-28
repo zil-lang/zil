@@ -25,6 +25,25 @@ fn lex_code_tokens(source: &SourceUnit, limits: &Limits) -> Vec<Token> {
         .collect()
 }
 
+/// Computes the clean byte offset for inserting a missing `;` terminator reported
+/// at `diag_start`, walking backwards past whitespace, newlines, and comments to the
+/// end of the preceding non-trivia statement token.
+pub fn semicolon_insertion_offset(text: &str, file: zil_base::FileId, diag_start: usize) -> usize {
+    let prefix_end = diag_start.min(text.len());
+    let Some(prefix) = text.get(..prefix_end) else {
+        return prefix_end;
+    };
+    let unit = SourceUnit::new(file, zil_base::ModuleId(0), "<semi>", prefix.to_owned());
+    let lexed = crate::lexer::lex(&unit);
+    for tok in lexed.tokens.iter().rev() {
+        if tok.is_trivia() || matches!(tok.kind, TokenKind::Newline | TokenKind::Eof) {
+            continue;
+        }
+        return tok.span.end;
+    }
+    prefix_end
+}
+
 fn verify_migrated_source(
     source: &SourceUnit,
     migrated: String,

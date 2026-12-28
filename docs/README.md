@@ -17,6 +17,7 @@ ZIL 文档按四层清晰分离，避免语言规则、编译器内部实现与�
    - [无色异步示例指南](guide/async-guide.md)：对应 `spec/async.md` 的示例与 Rust/Go 对照。
    - [当前支持范围](guide/supported-language.md)：当前开发预览已支持与尚未开放的语言能力总览。
    - [标准库参考](guide/stdlib-reference.md)：从 `lib/std/` 源码自动抽取的公开 API 参考。
+   - [编辑器与 LSP 集成](guide/editors.md)：`zil-lsp` 构建、Neovim / VS Code 配置与多文件诊断/导航/重构工作流。
    - [构建与工具链](guide/build.md)：Rust / LLVM 23 / Clang 工具链安装、缓存开关与回归测试。
 4. **产品验证与符合性**
    - [`validation/README.md`](../validation/README.md) 与 [`validation/product-gates.json`](../validation/product-gates.json)：产品量化门禁、证据等级与真实输入资产。

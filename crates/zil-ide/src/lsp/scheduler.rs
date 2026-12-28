@@ -47,6 +47,7 @@ pub struct Buffer {
 pub struct Scheduler {
     pub workspace: Workspace,
     pub buffers: BTreeMap<String, Buffer>,
+    pub sidecar_uris: BTreeMap<String, Uri>,
     pub entries: Option<Arc<BTreeSet<String>>>,
     verify_at: Option<Instant>,
     last_entry: Option<String>,
