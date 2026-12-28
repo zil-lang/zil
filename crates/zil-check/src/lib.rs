@@ -164,7 +164,6 @@ pub fn check_module_shared_with_cancel(
         static_count: module.statics.len(),
         return_summaries: Some(&return_summaries),
     };
-    let mut remaining = budget;
     if certificate.functions.len() != module.functions.len() {
         return Err(CheckError {
             function: FnId(0),
@@ -192,32 +191,48 @@ pub fn check_module_shared_with_cancel(
         .clamp(1, 16)
         .min(ordered_ids.len().max(1));
 
+    run_parallel_module_check(&ordered_ids, workers, budget, cancel, |id, b| {
+        let function = &module.functions[id.index()];
+        let cert = &certificate.functions[id.index()];
+        check_function_with_cancel(&function.body, &module.tys, sigs, id, cert, b, cancel)
+    })?;
+    Ok(VerifiedModule { module })
+}
+
+fn run_parallel_module_check<F>(
+    ordered_ids: &[FnId],
+    workers: usize,
+    budget: CheckBudget,
+    cancel: Option<&CancellationToken>,
+    check_fn: F,
+) -> Result<(), CheckError>
+where
+    F: Fn(FnId, &mut CheckBudget) -> Result<(), CheckError> + Sync,
+{
+    let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    let cancelled_err = || CheckError {
+        function: FnId(0),
+        kind: CheckErrorKind::Cancelled,
+    };
+    let mut remaining = budget;
+
     if workers <= 1 || ordered_ids.len() < 16 {
-        for id in ordered_ids {
+        for &id in ordered_ids {
             if is_cancelled() {
                 return Err(CheckError {
                     function: id,
                     kind: CheckErrorKind::Cancelled,
                 });
             }
-            let function = &module.functions[id.index()];
-            let cert = &certificate.functions[id.index()];
-            check_function_with_cancel(
-                &function.body,
-                &module.tys,
-                sigs,
-                id,
-                cert,
-                &mut remaining,
-                cancel,
-            )?;
+            check_fn(id, &mut remaining)?;
         }
         if is_cancelled() {
             return Err(cancelled_err());
         }
-        return Ok(VerifiedModule { module });
+        return Ok(());
     }
 
+    use std::any::Any;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     #[repr(align(64))]
@@ -230,6 +245,19 @@ pub fn check_module_shared_with_cancel(
         budget_at_start: u64,
     }
 
+    struct AbortOnUnwind<'a> {
+        flag: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for AbortOnUnwind<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     const CHUNK: usize = 16;
     const UNCOMPUTED: u64 = u64::MAX;
     let n = ordered_ids.len();
@@ -240,6 +268,10 @@ pub fn check_module_shared_with_cancel(
     let mut first_err: Option<CheckErrSlot> = None;
 
     let run_worker = || -> (Vec<(usize, u64)>, Option<CheckErrSlot>) {
+        let mut guard = AbortOnUnwind {
+            flag: &any_failed.0,
+            armed: true,
+        };
         let mut local_ok: Vec<(usize, u64)> = Vec::with_capacity((n / workers) + CHUNK);
         let mut local_err: Option<CheckErrSlot> = None;
         loop {
@@ -264,18 +296,8 @@ pub fn check_module_shared_with_cancel(
                     break;
                 }
                 let pos = start + offset;
-                let function = &module.functions[id.index()];
-                let cert = &certificate.functions[id.index()];
                 let mut local_budget = CheckBudget { steps: avail };
-                let result = check_function_with_cancel(
-                    &function.body,
-                    &module.tys,
-                    sigs,
-                    id,
-                    cert,
-                    &mut local_budget,
-                    cancel,
-                );
+                let result = check_fn(id, &mut local_budget);
                 let used = avail.saturating_sub(local_budget.steps);
                 chunk_used = chunk_used.saturating_add(used);
                 let budget_at_start = avail;
@@ -311,6 +333,7 @@ pub fn check_module_shared_with_cancel(
                 }
             }
         }
+        guard.armed = false;
         (local_ok, local_err)
     };
 
@@ -329,6 +352,7 @@ pub fn check_module_shared_with_cancel(
             }
         };
 
+    let mut worker_panic: Option<Box<dyn Any + Send>> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers - 1);
         for _ in 1..workers {
@@ -336,11 +360,20 @@ pub fn check_module_shared_with_cancel(
         }
         merge_worker(&mut ok_used, &mut first_err, run_worker());
         for handle in handles {
-            if let Ok(out) = handle.join() {
-                merge_worker(&mut ok_used, &mut first_err, out);
+            match handle.join() {
+                Ok(out) => merge_worker(&mut ok_used, &mut first_err, out),
+                Err(payload) => {
+                    any_failed.0.store(true, Ordering::Relaxed);
+                    if worker_panic.is_none() {
+                        worker_panic = Some(payload);
+                    }
+                }
             }
         }
     });
+    if let Some(payload) = worker_panic {
+        std::panic::resume_unwind(payload);
+    }
 
     if is_cancelled() {
         return Err(cancelled_err());
@@ -369,22 +402,12 @@ pub fn check_module_shared_with_cancel(
                 return Err(first_err.take().unwrap().err);
             }
         }
-        let function = &module.functions[id.index()];
-        let cert = &certificate.functions[id.index()];
-        check_function_with_cancel(
-            &function.body,
-            &module.tys,
-            sigs,
-            id,
-            cert,
-            &mut remaining,
-            cancel,
-        )?;
+        check_fn(id, &mut remaining)?;
     }
     if is_cancelled() {
         return Err(cancelled_err());
     }
-    Ok(VerifiedModule { module })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -407,5 +430,170 @@ mod tests {
             Arc::get_mut(&mut shared).is_none(),
             "caller must not obtain mutable access while VerifiedModule holds a strong Arc"
         );
+    }
+
+    #[test]
+    fn parallel_module_check_worker_panic_mid_chunk_never_accepts_unverified_remainder() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const N: usize = 68;
+        let ordered_ids: Vec<FnId> = (0..N).map(FnId::from_index).collect();
+        for workers in [2usize, 6usize] {
+            for round in 0..4 {
+                let main_tid = std::thread::current().id();
+                let worker_panicked = AtomicBool::new(false);
+                let panicked_chunk_start = AtomicUsize::new(usize::MAX);
+                let bad_item_checked = AtomicBool::new(false);
+
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_parallel_module_check(
+                        &ordered_ids,
+                        workers,
+                        CheckBudget { steps: 10_000 },
+                        None,
+                        |id, budget| {
+                            let idx = id.index();
+                            let is_main = std::thread::current().id() == main_tid;
+                            if is_main && idx == 0 {
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while !worker_panicked.load(Ordering::Acquire)
+                                    && Instant::now() < deadline
+                                {
+                                    std::thread::yield_now();
+                                }
+                            }
+                            if !is_main
+                                && idx % 16 == 0
+                                && !worker_panicked.swap(true, Ordering::AcqRel)
+                            {
+                                panicked_chunk_start.store(idx, Ordering::Release);
+                                panic!("injected check_module worker panic at idx {idx}");
+                            }
+                            let pstart = panicked_chunk_start.load(Ordering::Acquire);
+                            if pstart != usize::MAX && idx == pstart + 5 {
+                                bad_item_checked.store(true, Ordering::Release);
+                                return Err(CheckError {
+                                    function: id,
+                                    kind: CheckErrorKind::CertificateShape(
+                                        "invalid cert in panicking chunk remainder",
+                                    ),
+                                });
+                            }
+                            budget.steps = budget.steps.saturating_sub(1);
+                            Ok(())
+                        },
+                    )
+                }));
+
+                assert!(
+                    worker_panicked.load(Ordering::Acquire),
+                    "workers={workers} round={round}: spawned worker must execute and inject panic"
+                );
+                assert!(
+                    !bad_item_checked.load(Ordering::Acquire),
+                    "workers={workers} round={round}: error item in panicking worker's chunk tail must remain unverified"
+                );
+                assert!(
+                    outcome.is_err(),
+                    "workers={workers} round={round}: worker panic leaving unverified functions must never return Ok(())"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_module_check_preserves_order_budget_and_cancellation() {
+        const N: usize = 68;
+        let ordered_ids: Vec<FnId> = (0..N).map(FnId::from_index).collect();
+
+        for workers in [2usize, 6usize] {
+            // Exact budget boundary: 68 functions costing 1 step each.
+            let ok = run_parallel_module_check(
+                &ordered_ids,
+                workers,
+                CheckBudget { steps: N as u64 },
+                None,
+                |id, budget| {
+                    budget.steps = budget.steps.checked_sub(1).ok_or(CheckError {
+                        function: id,
+                        kind: CheckErrorKind::ResourceLimit,
+                    })?;
+                    Ok(())
+                },
+            );
+            assert!(
+                ok.is_ok(),
+                "exact budget {N} must succeed for workers={workers}"
+            );
+
+            let limit_err = run_parallel_module_check(
+                &ordered_ids,
+                workers,
+                CheckBudget {
+                    steps: (N - 1) as u64,
+                },
+                None,
+                |id, budget| {
+                    budget.steps = budget.steps.checked_sub(1).ok_or(CheckError {
+                        function: id,
+                        kind: CheckErrorKind::ResourceLimit,
+                    })?;
+                    Ok(())
+                },
+            )
+            .expect_err("budget N-1 must hit ResourceLimit on last SCC function");
+            assert_eq!(limit_err.function, FnId::from_index(N - 1));
+            assert_eq!(limit_err.kind, CheckErrorKind::ResourceLimit);
+
+            // Deterministic first-index error selection when later index also fails.
+            let first_err = run_parallel_module_check(
+                &ordered_ids,
+                workers,
+                CheckBudget { steps: 10_000 },
+                None,
+                |id, budget| {
+                    budget.steps = budget.steps.saturating_sub(1);
+                    if id == FnId(19) {
+                        return Err(CheckError {
+                            function: id,
+                            kind: CheckErrorKind::UnknownPlace,
+                        });
+                    }
+                    if id == FnId(51) {
+                        return Err(CheckError {
+                            function: id,
+                            kind: CheckErrorKind::UnknownLoan,
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("multiple failing functions must return lowest SCC-order error");
+            assert_eq!(first_err.function, FnId(19));
+            assert_eq!(first_err.kind, CheckErrorKind::UnknownPlace);
+
+            // Cancellation stops and reports Cancelled.
+            let token = CancellationToken::new();
+            let cancel_err = run_parallel_module_check(
+                &ordered_ids,
+                workers,
+                CheckBudget { steps: 10_000 },
+                Some(&token),
+                |id, budget| {
+                    if id == FnId(20) {
+                        token.cancel();
+                        return Err(CheckError {
+                            function: id,
+                            kind: CheckErrorKind::Cancelled,
+                        });
+                    }
+                    budget.steps = budget.steps.saturating_sub(1);
+                    Ok(())
+                },
+            )
+            .expect_err("cancelled parallel check must return Cancelled");
+            assert_eq!(cancel_err.kind, CheckErrorKind::Cancelled);
+        }
     }
 }
