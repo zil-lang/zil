@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
+use std::sync::Arc;
 use zil_base::{
     Diagnostic, DiagnosticEdit, DiagnosticRelatedLocation, DiagnosticSuggestion, FileId, Span,
 };
@@ -144,6 +145,7 @@ pub fn render_report(report: &CompileReport, options: &RenderOptions) -> String 
                 &report.diagnostics,
                 &report.warnings,
                 &report.source_files,
+                &report.source_snapshots,
                 options,
             )
         }
@@ -159,7 +161,8 @@ pub fn render_diagnostics(
     if diagnostics.is_empty() {
         return String::new();
     }
-    render_items(diagnostics, &[], source_files, options)
+    let empty_snapshots = BTreeMap::new();
+    render_items(diagnostics, &[], source_files, &empty_snapshots, options)
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +244,7 @@ fn render_items(
     diagnostics: &[Diagnostic],
     warnings: &[Diagnostic],
     source_files: &BTreeMap<FileId, String>,
+    source_snapshots: &BTreeMap<FileId, Arc<str>>,
     options: &RenderOptions,
 ) -> String {
     let (items, error_count, warning_count) = collect_ordered(diagnostics, warnings);
@@ -252,7 +256,7 @@ fn render_items(
         .max_diagnostics
         .map_or(items.len(), |max| max.min(items.len()));
     let omitted = items.len().saturating_sub(limit);
-    let mut cache = SourceCache::new(source_files);
+    let mut cache = SourceCache::new(source_files, source_snapshots);
     let mut out = String::new();
 
     match options.format {
@@ -501,13 +505,18 @@ impl LoadedSource {
 
 struct SourceCache<'a> {
     source_files: &'a BTreeMap<FileId, String>,
+    source_snapshots: &'a BTreeMap<FileId, Arc<str>>,
     loaded: HashMap<FileId, Option<LoadedSource>>,
 }
 
 impl<'a> SourceCache<'a> {
-    fn new(source_files: &'a BTreeMap<FileId, String>) -> Self {
+    fn new(
+        source_files: &'a BTreeMap<FileId, String>,
+        source_snapshots: &'a BTreeMap<FileId, Arc<str>>,
+    ) -> Self {
         Self {
             source_files,
+            source_snapshots,
             loaded: HashMap::new(),
         }
     }
@@ -516,12 +525,17 @@ impl<'a> SourceCache<'a> {
         self.source_files.get(&file).map(String::as_str)
     }
 
+    /// Reads strictly from the immutable compile-time diagnostic snapshot.
+    /// Never re-reads current disk contents.
     fn get(&mut self, file: FileId) -> Option<&LoadedSource> {
         if !self.loaded.contains_key(&file) {
-            let loaded = self.source_files.get(&file).and_then(|path| {
-                std::fs::read_to_string(path)
-                    .ok()
-                    .map(|text| LoadedSource::new(path.clone(), text))
+            let loaded = self.source_snapshots.get(&file).map(|text| {
+                let path = self
+                    .source_files
+                    .get(&file)
+                    .cloned()
+                    .unwrap_or_else(|| format!("<file-{}>", file.0));
+                LoadedSource::new(path, text.as_ref().to_owned())
             });
             self.loaded.insert(file, loaded);
         }

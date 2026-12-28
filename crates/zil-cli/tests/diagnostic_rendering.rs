@@ -53,6 +53,14 @@ fn make_report(
     warnings: Vec<Diagnostic>,
     source_files: BTreeMap<FileId, String>,
 ) -> CompileReport {
+    let source_snapshots = source_files
+        .iter()
+        .filter_map(|(&fid, path)| {
+            fs::read_to_string(path)
+                .ok()
+                .map(|text| (fid, std::sync::Arc::<str>::from(text)))
+        })
+        .collect();
     CompileReport {
         status,
         phase: Phase::Types,
@@ -79,6 +87,7 @@ fn make_report(
         incremental_reuse: Default::default(),
         fallback_reason: None,
         source_files,
+        source_snapshots,
         async_capacity_report: None,
     }
 }
@@ -784,9 +793,14 @@ fn max_diagnostics_truncation_and_context_lines_control() {
     );
 
     // context_lines = 0: ONLY line 4.
-    let out0 = render_diagnostics(
-        std::slice::from_ref(&diag_l4),
-        &files,
+    let rep_l4 = make_report(
+        ResultCategory::SafeReject,
+        vec![diag_l4],
+        vec![],
+        files.clone(),
+    );
+    let out0 = render_report(
+        &rep_l4,
         &RenderOptions {
             context_lines: 0,
             ..RenderOptions::default()
@@ -799,9 +813,8 @@ fn max_diagnostics_truncation_and_context_lines_control() {
     );
 
     // context_lines = 2: lines 2..=6.
-    let out2 = render_diagnostics(
-        std::slice::from_ref(&diag_l4),
-        &files,
+    let out2 = render_report(
+        &rep_l4,
         &RenderOptions {
             context_lines: 2,
             ..RenderOptions::default()
@@ -827,10 +840,10 @@ fn max_diagnostics_truncation_and_context_lines_control() {
             )
         })
         .collect();
+    let rep_five = make_report(ResultCategory::SafeReject, five, vec![], files.clone());
 
-    let trunc_human = render_diagnostics(
-        &five,
-        &files,
+    let trunc_human = render_report(
+        &rep_five,
         &RenderOptions {
             max_diagnostics: Some(2),
             ..RenderOptions::default()
@@ -856,9 +869,8 @@ fn max_diagnostics_truncation_and_context_lines_control() {
     );
 
     // Short format also honors max_diagnostics.
-    let trunc_short = render_diagnostics(
-        &five,
-        &files,
+    let trunc_short = render_report(
+        &rep_five,
         &RenderOptions {
             format: DiagnosticFormat::Short,
             max_diagnostics: Some(1),
@@ -1277,5 +1289,140 @@ fn cli_unicode_crlf_and_long_line_end_to_end() {
     assert!(
         pos < code.len(),
         "caret must land inside windowed line:\n{stderr}"
+    );
+}
+
+#[test]
+fn human_and_short_render_immutable_snapshot_after_disk_overwrite_and_delete() {
+    let dir = Scratch::new();
+    let helper_old = "pub fn read(x: i32^) -> i32 { return x.*; }\n";
+    let main_old = "import helper;\npub fn main() -> i32 {\n    let a: i32 = 1;\n    let b = a^;\n    return helper.read(a);\n}\n";
+    let main_new = "import helper;\npub fn main() -> i32 {\n    let a: i32 = 1;\n    let b = a^;\n    return helper.read(b);\n}\n";
+    assert_eq!(main_old.len(), main_new.len(), "equal-length overwrite");
+    let helper_new = "pub fn read(z: bool) -> i32 { return 0; }\n";
+
+    let helper_path = dir.write("helper.zil", helper_old);
+    let main_path = dir.write("main.zil", main_old);
+
+    let report = zil_driver::compile_path(
+        &main_path,
+        &zil_driver::CompileOptions {
+            stop_after: zil_driver::Stage::Verify,
+            ..zil_driver::CompileOptions::default()
+        },
+    );
+    assert_eq!(report.status, ResultCategory::SafeReject);
+
+    // Mutate BOTH primary (equal-length `a` -> `b`) and dependency on disk after compile.
+    fs::write(&main_path, main_new).unwrap();
+    fs::write(&helper_path, helper_new).unwrap();
+
+    let human_opts = RenderOptions {
+        format: DiagnosticFormat::Human,
+        color: false,
+        max_diagnostics: None,
+        context_lines: 1,
+    };
+    let human = render_report(&report, &human_opts);
+    assert!(
+        human.contains("return helper.read(a);"),
+        "human snippet must render compiled snapshot `read(a)`, not current disk `read(b)`:\n{human}"
+    );
+    assert!(
+        !human.contains("return helper.read(b);") && !human.contains("read(b^)"),
+        "human renderer must never mix new disk bytes with old suggestion:\n{human}"
+    );
+    assert!(
+        human.contains("pub fn read(x: i32^) -> i32"),
+        "dependency ::: snippet must render compiled snapshot, not mutated disk file:\n{human}"
+    );
+    assert!(
+        !human.contains("z: bool"),
+        "mutated dependency must not leak into rendered diagnostic:\n{human}"
+    );
+
+    // Now delete both files from disk completely — rendering must still use immutable snapshot.
+    fs::remove_file(&main_path).unwrap();
+    fs::remove_file(&helper_path).unwrap();
+    let human_after_delete = render_report(&report, &human_opts);
+    assert_eq!(
+        human, human_after_delete,
+        "deleting source files after compile must not alter rendered output"
+    );
+
+    let short = render_report(
+        &report,
+        &RenderOptions {
+            format: DiagnosticFormat::Short,
+            ..human_opts
+        },
+    );
+    assert!(
+        short.contains("main.zil:5:24: error[E-TYPE-MISMATCH]"),
+        "short format must preserve exact snapshot line:col after deletion:\n{short}"
+    );
+
+    // Clean compile invariant: source_snapshots must remain completely empty.
+    let ok_path = dir.write("ok.zil", "pub fn main() -> i32 { return 0; }\n");
+    let ok_report = zil_driver::compile_path(&ok_path, &zil_driver::CompileOptions::default());
+    assert_eq!(ok_report.status, ResultCategory::Success);
+    assert!(
+        ok_report.source_snapshots.is_empty(),
+        "clean compile must not allocate or retain diagnostic source snapshots"
+    );
+}
+
+#[test]
+fn cli_zil_test_syntax_error_preserves_filename_line_col_and_snippet() {
+    let dir = Scratch::new();
+    dir.write("Zil.toml", "[package]\nroot = \"bad_test.zil\"\n");
+    let bad_src = "pub fn test_broken() -> i32 {\n    let x: i32 = 1\n    return x;\n}\n";
+    dir.write("bad_test.zil", bad_src);
+
+    let lock = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .current_dir(&dir.0)
+        .args(["lock"])
+        .output()
+        .expect("run zil lock");
+    assert_eq!(lock.status.code(), Some(0), "{lock:?}");
+
+    let human = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .current_dir(&dir.0)
+        .args(["test", "--color", "never"])
+        .output()
+        .expect("run zil test human");
+    assert_eq!(human.status.code(), Some(1));
+    let h_err = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        h_err.contains("bad_test.zil:3:"),
+        "zil test human output must include filename and line/col:\n{h_err}"
+    );
+    assert!(
+        h_err.contains("let x: i32 = 1"),
+        "zil test human output must include source snippet:\n{h_err}"
+    );
+
+    let short = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .current_dir(&dir.0)
+        .args(["test", "--diagnostic-format", "short", "--color", "never"])
+        .output()
+        .expect("run zil test short");
+    assert_eq!(short.status.code(), Some(1));
+    let s_err = String::from_utf8(short.stderr).unwrap();
+    assert!(
+        s_err.contains("bad_test.zil:3:"),
+        "zil test short output must preserve filename and line/col:\n{s_err}"
+    );
+
+    let compact = Command::new(env!("CARGO_BIN_EXE_zil"))
+        .current_dir(&dir.0)
+        .args(["test", "--diagnostic-format", "compact-json"])
+        .output()
+        .expect("run zil test compact-json");
+    assert_eq!(compact.status.code(), Some(1));
+    let c_out = String::from_utf8(compact.stdout).unwrap();
+    assert!(
+        c_out.contains("bad_test.zil") && c_out.contains("\"line\":3"),
+        "zil test compact-json must preserve filename, line, and sha256:\n{c_out}"
     );
 }

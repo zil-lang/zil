@@ -16,7 +16,7 @@ use zil_base::{Diagnostic, Fingerprint, Phase, ResultCategory, TargetProfile, js
 use zil_driver::{
     CancellationToken, CompactJsonOptions, CompileOptions, CompileReport, DiskCacheStatus,
     ExecutionProfile, FunctionMerging, NativeBackend, Optimization, ProjectManifest, Stage,
-    SyntaxLock, WindowsLinkOptions, compile_path, discover_tests, fix_path, render_compact_json,
+    SyntaxLock, WindowsLinkOptions, compile_path, fix_path, render_compact_json,
 };
 #[cfg(feature = "formal")]
 use zil_driver::{
@@ -949,6 +949,7 @@ fn project_errors(
                 incremental_reuse: Default::default(),
                 fallback_reason: None,
                 source_files: BTreeMap::new(),
+                source_snapshots: BTreeMap::new(),
                 async_capacity_report: None,
             };
             let compact_opts = CompactJsonOptions {
@@ -975,6 +976,40 @@ fn project_errors(
     })
 }
 
+fn emit_failed_report(
+    report: &CompileReport,
+    render_options: &RenderOptions,
+    work_profile: WorkProfile,
+    limits: &zil_base::Limits,
+) -> ExitCode {
+    match render_options.format {
+        DiagnosticFormat::Json => {
+            println!("{}", work_profile.report_json(report, limits));
+        }
+        DiagnosticFormat::CompactJson => {
+            let compact_opts = CompactJsonOptions {
+                max_diagnostics: render_options.max_diagnostics,
+                context_lines: render_options.context_lines,
+                is_partial: false,
+            };
+            println!("{}", render_compact_json(report, &compact_opts, None));
+        }
+        DiagnosticFormat::Human | DiagnosticFormat::Short => {
+            let rendered = diag_render::render_report(report, render_options);
+            if !rendered.is_empty() {
+                eprint!("{rendered}");
+            }
+        }
+    }
+    ExitCode::from(match report.status {
+        ResultCategory::Unsupported => 3,
+        ResultCategory::ResourceLimit => 4,
+        ResultCategory::InfraError => 2,
+        ResultCategory::Cancelled => 5,
+        _ => 1,
+    })
+}
+
 fn run_tests(
     root: &std::path::Path,
     options: &CompileOptions,
@@ -990,10 +1025,10 @@ fn run_tests(
     sources.extend(manifest.tests.iter().cloned());
     let mut cases = Vec::new();
     for source in &sources {
-        match discover_tests(source, options) {
+        match zil_driver::discover_tests_report(source, options) {
             Ok(names) => cases.extend(names.into_iter().map(|name| (source.clone(), name))),
-            Err(errors) => {
-                return project_errors(&errors, render_options, work_profile, &options.limits);
+            Err(report) => {
+                return emit_failed_report(&report, render_options, work_profile, &options.limits);
             }
         }
     }

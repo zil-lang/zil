@@ -822,3 +822,175 @@ fn cli_check_compact_json_flag_emits_valid_minified_schema() {
         Fingerprint::of(bad_src.as_bytes()).to_hex()
     );
 }
+
+#[test]
+fn compact_json_uses_immutable_compile_snapshot_across_overwrite_delete_and_rejects_stale_edits() {
+    let dir = ScratchDir::new("p0_snapshot_consistency");
+    let helper_old = "pub fn read(x: i32^) -> i32 { return x.*; }\n";
+    let main_old = "import helper;\npub fn main() -> i32 {\n    let a: i32 = 1;\n    let b = a^;\n    return helper.read(a);\n}\n";
+    let main_new = "import helper;\npub fn main() -> i32 {\n    let a: i32 = 1;\n    let b = a^;\n    return helper.read(b);\n}\n";
+    assert_eq!(
+        main_old.len(),
+        main_new.len(),
+        "must test equal-length replacement"
+    );
+    let helper_new = "pub fn read(z: bool) -> i32 { return 0; }\n";
+
+    let helper_path = dir.0.join("helper.zil");
+    let main_path = dir.0.join("main.zil");
+    fs::write(&helper_path, helper_old).unwrap();
+    fs::write(&main_path, main_old).unwrap();
+
+    let opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let report = compile_path(&main_path, &opts);
+    assert_eq!(report.status, ResultCategory::SafeReject);
+
+    // Immediately overwrite both files on disk BEFORE rendering compact-json.
+    fs::write(&main_path, main_new).unwrap();
+    fs::write(&helper_path, helper_new).unwrap();
+
+    let compact_after_edit = render_compact_json(&report, &CompactJsonOptions::default(), None);
+    let parsed = JsonParser::parse_all(&compact_after_edit);
+
+    let files = parsed.field("files").as_arr();
+    assert_eq!(files.len(), 2, "must reference main + helper only");
+    let main_entry = files
+        .iter()
+        .find(|f| f.field("path").as_str().ends_with("main.zil"))
+        .expect("main.zil entry");
+    let helper_entry = files
+        .iter()
+        .find(|f| f.field("path").as_str().ends_with("helper.zil"))
+        .expect("helper.zil entry");
+
+    let old_main_sha = Fingerprint::of(main_old.as_bytes()).to_hex();
+    let new_main_sha = Fingerprint::of(main_new.as_bytes()).to_hex();
+    let old_helper_sha = Fingerprint::of(helper_old.as_bytes()).to_hex();
+    assert_ne!(old_main_sha, new_main_sha);
+    assert_eq!(
+        main_entry.field("sha256").as_str(),
+        old_main_sha,
+        "compact-json must report SHA-256 of the compiled snapshot, NEVER the newer disk file"
+    );
+    assert_eq!(
+        helper_entry.field("sha256").as_str(),
+        old_helper_sha,
+        "dependency SHA-256 must come from the compiled snapshot"
+    );
+
+    let diag = &parsed.field("diagnostics").as_arr()[0];
+    let primary_ctx = diag.field("primary").field("context").as_arr();
+    assert!(
+        primary_ctx
+            .iter()
+            .any(|l| l.field("text").as_str().contains("helper.read(a)")),
+        "primary context must match compiled snapshot: {primary_ctx:?}"
+    );
+    assert!(
+        !primary_ctx
+            .iter()
+            .any(|l| l.field("text").as_str().contains("helper.read(b)")),
+        "newer disk content must never leak into diagnostic context: {primary_ctx:?}"
+    );
+
+    // Suggestion edit must carry the OLD snapshot hash, so verifying it against the current
+    // disk file (`new_main_sha`) cleanly rejects the stale edit!
+    let sug = &diag.field("suggestions").as_arr()[0];
+    let edit = &sug.field("edits").as_arr()[0];
+    assert_eq!(edit.field("file_sha256").as_str(), old_main_sha);
+    assert_ne!(
+        edit.field("file_sha256").as_str(),
+        new_main_sha,
+        "stale edit check must detect hash mismatch against updated disk file"
+    );
+
+    // Deleting both files from disk must still produce byte-identical compact-json.
+    fs::remove_file(&main_path).unwrap();
+    fs::remove_file(&helper_path).unwrap();
+    let compact_after_delete = render_compact_json(&report, &CompactJsonOptions::default(), None);
+    assert_eq!(
+        compact_after_edit, compact_after_delete,
+        "deleting files after compile must not alter compact-json output"
+    );
+
+    // Report stripped of source_snapshots must NEVER re-read disk and MUST revoke edits.
+    fs::write(&main_path, main_new).unwrap();
+    let mut stripped = report.clone();
+    stripped.source_snapshots.clear();
+    let stripped_json = render_compact_json(&stripped, &CompactJsonOptions::default(), None);
+    let stripped_parsed = JsonParser::parse_all(&stripped_json);
+    for f in stripped_parsed.field("files").as_arr() {
+        assert_eq!(
+            f.field("sha256"),
+            &JsonValue::Null,
+            "missing snapshot must never fabricate sha256 from current disk"
+        );
+    }
+    let stripped_sug = &stripped_parsed.field("diagnostics").as_arr()[0]
+        .field("suggestions")
+        .as_arr()[0];
+    assert_eq!(
+        stripped_sug.field("applicability").as_str(),
+        "explain_only",
+        "missing snapshot must downgrade suggestion applicability"
+    );
+    assert!(
+        stripped_sug.field("edits").as_arr().is_empty(),
+        "missing snapshot must revoke machine edits"
+    );
+}
+
+#[test]
+fn compact_json_long_line_windows_around_error_column_with_mapping() {
+    let dir = ScratchDir::new("long_line_window");
+    let pad = " ".repeat(310);
+    let src =
+        format!("pub fn main() -> i32 {{\n{pad}let bad_val: i32 = true;\n    return 0;\n}}\n");
+    let path = dir.0.join("long.zil");
+    fs::write(&path, &src).unwrap();
+
+    let report = compile_path(
+        &path,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(report.status, ResultCategory::SafeReject);
+
+    let json = render_compact_json(&report, &CompactJsonOptions::default(), None);
+    let parsed = JsonParser::parse_all(&json);
+    let diag = &parsed.field("diagnostics").as_arr()[0];
+    let primary = diag.field("primary");
+    let err_col = primary.field("col").as_i64();
+    assert!(err_col > 300, "expected error past col 300, got {err_col}");
+
+    let err_ctx = primary
+        .field("context")
+        .as_arr()
+        .iter()
+        .find(|c| c.field("line").as_i64() == 2)
+        .expect("context entry for line 2");
+    let text = err_ctx.field("text").as_str();
+    assert!(
+        text.contains("true"),
+        "windowed long-line context must include actual error token `true`: {text}"
+    );
+    assert!(
+        err_ctx.field("truncated").as_bool(),
+        "long line must advertise truncated: true"
+    );
+    let col_start = err_ctx.field("col_start").as_i64();
+    let col_end = err_ctx.field("col_end").as_i64();
+    assert!(
+        col_start <= err_col && err_col <= col_end,
+        "error col {err_col} must lie inside [{col_start}, {col_end}]"
+    );
+    assert!(
+        err_ctx.field("line_length").as_i64() > 320,
+        "line_length must report full original line length"
+    );
+}

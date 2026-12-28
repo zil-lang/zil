@@ -12,12 +12,12 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use zil_base::{
     Diagnostic, DiagnosticEdit, DiagnosticIrLocation, DiagnosticOrigin, DiagnosticRelatedLocation,
-    DiagnosticSuggestion, FileId, Fingerprint, ResultCategory, Span, json_string,
+    DiagnosticSuggestion, FileId, Fingerprint, ResultCategory, Span, SuggestionApplicability,
+    json_string,
 };
 
 const COMPACT_JSON_SCHEMA_VERSION: u32 = 1;
@@ -330,11 +330,12 @@ impl LineIndex {
         &self,
         out: &mut String,
         text: &str,
-        start_line: usize,
-        end_line: usize,
-        end_col: usize,
+        start: (usize, usize),
+        end: (usize, usize),
         context_lines: usize,
     ) {
+        let (start_line, start_col) = start;
+        let (end_line, end_col) = end;
         out.push('[');
         if self.display_line_count == 0 {
             out.push(']');
@@ -360,9 +361,26 @@ impl LineIndex {
                 out.push(',');
             }
             wrote_any = true;
-            let bounded = truncate_context_line(self.line_text(text, ln));
+            let raw_line = self.line_text(text, ln);
+            let focus = if ln == anchor_start && ln == anchor_end {
+                Some((start_col.max(1), end_col.max(start_col.max(1))))
+            } else if ln == anchor_start {
+                Some((start_col.max(1), start_col.saturating_add(24)))
+            } else if ln == anchor_end {
+                Some((1, end_col.max(1)))
+            } else {
+                None
+            };
+            let windowed = window_context_line(raw_line, focus);
             let _ = write!(out, "{{\"line\":{ln},\"text\":");
-            out.push_str(&json_string(&bounded));
+            out.push_str(&json_string(&windowed.text));
+            if windowed.truncated {
+                let _ = write!(
+                    out,
+                    ",\"truncated\":true,\"col_start\":{},\"col_end\":{},\"line_length\":{}",
+                    windowed.col_start, windowed.col_end, windowed.line_length
+                );
+            }
             out.push('}');
         };
 
@@ -384,19 +402,92 @@ impl LineIndex {
     }
 }
 
-fn truncate_context_line(line: &str) -> Cow<'_, str> {
-    if line.char_indices().nth(MAX_CONTEXT_LINE_CHARS).is_none() {
-        return Cow::Borrowed(line);
+struct WindowedLine<'a> {
+    text: Cow<'a, str>,
+    truncated: bool,
+    /// 1-based inclusive character column of the first raw character shown (excluding any leading `...`).
+    col_start: usize,
+    /// 1-based inclusive character column of the last raw character shown (excluding any trailing `...`).
+    col_end: usize,
+    /// Total character count of the original raw line.
+    line_length: usize,
+}
+
+fn window_context_line(line: &str, focus: Option<(usize, usize)>) -> WindowedLine<'_> {
+    let char_offsets: Vec<usize> = line.char_indices().map(|(idx, _)| idx).collect();
+    let total_chars = char_offsets.len();
+    if total_chars <= MAX_CONTEXT_LINE_CHARS {
+        return WindowedLine {
+            text: Cow::Borrowed(line),
+            truncated: false,
+            col_start: 1,
+            col_end: total_chars,
+            line_length: total_chars,
+        };
     }
-    let keep = MAX_CONTEXT_LINE_CHARS.saturating_sub(3);
-    let cut = line
-        .char_indices()
-        .nth(keep)
-        .map_or(line.len(), |(idx, _)| idx);
-    let mut truncated = String::with_capacity(cut + 3);
-    truncated.push_str(&line[..cut]);
-    truncated.push_str("...");
-    Cow::Owned(truncated)
+
+    // Reserve up to 6 characters for leading/trailing "..." markers while guaranteeing
+    // the error focus range stays inside the visible window.
+    let (focus_start0, focus_end0) = match focus {
+        Some((sc, ec)) => {
+            let s0 = sc.saturating_sub(1).min(total_chars.saturating_sub(1));
+            let e0 = ec.saturating_sub(1).max(s0).min(total_chars);
+            (s0, e0)
+        }
+        None => (0, 0),
+    };
+
+    let base_budget = MAX_CONTEXT_LINE_CHARS.saturating_sub(6).max(16);
+    let focus_len = focus_end0.saturating_sub(focus_start0).max(1);
+    let mut win_start0 = if focus_len >= base_budget {
+        focus_start0
+    } else {
+        let mid = focus_start0 + focus_len / 2;
+        mid.saturating_sub(base_budget / 2)
+    };
+    if focus_start0 < win_start0 {
+        win_start0 = focus_start0;
+    }
+    let trunc_left = win_start0 > 0;
+    let one_side_budget = MAX_CONTEXT_LINE_CHARS.saturating_sub(3).max(16);
+    let mut win_end0 = if !trunc_left {
+        one_side_budget.min(total_chars)
+    } else if win_start0 + one_side_budget >= total_chars {
+        win_start0 = total_chars.saturating_sub(one_side_budget);
+        total_chars
+    } else {
+        (win_start0 + base_budget).min(total_chars)
+    };
+    if focus_start0 < win_start0 {
+        win_start0 = focus_start0;
+        win_end0 = (win_start0 + base_budget).min(total_chars);
+    }
+    let trunc_left = win_start0 > 0;
+    let trunc_right = win_end0 < total_chars;
+
+    let byte_start = char_offsets[win_start0];
+    let byte_end = if win_end0 < total_chars {
+        char_offsets[win_end0]
+    } else {
+        line.len()
+    };
+
+    let mut out = String::with_capacity((byte_end - byte_start) + 6);
+    if trunc_left {
+        out.push_str("...");
+    }
+    out.push_str(&line[byte_start..byte_end]);
+    if trunc_right {
+        out.push_str("...");
+    }
+
+    WindowedLine {
+        text: Cow::Owned(out),
+        truncated: true,
+        col_start: win_start0 + 1,
+        col_end: win_end0,
+        line_length: total_chars,
+    }
 }
 
 fn floor_char_boundary(text: &str, offset: usize) -> usize {
@@ -462,8 +553,11 @@ impl<'a> FileTable<'a> {
         }
         let compact_id = self.entries.len();
         let (path, text) = match self.report.source_files.get(&raw_id) {
-            Some(path_str) => (path_str.clone(), self.resolve_source_text(path_str)),
-            None => (format!("<file-{}>", raw_id.0), None),
+            Some(path_str) => (path_str.clone(), self.resolve_source_text(raw_id, path_str)),
+            None => (
+                format!("<file-{}>", raw_id.0),
+                self.report.diagnostic_source(raw_id).map(str::to_owned),
+            ),
         };
         let (sha256, line_index) = match text.as_deref() {
             Some(content) => (
@@ -487,7 +581,9 @@ impl<'a> FileTable<'a> {
         self.by_raw_id.get(&raw_id).map(|&idx| &self.entries[idx])
     }
 
-    fn resolve_source_text(&self, path_str: &str) -> Option<String> {
+    /// Resolves source text strictly from caller-provided overrides or the immutable
+    /// compile-time diagnostic snapshot. Never re-reads current disk contents.
+    fn resolve_source_text(&self, raw_id: FileId, path_str: &str) -> Option<String> {
         let path = Path::new(path_str);
         if let Some(overrides) = self.source_overrides
             && let Some(text) = overrides.get(path)
@@ -500,7 +596,7 @@ impl<'a> FileTable<'a> {
                 return Some(text.to_owned());
             }
         }
-        fs::read_to_string(path).ok()
+        self.report.diagnostic_source(raw_id).map(str::to_owned)
     }
 }
 
@@ -661,7 +757,7 @@ fn write_span_coordinates_and_context(
                 write_ir_location(out, ir);
             }
             out.push_str(",\"context\":");
-            index.write_context(out, text, line, end_line, end_col, context_lines);
+            index.write_context(out, text, (line, col), (end_line, end_col), context_lines);
         }
         _ => {
             let byte_start = span.start;
@@ -692,60 +788,74 @@ fn write_ir_location(out: &mut String, ir: Option<DiagnosticIrLocation>) {
     }
 }
 
+fn validate_edit_against_snapshot<'a>(
+    edit: &'a DiagnosticEdit,
+    file_table: &'a FileTable<'_>,
+) -> Option<(usize, &'a str, &'a str)> {
+    let file = file_table.get(edit.span.file)?;
+    let sha256 = file.sha256.as_deref()?;
+    let text = file.text.as_deref()?;
+    let s = edit.span.start;
+    let e = edit.span.end;
+    if s > e || e > text.len() || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        return None;
+    }
+    let slice = &text[s..e];
+    if let Some(explicit) = edit.expected_text.as_deref()
+        && explicit != slice
+    {
+        return None;
+    }
+    Some((file.compact_id, sha256, slice))
+}
+
 fn write_suggestion(
     out: &mut String,
     suggestion: &DiagnosticSuggestion,
     file_table: &FileTable<'_>,
 ) {
+    let validated: Option<Vec<(usize, &str, &str, &DiagnosticEdit)>> = suggestion
+        .edits
+        .iter()
+        .map(|edit| {
+            validate_edit_against_snapshot(edit, file_table)
+                .map(|(fid, sha, expected)| (fid, sha, expected, edit))
+        })
+        .collect();
+    let (applicability, edits) = match validated {
+        Some(valid) if !valid.is_empty() => (suggestion.applicability, valid),
+        Some(_) => (suggestion.applicability, Vec::new()),
+        // Immutable snapshot missing or edit precondition mismatched: revoke edits so
+        // no machine consumer can ever apply a stale patch.
+        None => (SuggestionApplicability::ExplainOnly, Vec::new()),
+    };
+
     out.push('{');
     out.push_str("\"id\":");
     out.push_str(&json_string(&suggestion.id));
     out.push_str(",\"message\":");
     out.push_str(&json_string(&suggestion.message));
     out.push_str(",\"applicability\":");
-    out.push_str(&json_string(suggestion.applicability.as_str()));
+    out.push_str(&json_string(applicability.as_str()));
     out.push_str(",\"edits\":[");
-    for (idx, edit) in suggestion.edits.iter().enumerate() {
+    for (idx, (file_id, file_sha256, expected_text, edit)) in edits.into_iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        write_edit(out, edit, file_table);
+        out.push('{');
+        let _ = write!(out, "\"file_id\":{file_id},\"file_sha256\":");
+        out.push_str(&json_string(file_sha256));
+        let _ = write!(
+            out,
+            ",\"byte_start\":{},\"byte_end\":{},\"expected_text\":",
+            edit.span.start, edit.span.end
+        );
+        out.push_str(&json_string(expected_text));
+        out.push_str(",\"replacement\":");
+        out.push_str(&json_string(&edit.replacement));
+        out.push('}');
     }
     out.push_str("]}");
-}
-
-fn write_edit(out: &mut String, edit: &DiagnosticEdit, file_table: &FileTable<'_>) {
-    let file = file_table.get(edit.span.file);
-    let file_id = file.map(|f| f.compact_id);
-    let file_sha256 = file.and_then(|f| f.sha256.as_deref());
-    let expected_text: Option<&str> = match edit.expected_text.as_deref() {
-        Some(explicit) => Some(explicit),
-        None => file.and_then(|f| f.text.as_deref()).and_then(|text| {
-            let s = edit.span.start;
-            let e = edit.span.end;
-            if s <= e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e) {
-                Some(&text[s..e])
-            } else {
-                None
-            }
-        }),
-    };
-
-    out.push('{');
-    out.push_str("\"file_id\":");
-    push_opt_usize(out, file_id);
-    out.push_str(",\"file_sha256\":");
-    push_opt_json_str(out, file_sha256);
-    let _ = write!(
-        out,
-        ",\"byte_start\":{},\"byte_end\":{}",
-        edit.span.start, edit.span.end
-    );
-    out.push_str(",\"expected_text\":");
-    push_opt_json_str(out, expected_text);
-    out.push_str(",\"replacement\":");
-    out.push_str(&json_string(&edit.replacement));
-    out.push('}');
 }
 
 fn push_opt_json_str(out: &mut String, value: Option<&str>) {
@@ -764,21 +874,13 @@ fn push_opt_u32(out: &mut String, value: Option<u32>) {
     }
 }
 
-fn push_opt_usize(out: &mut String, value: Option<usize>) {
-    match value {
-        Some(n) => {
-            let _ = write!(out, "{n}");
-        }
-        None => out.push_str("null"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{DiskCacheStatus, QueryDisposition, QueryEvent};
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zil_base::{DiagnosticRole, Phase, SuggestionApplicability};
+    use zil_base::{DiagnosticRole, Phase};
 
     #[derive(Clone, Debug, PartialEq)]
     enum JsonValue {
@@ -1033,6 +1135,7 @@ mod tests {
             incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
             fallback_reason: None,
             source_files: BTreeMap::new(),
+            source_snapshots: BTreeMap::new(),
             async_capacity_report: None,
         }
     }
@@ -1108,6 +1211,11 @@ mod tests {
             .source_files
             .insert(FileId(30), unused_path.to_string_lossy().into_owned());
         report.diagnostics.push(diag);
+        report.attach_diagnostic_snapshots([
+            (FileId(10), main_text),
+            (FileId(20), helper_text),
+            (FileId(30), unused_text),
+        ]);
 
         let json = render_compact_json(&report, &CompactJsonOptions::default(), None);
         assert!(
@@ -1238,19 +1346,22 @@ mod tests {
             id: "replace-x".into(),
             message: "replace x".into(),
             applicability: SuggestionApplicability::MachineApplicable,
-            edits: vec![
-                DiagnosticEdit {
-                    span: Span::new(FileId(0), line3_x, line3_x + 1),
-                    replacement: "y".into(),
-                    expected_text: None,
-                },
-                DiagnosticEdit {
-                    // Invalid mid-UTF-8 edit range must produce expected_text: null without panic.
-                    span: Span::new(FileId(0), 4, 5),
-                    replacement: "z".into(),
-                    expected_text: None,
-                },
-            ],
+            edits: vec![DiagnosticEdit {
+                span: Span::new(FileId(0), line3_x, line3_x + 1),
+                replacement: "y".into(),
+                expected_text: None,
+            }],
+        })
+        .with_suggestion(DiagnosticSuggestion {
+            id: "invalid-mid-utf8".into(),
+            message: "invalid boundary edit".into(),
+            applicability: SuggestionApplicability::MachineApplicable,
+            edits: vec![DiagnosticEdit {
+                // Invalid mid-UTF-8 edit range must revoke the edit atomically without panic.
+                span: Span::new(FileId(0), 4, 5),
+                replacement: "z".into(),
+                expected_text: None,
+            }],
         });
         let d_oob = Diagnostic::error(
             Phase::Types,
@@ -1284,11 +1395,13 @@ mod tests {
         assert_eq!(line2_ctx.chars().count(), MAX_CONTEXT_LINE_CHARS);
         assert!(line2_ctx.ends_with("..."));
 
-        let edits = diags[0].field("suggestions").as_arr()[0]
-            .field("edits")
-            .as_arr();
-        assert_eq!(edits[0].field("expected_text").as_str(), "x");
-        assert_eq!(edits[1].field("expected_text"), &JsonValue::Null);
+        let sugs = diags[0].field("suggestions").as_arr();
+        assert_eq!(sugs.len(), 2);
+        let edits0 = sugs[0].field("edits").as_arr();
+        assert_eq!(edits0.len(), 1);
+        assert_eq!(edits0[0].field("expected_text").as_str(), "x");
+        assert_eq!(sugs[1].field("applicability").as_str(), "explain_only");
+        assert!(sugs[1].field("edits").as_arr().is_empty());
 
         // Second diagnostic: OOB clamped safely to EOF without panic.
         let p1 = diags[1].field("primary");
