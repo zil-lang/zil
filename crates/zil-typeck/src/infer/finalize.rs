@@ -465,6 +465,115 @@ impl Finalizer<'_, '_> {
         self.items.is_copy_in_env(ty, self.generics, self.types)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_copy_bound_error(&mut self, arg: Ty, param_name: &str, span: Span) {
+        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        self.diags.push(
+            diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!("type argument `{arg_str}` for `{param_name}` must be `Copy`"),
+            )
+            .with_note(
+                "types with `Drop`, linear obligations, or mutable references are not `Copy`",
+            ),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_linear_bound_error(&mut self, arg: Ty, param_name: &str, span: Span) {
+        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        self.diags.push(
+            diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!(
+                    "linear type argument `{arg_str}` for `{param_name}` requires a `?Linear` bound"
+                ),
+            )
+            .with_note(format!(
+                "add `{param_name}: ?Linear` on the generic declaration if linear values are supported"
+            )),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_send_share_bound_error(
+        &mut self,
+        arg: Ty,
+        param_name: &str,
+        span: Span,
+        bound_name: &'static str,
+        note: &'static str,
+    ) {
+        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        self.diags.push(
+            diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!("type argument `{arg_str}` for `{param_name}` must satisfy `{bound_name}`"),
+            )
+            .with_note(note),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_callable_bound_error(
+        &mut self,
+        arg: Ty,
+        param_name: &str,
+        want_k: ClosureKind,
+        span: Span,
+    ) {
+        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let label = match want_k {
+            ClosureKind::Fn => "Fn^",
+            ClosureKind::FnMut => "Fn~",
+            ClosureKind::FnOnce => "Fn",
+        };
+        self.diags.push(
+            diag::error(
+                diag::GENERIC_BOUND,
+                span,
+                format!(
+                    "type argument `{arg_str}` for `{param_name}` does not satisfy `{label}` callable bound"
+                ),
+            )
+            .with_note("callable hierarchy is `Fn^` (shared) <: `Fn~` (mut) <: `Fn` (once)"),
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_trait_bound_error(
+        &mut self,
+        arg: Ty,
+        param_name: &str,
+        trait_ref: crate::ty::TraitRef,
+        span: Span,
+    ) {
+        let arg_str = crate::semantic_index::format_ty(self.items, self.types, arg, self.generics);
+        let tr_decl = self.items.trait_decl(trait_ref);
+        let tname = tr_decl.name.clone();
+        let tr_span = tr_decl.span;
+        let mut d = diag::error(
+            diag::GENERIC_BOUND,
+            span,
+            format!("type argument `{arg_str}` for `{param_name}` does not satisfy `{tname}`"),
+        );
+        d.relate(
+            zil_base::DiagnosticRole::DefinedHere,
+            Some(tr_span),
+            None,
+            format!("trait `{tname}` declared here"),
+        );
+        self.diags.push(d);
+    }
+
     pub(super) fn check_generic_bounds(
         &mut self,
         generics: &[crate::items::GenericInfo],
@@ -474,63 +583,27 @@ impl Finalizer<'_, '_> {
     ) {
         for (g, a) in generics.iter().zip(type_args.iter()) {
             if g.copy && !self.is_copy(*a) {
-                let arg_str =
-                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                self.diags.push(
-                    diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!("type argument `{arg_str}` for `{}` must be `Copy`", g.name),
-                    )
-                    .with_note("types with `Drop`, linear obligations, or mutable references are not `Copy`"),
-                );
+                self.report_copy_bound_error(*a, &g.name, span);
             }
             if !g.maybe_linear && self.items.is_linear(*a, self.generics, self.types) {
-                let arg_str =
-                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                self.diags.push(
-                    diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "linear type argument `{arg_str}` for `{}` requires a `?Linear` bound",
-                            g.name
-                        ),
-                    )
-                    .with_note(format!(
-                        "add `{}: ?Linear` on the generic declaration if linear values are supported",
-                        g.name
-                    )),
-                );
+                self.report_linear_bound_error(*a, &g.name, span);
             }
             if g.send && !self.items.is_send(*a, self.generics, self.types) {
-                let arg_str =
-                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                self.diags.push(
-                    diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "type argument `{arg_str}` for `{}` must satisfy `Send`",
-                            g.name
-                        ),
-                    )
-                    .with_note("value cannot safely cross task or thread boundaries"),
+                self.report_send_share_bound_error(
+                    *a,
+                    &g.name,
+                    span,
+                    "Send",
+                    "value cannot safely cross task or thread boundaries",
                 );
             }
             if g.share && !self.items.is_share(*a, self.generics, self.types) {
-                let arg_str =
-                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                self.diags.push(
-                    diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "type argument `{arg_str}` for `{}` must satisfy `Share`",
-                            g.name
-                        ),
-                    )
-                    .with_note("value cannot be safely shared across concurrent tasks"),
+                self.report_send_share_bound_error(
+                    *a,
+                    &g.name,
+                    span,
+                    "Share",
+                    "value cannot be safely shared across concurrent tasks",
                 );
             }
             if let Some((want_k, wp, wr)) = &g.callable
@@ -544,24 +617,7 @@ impl Finalizer<'_, '_> {
                     self.types,
                 )
             {
-                let arg_str =
-                    crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                let label = match want_k {
-                    ClosureKind::Fn => "Fn^",
-                    ClosureKind::FnMut => "Fn~",
-                    ClosureKind::FnOnce => "Fn",
-                };
-                self.diags.push(
-                    diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "type argument `{arg_str}` for `{}` does not satisfy `{label}` callable bound",
-                            g.name
-                        ),
-                    )
-                    .with_note("callable hierarchy is `Fn^` (shared) <: `Fn~` (mut) <: `Fn` (once)"),
-                );
+                self.report_callable_bound_error(*a, &g.name, *want_k, span);
             }
             for bound in &g.traits {
                 let inst_bound = crate::items::TraitBound {
@@ -590,26 +646,7 @@ impl Finalizer<'_, '_> {
                     .items
                     .satisfies_trait_bound(*a, &inst_bound, self.generics, self.types)
                 {
-                    let arg_str =
-                        crate::semantic_index::format_ty(self.items, self.types, *a, self.generics);
-                    let tr_decl = self.items.trait_decl(bound.trait_ref);
-                    let tname = tr_decl.name.clone();
-                    let tr_span = tr_decl.span;
-                    let mut d = diag::error(
-                        diag::GENERIC_BOUND,
-                        span,
-                        format!(
-                            "type argument `{arg_str}` for `{}` does not satisfy `{tname}`",
-                            g.name
-                        ),
-                    );
-                    d.relate(
-                        zil_base::DiagnosticRole::DefinedHere,
-                        Some(tr_span),
-                        None,
-                        format!("trait `{tname}` declared here"),
-                    );
-                    self.diags.push(d);
+                    self.report_trait_bound_error(*a, &g.name, bound.trait_ref, span);
                 }
             }
         }
@@ -3167,6 +3204,34 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
     seeded_fn_susp: &[bool],
     diags: &mut Vec<Diagnostic>,
 ) {
+    #[cold]
+    #[inline(never)]
+    fn push_defer_diag(
+        diags: &mut Vec<Diagnostic>,
+        span: Span,
+        msg: String,
+        note: &'static str,
+        susp_label: &'static str,
+        defined_here: Option<(Span, String)>,
+    ) {
+        let mut d = diag::error(diag::LOOP_CONTROL, span, msg).with_note(note);
+        d.relate(
+            zil_base::DiagnosticRole::SuspensionPoint,
+            Some(span),
+            None,
+            susp_label,
+        );
+        if let Some((def_span, def_msg)) = defined_here {
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(def_span),
+                None,
+                def_msg,
+            );
+        }
+        diags.push(d);
+    }
+
     pub(super) fn check_defer_expr(
         e: &Expr,
         items: &Items<'_>,
@@ -3179,28 +3244,20 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             ExprKind::Call { callee, args, .. } => {
                 if fn_susp.get(callee.0 as usize).copied().unwrap_or(false) {
                     let callee_decl = items.func(*callee);
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
                         format!(
                             "cannot call suspending function `{}` inside a `defer` block",
                             callee_decl.name
                         ),
-                    )
-                    .with_note("`defer` cleanup blocks must run synchronously without suspending");
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
+                        "`defer` cleanup blocks must run synchronously without suspending",
                         "suspending call inside `defer`",
+                        Some((
+                            callee_decl.ast.span,
+                            format!("callee `{}` may suspend", callee_decl.name),
+                        )),
                     );
-                    d.relate(
-                        zil_base::DiagnosticRole::DefinedHere,
-                        Some(callee_decl.ast.span),
-                        None,
-                        format!("callee `{}` may suspend", callee_decl.name),
-                    );
-                    diags.push(d);
                 }
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
@@ -3232,23 +3289,16 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     })
                 };
                 if trait_may_suspend {
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
                         format!(
                             "cannot call suspending trait method `{method}` inside a `defer` block"
                         ),
-                    )
-                    .with_note(
                         "mark the trait method `with sync` or avoid calling it inside `defer`",
-                    );
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
                         "potential suspension point inside `defer`",
+                        None,
                     );
-                    diags.push(d);
                 }
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);
@@ -3264,19 +3314,15 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     None => true,
                 };
                 if unsafe_target {
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
-                        "cannot call suspending or unknown closure inside a `defer` block",
-                    )
-                    .with_note("`defer` cleanup blocks must run synchronously without suspending");
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
+                        "cannot call suspending or unknown closure inside a `defer` block"
+                            .to_owned(),
+                        "`defer` cleanup blocks must run synchronously without suspending",
                         "closure call may suspend inside `defer`",
+                        None,
                     );
-                    diags.push(d);
                 }
                 check_defer_expr(closure, items, types, fn_susp, cl_susp, diags);
                 for a in args {
@@ -3292,19 +3338,14 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                     }
                 );
                 if !is_sync_fn_ptr {
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
-                        "cannot perform unknown indirect call inside a `defer` block",
-                    )
-                    .with_note("use a `with sync` function pointer inside `defer`");
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
+                        "cannot perform unknown indirect call inside a `defer` block".to_owned(),
+                        "use a `with sync` function pointer inside `defer`",
                         "indirect call may suspend inside `defer`",
+                        None,
                     );
-                    diags.push(d);
                 }
                 check_defer_expr(callee, items, types, fn_susp, cl_susp, diags);
                 for a in args {
@@ -3313,19 +3354,15 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             }
             ExprKind::DynCall { object, slot, args } => {
                 if !dyn_call_is_sync_only(items, types, object.ty, *slot) {
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
-                        "cannot call suspending dynamic trait method inside a `defer` block (`zil_async.md §3.2`)",
-                    )
-                    .with_note("mark the trait method `with sync` or move cleanup out of `defer`");
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
+                        "cannot call suspending dynamic trait method inside a `defer` block (`zil_async.md §3.2`)"
+                            .to_owned(),
+                        "mark the trait method `with sync` or move cleanup out of `defer`",
                         "dynamic dispatch call may suspend inside `defer`",
+                        None,
                     );
-                    diags.push(d);
                 }
                 check_defer_expr(object, items, types, fn_susp, cl_susp, diags);
                 for a in args {
@@ -3336,19 +3373,14 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
             | ExprKind::TaskWait(_)
             | ExprKind::TaskCancel(_)
             | ExprKind::Select { .. } => {
-                let mut d = diag::error(
-                    diag::LOOP_CONTROL,
+                push_defer_diag(
+                    diags,
                     e.span,
-                    "cannot suspend inside a `defer` block (`zil_async.md §3.2`)",
-                )
-                .with_note("`defer` cleanup blocks must run synchronously without suspending");
-                d.relate(
-                    zil_base::DiagnosticRole::SuspensionPoint,
-                    Some(e.span),
-                    None,
+                    "cannot suspend inside a `defer` block (`zil_async.md §3.2`)".to_owned(),
+                    "`defer` cleanup blocks must run synchronously without suspending",
                     "async suspension operation inside `defer`",
+                    None,
                 );
-                diags.push(d);
             }
             ExprKind::Intrinsic { op, args } => {
                 if matches!(
@@ -3362,19 +3394,14 @@ pub(crate) fn check_defer_suspend_effects_with_seeds(
                         | IntrinsicOp::AsyncIoWait
                         | IntrinsicOp::TryJoin
                 ) {
-                    let mut d = diag::error(
-                        diag::LOOP_CONTROL,
+                    push_defer_diag(
+                        diags,
                         e.span,
-                        "cannot suspend inside a `defer` block (`zil_async.md §3.2`)",
-                    )
-                    .with_note("`defer` cleanup blocks must run synchronously without suspending");
-                    d.relate(
-                        zil_base::DiagnosticRole::SuspensionPoint,
-                        Some(e.span),
-                        None,
+                        "cannot suspend inside a `defer` block (`zil_async.md §3.2`)".to_owned(),
+                        "`defer` cleanup blocks must run synchronously without suspending",
                         "suspending intrinsic inside `defer`",
+                        None,
                     );
-                    diags.push(d);
                 }
                 for a in args {
                     check_defer_expr(a, items, types, fn_susp, cl_susp, diags);

@@ -2063,51 +2063,54 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .normalize_ty_in_env(ty, &self.decl.generics, self.types)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_coerce_error(&mut self, got: Ty, exp: Ty, span: Span) {
+        let got_str =
+            crate::semantic_index::format_ty(self.items, self.types, got, &self.decl.generics);
+        let exp_str =
+            crate::semantic_index::format_ty(self.items, self.types, exp, &self.decl.generics);
+        let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
+        let msg = if got_str != exp_str && !is_placeholder(&got_str) && !is_placeholder(&exp_str) {
+            format!(
+                "the value does not have the expected type: expected `{exp_str}`, found `{got_str}`"
+            )
+        } else {
+            "the value does not have the expected type".to_string()
+        };
+        let mut d = diag::error(diag::TYPE_MISMATCH, span, msg);
+        if self.normalize(self.decl.result) == exp
+            && let Some(ret_ast) = &self.decl.ast.return_type
+            && ret_ast.span != span
+        {
+            d.relate(
+                zil_base::DiagnosticRole::Expected,
+                Some(ret_ast.span),
+                None,
+                format!("expected `{exp_str}` because of return type"),
+            );
+        }
+        if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
+            let pt = self.normalize(pointee);
+            if self.types.can_unify(pt, exp) {
+                d = d.with_note("use explicit `.*` to read the target of a borrow");
+            }
+        } else if let TyData::Ref { pointee, .. } = self.types.data(exp).clone() {
+            let pt = self.normalize(pointee);
+            if self.types.can_unify(got, pt) {
+                d = d.with_note(
+                    "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
+                );
+            }
+        }
+        self.diags.push(d);
+    }
+
     fn coerce(&mut self, value: &Expr, expected: Ty, span: Span) {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
         if self.types.coerce(got, exp).is_err() {
-            let got_str =
-                crate::semantic_index::format_ty(self.items, self.types, got, &self.decl.generics);
-            let exp_str =
-                crate::semantic_index::format_ty(self.items, self.types, exp, &self.decl.generics);
-            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
-            let msg = if got_str != exp_str
-                && !is_placeholder(&got_str)
-                && !is_placeholder(&exp_str)
-            {
-                format!(
-                    "the value does not have the expected type: expected `{exp_str}`, found `{got_str}`"
-                )
-            } else {
-                "the value does not have the expected type".to_string()
-            };
-            let mut d = diag::error(diag::TYPE_MISMATCH, span, msg);
-            if self.normalize(self.decl.result) == exp
-                && let Some(ret_ast) = &self.decl.ast.return_type
-                && ret_ast.span != span
-            {
-                d.relate(
-                    zil_base::DiagnosticRole::Expected,
-                    Some(ret_ast.span),
-                    None,
-                    format!("expected `{exp_str}` because of return type"),
-                );
-            }
-            if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
-                let pt = self.normalize(pointee);
-                if self.types.can_unify(pt, exp) {
-                    d = d.with_note("use explicit `.*` to read the target of a borrow");
-                }
-            } else if let TyData::Ref { pointee, .. } = self.types.data(exp).clone() {
-                let pt = self.normalize(pointee);
-                if self.types.can_unify(got, pt) {
-                    d = d.with_note(
-                        "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
-                    );
-                }
-            }
-            self.diags.push(d);
+            self.report_coerce_error(got, exp, span);
         }
     }
 
@@ -2982,21 +2985,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         value
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_unify_error(&mut self, a: Ty, b: Ty, span: Span) {
+        let ta = crate::semantic_index::format_ty(self.items, self.types, a, &self.decl.generics);
+        let tb = crate::semantic_index::format_ty(self.items, self.types, b, &self.decl.generics);
+        let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
+        let msg = if ta != tb && !is_placeholder(&ta) && !is_placeholder(&tb) {
+            format!("mismatched types: found `{ta}`, expected `{tb}`")
+        } else {
+            "mismatched types".to_string()
+        };
+        self.error(diag::TYPE_MISMATCH, span, msg);
+    }
+
     fn unify(&mut self, a: Ty, b: Ty, span: Span) {
         let a = self.normalize(a);
         let b = self.normalize(b);
         if self.types.unify(a, b).is_err() {
-            let ta =
-                crate::semantic_index::format_ty(self.items, self.types, a, &self.decl.generics);
-            let tb =
-                crate::semantic_index::format_ty(self.items, self.types, b, &self.decl.generics);
-            let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
-            let msg = if ta != tb && !is_placeholder(&ta) && !is_placeholder(&tb) {
-                format!("mismatched types: found `{ta}`, expected `{tb}`")
-            } else {
-                "mismatched types".to_string()
-            };
-            self.error(diag::TYPE_MISMATCH, span, msg);
+            self.report_unify_error(a, b, span);
         }
     }
 

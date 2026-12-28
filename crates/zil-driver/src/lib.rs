@@ -1144,7 +1144,7 @@ impl CompilationSession {
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> Result<Arc<zil_syntax::ast::Module>, Vec<Diagnostic>> {
         let cache_key = ParseCacheKey::from_source(source, &options.limits);
-        let entry = if let Some(cached) = self.parse_cache.get(&cache_key) {
+        if let Some(cached) = self.parse_cache.get(&cache_key) {
             let ev = QueryEvent {
                 phase: Phase::Parse,
                 disposition: QueryDisposition::Reused,
@@ -1152,25 +1152,33 @@ impl CompilationSession {
             observer(&ev);
             report.query_events.push(ev);
             report.cache_hit = true;
-            cached.clone()
-        } else {
-            let raw = parse_with_limits(source, &options.limits);
-            let warnings = raw.warnings.clone();
-            let parsed = raw.into_result().map(|m| (Arc::new(m), warnings, None));
-            let ev = QueryEvent {
-                phase: Phase::Parse,
-                disposition: QueryDisposition::Executed,
+            return match cached {
+                Ok((m, warnings, _)) => {
+                    if !warnings.is_empty() {
+                        report.warnings.extend(warnings.iter().cloned());
+                    }
+                    Ok(Arc::clone(m))
+                }
+                Err(diags) => Err(diags.clone()),
             };
-            observer(&ev);
-            report.query_events.push(ev);
-            if self.capacity > 0 {
-                self.insert_parse_cache(cache_key, parsed.clone());
-            }
-            parsed
+        }
+        let raw = parse_with_limits(source, &options.limits);
+        let warnings = raw.warnings.clone();
+        let parsed = raw.into_result().map(|m| (Arc::new(m), warnings, None));
+        let ev = QueryEvent {
+            phase: Phase::Parse,
+            disposition: QueryDisposition::Executed,
         };
-        match entry {
+        observer(&ev);
+        report.query_events.push(ev);
+        if self.capacity > 0 {
+            self.insert_parse_cache(cache_key, parsed.clone());
+        }
+        match parsed {
             Ok((m, warnings, _)) => {
-                report.warnings.extend(warnings);
+                if !warnings.is_empty() {
+                    report.warnings.extend(warnings);
+                }
                 Ok(m)
             }
             Err(diags) => Err(diags),
