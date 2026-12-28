@@ -1037,13 +1037,13 @@ impl<'a> UnifiedExecutor<'a> {
                 }
             }
             match &blk.terminator {
-                Terminator::Return { .. } => {
+                Terminator::Return { .. } | Terminator::Trap(zil_ir::body::TrapKind::Cancel) => {
                     exits.push(cst);
                 }
                 Terminator::Unreachable => {}
                 Terminator::Trap(_) => {
                     self.check_trap_no_trap(bi, &cst);
-                    // Cleanup trap NEVER delivers as a normal exit!
+                    // Non-cancel cleanup trap (panic/overflow/bounds) NEVER delivers as a normal or clean cancel exit!
                 }
                 Terminator::Goto { target } => {
                     stack.push((target.index(), cst, visited));

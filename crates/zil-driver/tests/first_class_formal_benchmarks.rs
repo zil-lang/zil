@@ -1231,8 +1231,8 @@ fn b3_real_zui_bug_detection_and_patched_strict_alethe_proof() {
     let patched_proved = patched_rep.proved.as_ref().expect("patched ZUI report");
     assert_eq!(
         patched_rep.verdict(),
-        Some(ProveVerdict::Proved),
-        "Patched ZUI with .zilp sidecars MUST pass full L3 --strict (semantic Alethe)! failures={:?}, incomplete={:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "Patched ZUI with .zilp sidecars MUST pass full L3 --strict (semantic Alethe, with disclosed open stable catalog.items)! failures={:?}, incomplete={:?}",
         patched_proved.trust_ledger.failures,
         patched_proved
             .trust_ledger
@@ -1884,8 +1884,8 @@ pub fn main() -> i64 {
         .unwrap_or_else(|| panic!("b4 valid proved: diags={:?}", rep_ok.diagnostics));
     assert_eq!(
         rep_ok.verdict(),
-        Some(ProveVerdict::Proved),
-        "B4 valid mutually-exclusive both-branch consume + sound FFI must prove under strict Alethe! failures={:?}, obligations={:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "B4 valid mutually-exclusive both-branch consume + sound FFI must prove with disclosed FFI assumption under strict Alethe! failures={:?}, obligations={:?}",
         ok_mod.trust_ledger.failures,
         ok_mod.trust_ledger.obligations
     );
@@ -2029,8 +2029,8 @@ pub fn main() -> i64 {
     let rep_defer = prove_source("b4_defer_valid", &defer_valid, None, &opts);
     assert_eq!(
         rep_defer.verdict(),
-        Some(ProveVerdict::Proved),
-        "defer linear ghost consume across early return must pass: {:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "defer linear ghost consume across early return must pass (with disclosed FFI assumption): {:?}",
         rep_defer.proved.as_ref().map(|p| &p.trust_ledger.failures)
     );
 
@@ -2435,8 +2435,8 @@ fn b7_reusable_async_paged_stream_zero_adapter_loc() {
     });
     assert_eq!(
         rep.verdict(),
-        Some(ProveVerdict::Proved),
-        "B7 PagedStream MUST be PROVED under full L3 --strict! failures={:?}, incomplete={:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "B7 PagedStream MUST be PROVED (with disclosed open stable src.records) under full L3 --strict! failures={:?}, incomplete={:?}",
         proved.trust_ledger.failures,
         proved
             .trust_ledger

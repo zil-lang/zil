@@ -75,11 +75,23 @@ pub struct ProveReport {
 
 impl ProveReport {
     pub fn verdict(&self) -> Option<zil_prove::ProveVerdict> {
-        self.proved.as_ref().map(ProvedModule::verdict)
+        if let Some(p) = &self.proved {
+            Some(p.verdict())
+        } else if self.status == ResultCategory::Cancelled {
+            Some(zil_prove::ProveVerdict::Cancelled)
+        } else {
+            None
+        }
     }
 
     pub fn policy_verdict(&self) -> Option<zil_prove::ProveVerdict> {
-        self.proved.as_ref().map(ProvedModule::policy_verdict)
+        if let Some(p) = &self.proved {
+            Some(p.policy_verdict())
+        } else if self.status == ResultCategory::Cancelled {
+            Some(zil_prove::ProveVerdict::Cancelled)
+        } else {
+            None
+        }
     }
 
     pub fn is_proved(&self) -> bool {

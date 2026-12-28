@@ -1335,8 +1335,10 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 self.walk_cfg(target.index(), st, depth + 1, active_loop, loop_collector);
             }
-            Terminator::Trap(_) => {
-                self.check_trap_no_trap(bi, &st);
+            Terminator::Trap(kind) => {
+                if *kind != zil_ir::body::TrapKind::Cancel {
+                    self.check_trap_no_trap(bi, &st);
+                }
             }
             Terminator::Unreachable => {}
         }

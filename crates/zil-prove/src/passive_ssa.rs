@@ -1643,8 +1643,8 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                     });
                 edges_emitted += 1;
             }
-            Terminator::Trap(_) => {
-                if input.check_no_trap {
+            Terminator::Trap(kind) => {
+                if input.check_no_trap && *kind != zil_ir::body::TrapKind::Cancel {
                     let ob = format!("no_trap::{}::bb{bi}_trap", input.func.name);
                     let concl = format!("(not {cur_reach})");
                     let vc = ctx.build_vc(ob.clone(), concl, None, false);

@@ -271,8 +271,8 @@ impl<'a> UnifiedExecutor<'a> {
                     return Some(d_smt);
                 }
                 Terminator::Goto { .. } => {}
-                Terminator::Trap(_) => {
-                    if check_effects {
+                Terminator::Trap(kind) => {
+                    if check_effects && *kind != zil_ir::body::TrapKind::Cancel {
                         self.check_trap_no_trap(bi, st);
                     }
                     return None;

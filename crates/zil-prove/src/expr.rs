@@ -743,8 +743,54 @@ pub(crate) fn logic_ty_from_ir(ir: &IrModule, mut ty: TyId) -> LogicTy {
     LogicTy::Unknown
 }
 
+fn split_smt_top_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'(' {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
+                i += 1;
+            }
+        }
+        args.push(&inner[start..i]);
+    }
+    args
+}
+
 fn infer_smt_term_ty(smt: &str, declared: &BTreeMap<String, String>, env: &SymEnv) -> LogicTy {
     let s = smt.trim();
+    if let Some(rest) = s.strip_prefix("(ite ").and_then(|r| r.strip_suffix(')')) {
+        let args = split_smt_top_args(rest);
+        if args.len() == 3 {
+            let t_ty = infer_smt_term_ty(args[1], declared, env);
+            if !matches!(t_ty, LogicTy::Unknown) {
+                return t_ty;
+            }
+            return infer_smt_term_ty(args[2], declared, env);
+        }
+    }
     if s == "true"
         || s == "false"
         || s.starts_with("(not ")
@@ -759,6 +805,13 @@ fn infer_smt_term_ty(smt: &str, declared: &BTreeMap<String, String>, env: &SymEn
         || s.starts_with("(seq.prefixof ")
         || s.starts_with("(forall ")
         || s.starts_with("(exists ")
+        || s.starts_with("(fp.eq ")
+        || s.starts_with("(fp.lt ")
+        || s.starts_with("(fp.leq ")
+        || s.starts_with("(fp.gt ")
+        || s.starts_with("(fp.geq ")
+        || s.starts_with("(fp.isNaN ")
+        || s.starts_with("(fp.isInfinite ")
     {
         return LogicTy::Bool;
     }
@@ -786,6 +839,8 @@ fn infer_smt_term_ty(smt: &str, declared: &BTreeMap<String, String>, env: &SymEn
             "Bool" => LogicTy::Bool,
             "(Seq Int)" => LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt))),
             "String" => LogicTy::Str,
+            "Float32" | "(_ FloatingPoint 8 24)" => LogicTy::Float(FloatWidth::F32),
+            "Float64" | "(_ FloatingPoint 11 53)" => LogicTy::Float(FloatWidth::F64),
             _ => LogicTy::Int(IntWidth::MathInt),
         };
     }
