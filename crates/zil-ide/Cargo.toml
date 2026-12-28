@@ -16,7 +16,8 @@ lsp-types = { version = "0.97", optional = true }
 serde_json = { version = "1", optional = true }
 
 [features]
-lsp = ["dep:lsp-server", "dep:lsp-types", "dep:serde_json"]
+formal = ["zil-driver/formal"]
+lsp = ["formal", "dep:lsp-server", "dep:lsp-types", "dep:serde_json"]
 
 [[bin]]
 name = "zil-lsp"

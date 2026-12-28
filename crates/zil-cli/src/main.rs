@@ -1149,6 +1149,7 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
         return match proved.verdict() {
             ProveVerdict::Proved | ProveVerdict::BoundedPass => ExitCode::SUCCESS,
             ProveVerdict::Incomplete | ProveVerdict::Failed => ExitCode::from(1),
+            ProveVerdict::Cancelled => ExitCode::from(5),
         };
     }
 

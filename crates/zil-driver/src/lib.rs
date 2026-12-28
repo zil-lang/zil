@@ -104,9 +104,10 @@ pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout}
 pub use zil_db::CancellationToken;
 #[cfg(feature = "formal")]
 pub use zil_prove::{
-    FailureKind, ObligationStatus, ProofOrigin, ProofReuseStats, ProveMetrics, ProveModuleInput,
-    ProveOptions, ProveVerdict, ProvedModule, SessionProofCache, SmtSolver, StabilityAssumption,
-    TrustLedger, VerificationLevel,
+    AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationSpans, ObligationStatus,
+    ProofOrigin, ProofRecord, ProofReuseStats, ProveMetrics, ProveModuleInput, ProveOptions,
+    ProveVerdict, ProvedModule, SessionProofCache, SmtSolver, StabilityAssumption, TrustLedger,
+    UnsafeObligationRecord, VerificationLevel,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -799,43 +800,309 @@ impl CompilationSession {
         &self.proof_cache
     }
 
+    /// Runs Layer-1 safety verification followed by Layer-2 incremental formal
+    /// verification (`zil prove`) over any [`InputView`] (supporting unsaved `.zil`
+    /// and multi-module `.zilp` buffers, deletion tombstones, cancellation, and
+    /// atomic input-consistency verification).
+    #[cfg(feature = "formal")]
+    pub fn prove_with_input(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &ProveCliOptions,
+    ) -> ProveReport {
+        const MAX_DRIFT_RETRIES: usize = 2;
+
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
+        let start = Instant::now();
+        let mut compile_opts = options.compile.clone();
+        compile_opts.stop_after = Stage::Verify;
+        compile_opts.output = None;
+        let mut prove_opts = options.prove.clone();
+        if prove_opts.cancel.is_none() {
+            prove_opts.cancel = Some(compile_opts.cancellation.clone());
+        }
+        let mod_name = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main")
+            .to_owned();
+
+        let is_cancelled = || {
+            compile_opts.cancellation.is_cancelled()
+                || prove_opts
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+        };
+
+        for attempt in 0..=MAX_DRIFT_RETRIES {
+            if is_cancelled() {
+                let counts = telemetry.elapsed();
+                return ProveReport {
+                    proved: None,
+                    diagnostics: vec![Diagnostic::new(
+                        Phase::Driver,
+                        ResultCategory::Cancelled,
+                        "E-CANCELLED",
+                        "formal verification cancelled",
+                        None,
+                    )],
+                    phase: Phase::Driver,
+                    status: ResultCategory::Cancelled,
+                    seconds: start.elapsed().as_secs_f64(),
+                    sidecar_files: Vec::new(),
+                    sources: BTreeMap::new(),
+                    verification_runs: 0,
+                    prover_calls: counts.prover_calls,
+                    external_solver_invocations: counts.external_solver_invocations,
+                };
+            }
+
+            let recorded = RecordedInputView::new(input);
+            let canon_entry = recorded.canonicalize(entry);
+            let mut meta = DiagnosisMeta {
+                entry: canon_entry.clone(),
+                revision: input.revision(),
+                ..DiagnosisMeta::default()
+            };
+
+            let entry_src =
+                match recorded.read_file(&canon_entry, compile_opts.limits.max_source_bytes) {
+                    Ok(src) => src,
+                    Err(err) => {
+                        let (status, code, msg) = match err {
+                            InputError::NotFound => (
+                                ResultCategory::InfraError,
+                                "E-INPUT-NOT-FOUND",
+                                format!("cannot read `{}`: file not found", canon_entry.display()),
+                            ),
+                            InputError::ResourceLimit(m) => (
+                                ResultCategory::ResourceLimit,
+                                "E-RESOURCE-LIMIT",
+                                format!("{}: {m}", canon_entry.display()),
+                            ),
+                            InputError::NotUtf8 => (
+                                ResultCategory::SafeReject,
+                                "E-INPUT-UTF8",
+                                format!("`{}` is not valid UTF-8", canon_entry.display()),
+                            ),
+                            InputError::Io(m) => (
+                                ResultCategory::InfraError,
+                                "E-INPUT-IO",
+                                format!("cannot read `{}`: {m}", canon_entry.display()),
+                            ),
+                        };
+                        let counts = telemetry.elapsed();
+                        return ProveReport {
+                            proved: None,
+                            diagnostics: vec![Diagnostic::new(
+                                Phase::Driver,
+                                status,
+                                code,
+                                msg,
+                                None,
+                            )],
+                            phase: Phase::Driver,
+                            status,
+                            seconds: start.elapsed().as_secs_f64(),
+                            sidecar_files: Vec::new(),
+                            sources: meta.sources,
+                            verification_runs: 0,
+                            prover_calls: counts.prover_calls,
+                            external_solver_invocations: counts.external_solver_invocations,
+                        };
+                    }
+                };
+
+            let display_entry = canon_entry.to_string_lossy().into_owned();
+            meta.sources.insert(
+                FileId(0),
+                SourceIdentity {
+                    file_id: FileId(0),
+                    module_id: ModuleId(0),
+                    logical_path: String::new(),
+                    path: canon_entry.clone(),
+                    display_path: display_entry.clone(),
+                    origin: entry_src.origin,
+                    version: entry_src.version,
+                    fingerprint: entry_src.fingerprint,
+                    text: Arc::clone(&entry_src.text),
+                },
+            );
+            let entry_unit = SourceUnit::new(
+                FileId(0),
+                ModuleId(0),
+                display_entry,
+                entry_src.text.as_ref().to_owned(),
+            );
+            let entry_dir = canon_entry
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let check_consistent = || {
+                recorded.verify_consistent()?;
+                Ok(Arc::new(recorded.observations()))
+            };
+            let frontend = self.prepare_verified_with_input(
+                &entry_unit,
+                Some(&entry_dir),
+                &compile_opts,
+                true,
+                &mut |_| {},
+                &recorded,
+                Some(&mut meta),
+                Some(&check_consistent),
+            );
+            match frontend {
+                FrontendResult::Stopped(report) => {
+                    if report.status == ResultCategory::InfraError
+                        && report
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "E-INPUT-DRIFT")
+                        && attempt < MAX_DRIFT_RETRIES
+                        && !is_cancelled()
+                    {
+                        continue;
+                    }
+                    let counts = telemetry.elapsed();
+                    return ProveReport {
+                        proved: None,
+                        diagnostics: report.diagnostics,
+                        phase: report.phase,
+                        status: report.status,
+                        seconds: start.elapsed().as_secs_f64(),
+                        sidecar_files: Vec::new(),
+                        sources: meta.sources,
+                        verification_runs: report.verification_runs,
+                        prover_calls: counts.prover_calls,
+                        external_solver_invocations: counts.external_solver_invocations,
+                    };
+                }
+                FrontendResult::Ready { program, report } => {
+                    let mut res = if let Some(dir) = &options.proof_cache_dir {
+                        let layered =
+                            prove::DiskProofReuseCache::new(Some(Arc::clone(&self.proof_cache)), dir);
+                        prove::prove_verified_with_input_and_cache(
+                            &mod_name,
+                            &program,
+                            &recorded,
+                            compile_opts.limits.max_source_bytes,
+                            Some(meta.sources),
+                            None,
+                            &prove_opts,
+                            Some(&layered),
+                        )
+                    } else {
+                        prove::prove_verified_with_input_and_cache(
+                            &mod_name,
+                            &program,
+                            &recorded,
+                            compile_opts.limits.max_source_bytes,
+                            Some(meta.sources),
+                            None,
+                            &prove_opts,
+                            Some(&*self.proof_cache),
+                        )
+                    };
+
+                    if is_cancelled() || res.status == ResultCategory::Cancelled {
+                        res.status = ResultCategory::Cancelled;
+                        let counts = telemetry.elapsed();
+                        res.verification_runs = report.verification_runs;
+                        res.prover_calls = counts.prover_calls;
+                        res.external_solver_invocations = counts.external_solver_invocations;
+                        res.seconds = start.elapsed().as_secs_f64();
+                        return res;
+                    }
+
+                    if let Err(consistency_err) = recorded.verify_consistent() {
+                        if matches!(consistency_err, InputConsistencyError::Drift(_))
+                            && attempt < MAX_DRIFT_RETRIES
+                        {
+                            continue;
+                        }
+                        let diag = consistency_err.into_diagnostic();
+                        let status = diag.category;
+                        let counts = telemetry.elapsed();
+                        return ProveReport {
+                            proved: None,
+                            diagnostics: vec![diag],
+                            phase: Phase::Driver,
+                            status,
+                            seconds: start.elapsed().as_secs_f64(),
+                            sidecar_files: res.sidecar_files,
+                            sources: res.sources,
+                            verification_runs: report.verification_runs,
+                            prover_calls: counts.prover_calls,
+                            external_solver_invocations: counts.external_solver_invocations,
+                        };
+                    }
+
+                    if res.proved.is_none() {
+                        zil_prove::ProofReuseCache::put_module_goals(
+                            &*self.proof_cache,
+                            &mod_name,
+                            Vec::new(),
+                        );
+                    }
+                    if self.observed_graph.is_valid_for(program.snapshot_key()) {
+                        let scope_key = self
+                            .last_published_baseline
+                            .as_ref()
+                            .map(|(sk, _)| *sk)
+                            .unwrap_or_else(|| program.snapshot_key());
+                        let observed_goals = res
+                            .proved
+                            .as_ref()
+                            .map(|p| p.observed_goals.as_slice())
+                            .unwrap_or(&[]);
+                        prove::sync_observed_proof_goals(
+                            &mut self.observed_graph,
+                            program.snapshot_key(),
+                            scope_key,
+                            &mod_name,
+                            observed_goals,
+                        );
+                    }
+                    let counts = telemetry.elapsed();
+                    res.verification_runs = report.verification_runs;
+                    res.prover_calls = counts.prover_calls;
+                    res.external_solver_invocations = counts.external_solver_invocations;
+                    res.seconds = start.elapsed().as_secs_f64();
+                    return res;
+                }
+            }
+        }
+
+        let counts = telemetry.elapsed();
+        ProveReport {
+            proved: None,
+            diagnostics: vec![Diagnostic::new(
+                Phase::Driver,
+                ResultCategory::InfraError,
+                "E-INPUT-DRIFT",
+                "input changed repeatedly during formal verification",
+                None,
+            )],
+            phase: Phase::Driver,
+            status: ResultCategory::InfraError,
+            seconds: start.elapsed().as_secs_f64(),
+            sidecar_files: Vec::new(),
+            sources: BTreeMap::new(),
+            verification_runs: 0,
+            prover_calls: counts.prover_calls,
+            external_solver_invocations: counts.external_solver_invocations,
+        }
+    }
+
     /// Runs Layer-1 safety verification (reusing this session's Layer-1 parse,
     /// observed-dependency, and certificate caches) followed by Layer-2 incremental
     /// formal verification (`zil prove`) on a filesystem `.zil` entrypoint.
     #[cfg(feature = "formal")]
     pub fn prove_path(&mut self, path: &Path, options: &ProveCliOptions) -> ProveReport {
-        let telemetry = zil_base::telemetry::InvocationScope::begin();
-        let start = Instant::now();
-        let mut compile_opts = options.compile.clone();
-        compile_opts.stop_after = Stage::Verify;
-        let mod_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main")
-            .to_owned();
-        let mut res = match self.prepare_verified_path(path, &compile_opts, true) {
-            FrontendResult::Stopped(report) => ProveReport {
-                proved: None,
-                diagnostics: report.diagnostics,
-                phase: report.phase,
-                status: report.status,
-                seconds: start.elapsed().as_secs_f64(),
-                sidecar_files: Vec::new(),
-                verification_runs: report.verification_runs,
-                prover_calls: report.prover_calls,
-                external_solver_invocations: report.external_solver_invocations,
-            },
-            FrontendResult::Ready { program, report } => {
-                let mut res = self.prove_verified(&mod_name, &program, None, options);
-                res.verification_runs = report.verification_runs;
-                res.seconds = start.elapsed().as_secs_f64();
-                res
-            }
-        };
-        let counts = telemetry.elapsed();
-        res.prover_calls = counts.prover_calls;
-        res.external_solver_invocations = counts.external_solver_invocations;
-        res
+        self.prove_with_input(path, &FsInputView, options)
     }
 
     /// Runs Layer-1 safety verification followed by Layer-2 incremental formal
@@ -872,6 +1139,7 @@ impl CompilationSession {
                 status: report.status,
                 seconds: start.elapsed().as_secs_f64(),
                 sidecar_files: Vec::new(),
+                sources: BTreeMap::new(),
                 verification_runs: report.verification_runs,
                 prover_calls: report.prover_calls,
                 external_solver_invocations: report.external_solver_invocations,
@@ -921,7 +1189,7 @@ impl CompilationSession {
             )
         };
 
-        if report.proved.is_none() {
+        if report.proved.is_none() && report.status != ResultCategory::Cancelled {
             zil_prove::ProofReuseCache::put_module_goals(
                 &*self.proof_cache,
                 module_name,

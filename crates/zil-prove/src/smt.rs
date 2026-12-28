@@ -7,8 +7,7 @@ use crate::reuse::{
     ProofOrigin, ProofReuseCache, ProofReuseStats, ProofValueContext, canonical_premise_fp,
     canonical_vc_fp, expected_asserts_fp, normalize_pointer_width, premise_cache_key,
 };
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 use zil_base::Fingerprint;
 use zil_syntax::formal::FormalExpr;
@@ -259,20 +258,24 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
     for a in extra_args {
         cmd.arg(a);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch SMT solver `{}`: {e}", solver.binary()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("failed to write SMT script: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting on SMT solver: {e}"))?;
+    let output = crate::cancel::run_child_cancellable(
+        cmd,
+        solver.binary(),
+        Some(script.as_bytes()),
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|e| match e {
+        crate::cancel::SubprocessError::Cancelled => {
+            format!("solver `{}` cancelled", solver.binary())
+        }
+        crate::cancel::SubprocessError::NotFound(msg) => {
+            format!("tool unavailable: {msg}")
+        }
+        crate::cancel::SubprocessError::Timeout(msg) => {
+            format!("solver timeout: {msg}")
+        }
+        crate::cancel::SubprocessError::Io(msg) => msg,
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let sat_line = parse_sat_line(&stdout);

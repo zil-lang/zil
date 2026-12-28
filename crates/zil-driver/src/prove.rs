@@ -17,7 +17,6 @@
 //!   unconditionally refusing `SmtTrusted` and serialized `SAT(H)` on disk.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,6 +38,7 @@ use zil_prove::{
 use zil_syntax::ast::FormalItem;
 use zil_syntax::formal::parse_zilp_source;
 
+use crate::input_view::{FsInputView, InputError, InputView, SourceIdentity, SourceOrigin};
 use crate::{CompilationSession, CompileOptions, FrontendResult, Stage, VerifiedProgram};
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +59,9 @@ pub struct ProveReport {
     pub status: ResultCategory,
     pub seconds: f64,
     pub sidecar_files: Vec<PathBuf>,
+    /// Exact immutable source identities for all `.zil` modules and `.zilp` sidecars
+    /// observed during this proof run (enables CLI/LSP span projection into unsaved buffers).
+    pub sources: BTreeMap<FileId, SourceIdentity>,
     /// Number of Layer-1 `zil_check::check_module` runs performed when preparing the input.
     pub verification_runs: usize,
     /// Real Layer-2 prover invocations observed during this prove request.
@@ -293,46 +296,8 @@ impl ProofReuseCache for DiskProofReuseCache {
 /// followed by Layer-2 formal verification (`zil prove`) on a filesystem `.zil`
 /// entrypoint, loading transitive imports and per-module sibling `.zilp` sidecars.
 pub fn prove_path(path: &Path, options: &ProveCliOptions) -> ProveReport {
-    let telemetry = zil_base::telemetry::InvocationScope::begin();
-    let start = Instant::now();
-    let mut compile_opts = options.compile.clone();
-    compile_opts.stop_after = Stage::Verify;
-    let mod_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("main")
-        .to_owned();
     let mut session = CompilationSession::new();
-    let mut res = match session.prepare_verified_path(path, &compile_opts, true) {
-        FrontendResult::Stopped(report) => ProveReport {
-            proved: None,
-            diagnostics: report.diagnostics,
-            phase: report.phase,
-            status: report.status,
-            seconds: start.elapsed().as_secs_f64(),
-            sidecar_files: Vec::new(),
-            verification_runs: report.verification_runs,
-            prover_calls: report.prover_calls,
-            external_solver_invocations: report.external_solver_invocations,
-        },
-        FrontendResult::Ready { program, report } => {
-            let disk_cache = options
-                .proof_cache_dir
-                .as_ref()
-                .map(|dir| DiskProofReuseCache::new(None, dir));
-            let cache_ref: Option<&dyn ProofReuseCache> =
-                disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache);
-            let mut res =
-                prove_verified_with_cache(&mod_name, &program, None, &options.prove, cache_ref);
-            res.verification_runs = report.verification_runs;
-            res.seconds = start.elapsed().as_secs_f64();
-            res
-        }
-    };
-    let counts = telemetry.elapsed();
-    res.prover_calls = counts.prover_calls;
-    res.external_solver_invocations = counts.external_solver_invocations;
-    res
+    session.prove_with_input(path, &FsInputView, options)
 }
 
 /// Runs Layer-1 safety verification followed by Layer-2 formal verification on an
@@ -367,6 +332,7 @@ pub fn prove_source(
             status: report.status,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            sources: BTreeMap::new(),
             verification_runs: report.verification_runs,
             prover_calls: report.prover_calls,
             external_solver_invocations: report.external_solver_invocations,
@@ -378,9 +344,12 @@ pub fn prove_source(
                 .map(|dir| DiskProofReuseCache::new(None, dir));
             let cache_ref: Option<&dyn ProofReuseCache> =
                 disk_cache.as_ref().map(|c| c as &dyn ProofReuseCache);
-            let mut res = prove_verified_with_cache(
+            let mut res = prove_verified_with_input_and_cache(
                 module_name,
                 &program,
+                &FsInputView,
+                compile_opts.limits.max_source_bytes,
+                None,
                 sidecar_text,
                 &options.prove,
                 cache_ref,
@@ -418,6 +387,32 @@ pub fn prove_verified_with_cache(
     options: &ProveOptions,
     cache: Option<&dyn ProofReuseCache>,
 ) -> ProveReport {
+    prove_verified_with_input_and_cache(
+        module_name,
+        program,
+        &FsInputView,
+        zil_base::Limits::default().max_source_bytes,
+        None,
+        inline_sidecar,
+        options,
+        cache,
+    )
+}
+
+/// Runs Layer-2 formal verification over a [`VerifiedProgram`], loading every
+/// per-module `.zilp` sidecar exclusively through `input` (supporting unsaved
+/// editor buffers, deletion tombstones, `max_source_bytes`, and drift detection).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_verified_with_input_and_cache(
+    module_name: &str,
+    program: &VerifiedProgram,
+    input: &dyn InputView,
+    max_source_bytes: usize,
+    initial_sources: Option<BTreeMap<FileId, SourceIdentity>>,
+    inline_sidecar: Option<&str>,
+    options: &ProveOptions,
+    cache: Option<&dyn ProofReuseCache>,
+) -> ProveReport {
     let telemetry = zil_base::telemetry::InvocationScope::begin();
     let start = Instant::now();
     let Some(sources) = program.sources() else {
@@ -434,11 +429,42 @@ pub fn prove_verified_with_cache(
             status: ResultCategory::SafeReject,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files: Vec::new(),
+            sources: initial_sources.unwrap_or_default(),
             verification_runs: 0,
             prover_calls: counts.prover_calls,
             external_solver_invocations: counts.external_solver_invocations,
         };
     };
+
+    let mut report_sources: BTreeMap<FileId, SourceIdentity> = initial_sources.unwrap_or_default();
+    for m in sources.modules() {
+        report_sources.entry(m.file_id).or_insert_with(|| {
+            let path = m
+                .fs_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(&m.logical_path));
+            let display_path = m
+                .fs_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| m.logical_path.clone());
+            SourceIdentity {
+                file_id: m.file_id,
+                module_id: m.module_id,
+                logical_path: m.logical_path.clone(),
+                path,
+                display_path,
+                origin: if m.logical_path.starts_with("std.") {
+                    SourceOrigin::EmbeddedStd
+                } else {
+                    SourceOrigin::Disk
+                },
+                version: None,
+                fingerprint: m.fingerprint,
+                text: Arc::from(m.text.as_str()),
+            }
+        });
+    }
 
     let user_modules: Vec<_> = sources
         .modules()
@@ -449,8 +475,35 @@ pub fn prove_verified_with_cache(
     let mut sidecar_files: Vec<PathBuf> = Vec::new();
     let mut per_mod_sidecars: Vec<Vec<FormalItem>> = vec![Vec::new(); user_modules.len()];
     let mut sidecar_errors: Vec<Diagnostic> = Vec::new();
+    let mut sidecar_status = ResultCategory::SafeReject;
 
     for (idx, m) in user_modules.iter().enumerate() {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(zil_base::CancellationToken::is_cancelled)
+        {
+            let counts = telemetry.elapsed();
+            return ProveReport {
+                proved: None,
+                phase: Phase::Verify,
+                status: ResultCategory::Cancelled,
+                diagnostics: vec![Diagnostic::new(
+                    Phase::Verify,
+                    ResultCategory::Cancelled,
+                    "E-CANCELLED",
+                    "formal verification cancelled",
+                    None,
+                )],
+                seconds: start.elapsed().as_secs_f64(),
+                sidecar_files,
+                sources: report_sources,
+                verification_runs: 0,
+                prover_calls: counts.prover_calls,
+                external_solver_invocations: counts.external_solver_invocations,
+            };
+        }
+
         let mod_label = if m.logical_path.is_empty() {
             module_name
         } else {
@@ -460,12 +513,23 @@ pub fn prove_verified_with_cache(
         if m.logical_path.is_empty()
             && let Some(text) = inline_sidecar
         {
-            let sidecar_unit = SourceUnit::new(
-                FileId(9_999),
-                m.module_id,
-                format!("{module_name}.zilp"),
-                text.to_owned(),
+            let sidecar_fid = FileId(9_999);
+            let display = format!("{module_name}.zilp");
+            report_sources.insert(
+                sidecar_fid,
+                SourceIdentity {
+                    file_id: sidecar_fid,
+                    module_id: m.module_id,
+                    logical_path: m.logical_path.clone(),
+                    path: PathBuf::from(&display),
+                    display_path: display.clone(),
+                    origin: SourceOrigin::Overlay,
+                    version: None,
+                    fingerprint: Fingerprint::of(text.as_bytes()),
+                    text: Arc::from(text),
+                },
             );
+            let sidecar_unit = SourceUnit::new(sidecar_fid, m.module_id, display, text.to_owned());
             match parse_zilp_source(&sidecar_unit) {
                 Ok(items) => {
                     if let Err(errs) =
@@ -487,16 +551,36 @@ pub fn prove_verified_with_cache(
             }
         }
 
-        if let Some(fs_path) = m.fs_path.as_deref() {
-            let sidecar_path = fs_path.with_extension("zilp");
-            if sidecar_path.is_file() {
-                match fs::read_to_string(&sidecar_path) {
-                    Ok(text) => {
+        let module_path = report_sources
+            .get(&m.file_id)
+            .map(|s| s.path.as_path())
+            .or(m.fs_path.as_deref());
+        if let Some(fs_path) = module_path {
+            let sidecar_path = input.canonicalize(&fs_path.with_extension("zilp"));
+            if input.file_state(&sidecar_path).exists() {
+                match input.read_file(&sidecar_path, max_source_bytes) {
+                    Ok(sidecar_src) => {
+                        let sidecar_fid = FileId(10_000 + idx as u32);
+                        let display = sidecar_path.display().to_string();
+                        report_sources.insert(
+                            sidecar_fid,
+                            SourceIdentity {
+                                file_id: sidecar_fid,
+                                module_id: m.module_id,
+                                logical_path: m.logical_path.clone(),
+                                path: sidecar_path.clone(),
+                                display_path: display.clone(),
+                                origin: sidecar_src.origin,
+                                version: sidecar_src.version,
+                                fingerprint: sidecar_src.fingerprint,
+                                text: Arc::clone(&sidecar_src.text),
+                            },
+                        );
                         let sidecar_unit = SourceUnit::new(
-                            FileId(10_000 + idx as u32),
+                            sidecar_fid,
                             m.module_id,
-                            sidecar_path.display().to_string(),
-                            text,
+                            display,
+                            sidecar_src.text.as_ref().to_owned(),
                         );
                         match parse_zilp_source(&sidecar_unit) {
                             Ok(items) => {
@@ -519,12 +603,33 @@ pub fn prove_verified_with_cache(
                             Err(diags) => sidecar_errors.extend(diags),
                         }
                     }
-                    Err(err) => {
-                        sidecar_errors.push(Diagnostic::error(
+                    Err(InputError::NotFound) => {}
+                    Err(InputError::ResourceLimit(msg)) => {
+                        sidecar_status = ResultCategory::ResourceLimit;
+                        sidecar_errors.push(Diagnostic::limit(
                             Phase::Driver,
-                            "E-PROVE-SIDECAR-IO",
+                            format!("{}: {msg}", sidecar_path.display()),
                             None,
+                        ));
+                    }
+                    Err(InputError::NotUtf8) => {
+                        sidecar_status = ResultCategory::SafeReject;
+                        sidecar_errors.push(Diagnostic::new(
+                            Phase::Driver,
+                            ResultCategory::SafeReject,
+                            "E-PROVE-SIDECAR-UTF8",
+                            format!("{} is not valid UTF-8", sidecar_path.display()),
+                            None,
+                        ));
+                    }
+                    Err(InputError::Io(err)) => {
+                        sidecar_status = ResultCategory::InfraError;
+                        sidecar_errors.push(Diagnostic::new(
+                            Phase::Driver,
+                            ResultCategory::InfraError,
+                            "E-PROVE-SIDECAR-IO",
                             format!("cannot read {}: {err}", sidecar_path.display()),
+                            None,
                         ));
                     }
                 }
@@ -537,10 +642,11 @@ pub fn prove_verified_with_cache(
         return ProveReport {
             proved: None,
             phase: Phase::Verify,
-            status: ResultCategory::SafeReject,
+            status: sidecar_status,
             diagnostics: sidecar_errors,
             seconds: start.elapsed().as_secs_f64(),
             sidecar_files,
+            sources: report_sources,
             verification_runs: 0,
             prover_calls: counts.prover_calls,
             external_solver_invocations: counts.external_solver_invocations,
@@ -580,6 +686,7 @@ pub fn prove_verified_with_cache(
         zil_prove::ProveVerdict::Incomplete | zil_prove::ProveVerdict::Failed => {
             ResultCategory::SafeReject
         }
+        zil_prove::ProveVerdict::Cancelled => ResultCategory::Cancelled,
     };
     let counts = telemetry.elapsed();
 
@@ -590,6 +697,7 @@ pub fn prove_verified_with_cache(
         status,
         seconds: start.elapsed().as_secs_f64(),
         sidecar_files,
+        sources: report_sources,
         verification_runs: 0,
         prover_calls: counts.prover_calls,
         external_solver_invocations: counts.external_solver_invocations,

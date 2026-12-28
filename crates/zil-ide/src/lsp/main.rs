@@ -1,6 +1,7 @@
 //! Single-file push diagnostics. Only the serial event loop owns editor state and stdout.
 mod lookup;
 mod protocol;
+mod prover;
 mod scheduler;
 
 use lsp_server::{ErrorCode, Message, Request, Response};
@@ -32,6 +33,7 @@ enum Event {
     FastNavigation(Arc<Query>, Answer),
     FastFallback(Arc<Query>),
     SnapshotPublished,
+    ProveDone(Box<prover::ProveCompleted>),
     Input(Message),
     Done(Box<Reply>),
     End(io::Result<()>),
@@ -81,6 +83,8 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 "referencesProvider": true,
                 "renameProvider": {"prepareProvider": true},
                 "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                "codeLensProvider": {"resolveProvider": false},
+                "executeCommandProvider": {"commands": ["zil.prove", "zil.cancelProve"]},
                 "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}}
             });
             if client.completion.is_some() {
@@ -183,22 +187,35 @@ fn serve_with_snapshots(
     trace: bool,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
-    let mut fast_worker = match event_tx {
-        Some(tx) => Some(spawn_fast_query_worker(Arc::clone(&snapshots), tx, trace)?),
+    let mut fast_worker = match event_tx.as_ref() {
+        Some(tx) => Some(spawn_fast_query_worker(
+            Arc::clone(&snapshots),
+            tx.clone(),
+            trace,
+        )?),
+        None => None,
+    };
+    let mut prover_worker = match event_tx {
+        Some(tx) => Some(prover::spawn_prover_worker(tx, trace)?),
         None => None,
     };
     let result = serve_event_loop(
         completion,
         &events,
         fast_worker.as_ref().map(|(tx, _)| tx),
+        prover_worker.as_ref().map(|(tx, _)| tx),
         jobs,
         snapshots,
         trace,
         send,
     );
-    // Drop the fast-query sender and the event receiver BEFORE joining the worker so
+    // Drop the worker senders and the event receiver BEFORE joining workers so
     // any in-flight `event_tx.send(...)` unblocks immediately and never deadlocks.
     let fast_handle = fast_worker.take().map(|(tx, handle)| {
+        drop(tx);
+        handle
+    });
+    let prover_handle = prover_worker.take().map(|(tx, handle)| {
         drop(tx);
         handle
     });
@@ -206,13 +223,18 @@ fn serve_with_snapshots(
     if let Some(handle) = fast_handle {
         let _ = handle.join();
     }
+    if let Some(handle) = prover_handle {
+        let _ = handle.join();
+    }
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_event_loop(
     completion: Option<completion::Provider>,
     events: &Receiver<Event>,
     fast_tx: Option<&mpsc::Sender<FastWork>>,
+    prover_tx: Option<&mpsc::Sender<prover::ProveJob>>,
     jobs: SyncSender<Work>,
     snapshots: Arc<lookup::SharedSnapshots>,
     trace: bool,
@@ -227,6 +249,7 @@ fn serve_event_loop(
     let mut nav_active: Option<Arc<Query>> = None;
     let mut fast_inflight: Vec<Arc<Query>> = Vec::new();
     let mut fast_needs_driver: Vec<Arc<Query>> = Vec::new();
+    let mut active_prove: Option<prover::ActiveProve> = None;
     loop {
         if state == State::Running
             && let Some(fast_tx) = fast_tx
@@ -298,6 +321,10 @@ fn serve_event_loop(
             Event::SnapshotPublished => {
                 fast_needs_driver.clear();
             }
+            Event::ProveDone(completed) if state == State::Running => {
+                prover::finish_prove(&mut client, &mut active_prove, *completed, send)?;
+            }
+            Event::ProveDone(_) => {}
             Event::FastNavigation(query, answer) => {
                 fast_inflight.retain(|a| !Arc::ptr_eq(a, &query));
                 fast_needs_driver.retain(|a| !Arc::ptr_eq(a, &query));
@@ -311,6 +338,51 @@ fn serve_event_loop(
                     .any(|idx| pending.get(idx).is_some_and(|p| Arc::ptr_eq(p, &query)));
                 if still_pending && !fast_needs_driver.iter().any(|a| Arc::ptr_eq(a, &query)) {
                     fast_needs_driver.push(query);
+                }
+            }
+            Event::Input(Message::Request(req))
+                if state == State::Running && req.method == "textDocument/codeLens" =>
+            {
+                send(prover::code_lenses(&client, req).into())?;
+            }
+            Event::Input(Message::Request(req))
+                if state == State::Running
+                    && (req.method == "zil/cancelProve"
+                        || prover::handles_execute_command(&req) == Some("zil.cancelProve")) =>
+            {
+                let cancelled = prover::cancel_active_prove(&mut active_prove, send)?;
+                send(
+                    Response::new_ok(req.id, serde_json::json!({ "cancelled": cancelled })).into(),
+                )?;
+            }
+            Event::Input(Message::Request(req))
+                if state == State::Running
+                    && (req.method == "zil/prove"
+                        || prover::handles_execute_command(&req) == Some("zil.prove")) =>
+            {
+                let _ = prover::cancel_active_prove(&mut active_prove, send)?;
+                match prover::prepare_prove_job(&client, req) {
+                    Err(resp) => send(resp.into())?,
+                    Ok(job) => {
+                        if let Some(prover_tx) = prover_tx {
+                            active_prove = Some(prover::ActiveProve {
+                                id: job.id.clone(),
+                                cancel: job.cancel.clone(),
+                            });
+                            if prover_tx.send(job).is_err() {
+                                return Err(io::Error::other("prover worker stopped"));
+                            }
+                        } else {
+                            send(
+                                Response::new_err(
+                                    job.id,
+                                    ErrorCode::InternalError as i32,
+                                    "prover worker unavailable".into(),
+                                )
+                                .into(),
+                            )?;
+                        }
+                    }
                 }
             }
             Event::Input(Message::Request(req))
@@ -334,6 +406,8 @@ fn serve_event_loop(
                 if req.method == "shutdown" {
                     pending.clear(ErrorCode::RequestCanceled, send)?;
                     fast_needs_driver.clear();
+                    let _ = prover::cancel_active_prove(&mut active_prove, send)?;
+                    let _ = client.clear_proof_diagnostics(send)?;
                 }
                 let resp = request(&mut client, &mut state, req);
                 snapshots.advance(
@@ -345,6 +419,9 @@ fn serve_event_loop(
             Event::Input(Message::Notification(note)) => match note.method.as_str() {
                 "exit" => {
                     client.scheduler.cancel();
+                    if let Some(prev) = active_prove.take() {
+                        prev.cancel.cancel();
+                    }
                     return Ok(if state == State::Shutdown {
                         ExitCode::SUCCESS
                     } else {
@@ -361,7 +438,14 @@ fn serve_event_loop(
                     protocol::log(send, message)?;
                 }
                 "$/cancelRequest" if state == State::Running => {
-                    if let Some(r) = pending.cancel(note) {
+                    let cancel_prove = note
+                        .params
+                        .get("id")
+                        .and_then(|v| serde_json::from_value::<lsp_server::RequestId>(v.clone()).ok())
+                        .is_some_and(|id| active_prove.as_ref().is_some_and(|a| a.id == id));
+                    if cancel_prove {
+                        let _ = prover::cancel_active_prove(&mut active_prove, send)?;
+                    } else if let Some(r) = pending.cancel(note) {
                         send(r.into())?;
                     }
                     fast_needs_driver.retain(|q| !q.cancel.is_cancelled());
@@ -395,6 +479,7 @@ fn serve_event_loop(
                         pending.clear(ErrorCode::ContentModified, send)?;
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
+                        prover::invalidate_proofs(&mut client, &mut active_prove, send)?;
                         "reverify_disk_drift"
                     } else if client.scheduler.active_verify_revision() == Some(rev) {
                         client.scheduler.expedite_verify();
@@ -432,6 +517,7 @@ fn serve_event_loop(
                         pending.clear(ErrorCode::ContentModified, send)?;
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
+                        prover::invalidate_proofs(&mut client, &mut active_prove, send)?;
                     }
                 }
                 _ => {}
@@ -448,6 +534,9 @@ fn serve_event_loop(
             Event::Done(_) | Event::Input(Message::Response(_)) => {}
             Event::End(result) => {
                 client.scheduler.cancel();
+                if let Some(prev) = active_prove.take() {
+                    prev.cancel.cancel();
+                }
                 result?;
                 return Ok(ExitCode::FAILURE);
             }

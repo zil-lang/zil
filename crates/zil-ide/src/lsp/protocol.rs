@@ -7,7 +7,12 @@ use lsp_types::{
     PublishDiagnosticsParams, Range, Uri,
 };
 use serde_json::json;
-use std::{io, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    sync::Arc,
+};
 use zil_driver::{CompileOptions, ProjectManifest};
 use zil_ide::{DiskChange, Edit, EditorDiagnostic, Outcome, Position as Point};
 
@@ -51,12 +56,16 @@ fn decoded_path(uri: &Uri) -> Result<String, String> {
     Ok(path.into_owned())
 }
 
-fn file_path(uri: &Uri) -> Result<String, String> {
+pub(super) fn file_path(uri: &Uri) -> Result<String, String> {
     let path = decoded_path(uri)?;
     zil_driver::normalize_input_path(std::path::Path::new(&path))
         .into_os_string()
         .into_string()
         .map_err(|_| "non-UTF8 file path".into())
+}
+
+pub(super) fn is_proof_sidecar(path: &str) -> bool {
+    path.ends_with(".zilp")
 }
 
 pub(super) fn saved_path(note: &Notification) -> Result<String, String> {
@@ -211,6 +220,8 @@ pub struct Client {
     pub completion: Option<navigation::completion::Provider>,
     pub scheduler: Scheduler,
     pub caps: PublishDiagnosticsClientCapabilities,
+    pub proof_diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    pub proof_revision: Option<u64>,
 }
 
 impl Client {
@@ -257,7 +268,20 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn resolve_uri(&self, path: &str) -> Option<Uri> {
+        self.scheduler
+            .buffers
+            .get(path)
+            .map(|b| b.uri.clone())
+            .or_else(|| self.scheduler.sidecar_uris.get(path).cloned())
+            .or_else(|| disk_uri(path))
+    }
+
     pub(super) fn publish(&mut self, send: &mut SendMessage) -> io::Result<()> {
+        let cur_rev = self.scheduler.workspace.revision();
+        let proof_matches = self.proof_revision == Some(cur_rev);
+        let proof_diagnostics = &self.proof_diagnostics;
+        let caps = &self.caps;
         let state = &mut self.scheduler;
         let mut result = Ok(());
         state.workspace.publish(|p| {
@@ -266,19 +290,21 @@ impl Client {
                     .buffers
                     .get(path)
                     .map(|b| b.uri.clone())
+                    .or_else(|| state.sidecar_uris.get(path).cloned())
                     .or_else(|| disk_uri(path))
             };
             let Some(uri) = resolve(&p.path) else {
                 return;
             };
-            let version = p
-                .version
-                .filter(|_| self.caps.version_support == Some(true));
-            let items = p
+            let version = p.version.filter(|_| caps.version_support == Some(true));
+            let mut items: Vec<Diagnostic> = p
                 .diagnostics
                 .iter()
-                .filter_map(|d| diagnostic(d, &self.caps, resolve))
+                .filter_map(|d| diagnostic(d, caps, resolve))
                 .collect();
+            if proof_matches && let Some(extra) = proof_diagnostics.get(&p.path) {
+                items.extend(extra.iter().cloned());
+            }
             let params = PublishDiagnosticsParams::new(uri, items, version);
             if result.is_ok() {
                 result = send(
@@ -287,6 +313,52 @@ impl Client {
             }
         });
         result
+    }
+
+    pub(super) fn publish_proof_diagnostics(
+        &mut self,
+        revision: u64,
+        next: BTreeMap<String, Vec<Diagnostic>>,
+        send: &mut SendMessage,
+    ) -> io::Result<()> {
+        let mut touched: BTreeSet<String> = self.proof_diagnostics.keys().cloned().collect();
+        touched.extend(next.keys().cloned());
+        self.proof_diagnostics = next;
+        self.proof_revision = Some(revision);
+        for path in touched {
+            self.republish_path(&path, send)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_proof_diagnostics(&mut self, send: &mut SendMessage) -> io::Result<bool> {
+        let had = !self.proof_diagnostics.is_empty() || self.proof_revision.is_some();
+        let touched: Vec<String> = self.proof_diagnostics.keys().cloned().collect();
+        self.proof_diagnostics.clear();
+        self.proof_revision = None;
+        for path in touched {
+            self.republish_path(&path, send)?;
+        }
+        Ok(had)
+    }
+
+    fn republish_path(&self, path: &str, send: &mut SendMessage) -> io::Result<()> {
+        let Some(uri) = self.resolve_uri(path) else {
+            return Ok(());
+        };
+        let (version, layer1) = self.scheduler.workspace.active_publication(path);
+        let version = version.filter(|_| self.caps.version_support == Some(true));
+        let mut items: Vec<Diagnostic> = layer1
+            .iter()
+            .filter_map(|d| diagnostic(d, &self.caps, |p| self.resolve_uri(p)))
+            .collect();
+        if self.proof_revision == Some(self.scheduler.workspace.revision())
+            && let Some(extra) = self.proof_diagnostics.get(path)
+        {
+            items.extend(extra.iter().cloned());
+        }
+        let params = PublishDiagnosticsParams::new(uri, items, version);
+        send(Notification::new("textDocument/publishDiagnostics".into(), params).into())
     }
 
     pub fn finish(&mut self, reply: Reply, send: &mut SendMessage) -> io::Result<()> {
@@ -333,7 +405,11 @@ impl Client {
             Ok(Some(path)) => {
                 // Keep the original URI until the withdrawal has been written.
                 self.publish(send)?;
-                self.scheduler.closed(&path);
+                if is_proof_sidecar(&path) {
+                    self.scheduler.sidecar_uris.remove(&path);
+                } else {
+                    self.scheduler.closed(&path);
+                }
                 return Ok(());
             }
             Ok(None) => {}
@@ -384,7 +460,13 @@ impl Client {
                 let path = file_path(&doc.uri)?;
                 ws.open(&path, doc.version, doc.text)
                     .map_err(|e| format!("{e:?}"))?;
-                self.scheduler.edited(path, doc.uri);
+                if is_proof_sidecar(&path) {
+                    // Keep unsaved `.zilp` content in the workspace overlay without scheduling
+                    // standalone Layer-1 `.zil` Parse/Verify on the sidecar itself.
+                    self.scheduler.sidecar_uris.insert(path, doc.uri);
+                } else {
+                    self.scheduler.edited(path, doc.uri);
+                }
             }
             "textDocument/didChange" => {
                 let p: DidChangeTextDocumentParams =
@@ -401,7 +483,11 @@ impl Client {
                     .collect();
                 ws.change_lsp(&path, doc.version, &edits)
                     .map_err(|e| format!("{e:?}"))?;
-                self.scheduler.edited(path, doc.uri);
+                if is_proof_sidecar(&path) {
+                    self.scheduler.sidecar_uris.insert(path, doc.uri);
+                } else {
+                    self.scheduler.edited(path, doc.uri);
+                }
             }
             "textDocument/didClose" => {
                 let p: DidCloseTextDocumentParams =

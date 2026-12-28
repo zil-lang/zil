@@ -25,7 +25,6 @@ use crate::reuse::{
 use crate::spec_ir::SpecModule;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -70,6 +69,8 @@ pub enum ComparatorError {
     NonZeroExit { exit_code: i32 },
     UnverifiedExecution,
     LeanBinaryNotFound { detail: String },
+    Timeout { detail: String },
+    Cancelled,
 }
 
 impl std::fmt::Display for ComparatorError {
@@ -111,6 +112,14 @@ impl std::fmt::Display for ComparatorError {
             ComparatorError::LeanBinaryNotFound { detail } => write!(
                 f,
                 "[Lean Comparator] external `lean` binary unavailable: {detail}"
+            ),
+            ComparatorError::Timeout { detail } => write!(
+                f,
+                "[Lean Comparator] external `lean` verification timed out: {detail}"
+            ),
+            ComparatorError::Cancelled => write!(
+                f,
+                "[Lean Comparator] external `lean` verification cancelled"
             ),
         }
     }
@@ -877,20 +886,24 @@ pub fn run_lean_verifier_with_bin(
     };
 
     zil_base::telemetry::record_external_solver_invocation();
-    let output = Command::new(&lean_bin)
-        .arg(&exported.file_path)
-        .output()
-        .map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                ComparatorError::LeanBinaryNotFound {
-                    detail: format!("`{}` executable not found", lean_bin.display()),
-                }
-            } else {
-                ComparatorError::LeanBinaryNotFound {
-                    detail: format!("failed executing `{}`: {e}", lean_bin.display()),
-                }
-            }
-        })?;
+    let mut cmd = Command::new(&lean_bin);
+    cmd.arg(&exported.file_path);
+    let output = crate::cancel::run_child_cancellable(
+        cmd,
+        &lean_bin.display().to_string(),
+        None,
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| match e {
+        crate::cancel::SubprocessError::NotFound(detail) => {
+            ComparatorError::LeanBinaryNotFound { detail }
+        }
+        crate::cancel::SubprocessError::Cancelled => ComparatorError::Cancelled,
+        crate::cancel::SubprocessError::Timeout(detail) => ComparatorError::Timeout { detail },
+        crate::cancel::SubprocessError::Io(detail) => {
+            ComparatorError::LeanBinaryNotFound { detail }
+        }
+    })?;
 
     let exit_code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);

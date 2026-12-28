@@ -353,6 +353,21 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// Current projected Layer-1 diagnostics and open buffer version for `path`,
+    /// used to merge or clear explicit Layer-2 formal proof diagnostics without losing Layer-1 state.
+    pub fn active_publication(&self, path: &str) -> (Option<i32>, Vec<Arc<EditorDiagnostic>>) {
+        let items = self.publisher.merged(path).unwrap_or_default();
+        let has_unbound_source = items
+            .iter()
+            .any(|d| matches!(d.range, Err(Unlocated::SourceUnavailable(_))));
+        let version = self
+            .snapshot(path)
+            .ok()
+            .filter(|_| !has_unbound_source)
+            .map(|doc| doc.version());
+        (version, items)
+    }
+
     /// Replacing the immutable configuration also invalidates all in-flight results.
     pub fn configure(&mut self, options: CompileOptions) {
         self.publisher.config = Arc::new(options);

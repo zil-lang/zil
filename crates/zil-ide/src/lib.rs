@@ -37,6 +37,19 @@ impl EditorSession {
         self.compiler.semantic_query_snapshot(entry, input, options)
     }
 
+    /// Run explicit Layer-2 formal verification over an immutable project snapshot
+    /// (including unsaved `.zil` and `.zilp` buffers). Never invoked by ordinary editing.
+    #[cfg(feature = "formal")]
+    pub fn prove_project(
+        &mut self,
+        entry: &Path,
+        input: &ProjectSnapshot,
+        options: &zil_driver::ProveCliOptions,
+    ) -> zil_driver::ProveReport {
+        let view = input.view();
+        self.compiler.prove_with_input(entry, &view, options)
+    }
+
     pub fn analyze(&mut self, source: &SourceUnit, options: &CompileOptions) -> CompileReport {
         self.analyze_with_observer(source, options, &mut |_| {})
     }

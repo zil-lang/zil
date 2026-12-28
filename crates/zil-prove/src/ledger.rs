@@ -11,7 +11,8 @@
 //!   (`ProvedKernel`, `ProvedAlethe`, `ProvedLeanExternal`) satisfy `--strict`.
 
 use crate::reuse::{ProofOrigin, ProofReuseStats};
-use zil_base::json_string;
+use std::collections::BTreeMap;
+use zil_base::{Span, json_string};
 
 /// Four progressive verification levels (L1..L4) plus explicit L5 backend boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,8 +55,12 @@ pub enum ObligationStatus {
     TrustedAxiom,
     /// Path or depth bound truncated exploration before covering all paths (blocks full proof).
     Truncated,
-    /// Solver returned `unknown` or timed out (blocks full proof).
+    /// Solver returned `unknown` (blocks full proof).
     Unknown,
+    /// Solver timed out before discharging the obligation (blocks full proof).
+    Timeout,
+    /// Required external solver or Lean binary was unavailable (blocks full proof).
+    ToolUnavailable,
     /// Spec clause or construct is not yet supported by the verifier (NEVER silently skipped!).
     Unsupported,
     /// Required obligation (e.g. `unsafe`/FFI block without contract) has no proof.
@@ -75,6 +80,8 @@ impl ObligationStatus {
             Self::TrustedAxiom => "TrustedAxiom",
             Self::Truncated => "Truncated",
             Self::Unknown => "Unknown",
+            Self::Timeout => "Timeout",
+            Self::ToolUnavailable => "ToolUnavailable",
             Self::Unsupported => "Unsupported",
             Self::Unproved => "Unproved",
             Self::Failed => "Failed",
@@ -105,7 +112,13 @@ impl ObligationStatus {
     pub const fn is_unproved_or_incomplete(self) -> bool {
         matches!(
             self,
-            Self::Truncated | Self::Unknown | Self::Unsupported | Self::Unproved | Self::Failed
+            Self::Truncated
+                | Self::Unknown
+                | Self::Timeout
+                | Self::ToolUnavailable
+                | Self::Unsupported
+                | Self::Unproved
+                | Self::Failed
         )
     }
 }
@@ -118,11 +131,13 @@ pub enum ProveVerdict {
     Proved,
     /// L2 bounded run found zero refutations within its bound (explicitly NOT an unbounded proof).
     BoundedPass,
-    /// No direct counterexample, but one or more obligations were truncated, unknown, unsupported,
-    /// unproved (e.g. unannotated `unsafe`/FFI), or relied on unchecked SMT in `--strict` mode.
+    /// No direct counterexample, but one or more obligations were truncated, unknown, timed out,
+    /// tool-unavailable, unsupported, unproved, or relied on unchecked SMT in `--strict` mode.
     Incomplete,
     /// At least one obligation was refuted or violated a kernel/fidelity invariant.
     Failed,
+    /// Verification was cancelled before completion (results are never committed to caches).
+    Cancelled,
 }
 
 impl ProveVerdict {
@@ -132,8 +147,17 @@ impl ProveVerdict {
             Self::BoundedPass => "BoundedPass",
             Self::Incomplete => "Incomplete",
             Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
         }
     }
+}
+
+/// Source locations linking a formal proof obligation back to its contract clause
+/// (in `.zil` or `.zilp`) and its program point (in `.zil`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObligationSpans {
+    pub clause_span: Option<Span>,
+    pub program_point_span: Option<Span>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +303,10 @@ pub struct TrustLedger {
     pub failures: Vec<FailureRecord>,
     /// Proof reuse counters (fresh solves, replayed Alethe/SMT/Lean evidence, rejections, revocations).
     pub reuse_stats: ProofReuseStats,
+    /// True if verification was cancelled before completion (results must never be cached).
+    pub cancelled: bool,
+    /// Exact source spans (`clause_span`, `program_point_span`) indexed by obligation name.
+    pub obligation_spans: BTreeMap<String, ObligationSpans>,
 }
 
 /// Honest proof scorecard separating real generated text lines, proof step counts,
@@ -316,6 +344,35 @@ pub struct ProveMetrics {
 }
 
 impl TrustLedger {
+    /// Records exact source spans (`clause_span` in `.zil`/`.zilp` and `program_point_span` in `.zil`)
+    /// for `obligation`, without overwriting an already-recorded span with `None`.
+    pub fn record_spans(
+        &mut self,
+        obligation: impl Into<String>,
+        clause_span: Option<Span>,
+        program_point_span: Option<Span>,
+    ) {
+        let entry = self.obligation_spans.entry(obligation.into()).or_default();
+        if clause_span.is_some() {
+            entry.clause_span = clause_span;
+        }
+        if program_point_span.is_some() {
+            entry.program_point_span = program_point_span;
+        }
+    }
+
+    pub fn clause_span(&self, obligation: &str) -> Option<Span> {
+        self.obligation_spans
+            .get(obligation)
+            .and_then(|s| s.clause_span)
+    }
+
+    pub fn program_point_span(&self, obligation: &str) -> Option<Span> {
+        self.obligation_spans
+            .get(obligation)
+            .and_then(|s| s.program_point_span)
+    }
+
     /// Pre-registers a parsed formal obligation from `SpecIR` as `Unproved` so that
     /// no verifier pass can ever silently omit or ignore a user-written formal requirement.
     pub fn preregister_obligation(
@@ -404,6 +461,8 @@ impl TrustLedger {
             match o.status {
                 ObligationStatus::Truncated
                 | ObligationStatus::Unknown
+                | ObligationStatus::Timeout
+                | ObligationStatus::ToolUnavailable
                 | ObligationStatus::Unsupported
                 | ObligationStatus::Unproved => n += 1,
                 ObligationStatus::ProvedSmtTrusted | ObligationStatus::BoundedOnly if strict => {
@@ -428,6 +487,9 @@ impl TrustLedger {
 
     /// Computes the fail-closed overall verdict for the requested verification level and strictness.
     pub fn verdict(&self, level: VerificationLevel, strict: bool) -> ProveVerdict {
+        if self.cancelled {
+            return ProveVerdict::Cancelled;
+        }
         if !self.failures.is_empty()
             || self
                 .obligations
@@ -443,6 +505,8 @@ impl TrustLedger {
             match o.status {
                 ObligationStatus::Truncated
                 | ObligationStatus::Unknown
+                | ObligationStatus::Timeout
+                | ObligationStatus::ToolUnavailable
                 | ObligationStatus::Unsupported
                 | ObligationStatus::Unproved => return ProveVerdict::Incomplete,
                 ObligationStatus::ProvedSmtTrusted if strict => return ProveVerdict::Incomplete,
@@ -561,6 +625,15 @@ impl TrustLedger {
                 )
             })
             .collect();
+        let format_span = |sp: Option<zil_base::Span>| -> String {
+            match sp {
+                Some(s) => format!(
+                    "{{\"file_id\":{},\"start\":{},\"end\":{}}}",
+                    s.file.0, s.start, s.end
+                ),
+                None => "null".to_owned(),
+            }
+        };
         let obligations_json: Vec<String> = self
             .obligations
             .iter()
@@ -570,12 +643,14 @@ impl TrustLedger {
                     None => "null".to_owned(),
                 };
                 format!(
-                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{}}}",
+                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{},\"clause_span\":{},\"program_point_span\":{}}}",
                     json_string(&o.name),
                     json_string(&o.phase),
                     json_string(o.status.as_str()),
                     json_string(&o.detail),
-                    ce
+                    ce,
+                    format_span(self.clause_span(&o.name)),
+                    format_span(self.program_point_span(&o.name)),
                 )
             })
             .collect();
@@ -600,7 +675,7 @@ impl TrustLedger {
                     None => "null".to_owned(),
                 };
                 format!(
-                    "{{\"obligation\":{},\"owner\":{},\"clause\":{},\"path_id\":{},\"phase\":{},\"kind\":{},\"reason\":{},\"counterexample\":{}}}",
+                    "{{\"obligation\":{},\"owner\":{},\"clause\":{},\"path_id\":{},\"phase\":{},\"kind\":{},\"reason\":{},\"counterexample\":{},\"clause_span\":{},\"program_point_span\":{}}}",
                     json_string(&f.obligation),
                     owner,
                     clause,
@@ -608,7 +683,9 @@ impl TrustLedger {
                     json_string(&f.phase),
                     json_string(f.kind.as_str()),
                     json_string(&f.reason),
-                    ce
+                    ce,
+                    format_span(self.clause_span(&f.obligation)),
+                    format_span(self.program_point_span(&f.obligation)),
                 )
             })
             .collect();

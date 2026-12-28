@@ -2936,6 +2936,8 @@ fn status_rank(s: ObligationStatus) -> u8 {
         ObligationStatus::BoundedOnly => 2,
         ObligationStatus::TrustedAxiom => 3,
         ObligationStatus::Unknown => 4,
+        ObligationStatus::Timeout => 4,
+        ObligationStatus::ToolUnavailable => 5,
         ObligationStatus::Truncated => 5,
         ObligationStatus::Unsupported => 6,
         ObligationStatus::Unproved => 7,
