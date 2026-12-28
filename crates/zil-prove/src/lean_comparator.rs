@@ -17,20 +17,28 @@
 //!    `exported.file_path` (returning `ComparatorError::LeanBinaryNotFound` if `lean` is absent —
 //!    NEVER faking `proof_object_checked = true` without executing Lean!).
 
+use crate::expr::IntWidth;
 use crate::ledger::ProofRecord;
 use crate::reuse::{
     PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofOrigin,
-    ProofReuseCache, ProofReuseStats,
+    ProofReuseCache, ProofReuseStats, normalize_pointer_width,
 };
-use crate::spec_ir::SpecModule;
-use std::collections::BTreeSet;
+use crate::spec_ir::{SpecModule, spec_clause_key};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use zil_base::{Fingerprint, FingerprintBuilder};
-use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl};
+use zil_check::VerifiedModule;
+use zil_ir::body::{
+    BinOp as IrBinOp, ConstValue, Function as IrFunction, InstructionKind, IntTy, Local,
+    Module as IrModule, Operand, Rvalue, Terminator, TyKind, UnOp as IrUnOp,
+};
+use zil_syntax::formal::{
+    FormalBinOp, FormalClause, FormalExpr, FormalInt, FormalQuant, FormalUnOp, ModelFnDecl,
+};
 
 /// Standard Lean 4 foundational axioms permitted by the Comparator whitelist.
 const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
@@ -38,12 +46,24 @@ const ALLOWED_LEAN_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.soun
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedLeanTheorem {
     pub name: String,
+    /// Canonical ledger obligation name (e.g. `lemma::foo`, `lemma::law::assoc`, `spec_clause_key`).
+    pub root_obligation: String,
+    /// Exact Lean 4 proposition type verified via `#check (@<lean_name> : <expected_lean_type>)`.
+    pub expected_lean_type: String,
     pub file_path: PathBuf,
     pub canonical_statement: String,
     pub statement_fp: String,
     pub transitive_defs_fp: String,
     pub lean_source_sha256: String,
     pub lean_source: String,
+}
+
+/// Result of strict per-root Lean 4 export (`#lemma`, `#law`, and supported `#spec` clauses).
+#[derive(Clone, Debug, Default)]
+pub struct LeanStrictExport {
+    pub exported: Vec<ExportedLeanTheorem>,
+    /// Root obligations that could not be exported to Lean 4 (`(root_obligation, reason)`).
+    pub skipped_unsupported: Vec<(String, String)>,
 }
 
 /// Receipt produced by executing the external Lean 4 verifier (`run_lean_verifier`).
@@ -235,24 +255,100 @@ fn is_prop_expr(e: &FormalExpr) -> bool {
     )
 }
 
-fn render_lean_bool_expr(e: &FormalExpr) -> String {
+fn render_lean_bool_expr_with_width(e: &FormalExpr, pw: u32) -> String {
     if is_prop_expr(e) {
-        format!("(decide {})", render_lean_expr(e))
+        format!("(decide {})", render_lean_expr_with_width(e, pw))
     } else if let FormalExpr::Unary {
         op: FormalUnOp::Not,
         expr,
     } = e
         && is_prop_expr(expr)
     {
-        format!("(!({}))", render_lean_bool_expr(expr))
+        format!("(!({}))", render_lean_bool_expr_with_width(expr, pw))
     } else {
-        render_lean_expr(e)
+        render_lean_expr_with_width(e, pw)
     }
 }
 
+/// Renders a ZIL type string to Lean 4 type + optional exact machine integer inclusive range.
+/// Rejects unsupported floating-point types (`f32`/`f64`) cleanly instead of erasing them to `Int`.
+fn try_render_lean_type(
+    ty: &str,
+    pw: u32,
+    allow_custom_ident: bool,
+) -> Result<(String, Option<(FormalInt, FormalInt)>), String> {
+    let t = ty.trim();
+    if let Some(inner) = t
+        .strip_prefix("Seq<")
+        .and_then(|s| s.strip_suffix('>'))
+        .or_else(|| t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')))
+        .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+    {
+        let (inner_lean, _) = try_render_lean_type(inner, pw, allow_custom_ident)?;
+        let wrapped = if inner_lean.contains(' ') {
+            format!("List ({inner_lean})")
+        } else {
+            format!("List {inner_lean}")
+        };
+        return Ok((wrapped, None));
+    }
+    let width = match t {
+        "u8" => Some(IntWidth::U8),
+        "i8" => Some(IntWidth::I8),
+        "u16" => Some(IntWidth::U16),
+        "i16" => Some(IntWidth::I16),
+        "u32" => Some(IntWidth::U32),
+        "i32" => Some(IntWidth::I32),
+        "u64" => Some(IntWidth::U64),
+        "i64" => Some(IntWidth::I64),
+        "usize" => Some(IntWidth::Usize),
+        "isize" => Some(IntWidth::Isize),
+        "Int" | "" => Some(IntWidth::MathInt),
+        _ => None,
+    };
+    if let Some(w) = width {
+        return Ok(("Int".to_owned(), w.bounds(pw)));
+    }
+    match t {
+        "bool" => Ok(("Bool".to_owned(), None)),
+        "String" | "str" => Ok(("String".to_owned(), None)),
+        "f32" | "f64" => Err(format!(
+            "floating-point type `{t}` is not supported in Lean 4 export (refusing unsound Int erasure)"
+        )),
+        other => {
+            if allow_custom_ident && is_valid_lean_ident(other) {
+                Ok((other.to_owned(), None))
+            } else {
+                Err(format!(
+                    "type `{other}` is not supported in strict Lean 4 export"
+                ))
+            }
+        }
+    }
+}
+
+fn render_lean_range_hyp(var: &str, lo: &FormalInt, hi: &FormalInt) -> String {
+    format!(
+        "(({} ≤ {var}) ∧ ({var} ≤ {}))",
+        lo.to_lean_str(),
+        hi.to_lean_str()
+    )
+}
+
+fn render_lean_type_for_width(ty: &str, pw: u32) -> String {
+    try_render_lean_type(ty, pw, true)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|_| ty.trim().to_owned())
+}
+
 /// Renders a named `FormalExpr` into clean, idiomatic Lean 4 syntax preserving ZIL semantics
-/// (including truncating-toward-zero `Int.tdiv` / `Int.tmod` and escaped string literals).
+/// (including truncating-toward-zero `Int.tdiv` / `Int.tmod`, exact `FormalInt` literals,
+/// machine integer quantifier bounds, and escaped string literals).
 pub fn render_lean_expr(e: &FormalExpr) -> String {
+    render_lean_expr_with_width(e, 64)
+}
+
+fn render_lean_expr_with_width(e: &FormalExpr, pw: u32) -> String {
     match e {
         FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
         FormalExpr::Int(v) => v.to_lean_str(),
@@ -260,11 +356,14 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
         FormalExpr::Ident(id) => id.clone(),
         FormalExpr::EmptySeq => "[]".to_owned(),
         FormalExpr::ListLit(xs) => {
-            let parts: Vec<String> = xs.iter().map(render_lean_expr).collect();
+            let parts: Vec<String> = xs
+                .iter()
+                .map(|x| render_lean_expr_with_width(x, pw))
+                .collect();
             format!("[{}]", parts.join(", "))
         }
         FormalExpr::Unary { op, expr } => {
-            let inner = render_lean_expr(expr);
+            let inner = render_lean_expr_with_width(expr, pw);
             match op {
                 FormalUnOp::Not => {
                     if is_prop_expr(expr) {
@@ -278,11 +377,15 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             }
         }
         FormalExpr::Cast { expr, ty } => {
-            format!("(({}) : {ty})", render_lean_expr(expr))
+            format!(
+                "(({}) : {})",
+                render_lean_expr_with_width(expr, pw),
+                render_lean_type_for_width(ty, pw)
+            )
         }
         FormalExpr::Binary { op, lhs, rhs } => {
-            let l = render_lean_expr(lhs);
-            let r = render_lean_expr(rhs);
+            let l = render_lean_expr_with_width(lhs, pw);
+            let r = render_lean_expr_with_width(rhs, pw);
             match op {
                 // ZIL `/` and `%` truncate toward zero (`Int.tdiv` / `Int.tmod`),
                 // whereas Lean 4 core `/` and `%` on `Int` are Euclidean (`ediv`/`emod`).
@@ -321,32 +424,42 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             else_br,
         } => format!(
             "(if {} then {} else {})",
-            render_lean_expr(cond),
-            render_lean_expr(then_br),
-            render_lean_expr(else_br)
+            render_lean_expr_with_width(cond, pw),
+            render_lean_expr_with_width(then_br, pw),
+            render_lean_expr_with_width(else_br, pw)
         ),
-        FormalExpr::Field { base, name } => format!("{}.{name}", render_lean_expr(base)),
-        FormalExpr::Deref(base) => render_lean_expr(base),
+        FormalExpr::Field { base, name } => {
+            format!("{}.{name}", render_lean_expr_with_width(base, pw))
+        }
+        FormalExpr::Deref(base) => render_lean_expr_with_width(base, pw),
         FormalExpr::Index { base, index } => {
-            format!("{}[{}]!", render_lean_expr(base), render_lean_expr(index))
+            format!(
+                "{}[{}]!",
+                render_lean_expr_with_width(base, pw),
+                render_lean_expr_with_width(index, pw)
+            )
         }
         FormalExpr::Slice { base, start, end } => {
+            let b = render_lean_expr_with_width(base, pw);
             let s = start
                 .as_ref()
-                .map(|x| render_lean_expr(x))
+                .map(|x| render_lean_expr_with_width(x, pw))
                 .unwrap_or_else(|| "0".to_owned());
             let e_str = end
                 .as_ref()
-                .map(|x| render_lean_expr(x))
-                .unwrap_or_else(|| format!("{}.length", render_lean_expr(base)));
-            format!("({}.drop {s}).take ({e_str} - {s})", render_lean_expr(base))
+                .map(|x| render_lean_expr_with_width(x, pw))
+                .unwrap_or_else(|| format!("{b}.length"));
+            format!("({b}.drop {s}).take ({e_str} - {s})")
         }
         FormalExpr::Call { callee, args } => {
             let fn_name = lean_decl_name(callee);
             if args.is_empty() {
                 fn_name
             } else {
-                let parts: Vec<String> = args.iter().map(render_lean_expr).collect();
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|a| render_lean_expr_with_width(a, pw))
+                    .collect();
                 format!("({fn_name} {})", parts.join(" "))
             }
         }
@@ -355,7 +468,7 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             method,
             args,
         } => {
-            let r = render_lean_expr(receiver);
+            let r = render_lean_expr_with_width(receiver, pw);
             match method.as_str() {
                 "filter" if args.len() == 1 => {
                     let pred = match &args[0] {
@@ -363,19 +476,25 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
                             format!(
                                 "(fun {} => {})",
                                 params.join(" "),
-                                render_lean_bool_expr(body)
+                                render_lean_bool_expr_with_width(body, pw)
                             )
                         }
-                        other => render_lean_expr(other),
+                        other => render_lean_expr_with_width(other, pw),
                     };
                     format!("(List.filter ({pred}) {r})")
                 }
                 "map" if args.len() == 1 => {
-                    format!("(List.map ({}) {r})", render_lean_expr(&args[0]))
+                    format!(
+                        "(List.map ({}) {r})",
+                        render_lean_expr_with_width(&args[0], pw)
+                    )
                 }
                 "len" => format!("{r}.length"),
                 _ => {
-                    let parts: Vec<String> = args.iter().map(render_lean_expr).collect();
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|a| render_lean_expr_with_width(a, pw))
+                        .collect();
                     if parts.is_empty() {
                         format!("{r}.{method}")
                     } else {
@@ -385,99 +504,303 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
             }
         }
         FormalExpr::Lambda { params, body } => {
-            format!("(fun {} => {})", params.join(" "), render_lean_expr(body))
+            format!(
+                "(fun {} => {})",
+                params.join(" "),
+                render_lean_expr_with_width(body, pw)
+            )
         }
-        FormalExpr::Old(inner) => format!("old_{}", render_lean_expr(inner)),
-        FormalExpr::Final(inner) => format!("final_{}", render_lean_expr(inner)),
-        FormalExpr::Contribution(inner) => format!("contrib_{}", render_lean_expr(inner)),
+        FormalExpr::Old(inner) => format!("old_{}", render_lean_expr_with_width(inner, pw)),
+        FormalExpr::Final(inner) => format!("final_{}", render_lean_expr_with_width(inner, pw)),
+        FormalExpr::Contribution(inner) => {
+            format!("contrib_{}", render_lean_expr_with_width(inner, pw))
+        }
         FormalExpr::Quant {
             kind,
             var,
             ty,
             body,
         } => {
-            let q = match kind {
-                zil_syntax::formal::FormalQuant::Forall => "∀",
-                zil_syntax::formal::FormalQuant::Exists => "∃",
-            };
-            format!(
-                "({q} ({var} : {}), {})",
-                render_lean_type(ty),
-                render_lean_expr(body)
-            )
+            let (lean_ty, bounds) = try_render_lean_type(ty, pw, true)
+                .unwrap_or_else(|_| (render_lean_type_for_width(ty, pw), None));
+            let body_s = render_lean_expr_with_width(body, pw);
+            match (kind, bounds) {
+                (FormalQuant::Forall, Some((lo, hi))) => {
+                    let guard = render_lean_range_hyp(var, &lo, &hi);
+                    format!("(∀ ({var} : {lean_ty}), ({guard} → {body_s}))")
+                }
+                (FormalQuant::Exists, Some((lo, hi))) => {
+                    let guard = render_lean_range_hyp(var, &lo, &hi);
+                    format!("(∃ ({var} : {lean_ty}), ({guard} ∧ {body_s}))")
+                }
+                (FormalQuant::Forall, None) => format!("(∀ ({var} : {lean_ty}), {body_s})"),
+                (FormalQuant::Exists, None) => format!("(∃ ({var} : {lean_ty}), {body_s})"),
+            }
         }
     }
 }
 
-fn render_lean_type(ty: &str) -> String {
-    if let Some(inner) = ty.strip_prefix("Seq<").and_then(|s| s.strip_suffix('>')) {
-        format!("List {}", render_lean_type(inner))
-    } else if ty == "i64" || ty == "i32" || ty == "usize" {
-        "Int".to_owned()
-    } else if ty == "bool" {
-        "Bool".to_owned()
-    } else if ty.is_empty() {
-        "Int".to_owned()
-    } else {
-        ty.to_owned()
+/// Checks if a `FormalExpr` contains constructs unsupported for sound Lean 4 export
+/// (e.g., floats in quantifiers/casts, `Final`, `Contribution`, `Index`, `Slice`, calls to
+/// unavailable/illegal models, or division by non-constant/unguarded zero).
+fn validate_expr_for_strict_lean(
+    e: &FormalExpr,
+    pw: u32,
+    allowed_models: &BTreeSet<String>,
+) -> Result<(), String> {
+    match e {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => Ok(()),
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                validate_expr_for_strict_lean(x, pw, allowed_models)?;
+            }
+            Ok(())
+        }
+        FormalExpr::Unary { op, expr } => {
+            if matches!(op, FormalUnOp::WrappingNeg | FormalUnOp::BitNot) {
+                return Err(
+                    "wrapping/bitwise unary op unsupported in strict Lean 4 export".to_owned(),
+                );
+            }
+            validate_expr_for_strict_lean(expr, pw, allowed_models)
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            if matches!(
+                op,
+                FormalBinOp::WrappingAdd
+                    | FormalBinOp::WrappingSub
+                    | FormalBinOp::WrappingMul
+                    | FormalBinOp::BitAnd
+                    | FormalBinOp::BitOr
+                    | FormalBinOp::BitXor
+                    | FormalBinOp::Shl
+                    | FormalBinOp::Shr
+            ) {
+                return Err(
+                    "wrapping/bitwise binary op unsupported in strict Lean 4 export".to_owned(),
+                );
+            }
+            validate_expr_for_strict_lean(lhs, pw, allowed_models)?;
+            validate_expr_for_strict_lean(rhs, pw, allowed_models)
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            validate_expr_for_strict_lean(cond, pw, allowed_models)?;
+            validate_expr_for_strict_lean(then_br, pw, allowed_models)?;
+            validate_expr_for_strict_lean(else_br, pw, allowed_models)
+        }
+        FormalExpr::Call { callee, args } => {
+            if !allowed_models.contains(callee) {
+                return Err(format!(
+                    "call to `{callee}` has no verified total Lean `#model` definition"
+                ));
+            }
+            for a in args {
+                validate_expr_for_strict_lean(a, pw, allowed_models)?;
+            }
+            Ok(())
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            if !matches!(method.as_str(), "filter" | "map" | "len") {
+                return Err(format!(
+                    "method `{method}` is unsupported in strict Lean 4 export"
+                ));
+            }
+            validate_expr_for_strict_lean(receiver, pw, allowed_models)?;
+            for a in args {
+                validate_expr_for_strict_lean(a, pw, allowed_models)?;
+            }
+            Ok(())
+        }
+        FormalExpr::Lambda { body, .. } => validate_expr_for_strict_lean(body, pw, allowed_models),
+        FormalExpr::Quant { ty, body, .. } => {
+            try_render_lean_type(ty, pw, false)?;
+            validate_expr_for_strict_lean(body, pw, allowed_models)
+        }
+        FormalExpr::Cast { .. }
+        | FormalExpr::Field { .. }
+        | FormalExpr::Deref(_)
+        | FormalExpr::Index { .. }
+        | FormalExpr::Slice { .. }
+        | FormalExpr::Old(_)
+        | FormalExpr::Final(_)
+        | FormalExpr::Contribution(_) => Err(format!(
+            "expression `{e:?}` is unsupported in strict Lean 4 export"
+        )),
     }
 }
 
-fn render_lean_model(m: &ModelFnDecl) -> String {
-    let params: Vec<String> = m
-        .params
-        .iter()
-        .map(|(n, ty)| format!("({n} : {})", render_lean_type(ty)))
-        .collect();
-    let ret = m
-        .return_ty
-        .as_deref()
-        .map(render_lean_type)
-        .unwrap_or_else(|| "List Int".to_owned());
-    let body = m
-        .body
-        .as_ref()
-        .map(render_lean_expr)
-        .unwrap_or_else(|| "[]".to_owned());
-    format!(
+/// Renders a Lean `#model` definition. Returns `Err` if the model has no body (refuses to emit
+/// bogus `:= []`!) or uses unsupported types.
+fn try_render_lean_model(
+    m: &ModelFnDecl,
+    pw: u32,
+    allow_custom_types: bool,
+) -> Result<String, String> {
+    let Some(body_expr) = &m.body else {
+        return Err(format!(
+            "bodyless `#model {}` cannot be exported to Lean 4 (refusing bogus empty body)",
+            m.name
+        ));
+    };
+    let mut params = Vec::with_capacity(m.params.len());
+    for (n, ty) in &m.params {
+        let (lean_ty, _) = try_render_lean_type(ty, pw, allow_custom_types)?;
+        params.push(format!("({n} : {lean_ty})"));
+    }
+    let ret = match m.return_ty.as_deref() {
+        Some(rt) => try_render_lean_type(rt, pw, allow_custom_types)?.0,
+        None => "List Int".to_owned(),
+    };
+    let body = render_lean_expr_with_width(body_expr, pw);
+    Ok(format!(
         "def {} {} : {ret} :=\n  {body}",
         lean_decl_name(&m.name),
         params.join(" ")
-    )
+    ))
 }
 
-fn render_lean_theorem_stmt(lemma: &LemmaDecl) -> String {
-    let params: Vec<String> = lemma
-        .params
-        .iter()
-        .map(|(n, ty)| format!("({n} : {})", render_lean_type(ty)))
-        .collect();
+/// Renders both the `theorem <name> <params> : <prop>` header AND the exact closed
+/// `expected_lean_type` (`∀ <params>, <prop>` or `<prop>`) for `#check (@<name> : <type>)`,
+/// prepending exact machine integer range hypotheses for every machine-typed parameter.
+fn build_lean_theorem_sig(
+    lean_name: &str,
+    params: &[(String, String)],
+    requires: &[FormalExpr],
+    ensures: &[FormalExpr],
+    pw: u32,
+    allow_custom_types: bool,
+) -> Result<(String, String), String> {
+    let mut rendered_params: Vec<String> = Vec::with_capacity(params.len());
+    let mut range_hyps: Vec<String> = Vec::new();
+    for (n, ty) in params {
+        let (lean_ty, bounds) = try_render_lean_type(ty, pw, allow_custom_types)?;
+        rendered_params.push(format!("({n} : {lean_ty})"));
+        if let Some((lo, hi)) = bounds {
+            range_hyps.push(render_lean_range_hyp(n, &lo, &hi));
+        }
+    }
+
     // Conjoin EVERY `ensures` clause (NEVER drop ensures[1..]!).
-    let goal = if lemma.ensures.is_empty() {
+    let goal = if ensures.is_empty() {
         "True".to_owned()
-    } else if lemma.ensures.len() == 1 {
-        render_lean_expr(&lemma.ensures[0])
+    } else if ensures.len() == 1 {
+        render_lean_expr_with_width(&ensures[0], pw)
     } else {
-        let parts: Vec<String> = lemma.ensures.iter().map(render_lean_expr).collect();
+        let parts: Vec<String> = ensures
+            .iter()
+            .map(|e| render_lean_expr_with_width(e, pw))
+            .collect();
         format!("({})", parts.join(" ∧ "))
     };
-    let mut full = goal;
-    for req in lemma.requires.iter().rev() {
-        full = format!("({} → {full})", render_lean_expr(req));
+
+    let mut full_prop = goal;
+    for req in requires.iter().rev() {
+        full_prop = format!("({} → {full_prop})", render_lean_expr_with_width(req, pw));
     }
-    format!(
-        "theorem {} {} : {full}",
-        lean_decl_name(&lemma.name),
-        params.join(" ")
-    )
+    for rh in range_hyps.iter().rev() {
+        full_prop = format!("({rh} → {full_prop})");
+    }
+
+    let params_str = rendered_params.join(" ");
+    let canonical_statement = if params_str.is_empty() {
+        format!("theorem {lean_name} : {full_prop}")
+    } else {
+        format!("theorem {lean_name} {params_str} : {full_prop}")
+    };
+    let expected_lean_type = if params_str.is_empty() {
+        full_prop
+    } else {
+        format!("∀ {params_str}, {full_prop}")
+    };
+    Ok((canonical_statement, expected_lean_type))
 }
 
-/// Exports all `#model` definitions and `#lemma` theorems of `spec` into standalone
+#[allow(clippy::too_many_arguments)]
+fn write_exported_lean_file(
+    out_dir: &Path,
+    display_name: &str,
+    root_obligation: String,
+    lean_name: &str,
+    canonical_statement: String,
+    expected_lean_type: String,
+    defs_block: &str,
+    transitive_defs_fp: &str,
+    simp_list: &str,
+    used_paths: &mut BTreeSet<PathBuf>,
+) -> Result<ExportedLeanTheorem, String> {
+    let file_path = out_dir.join(format!("{lean_name}.lean"));
+    if !used_paths.insert(file_path.clone()) {
+        return Err(format!(
+            "Lean export path collision for `{display_name}` at {}",
+            file_path.display()
+        ));
+    }
+    let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
+    let lean_source = format!(
+        concat!(
+            "-- Auto-exported by `zil prove --export-lean`\n",
+            "-- Root-Obligation: {root_ob}\n",
+            "-- Statement-FP: {stmt_fp}\n",
+            "-- Transitive-Defs-FP: {defs_fp}\n\n",
+            "set_option linter.unusedSimpArgs false\n\n",
+            "{defs}",
+            "{stmt} := by\n",
+            "  first | rfl | decide | (intros; omega) | ((repeat (first | intro _ | constructor)); all_goals omega) | (intros; simp [{simp_list}]) | simp [{simp_list}] | omega\n\n",
+            "#check (@{lean_name} : {expected_ty})\n",
+            "#print axioms {lean_name}\n"
+        ),
+        root_ob = root_obligation,
+        stmt_fp = statement_fp,
+        defs_fp = transitive_defs_fp,
+        defs = defs_block,
+        stmt = canonical_statement,
+        simp_list = simp_list,
+        lean_name = lean_name,
+        expected_ty = expected_lean_type,
+    );
+    let lean_source_sha256 = Fingerprint::of(lean_source.as_bytes()).to_hex();
+    fs::write(&file_path, &lean_source)
+        .map_err(|e| format!("failed writing {}: {e}", file_path.display()))?;
+    Ok(ExportedLeanTheorem {
+        name: display_name.to_owned(),
+        root_obligation,
+        expected_lean_type,
+        file_path,
+        canonical_statement,
+        statement_fp,
+        transitive_defs_fp: transitive_defs_fp.to_owned(),
+        lean_source_sha256,
+        lean_source,
+    })
+}
+
+/// Exports `#model` definitions (with bodies) and `#lemma` theorems of `spec` into standalone
 /// `.lean` files under `out_dir`, locking statement, definition, and file SHA-256 hashes.
 pub fn export_lean_module(
     spec: &SpecModule,
     out_dir: &Path,
 ) -> Result<Vec<ExportedLeanTheorem>, String> {
+    export_lean_module_with_width(spec, out_dir, 64)
+}
+
+pub fn export_lean_module_with_width(
+    spec: &SpecModule,
+    out_dir: &Path,
+    pointer_width: u32,
+) -> Result<Vec<ExportedLeanTheorem>, String> {
+    let pw = normalize_pointer_width(pointer_width);
     fs::create_dir_all(out_dir).map_err(|e| {
         format!(
             "failed to create Lean export directory {}: {e}",
@@ -485,11 +808,14 @@ pub fn export_lean_module(
         )
     })?;
 
-    let mut used_decl_names: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+    let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
     let mut defs_block = String::new();
     let mut simp_lemmas: Vec<String> = Vec::new();
     for m in &spec.models {
+        // Never emit bogus `:= []` for bodyless `#model` declarations!
+        if m.body.is_none() {
+            continue;
+        }
         let lean_name = lean_decl_name(&m.name);
         if !is_valid_lean_ident(&lean_name) {
             return Err(format!(
@@ -511,7 +837,8 @@ pub fn export_lean_module(
                 m.name
             ));
         }
-        defs_block.push_str(&render_lean_model(m));
+        let rendered_model = try_render_lean_model(m, pw, true)?;
+        defs_block.push_str(&rendered_model);
         defs_block.push_str("\n\n");
         simp_lemmas.push(lean_name);
     }
@@ -551,48 +878,1031 @@ pub fn export_lean_module(
                 lemma.name
             ));
         }
-        let file_path = out_dir.join(format!("{lean_name}.lean"));
-        if !used_paths.insert(file_path.clone()) {
-            return Err(format!(
-                "Lean export path collision for `{}` at {}",
-                lemma.name,
-                file_path.display()
-            ));
-        }
-        let canonical_statement = render_lean_theorem_stmt(lemma);
-        let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
-        let lean_source = format!(
-            concat!(
-                "-- Auto-exported by `zil prove --export-lean`\n",
-                "-- Statement-FP: {stmt_fp}\n",
-                "-- Transitive-Defs-FP: {defs_fp}\n\n",
-                "set_option linter.unusedSimpArgs false\n\n",
-                "{defs}",
-                "{stmt} := by\n",
-                "  first | rfl | decide | simp [{simp_list}] | omega\n\n",
-                "#print axioms {lean_name}\n"
-            ),
-            stmt_fp = statement_fp,
-            defs_fp = transitive_defs_fp,
-            defs = defs_block,
-            stmt = canonical_statement,
-            simp_list = simp_list,
-            lean_name = lean_name,
-        );
-        let lean_source_sha256 = Fingerprint::of(lean_source.as_bytes()).to_hex();
-        fs::write(&file_path, &lean_source)
-            .map_err(|e| format!("failed writing {}: {e}", file_path.display()))?;
-        exported.push(ExportedLeanTheorem {
-            name: lemma.name.clone(),
-            file_path,
+        let (canonical_statement, expected_lean_type) = build_lean_theorem_sig(
+            &lean_name,
+            &lemma.params,
+            &lemma.requires,
+            &lemma.ensures,
+            pw,
+            true,
+        )?;
+        let thm = write_exported_lean_file(
+            out_dir,
+            &lemma.name,
+            format!("lemma::{}", lemma.name),
+            &lean_name,
             canonical_statement,
-            statement_fp,
-            transitive_defs_fp: transitive_defs_fp.clone(),
-            lean_source_sha256,
-            lean_source,
-        });
+            expected_lean_type,
+            &defs_block,
+            &transitive_defs_fp,
+            &simp_list,
+            &mut used_paths,
+        )?;
+        exported.push(thm);
     }
     Ok(exported)
+}
+
+fn ir_int_ty_to_width(it: IntTy) -> IntWidth {
+    match it {
+        IntTy::U8 => IntWidth::U8,
+        IntTy::I8 => IntWidth::I8,
+        IntTy::U16 => IntWidth::U16,
+        IntTy::I16 => IntWidth::I16,
+        IntTy::U32 => IntWidth::U32,
+        IntTy::I32 => IntWidth::I32,
+        IntTy::U64 => IntWidth::U64,
+        IntTy::I64 => IntWidth::I64,
+        IntTy::Usize => IntWidth::Usize,
+        IntTy::Isize => IntWidth::Isize,
+    }
+}
+
+fn ir_int_ty_name(it: IntTy) -> &'static str {
+    match it {
+        IntTy::U8 => "u8",
+        IntTy::I8 => "i8",
+        IntTy::U16 => "u16",
+        IntTy::I16 => "i16",
+        IntTy::U32 => "u32",
+        IntTy::I32 => "i32",
+        IntTy::U64 => "u64",
+        IntTy::I64 => "i64",
+        IntTy::Usize => "usize",
+        IntTy::Isize => "isize",
+    }
+}
+
+fn const_int_to_formal(it: IntTy, bits: u128, pw: u32) -> FormalInt {
+    match it {
+        IntTy::U8 => FormalInt::from_u64((bits & 0xFF) as u64),
+        IntTy::U16 => FormalInt::from_u64((bits & 0xFFFF) as u64),
+        IntTy::U32 => FormalInt::from_u64((bits & 0xFFFF_FFFF) as u64),
+        IntTy::U64 => FormalInt::from_u64(bits as u64),
+        IntTy::Usize => {
+            if pw == 32 {
+                FormalInt::from_u64((bits & 0xFFFF_FFFF) as u64)
+            } else {
+                FormalInt::from_u64(bits as u64)
+            }
+        }
+        IntTy::I8 => FormalInt::from_i64((bits as u8 as i8) as i64),
+        IntTy::I16 => FormalInt::from_i64((bits as u16 as i16) as i64),
+        IntTy::I32 => FormalInt::from_i64((bits as u32 as i32) as i64),
+        IntTy::I64 => FormalInt::from_i64(bits as i64),
+        IntTy::Isize => {
+            if pw == 32 {
+                FormalInt::from_i64((bits as u32 as i32) as i64)
+            } else {
+                FormalInt::from_i64(bits as i64)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LeanSpecPath {
+    path_conds: Vec<FormalExpr>,
+    no_trap_conds: Vec<FormalExpr>,
+    ret_expr: Option<FormalExpr>,
+}
+
+fn eval_operand_for_lean(
+    op: &Operand,
+    locals: &BTreeMap<Local, FormalExpr>,
+    pw: u32,
+) -> Result<FormalExpr, String> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            let loc = p
+                .as_local()
+                .ok_or_else(|| "projected place unsupported in Lean `#spec` export".to_owned())?;
+            locals
+                .get(&loc)
+                .cloned()
+                .ok_or_else(|| format!("uninitialized local `{loc:?}` in Lean `#spec` export"))
+        }
+        Operand::Const(ConstValue::Bool(b)) => Ok(FormalExpr::Bool(*b)),
+        Operand::Const(ConstValue::Int { ty, bits }) => {
+            Ok(FormalExpr::Int(const_int_to_formal(*ty, *bits, pw)))
+        }
+        Operand::Const(_) | Operand::Pooled(_) => {
+            Err("non-scalar constant unsupported in Lean `#spec` export".to_owned())
+        }
+    }
+}
+
+fn operand_int_ty(op: &Operand, func: &IrFunction, ir: &IrModule) -> Option<IntTy> {
+    match op {
+        Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
+        Operand::Copy(p) | Operand::Move(p) => {
+            let loc = p.as_local()?;
+            let ld = func.body.locals.get(loc.index())?;
+            match ir.tys.get(ld.ty)? {
+                TyKind::Int(it) => Some(*it),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn operand_is_bool(op: &Operand, func: &IrFunction, ir: &IrModule) -> bool {
+    match op {
+        Operand::Const(ConstValue::Bool(_)) => true,
+        Operand::Copy(p) | Operand::Move(p) => p
+            .as_local()
+            .and_then(|loc| func.body.locals.get(loc.index()))
+            .and_then(|ld| ir.tys.get(ld.ty))
+            .is_some_and(|tk| matches!(tk, TyKind::Bool)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_pure_ir_paths_for_lean(
+    func: &IrFunction,
+    ir: &IrModule,
+    bi: usize,
+    mut locals: BTreeMap<Local, FormalExpr>,
+    path_conds: Vec<FormalExpr>,
+    mut no_trap_conds: Vec<FormalExpr>,
+    visiting: &mut BTreeSet<usize>,
+    depth: usize,
+    pw: u32,
+    out: &mut Vec<LeanSpecPath>,
+) -> Result<(), String> {
+    if out.len() > 32 || depth > 24 {
+        return Err("control-flow path budget exceeded for Lean `#spec` export".to_owned());
+    }
+    if !visiting.insert(bi) {
+        return Err("loops/cycles are unsupported in Lean `#spec` export".to_owned());
+    }
+    let blk = func
+        .body
+        .blocks
+        .get(bi)
+        .ok_or_else(|| format!("missing IR block {bi}"))?;
+
+    for inst in &blk.instructions {
+        match &inst.kind {
+            InstructionKind::StorageLive(_)
+            | InstructionKind::StorageDead(_)
+            | InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. } => {}
+            InstructionKind::Drop { place } => {
+                // Only scalar Copy locals can be dropped trivially without destructor effects.
+                let Some(loc) = place.as_local() else {
+                    visiting.remove(&bi);
+                    return Err("non-local drop unsupported in Lean `#spec` export".to_owned());
+                };
+                let is_scalar = func
+                    .body
+                    .locals
+                    .get(loc.index())
+                    .and_then(|ld| ir.tys.get(ld.ty))
+                    .is_some_and(|tk| matches!(tk, TyKind::Int(_) | TyKind::Bool));
+                if !is_scalar {
+                    visiting.remove(&bi);
+                    return Err("non-scalar drop unsupported in Lean `#spec` export".to_owned());
+                }
+            }
+            InstructionKind::Assign { dest, value } => {
+                let Some(loc) = dest.as_local() else {
+                    visiting.remove(&bi);
+                    return Err(
+                        "projected assignment unsupported in Lean `#spec` export".to_owned()
+                    );
+                };
+                let expr = match value {
+                    Rvalue::Use(op) => eval_operand_for_lean(op, &locals, pw)?,
+                    Rvalue::Unary { op, operand } => {
+                        let inner = eval_operand_for_lean(operand, &locals, pw)?;
+                        match op {
+                            IrUnOp::Not => FormalExpr::Unary {
+                                op: FormalUnOp::Not,
+                                expr: Box::new(inner),
+                            },
+                            IrUnOp::Neg => {
+                                if let Some(it) = operand_int_ty(operand, func, ir)
+                                    && let Some((lo, hi)) = ir_int_ty_to_width(it).bounds(pw)
+                                {
+                                    let neg = FormalExpr::Unary {
+                                        op: FormalUnOp::Neg,
+                                        expr: Box::new(inner.clone()),
+                                    };
+                                    no_trap_conds.push(FormalExpr::Binary {
+                                        op: FormalBinOp::And,
+                                        lhs: Box::new(FormalExpr::Binary {
+                                            op: FormalBinOp::Le,
+                                            lhs: Box::new(FormalExpr::Int(lo)),
+                                            rhs: Box::new(neg.clone()),
+                                        }),
+                                        rhs: Box::new(FormalExpr::Binary {
+                                            op: FormalBinOp::Le,
+                                            lhs: Box::new(neg.clone()),
+                                            rhs: Box::new(FormalExpr::Int(hi)),
+                                        }),
+                                    });
+                                    neg
+                                } else {
+                                    visiting.remove(&bi);
+                                    return Err(
+                                        "non-integer unary neg unsupported in Lean `#spec` export"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            IrUnOp::WrappingNeg => {
+                                visiting.remove(&bi);
+                                return Err(
+                                    "wrapping neg unsupported in Lean `#spec` export".to_owned()
+                                );
+                            }
+                        }
+                    }
+                    Rvalue::Binary { op, lhs, rhs } => {
+                        let l = eval_operand_for_lean(lhs, &locals, pw)?;
+                        let r = eval_operand_for_lean(rhs, &locals, pw)?;
+                        let int_ty =
+                            operand_int_ty(lhs, func, ir).or_else(|| operand_int_ty(rhs, func, ir));
+                        let fop = match op {
+                            IrBinOp::Add => FormalBinOp::Add,
+                            IrBinOp::Sub => FormalBinOp::Sub,
+                            IrBinOp::Mul => FormalBinOp::Mul,
+                            IrBinOp::Div => FormalBinOp::Div,
+                            IrBinOp::Rem => FormalBinOp::Mod,
+                            IrBinOp::Eq => FormalBinOp::Eq,
+                            IrBinOp::Ne => FormalBinOp::Ne,
+                            IrBinOp::Lt => FormalBinOp::Lt,
+                            IrBinOp::Le => FormalBinOp::Le,
+                            IrBinOp::Gt => FormalBinOp::Gt,
+                            IrBinOp::Ge => FormalBinOp::Ge,
+                            _ => {
+                                visiting.remove(&bi);
+                                return Err(format!(
+                                    "binary op `{op:?}` unsupported in Lean `#spec` export"
+                                ));
+                            }
+                        };
+                        let res_expr = FormalExpr::Binary {
+                            op: fop,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                        };
+                        match op {
+                            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul => {
+                                let Some(it) = int_ty else {
+                                    visiting.remove(&bi);
+                                    return Err(
+                                        "non-integer arithmetic unsupported in Lean `#spec` export"
+                                            .to_owned(),
+                                    );
+                                };
+                                if let Some((lo, hi)) = ir_int_ty_to_width(it).bounds(pw) {
+                                    no_trap_conds.push(FormalExpr::Binary {
+                                        op: FormalBinOp::And,
+                                        lhs: Box::new(FormalExpr::Binary {
+                                            op: FormalBinOp::Le,
+                                            lhs: Box::new(FormalExpr::Int(lo)),
+                                            rhs: Box::new(res_expr.clone()),
+                                        }),
+                                        rhs: Box::new(FormalExpr::Binary {
+                                            op: FormalBinOp::Le,
+                                            lhs: Box::new(res_expr.clone()),
+                                            rhs: Box::new(FormalExpr::Int(hi)),
+                                        }),
+                                    });
+                                }
+                            }
+                            IrBinOp::Div | IrBinOp::Rem => {
+                                let Some(it) = int_ty else {
+                                    visiting.remove(&bi);
+                                    return Err(
+                                        "non-integer div/rem unsupported in Lean `#spec` export"
+                                            .to_owned(),
+                                    );
+                                };
+                                no_trap_conds.push(FormalExpr::Binary {
+                                    op: FormalBinOp::Ne,
+                                    lhs: Box::new(r.clone()),
+                                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                                });
+                                let w = ir_int_ty_to_width(it);
+                                if w.is_signed()
+                                    && let Some((lo, _)) = w.bounds(pw)
+                                {
+                                    // Signed MIN / -1 overflows.
+                                    no_trap_conds.push(FormalExpr::Unary {
+                                        op: FormalUnOp::Not,
+                                        expr: Box::new(FormalExpr::Binary {
+                                            op: FormalBinOp::And,
+                                            lhs: Box::new(FormalExpr::Binary {
+                                                op: FormalBinOp::Eq,
+                                                lhs: Box::new(l),
+                                                rhs: Box::new(FormalExpr::Int(lo)),
+                                            }),
+                                            rhs: Box::new(FormalExpr::Binary {
+                                                op: FormalBinOp::Eq,
+                                                lhs: Box::new(r),
+                                                rhs: Box::new(FormalExpr::Int(
+                                                    FormalInt::from_i64(-1),
+                                                )),
+                                            }),
+                                        }),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        res_expr
+                    }
+                    _ => {
+                        visiting.remove(&bi);
+                        return Err(format!(
+                            "IR rvalue `{value:?}` unsupported in Lean `#spec` export"
+                        ));
+                    }
+                };
+                locals.insert(loc, expr);
+            }
+            other => {
+                visiting.remove(&bi);
+                return Err(format!(
+                    "IR instruction `{other:?}` unsupported in Lean `#spec` export"
+                ));
+            }
+        }
+    }
+
+    let term_res = match &blk.terminator {
+        Terminator::Return { value } => {
+            let ret_expr = eval_operand_for_lean(value, &locals, pw)?;
+            out.push(LeanSpecPath {
+                path_conds,
+                no_trap_conds,
+                ret_expr: Some(ret_expr),
+            });
+            Ok(())
+        }
+        Terminator::Goto { target } => eval_pure_ir_paths_for_lean(
+            func,
+            ir,
+            target.index(),
+            locals,
+            path_conds,
+            no_trap_conds,
+            visiting,
+            depth + 1,
+            pw,
+            out,
+        ),
+        Terminator::Assert {
+            cond,
+            expected,
+            target,
+            ..
+        } => {
+            let c = eval_operand_for_lean(cond, &locals, pw)?;
+            let guard = if *expected {
+                c
+            } else {
+                FormalExpr::Unary {
+                    op: FormalUnOp::Not,
+                    expr: Box::new(c),
+                }
+            };
+            no_trap_conds.push(guard);
+            eval_pure_ir_paths_for_lean(
+                func,
+                ir,
+                target.index(),
+                locals,
+                path_conds,
+                no_trap_conds,
+                visiting,
+                depth + 1,
+                pw,
+                out,
+            )
+        }
+        Terminator::Switch {
+            discr,
+            arms,
+            otherwise,
+        } => {
+            let d = eval_operand_for_lean(discr, &locals, pw)?;
+            let is_bool = operand_is_bool(discr, func, ir);
+            let mut else_conds = path_conds.clone();
+            for (val, tgt) in arms {
+                let arm_cond = if is_bool {
+                    if *val != 0 {
+                        d.clone()
+                    } else {
+                        FormalExpr::Unary {
+                            op: FormalUnOp::Not,
+                            expr: Box::new(d.clone()),
+                        }
+                    }
+                } else {
+                    FormalExpr::Binary {
+                        op: FormalBinOp::Eq,
+                        lhs: Box::new(d.clone()),
+                        rhs: Box::new(FormalExpr::Int(FormalInt::from_unsigned_wide(*val))),
+                    }
+                };
+                let mut arm_path = path_conds.clone();
+                arm_path.push(arm_cond.clone());
+                eval_pure_ir_paths_for_lean(
+                    func,
+                    ir,
+                    tgt.index(),
+                    locals.clone(),
+                    arm_path,
+                    no_trap_conds.clone(),
+                    visiting,
+                    depth + 1,
+                    pw,
+                    out,
+                )?;
+                else_conds.push(FormalExpr::Unary {
+                    op: FormalUnOp::Not,
+                    expr: Box::new(arm_cond),
+                });
+            }
+            eval_pure_ir_paths_for_lean(
+                func,
+                ir,
+                otherwise.index(),
+                locals,
+                else_conds,
+                no_trap_conds,
+                visiting,
+                depth + 1,
+                pw,
+                out,
+            )
+        }
+        Terminator::Trap(_) => {
+            no_trap_conds.push(FormalExpr::Bool(false));
+            out.push(LeanSpecPath {
+                path_conds,
+                no_trap_conds,
+                ret_expr: None,
+            });
+            Ok(())
+        }
+        Terminator::Call { .. } | Terminator::Unreachable => {
+            Err("calls/unreachable unsupported in Lean `#spec` export".to_owned())
+        }
+    };
+
+    visiting.remove(&bi);
+    term_res
+}
+
+fn subst_formal_ident(
+    e: &FormalExpr,
+    target: &str,
+    replacement: &FormalExpr,
+    param_names: &BTreeSet<String>,
+) -> FormalExpr {
+    match e {
+        FormalExpr::Ident(id) if id == target => replacement.clone(),
+        FormalExpr::Old(inner) => {
+            if let FormalExpr::Ident(id) = inner.as_ref()
+                && param_names.contains(id)
+            {
+                FormalExpr::Ident(id.clone())
+            } else {
+                FormalExpr::Old(Box::new(subst_formal_ident(
+                    inner,
+                    target,
+                    replacement,
+                    param_names,
+                )))
+            }
+        }
+        FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(subst_formal_ident(expr, target, replacement, param_names)),
+        },
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_formal_ident(lhs, target, replacement, param_names)),
+            rhs: Box::new(subst_formal_ident(rhs, target, replacement, param_names)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(subst_formal_ident(cond, target, replacement, param_names)),
+            then_br: Box::new(subst_formal_ident(
+                then_br,
+                target,
+                replacement,
+                param_names,
+            )),
+            else_br: Box::new(subst_formal_ident(
+                else_br,
+                target,
+                replacement,
+                param_names,
+            )),
+        },
+        FormalExpr::Call { callee, args } => FormalExpr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_formal_ident(a, target, replacement, param_names))
+                .collect(),
+        },
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(subst_formal_ident(
+                receiver,
+                target,
+                replacement,
+                param_names,
+            )),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_formal_ident(a, target, replacement, param_names))
+                .collect(),
+        },
+        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
+            xs.iter()
+                .map(|x| subst_formal_ident(x, target, replacement, param_names))
+                .collect(),
+        ),
+        FormalExpr::Lambda { params, body } => {
+            if params.iter().any(|p| p == target) {
+                e.clone()
+            } else {
+                FormalExpr::Lambda {
+                    params: params.clone(),
+                    body: Box::new(subst_formal_ident(body, target, replacement, param_names)),
+                }
+            }
+        }
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            if var == target {
+                e.clone()
+            } else {
+                FormalExpr::Quant {
+                    kind: *kind,
+                    var: var.clone(),
+                    ty: ty.clone(),
+                    body: Box::new(subst_formal_ident(body, target, replacement, param_names)),
+                }
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn conjoin_formal(exprs: &[FormalExpr]) -> FormalExpr {
+    let mut iter = exprs.iter().cloned();
+    let Some(first) = iter.next() else {
+        return FormalExpr::Bool(true);
+    };
+    iter.fold(first, |acc, next| FormalExpr::Binary {
+        op: FormalBinOp::And,
+        lhs: Box::new(acc),
+        rhs: Box::new(next),
+    })
+}
+
+fn imply_formal(hyps: &[FormalExpr], concl: FormalExpr) -> FormalExpr {
+    let mut acc = concl;
+    for h in hyps.iter().rev() {
+        acc = FormalExpr::Binary {
+            op: FormalBinOp::Implies,
+            lhs: Box::new(h.clone()),
+            rhs: Box::new(acc),
+        };
+    }
+    acc
+}
+
+/// Strict per-root Lean 4 exporter (`ProofPolicy::StrictLean` / `ProofPolicy::Lean`):
+/// exports EVERY supported `#lemma`, `#law`, AND pure loop-free Body-IR `#spec` (`ensures` &
+/// `no_trap`) with exact `root_obligation` mapping, excluding illegal/bodyless `#model`s and
+/// recording every unsupported root cleanly in `skipped_unsupported`.
+pub fn export_lean_module_for_strict(
+    spec: &SpecModule,
+    verified: Option<&VerifiedModule>,
+    out_dir: &Path,
+    pointer_width: u32,
+    illegal_models: &BTreeSet<String>,
+) -> Result<LeanStrictExport, String> {
+    let pw = normalize_pointer_width(pointer_width);
+    fs::create_dir_all(out_dir).map_err(|e| {
+        format!(
+            "failed to create Lean export directory {}: {e}",
+            out_dir.display()
+        )
+    })?;
+
+    let mut result = LeanStrictExport::default();
+    let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut allowed_models: BTreeSet<String> = BTreeSet::new();
+    let mut defs_block = String::new();
+    let mut simp_lemmas: Vec<String> = Vec::new();
+
+    for m in &spec.models {
+        if illegal_models.contains(&m.name) || m.body.is_none() {
+            continue;
+        }
+        let lean_name = lean_decl_name(&m.name);
+        if !is_valid_lean_ident(&lean_name)
+            || !m.params.iter().all(|(p, _)| is_valid_lean_ident(p))
+            || used_decl_names.contains_key(&lean_name)
+        {
+            continue;
+        }
+        if let Ok(rendered) = try_render_lean_model(m, pw, false) {
+            used_decl_names.insert(lean_name.clone(), m.name.clone());
+            allowed_models.insert(m.name.clone());
+            defs_block.push_str(&rendered);
+            defs_block.push_str("\n\n");
+            simp_lemmas.push(lean_name);
+        }
+    }
+    for std_rule in [
+        "List.filter_append",
+        "List.map_append",
+        "List.append_assoc",
+        "List.nil_append",
+        "List.append_nil",
+    ] {
+        simp_lemmas.push(std_rule.to_owned());
+    }
+    let simp_list = simp_lemmas.join(", ");
+    let transitive_defs_fp = Fingerprint::of(defs_block.as_bytes()).to_hex();
+    let mut used_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // 1. Export `#lemma`s
+    for lemma in &spec.lemmas {
+        let root_ob = format!("lemma::{}", lemma.name);
+        let lean_name = lean_decl_name(&lemma.name);
+        if !is_valid_lean_ident(&lean_name)
+            || !lemma.params.iter().all(|(p, _)| is_valid_lean_ident(p))
+        {
+            result.skipped_unsupported.push((
+                root_ob,
+                format!("invalid Lean identifier in `#lemma {}`", lemma.name),
+            ));
+            continue;
+        }
+        if let Some(prev) = used_decl_names.get(&lean_name) {
+            result.skipped_unsupported.push((
+                root_ob,
+                format!("Lean name collision `{lean_name}` with `{prev}`"),
+            ));
+            continue;
+        }
+        let expr_check = lemma
+            .requires
+            .iter()
+            .chain(lemma.ensures.iter())
+            .try_for_each(|e| validate_expr_for_strict_lean(e, pw, &allowed_models));
+        if let Err(reason) = expr_check {
+            result.skipped_unsupported.push((root_ob, reason));
+            continue;
+        }
+        match build_lean_theorem_sig(
+            &lean_name,
+            &lemma.params,
+            &lemma.requires,
+            &lemma.ensures,
+            pw,
+            false,
+        ) {
+            Ok((canonical_statement, expected_lean_type)) => {
+                used_decl_names.insert(lean_name.clone(), lemma.name.clone());
+                let thm = write_exported_lean_file(
+                    out_dir,
+                    &lemma.name,
+                    root_ob,
+                    &lean_name,
+                    canonical_statement,
+                    expected_lean_type,
+                    &defs_block,
+                    &transitive_defs_fp,
+                    &simp_list,
+                    &mut used_paths,
+                )?;
+                result.exported.push(thm);
+            }
+            Err(reason) => result.skipped_unsupported.push((root_ob, reason)),
+        }
+    }
+
+    // 2. Export `#law`s
+    for law in &spec.laws {
+        let law_display = format!("law::{}", law.name);
+        let root_ob = format!("lemma::{law_display}");
+        let lean_name = lean_decl_name(&law_display);
+        if !is_valid_lean_ident(&lean_name)
+            || !law.params.iter().all(|(p, _)| is_valid_lean_ident(p))
+        {
+            result.skipped_unsupported.push((
+                root_ob,
+                format!("invalid Lean identifier in `#law {}`", law.name),
+            ));
+            continue;
+        }
+        if let Err(reason) = validate_expr_for_strict_lean(&law.prop, pw, &allowed_models) {
+            result.skipped_unsupported.push((root_ob, reason));
+            continue;
+        }
+        match build_lean_theorem_sig(
+            &lean_name,
+            &law.params,
+            &[],
+            std::slice::from_ref(&law.prop),
+            pw,
+            false,
+        ) {
+            Ok((canonical_statement, expected_lean_type)) => {
+                used_decl_names.insert(lean_name.clone(), law_display.clone());
+                let thm = write_exported_lean_file(
+                    out_dir,
+                    &law_display,
+                    root_ob,
+                    &lean_name,
+                    canonical_statement,
+                    expected_lean_type,
+                    &defs_block,
+                    &transitive_defs_fp,
+                    &simp_list,
+                    &mut used_paths,
+                )?;
+                result.exported.push(thm);
+            }
+            Err(reason) => result.skipped_unsupported.push((root_ob, reason)),
+        }
+    }
+
+    // 3. Export supported pure loop-free Body-IR `#spec` clauses (`ensures` & `no_trap`)
+    let ir_mod = verified.map(VerifiedModule::module);
+    for sp in &spec.specs {
+        let target_display = sp.target.join(".");
+        let mut requires: Vec<FormalExpr> = Vec::new();
+        let mut ensures_list: Vec<(usize, FormalExpr)> = Vec::new();
+        let mut has_no_trap = false;
+        let mut ens_idx = 0usize;
+        for c in &sp.clauses {
+            match c {
+                FormalClause::Requires(r) => requires.push(r.clone()),
+                FormalClause::Ensures(e) => {
+                    ensures_list.push((ens_idx, e.clone()));
+                    ens_idx += 1;
+                }
+                FormalClause::NoTrap => has_no_trap = true,
+                _ => {}
+            }
+        }
+        if ensures_list.is_empty() && !has_no_trap {
+            continue;
+        }
+
+        let Some(ir) = ir_mod else {
+            for (ei, _) in &ensures_list {
+                result.skipped_unsupported.push((
+                    spec_clause_key(spec, sp, &format!("ensures_{ei}")),
+                    "no lowered IR module available for `#spec` Lean export".to_owned(),
+                ));
+            }
+            if has_no_trap {
+                result.skipped_unsupported.push((
+                    spec_clause_key(spec, sp, "no_trap"),
+                    "no lowered IR module available for `#spec` Lean export".to_owned(),
+                ));
+            }
+            continue;
+        };
+
+        let Some(func) = ir
+            .functions
+            .iter()
+            .find(|f| f.name == target_display || sp.target.last().is_some_and(|l| f.name == *l))
+        else {
+            for (ei, _) in &ensures_list {
+                result.skipped_unsupported.push((
+                    spec_clause_key(spec, sp, &format!("ensures_{ei}")),
+                    format!("target function `{target_display}` not found in IR"),
+                ));
+            }
+            if has_no_trap {
+                result.skipped_unsupported.push((
+                    spec_clause_key(spec, sp, "no_trap"),
+                    format!("target function `{target_display}` not found in IR"),
+                ));
+            }
+            continue;
+        };
+
+        // Check return & parameter types (must be machine Int or Bool).
+        let mut fn_params: Vec<(String, String)> = Vec::new();
+        let mut param_names: BTreeSet<String> = BTreeSet::new();
+        let mut init_locals: BTreeMap<Local, FormalExpr> = BTreeMap::new();
+        let mut sig_err: Option<String> = None;
+
+        for pi in 0..(func.body.param_count as usize) {
+            let Some(ld) = func.body.locals.get(pi) else {
+                sig_err = Some("missing parameter local in IR".to_owned());
+                break;
+            };
+            let pname = ld
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("_p{pi}"));
+            if !is_valid_lean_ident(&pname) {
+                sig_err = Some(format!(
+                    "parameter `{pname}` of `{target_display}` is not a valid Lean identifier"
+                ));
+                break;
+            }
+            let pty_str = match ir.tys.get(ld.ty) {
+                Some(TyKind::Int(it)) => ir_int_ty_name(*it).to_owned(),
+                Some(TyKind::Bool) => "bool".to_owned(),
+                other => {
+                    sig_err = Some(format!(
+                        "parameter `{pname}` of `{target_display}` has unsupported IR type `{other:?}` for Lean 4 export"
+                    ));
+                    break;
+                }
+            };
+            fn_params.push((pname.clone(), pty_str));
+            param_names.insert(pname.clone());
+            init_locals.insert(Local::from_index(pi), FormalExpr::Ident(pname));
+        }
+
+        if sig_err.is_none()
+            && !matches!(
+                ir.tys.get(func.body.result),
+                Some(TyKind::Int(_) | TyKind::Bool)
+            )
+        {
+            sig_err = Some(format!(
+                "return type of `{target_display}` is unsupported for Lean 4 `#spec` export"
+            ));
+        }
+
+        let mut paths = Vec::new();
+        if sig_err.is_none() {
+            let mut visiting = BTreeSet::new();
+            if let Err(e) = eval_pure_ir_paths_for_lean(
+                func,
+                ir,
+                0,
+                init_locals,
+                Vec::new(),
+                Vec::new(),
+                &mut visiting,
+                0,
+                pw,
+                &mut paths,
+            ) {
+                sig_err = Some(e);
+            }
+        }
+        if sig_err.is_none() && paths.is_empty() {
+            sig_err = Some(format!(
+                "function `{target_display}` produced 0 symbolic paths"
+            ));
+        }
+        if sig_err.is_none() {
+            for r in &requires {
+                if let Err(e) = validate_expr_for_strict_lean(r, pw, &allowed_models) {
+                    sig_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = sig_err {
+            for (ei, _) in &ensures_list {
+                result.skipped_unsupported.push((
+                    spec_clause_key(spec, sp, &format!("ensures_{ei}")),
+                    reason.clone(),
+                ));
+            }
+            if has_no_trap {
+                result
+                    .skipped_unsupported
+                    .push((spec_clause_key(spec, sp, "no_trap"), reason));
+            }
+            continue;
+        }
+
+        // Export `no_trap` theorem if present.
+        if has_no_trap {
+            let root_ob = spec_clause_key(spec, sp, "no_trap");
+            let thm_display = format!("spec::{root_ob}");
+            let lean_name = lean_decl_name(&thm_display);
+            let path_goals: Vec<FormalExpr> = paths
+                .iter()
+                .map(|p| imply_formal(&p.path_conds, conjoin_formal(&p.no_trap_conds)))
+                .collect();
+            let combined_goal = conjoin_formal(&path_goals);
+            match build_lean_theorem_sig(
+                &lean_name,
+                &fn_params,
+                &requires,
+                std::slice::from_ref(&combined_goal),
+                pw,
+                false,
+            ) {
+                Ok((canonical_statement, expected_lean_type)) => {
+                    used_decl_names.insert(lean_name.clone(), thm_display.clone());
+                    let thm = write_exported_lean_file(
+                        out_dir,
+                        &thm_display,
+                        root_ob,
+                        &lean_name,
+                        canonical_statement,
+                        expected_lean_type,
+                        &defs_block,
+                        &transitive_defs_fp,
+                        &simp_list,
+                        &mut used_paths,
+                    )?;
+                    result.exported.push(thm);
+                }
+                Err(reason) => result.skipped_unsupported.push((root_ob, reason)),
+            }
+        }
+
+        // Export each `ensures_i` theorem.
+        for (ei, ens_expr) in &ensures_list {
+            let root_ob = spec_clause_key(spec, sp, &format!("ensures_{ei}"));
+            let mut path_goals: Vec<FormalExpr> = Vec::new();
+            let mut expr_err: Option<String> = None;
+            for p in &paths {
+                let Some(ret_expr) = &p.ret_expr else {
+                    // Trapping path: does not return normally.
+                    continue;
+                };
+                let subst_ens = subst_formal_ident(ens_expr, "result", ret_expr, &param_names);
+                if let Err(e) = validate_expr_for_strict_lean(&subst_ens, pw, &allowed_models) {
+                    expr_err = Some(e);
+                    break;
+                }
+                let mut hyps = p.path_conds.clone();
+                hyps.extend(p.no_trap_conds.iter().cloned());
+                path_goals.push(imply_formal(&hyps, subst_ens));
+            }
+            if let Some(reason) = expr_err {
+                result.skipped_unsupported.push((root_ob, reason));
+                continue;
+            }
+            let combined_goal = conjoin_formal(&path_goals);
+            let thm_display = format!("spec::{root_ob}");
+            let lean_name = lean_decl_name(&thm_display);
+            match build_lean_theorem_sig(
+                &lean_name,
+                &fn_params,
+                &requires,
+                std::slice::from_ref(&combined_goal),
+                pw,
+                false,
+            ) {
+                Ok((canonical_statement, expected_lean_type)) => {
+                    used_decl_names.insert(lean_name.clone(), thm_display.clone());
+                    let thm = write_exported_lean_file(
+                        out_dir,
+                        &thm_display,
+                        root_ob,
+                        &lean_name,
+                        canonical_statement,
+                        expected_lean_type,
+                        &defs_block,
+                        &transitive_defs_fp,
+                        &simp_list,
+                        &mut used_paths,
+                    )?;
+                    result.exported.push(thm);
+                }
+                Err(reason) => result.skipped_unsupported.push((root_ob, reason)),
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Resolves the external `lean` 4 binary path without mutating environment state.
@@ -670,17 +1980,38 @@ pub fn lean_cache_key(exported: &ExportedLeanTheorem, lean_version: &str) -> Fin
         b.update(&(s.len() as u64).to_le_bytes());
         b.update(s.as_bytes());
     };
-    write_str(&mut b, "zil.prove.lean_receipt.v1");
+    write_str(&mut b, "zil.prove.lean_receipt.v2");
     b.update(&PROOF_CACHE_ABI_VERSION.to_le_bytes());
     b.update(&PROOF_KERNEL_VERSION.to_le_bytes());
     b.update(&PROOF_ENCODER_VERSION.to_le_bytes());
     write_str(&mut b, &exported.name);
+    write_str(&mut b, &exported.root_obligation);
     write_str(&mut b, &exported.canonical_statement);
+    write_str(&mut b, &exported.expected_lean_type);
     write_str(&mut b, &exported.statement_fp);
     write_str(&mut b, &exported.transitive_defs_fp);
     write_str(&mut b, &exported.lean_source_sha256);
     write_str(&mut b, lean_version);
     b.digest()
+}
+
+/// Confirms Lean 4 actually elaborated `#check (@<theorem_name> : <expected_type>)` and printed
+/// `<theorem_name> : ...` on stdout (fixing the tautological self-check bug).
+fn verify_lean_check_output(stdout: &str, lean_name: &str) -> Result<(), ComparatorError> {
+    let prefix_plain = format!("{lean_name} : ");
+    let prefix_at = format!("@{lean_name} : ");
+    let confirmed = stdout.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with(&prefix_plain) || t.starts_with(&prefix_at)
+    });
+    if confirmed {
+        Ok(())
+    } else {
+        Err(ComparatorError::StatementMismatch {
+            expected: format!("Lean `#check (@{lean_name} : ...)` confirmation on stdout"),
+            actual: stdout.trim().to_owned(),
+        })
+    }
 }
 
 /// Strictly parses `#print axioms <name>` output emitted by real Lean 4 execution.
@@ -769,7 +2100,8 @@ fn parse_lean_printed_axioms(
 }
 
 /// Actually executes the external `lean` 4 binary on `exported.file_path`, parses its
-/// `#print axioms` output, builds a verified [`LeanProofReceipt`], and runs all Comparator checks.
+/// `#check` and `#print axioms` output, builds a verified [`LeanProofReceipt`], and runs
+/// all Comparator checks.
 ///
 /// If `lean` is NOT installed, returns `Err(ComparatorError::LeanBinaryNotFound)`
 /// (NEVER faking `proof_object_checked = true` without executing Lean!).
@@ -780,18 +2112,12 @@ pub fn run_lean_verifier(
 }
 
 /// Executes or safely replays an external Lean 4 verification receipt using `cache`.
-///
-/// On cache hit, ALWAYS re-runs all 5 independent checks in [`verify_lean_receipt`] against
-/// the live [`ExportedLeanTheorem`] and live on-disk `.lean` file SHA-256! On any failure
-/// (tampered `.lean` file, mismatched statement/defs, forbidden axiom, etc.), increments
-/// `stats.lean_replay_rejections`, evicts the stale cache entry, and falls back to fresh
-/// [`run_lean_verifier`] execution.
 pub fn run_lean_verifier_with_cache(
     exported: &ExportedLeanTheorem,
     cache: Option<&dyn ProofReuseCache>,
     stats: Option<&mut ProofReuseStats>,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
-    run_lean_verifier_with_bin_and_cache(exported, None, cache, stats)
+    run_lean_verifier_with_policy_and_cache(exported, None, cache, stats, false)
 }
 
 /// Executes or safely replays an external Lean 4 receipt with an explicit binary override.
@@ -799,7 +2125,21 @@ pub fn run_lean_verifier_with_bin_and_cache(
     exported: &ExportedLeanTheorem,
     bin_override: Option<&Path>,
     cache: Option<&dyn ProofReuseCache>,
+    stats: Option<&mut ProofReuseStats>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    run_lean_verifier_with_policy_and_cache(exported, bin_override, cache, stats, false)
+}
+
+/// Executes or replays an external Lean 4 verifier with explicit live-recheck enforcement.
+/// When `require_live_recheck == true` (e.g. `ProofPolicy::StrictLean`), disk/cached JSON
+/// receipts are NEVER trusted blindly: `lean` is always re-invoked live on the self-contained
+/// `.lean` file on disk!
+pub fn run_lean_verifier_with_policy_and_cache(
+    exported: &ExportedLeanTheorem,
+    bin_override: Option<&Path>,
+    cache: Option<&dyn ProofReuseCache>,
     mut stats: Option<&mut ProofReuseStats>,
+    require_live_recheck: bool,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
     let lean_ver = match bin_override {
         Some(p) => live_lean_version_for_bin(Some(p)),
@@ -807,8 +2147,10 @@ pub fn run_lean_verifier_with_bin_and_cache(
     };
     let key = lean_cache_key(exported, &lean_ver);
 
-    // Fail-closed: if the live Lean binary is unavailable, NEVER replay a cached receipt!
-    if lean_ver != "lean-unavailable"
+    // Fail-closed: if the live Lean binary is unavailable OR `require_live_recheck` is active,
+    // NEVER bypass live `lean` execution using a cached JSON receipt!
+    if !require_live_recheck
+        && lean_ver != "lean-unavailable"
         && let Some(c) = cache
     {
         let cached = c.get_lean_for_version(key, &lean_ver);
@@ -848,6 +2190,18 @@ pub fn run_lean_verifier_with_bin_and_cache(
         c.put_lean_for_version(key, receipt.clone(), &lean_ver);
     }
     Ok((receipt, rec))
+}
+
+/// Verifies a disk-loaded [`LeanProofReceipt`] by FIRST running all static Comparator checks
+/// AND THEN unconditionally re-invoking live `lean` on the actual `.lean` file on disk.
+/// Prevents forged JSON receipts (`exit_code: 0`) from ever passing cross-process replay!
+pub fn verify_lean_disk_receipt_live(
+    exported: &ExportedLeanTheorem,
+    receipt: &LeanProofReceipt,
+    bin_override: Option<&Path>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    let _ = verify_lean_receipt(exported, receipt)?;
+    run_lean_verifier_with_bin(exported, bin_override)
 }
 
 /// Executes the external Lean 4 verifier using `bin_override` if provided, or [`resolve_lean_binary`].
@@ -898,14 +2252,26 @@ pub fn run_lean_verifier_with_bin(
     let exit_code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stdout.contains("uses 'sorry'") || stderr.contains("uses 'sorry'") {
+    if stdout.contains("uses 'sorry'")
+        || stderr.contains("uses 'sorry'")
+        || stdout.contains("uses `sorry`")
+        || stderr.contains("uses `sorry`")
+    {
         return Err(ComparatorError::ForbiddenAxiom {
             axiom: "sorryAx".to_owned(),
         });
     }
     let lean_name = lean_decl_name(&exported.name);
     let used_axioms = if exit_code == 0 {
-        parse_lean_printed_axioms(&stdout, &lean_name)?
+        let axioms = parse_lean_printed_axioms(&stdout, &lean_name)?;
+        let allowed: BTreeSet<&str> = ALLOWED_LEAN_AXIOMS.iter().copied().collect();
+        for ax in &axioms {
+            if !allowed.contains(ax.as_str()) {
+                return Err(ComparatorError::ForbiddenAxiom { axiom: ax.clone() });
+            }
+        }
+        verify_lean_check_output(&stdout, &lean_name)?;
+        axioms
     } else {
         Vec::new()
     };
@@ -923,8 +2289,53 @@ pub fn run_lean_verifier_with_bin(
     Ok((receipt, rec))
 }
 
+/// Checks that the on-disk `.lean` file contains the required `#check` and `#print axioms`
+/// lines for `exported` and contains no forbidden `sorry` or top-level `axiom ` declarations.
+fn audit_lean_source_integrity(
+    exported: &ExportedLeanTheorem,
+    disk_source: &str,
+) -> Result<(), ComparatorError> {
+    let lean_name = lean_decl_name(&exported.name);
+    for line in disk_source.lines() {
+        let t = line.trim();
+        if t.starts_with("--") {
+            continue;
+        }
+        if t.starts_with("axiom ") || t.starts_with("unsafe ") {
+            return Err(ComparatorError::ForbiddenAxiom {
+                axiom: format!("forbidden declaration in exported Lean file: `{t}`"),
+            });
+        }
+        if t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == "sorry")
+        {
+            return Err(ComparatorError::ForbiddenAxiom {
+                axiom: "sorryAx".to_owned(),
+            });
+        }
+    }
+    let expected_print = format!("#print axioms {lean_name}");
+    if !disk_source.lines().any(|l| l.trim() == expected_print) {
+        return Err(ComparatorError::ForbiddenAxiom {
+            axiom: format!("missing `{expected_print}` in exported Lean file"),
+        });
+    }
+    if !exported.expected_lean_type.is_empty() {
+        let expected_check = format!("#check (@{lean_name} : {})", exported.expected_lean_type);
+        if !disk_source.lines().any(|l| l.trim() == expected_check) {
+            return Err(ComparatorError::StatementMismatch {
+                expected: expected_check,
+                actual: "missing exact `#check (@thm : <expected_type>)` directive in `.lean` file"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Executes all 5 independent checks of the Lean Comparator on an external receipt.
-/// Rejects: mismatched theorem names, missing/tampered `.lean` disk files, weakened statements,
+/// Rejects: mismatched theorem names, missing/tampered `.lean` disk files, missing `#check`/
+/// `#print axioms` directives, `sorry`/`axiom` declarations, weakened statements,
 /// tampered definition fingerprints, `sorryAx`/forbidden axioms, non-zero exit codes, and
 /// hand-fabricated receipts where `executed_lean_binary == false`.
 pub fn verify_lean_receipt(
@@ -961,6 +2372,9 @@ pub fn verify_lean_receipt(
             actual: receipt.checked_file_sha256.clone(),
         });
     }
+    let disk_source = String::from_utf8_lossy(&disk_bytes);
+    audit_lean_source_integrity(exported, &disk_source)?;
+
     // Check 1: Structural statement AST equality (exact canonical theorem match).
     if receipt.checked_statement.trim() != exported.canonical_statement.trim() {
         return Err(ComparatorError::StatementMismatch {

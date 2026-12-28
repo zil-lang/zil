@@ -37,13 +37,15 @@ use zil_syntax::ast::{FormalItem, Module};
 pub use classify::{ArithTrapSite, FnSemanticProfile, classify_module};
 pub use domain::{DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations};
 pub use kernel::{
-    KernelViolation, StateVersionTracker, check_k3_strict_positivity, check_proof_kernel,
-    check_proof_kernel_with_cache,
+    KernelViolation, StateVersionTracker, check_k3_strict_positivity,
+    check_model_recursion_legality, check_proof_kernel, check_proof_kernel_with_cache,
 };
 pub use lean_comparator::{
-    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, export_lean_module, lean_cache_key,
+    ComparatorError, ExportedLeanTheorem, LeanProofReceipt, LeanStrictExport, export_lean_module,
+    export_lean_module_for_strict, export_lean_module_with_width, lean_cache_key,
     live_lean_version, resolve_lean_binary, run_lean_verifier, run_lean_verifier_with_bin,
-    run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache, verify_lean_receipt,
+    run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache,
+    run_lean_verifier_with_policy_and_cache, verify_lean_disk_receipt_live, verify_lean_receipt,
 };
 pub use ledger::{
     AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationStatus, ProofPolicy,
@@ -431,10 +433,16 @@ pub fn prove_program_with_cache(
         }
     }
 
-    // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean`)
-    //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent
-    //    OR if 0 Lean theorems were exported for a module with formal specs!).
+    // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean` / `StrictLean`)
+    //    and real external `lean` execution (fail-closed if `lean` is absent, if 0 Lean theorems
+    //    were exported for a module with formal specs, or if ANY root obligation is uncovered
+    //    under `ProofPolicy::StrictLean`).
     if !ledger.cancelled {
+        let explicit_lean_policy = matches!(
+            opts.policy,
+            Some(ProofPolicy::Lean | ProofPolicy::StrictLean)
+        );
+        let is_strict_lean = matches!(opts.policy, Some(ProofPolicy::StrictLean));
         let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
             if eff_level == VerificationLevel::Lean {
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -448,29 +456,76 @@ pub fn prove_program_with_cache(
                 None
             }
         });
+        let mut strict_skipped_roots: Vec<(String, String)> = Vec::new();
         exported_lean = if let Some(dir) = &lean_out_dir {
-            match export_lean_module(&spec, dir) {
-                Ok(list) => list,
-                Err(e) => {
-                    ledger.record_obligation(
-                        format!("lean_export::{module_name}"),
-                        "lean-export",
-                        ObligationStatus::Failed,
-                        e.clone(),
-                        None,
-                    );
-                    let ob = format!("lean_export::{module_name}");
-                    ledger.failures.push(FailureRecord {
-                        obligation: ob.clone(),
-                        owner: Some(module_name.to_owned()),
-                        clause: Some(ob),
-                        path_id: None,
-                        phase: "lean-export".to_owned(),
-                        kind: FailureKind::SpecOrInputError,
-                        reason: e,
-                        counterexample: None,
-                    });
-                    Vec::new()
+            if explicit_lean_policy {
+                let illegal_models = if spec.models.is_empty()
+                    && spec.trait_contracts.iter().all(|t| t.models.is_empty())
+                    && spec.impl_bindings.iter().all(|b| b.models.is_empty())
+                {
+                    BTreeSet::new()
+                } else {
+                    check_model_recursion_legality(
+                        &spec,
+                        Some(verified.module()),
+                        opts.solver,
+                        eff_strict,
+                        pw,
+                    )
+                    .0
+                };
+                match export_lean_module_for_strict(&spec, Some(verified), dir, pw, &illegal_models)
+                {
+                    Ok(strict_exp) => {
+                        strict_skipped_roots = strict_exp.skipped_unsupported;
+                        strict_exp.exported
+                    }
+                    Err(e) => {
+                        let ob = format!("lean_export::{module_name}");
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "lean-export",
+                            ObligationStatus::Failed,
+                            e.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob.clone(),
+                            owner: Some(module_name.to_owned()),
+                            clause: Some(ob),
+                            path_id: None,
+                            phase: "lean-export".to_owned(),
+                            kind: FailureKind::SpecOrInputError,
+                            reason: e,
+                            counterexample: None,
+                        });
+                        Vec::new()
+                    }
+                }
+            } else {
+                match export_lean_module_with_width(&spec, dir, pw) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        let ob = format!("lean_export::{module_name}");
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "lean-export",
+                            ObligationStatus::Failed,
+                            e.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob.clone(),
+                            owner: Some(module_name.to_owned()),
+                            clause: Some(ob),
+                            path_id: None,
+                            phase: "lean-export".to_owned(),
+                            kind: FailureKind::SpecOrInputError,
+                            reason: e,
+                            counterexample: None,
+                        });
+                        Vec::new()
+                    }
                 }
             }
         } else {
@@ -478,13 +533,14 @@ pub fn prove_program_with_cache(
         };
 
         if eff_level == VerificationLevel::Lean {
-            if exported_lean.is_empty() {
+            if exported_lean.is_empty() && (!explicit_lean_policy || !ledger.obligations.is_empty())
+            {
                 ledger.record_obligation(
                     format!("lean_coverage::{module_name}"),
                     "lean4-comparator",
                     ObligationStatus::Unsupported,
                     format!(
-                        "L4 Lean external verification requested for `{module_name}`, but 0 Lean theorems were exported/verified (function `#spec` obligations are not yet exported to Lean 4)"
+                        "L4 Lean external verification requested for `{module_name}`, but 0 Lean theorems were exported/verified"
                     ),
                     None,
                 );
@@ -503,20 +559,42 @@ pub fn prove_program_with_cache(
                     path_id: thm.name.clone(),
                     exit_phase: "lean4-comparator".to_owned(),
                 };
-                match run_lean_verifier_with_cache(thm, cache, Some(&mut reuse_stats)) {
+                match run_lean_verifier_with_policy_and_cache(
+                    thm,
+                    None,
+                    cache,
+                    Some(&mut reuse_stats),
+                    is_strict_lean,
+                ) {
                     Ok((_, rec)) => {
                         let origin = rec.origin;
                         let steps = rec.steps;
+                        let detail = format!(
+                            "verified by real `lean` execution on {}",
+                            thm.file_path.display()
+                        );
                         ledger.record_obligation(
                             rec.obligation.clone(),
                             "lean4-comparator",
                             ObligationStatus::ProvedLeanExternal,
-                            format!(
-                                "verified by real `lean` execution on {}",
-                                thm.file_path.display()
-                            ),
+                            detail.clone(),
                             None,
                         );
+                        if explicit_lean_policy
+                            && !thm.root_obligation.is_empty()
+                            && ledger
+                                .obligations
+                                .iter()
+                                .any(|o| o.name == thm.root_obligation)
+                        {
+                            ledger.record_obligation(
+                                thm.root_obligation.clone(),
+                                "lean4-comparator",
+                                ObligationStatus::ProvedLeanExternal,
+                                detail,
+                                None,
+                            );
+                        }
                         ledger.lean_checked_theorems.push(rec);
                         observed_goals.push(ObservedProofGoal {
                             owner_def: lean_slice.owner_def,
@@ -592,6 +670,117 @@ pub fn prove_program_with_cache(
                             origin: ProofOrigin::Fresh,
                         });
                     }
+                }
+            }
+
+            // Upgrade per-path SMT sub-obligations (`no_trap::<target>::*`, `<target>::spec_ensures_*`)
+            // ONLY when ALL corresponding parent `#spec` root obligations for `<target>` were
+            // genuinely verified as `ProvedLeanExternal` (never overwriting `Failed`!).
+            if explicit_lean_policy {
+                let mut no_trap_all_lean: std::collections::BTreeMap<String, bool> =
+                    std::collections::BTreeMap::new();
+                let mut ensures_all_lean: std::collections::BTreeMap<String, bool> =
+                    std::collections::BTreeMap::new();
+                for o in &ledger.obligations {
+                    if let Some(rest) = o.name.strip_prefix("spec_clause::")
+                        && let Some((target_part, tail)) = rest.split_once("::")
+                    {
+                        let is_lean = o.status == ObligationStatus::ProvedLeanExternal;
+                        if tail == "no_trap" || tail.ends_with("::no_trap") {
+                            let entry = no_trap_all_lean
+                                .entry(target_part.to_owned())
+                                .or_insert(true);
+                            *entry &= is_lean;
+                        } else if tail.starts_with("ensures_") || tail.contains("::ensures_") {
+                            let entry = ensures_all_lean
+                                .entry(target_part.to_owned())
+                                .or_insert(true);
+                            *entry &= is_lean;
+                        }
+                    }
+                }
+                let mut to_upgrade: Vec<String> = Vec::new();
+                for o in &ledger.obligations {
+                    if matches!(
+                        o.status,
+                        ObligationStatus::Failed
+                            | ObligationStatus::ProvedLeanExternal
+                            | ObligationStatus::TrustedAxiom
+                    ) {
+                        continue;
+                    }
+                    if let Some(rest) = o.name.strip_prefix("no_trap::")
+                        && let Some((target_part, _)) = rest.split_once("::")
+                        && no_trap_all_lean.get(target_part) == Some(&true)
+                    {
+                        to_upgrade.push(o.name.clone());
+                    } else if let Some((target_part, tail)) = o.name.split_once("::")
+                        && tail.starts_with("spec_ensures_")
+                        && ensures_all_lean.get(target_part) == Some(&true)
+                    {
+                        to_upgrade.push(o.name.clone());
+                    }
+                }
+                for ob_name in to_upgrade {
+                    ledger.record_obligation(
+                        ob_name,
+                        "lean4-comparator",
+                        ObligationStatus::ProvedLeanExternal,
+                        "discharged by Lean 4 verification of parent `#spec` root obligation",
+                        None,
+                    );
+                }
+            }
+
+            // Under `ProofPolicy::StrictLean`, EVERY non-axiom root obligation MUST be verified
+            // by Lean 4 (never letting 1 true `#lemma` mask an SMT-only or unsupported `#spec`!).
+            if is_strict_lean {
+                let mut uncovered: Vec<(String, String)> = Vec::new();
+                for (root_ob, reason) in strict_skipped_roots {
+                    let already_failed = ledger
+                        .obligations
+                        .iter()
+                        .any(|o| o.name == root_ob && o.status == ObligationStatus::Failed);
+                    if !already_failed {
+                        uncovered.push((
+                            format!("lean_coverage::{root_ob}"),
+                            format!(
+                                "StrictLean coverage incomplete: root `{root_ob}` not exported to Lean 4 ({reason})"
+                            ),
+                        ));
+                    }
+                }
+                for o in &ledger.obligations {
+                    if o.name.starts_with("lean_coverage::")
+                        || o.name.starts_with("lean::")
+                        || matches!(
+                            o.status,
+                            ObligationStatus::ProvedLeanExternal
+                                | ObligationStatus::Failed
+                                | ObligationStatus::TrustedAxiom
+                        )
+                    {
+                        continue;
+                    }
+                    let cov_name = format!("lean_coverage::{}", o.name);
+                    if !uncovered.iter().any(|(n, _)| n == &cov_name) {
+                        uncovered.push((
+                            cov_name,
+                            format!(
+                                "StrictLean coverage incomplete: root `{}` ended with `{:?}` instead of `ProvedLeanExternal`",
+                                o.name, o.status
+                            ),
+                        ));
+                    }
+                }
+                for (cov_name, detail) in uncovered {
+                    ledger.record_obligation(
+                        cov_name,
+                        "lean4-comparator",
+                        ObligationStatus::Unsupported,
+                        detail,
+                        None,
+                    );
                 }
             }
         }

@@ -22,6 +22,10 @@
 //!   equational normalization (`filter`/`map`/`++` laws), `calc`, `rw`, `apply`, and
 //!   Trait method contracts / `#law` obligations.
 
+use crate::domain::{
+    DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations,
+};
+use crate::expr::{FloatWidth, IntWidth, LogicExpr, LogicTy, resolve_formal_ty};
 use crate::ledger::{
     AxiomEntry, FailureKind, FailureRecord, ObligationStatus, ProofRecord, TrustLedger,
 };
@@ -31,12 +35,14 @@ use crate::reuse::{
     compute_lemma_dependency_slice, fp_law_contract, fp_lemma_contract, goal_result_fp,
     normalize_pointer_width,
 };
-use crate::smt::{SmtSolver, SmtVc, check_vc_with_cache};
+use crate::smt::{SmtSolver, SmtVc, check_vc, check_vc_with_cache};
 use crate::spec_ir::SpecModule;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
+use zil_ir::body::Module as IrModule;
 use zil_syntax::formal::{
-    FormalBinOp, FormalClause, FormalExpr, FormalUnOp, LemmaDecl, ModelFnDecl, ProofStep,
+    FormalBinOp, FormalClause, FormalExpr, FormalInt, FormalUnOp, LawDecl, LemmaDecl, ModelFnDecl,
+    ProofStep,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +53,10 @@ pub enum KernelViolation {
     },
     K2NonTerminatingLemma {
         name: String,
+        reason: String,
+    },
+    K2IllegalRecursiveModel {
+        models: Vec<String>,
         reason: String,
     },
     K3NegativeInductive {
@@ -85,6 +95,7 @@ impl KernelViolation {
     pub fn failure_kind(&self) -> FailureKind {
         match self {
             Self::SmtBackendFailed { kind, .. } => *kind,
+            Self::K2IllegalRecursiveModel { .. } => FailureKind::SpecOrInputError,
             _ => FailureKind::KernelViolation,
         }
     }
@@ -98,6 +109,13 @@ impl std::fmt::Display for KernelViolation {
             }
             KernelViolation::K2NonTerminatingLemma { name, reason } => {
                 write!(f, "[K2] non-terminating lemma `{name}`: {reason}")
+            }
+            KernelViolation::K2IllegalRecursiveModel { models, reason } => {
+                write!(
+                    f,
+                    "[F4] illegal recursive `#model` definition(s) [{}]: {reason}",
+                    models.join(", ")
+                )
             }
             KernelViolation::K3NegativeInductive { name, reason } => {
                 write!(f, "[K3] non-strictly-positive inductive `{name}`: {reason}")
@@ -352,37 +370,18 @@ pub fn check_proof_kernel_with_cache(
         }
     }
 
-    // K6: Build lemma/law dependency graph and reject cycles.
-    let mut lemma_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let lemma_names: BTreeSet<String> = spec.lemmas.iter().map(|l| l.name.clone()).collect();
-    for l in &spec.lemmas {
-        let mut deps = BTreeSet::new();
-        collect_proof_step_deps(&l.proof, &lemma_names, &mut deps);
-        if let Some(expr) = &l.body_expr {
-            collect_expr_call_deps(expr, &lemma_names, &mut deps);
-        }
-        // Self-calls are checked by K2 (termination); cross-lemma cycles by K6.
-        deps.remove(&l.name);
-        lemma_deps.insert(l.name.clone(), deps);
-    }
-    let mut cyclic_lemmas: BTreeSet<String> = BTreeSet::new();
-    if let Some(cycle) = find_cycle(&lemma_deps) {
-        for c in &cycle {
-            cyclic_lemmas.insert(c.clone());
-        }
-        violations.push(KernelViolation::K6CircularLemmaDependency { cycle });
-    }
+    let ir_mod = verified.map(VerifiedModule::module);
 
-    // Fail-closed: every K3/K4/K6/K7 violation MUST be recorded in TrustLedger.obligations & failures!
+    // Fail-closed: every K3/K4/K7 violation MUST be recorded in TrustLedger.obligations & failures!
     for v in &violations {
+        let ob = format!("proof_kernel::{}", spec.module_name);
         ledger.record_obligation(
-            format!("proof_kernel::{}", spec.module_name),
+            ob.clone(),
             "proof-kernel",
             ObligationStatus::Failed,
             v.to_string(),
             None,
         );
-        let ob = format!("proof_kernel::{}", spec.module_name);
         ledger.failures.push(FailureRecord {
             obligation: ob.clone(),
             owner: Some(spec.module_name.clone()),
@@ -395,146 +394,121 @@ pub fn check_proof_kernel_with_cache(
         });
     }
 
-    // Build model map for equational unfolding.
+    // F4: Recursive `#model` Legality & Well-Foundedness Checker (Item 15 & §6.1).
+    // Invoked BEFORE any `#model` definition equation is registered, unfolded, or used!
+    let (illegal_models, verified_recursive_models, model_violations) =
+        check_model_recursion_legality_full(spec, ir_mod, solver, strict, pw);
+    for mv in model_violations {
+        if let KernelViolation::K2IllegalRecursiveModel {
+            models: ref bad_ms, ..
+        } = mv
+        {
+            for mname in bad_ms {
+                let ob = format!("model_wf::{mname}");
+                ledger.record_obligation(
+                    ob.clone(),
+                    "model-wf",
+                    ObligationStatus::Failed,
+                    mv.to_string(),
+                    None,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob.clone(),
+                    owner: Some(mname.clone()),
+                    clause: Some(ob),
+                    path_id: None,
+                    phase: "model-wf".to_owned(),
+                    kind: mv.failure_kind(),
+                    reason: mv.to_string(),
+                    counterexample: None,
+                });
+            }
+        }
+        violations.push(mv);
+    }
+
+    // Build valid model map EXCLUDING every unverified/illegal recursive `#model`!
     let mut models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
     for m in &spec.models {
-        models.insert(m.name.clone(), m);
-    }
-    for tc in &spec.trait_contracts {
-        for m in &tc.models {
+        if !illegal_models.contains(&m.name) {
             models.insert(m.name.clone(), m);
         }
     }
+    for tc in &spec.trait_contracts {
+        for m in &tc.models {
+            if !illegal_models.contains(&m.name) {
+                models.insert(m.name.clone(), m);
+            }
+        }
+    }
+    for ib in &spec.impl_bindings {
+        for m in &ib.models {
+            if !illegal_models.contains(&m.name) {
+                models.insert(m.name.clone(), m);
+            }
+        }
+    }
 
-    // Seed proved theorem table with declared `#axiom` statements (never bare names!).
+    // Seed proved theorem table with declared `#axiom` statements (never bare names!),
+    // recording each axiom's own name in `used_assumptions` for transitive taint tracking (§7.1).
     let mut proved_theorems: BTreeMap<String, ProvedTheorem> = BTreeMap::new();
     for ax in &spec.axioms {
+        let mut used_assumptions = BTreeSet::new();
+        used_assumptions.insert(ax.name.clone());
         proved_theorems.insert(
             ax.name.clone(),
             ProvedTheorem {
                 params: ax.params.iter().map(|(n, _)| n.clone()).collect(),
                 requires: Vec::new(),
                 ensures: vec![ax.prop.clone()],
+                used_assumptions,
             },
         );
     }
 
-    // K1 + K2 + K8: Check every `#lemma` (ALL ensures clauses!).
-    for lemma in &spec.lemmas {
-        let contract_fp = fp_lemma_contract(lemma);
-        if cyclic_lemmas.contains(&lemma.name) {
-            lemma_summaries.insert(
-                lemma.name.clone(),
-                LemmaDepSummary {
-                    contract_fp,
-                    proved: false,
-                    satisfies_strict: false,
-                },
-            );
-            continue;
+    // K6: Unified Tarjan SCC & topological ordering over BOTH `#lemma` AND `#law`!
+    enum TheoremItem<'a> {
+        Lemma(&'a LemmaDecl),
+        Law(&'a LawDecl),
+    }
+    let mut theorem_nodes: Vec<String> = Vec::new();
+    let mut theorem_map: BTreeMap<String, TheoremItem<'_>> = BTreeMap::new();
+    let mut all_theorem_names: BTreeSet<String> = BTreeSet::new();
+    for l in &spec.lemmas {
+        if all_theorem_names.insert(l.name.clone()) {
+            theorem_nodes.push(l.name.clone());
+            theorem_map.insert(l.name.clone(), TheoremItem::Lemma(l));
         }
-        let owner_slice = compute_lemma_dependency_slice(lemma, spec, &lemma_summaries, pw);
-        let goal_key = ProofGoalKey {
-            owner_def: owner_slice.owner_def.clone(),
-            program_point: "lemma".to_owned(),
-            obligation_kind: "lemma".to_owned(),
-            path_id: "summary".to_owned(),
-            exit_phase: "kernel".to_owned(),
-        };
-        match check_single_lemma(
-            lemma,
-            &models,
-            &proved_theorems,
-            &owner_slice,
-            pw,
-            solver,
-            strict,
-            cache,
-            stats,
-        ) {
-            Ok((rec, status)) => {
-                let origin = rec.origin;
-                let steps = rec.steps;
-                proved_theorems.insert(
-                    lemma.name.clone(),
-                    ProvedTheorem {
-                        params: lemma.params.iter().map(|(n, _)| n.clone()).collect(),
-                        requires: lemma.requires.clone(),
-                        ensures: lemma.ensures.clone(),
-                    },
-                );
-                lemma_summaries.insert(
-                    lemma.name.clone(),
-                    LemmaDepSummary {
-                        contract_fp,
-                        proved: status.satisfies_unbounded(strict),
-                        satisfies_strict: status.satisfies_strict(),
-                    },
-                );
-                ledger.record_obligation(
-                    rec.obligation.clone(),
-                    "proof-kernel",
-                    status,
-                    format!("checked by {}", rec.engine),
-                    None,
-                );
-                ledger.kernel_checked_lemmas.push(rec);
-                observed_goals.push(ObservedProofGoal {
-                    owner_def: owner_slice.owner_def,
-                    goal_key,
-                    contract_fp,
-                    result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
-                    dependency_slice_fp: owner_slice.dependency_slice_fp,
-                    deps: owner_slice.deps,
-                    status,
-                    origin,
-                });
-            }
-            Err(v) => {
-                lemma_summaries.insert(
-                    lemma.name.clone(),
-                    LemmaDepSummary {
-                        contract_fp,
-                        proved: false,
-                        satisfies_strict: false,
-                    },
-                );
-                ledger.record_obligation(
-                    format!("lemma::{}", lemma.name),
-                    "proof-kernel",
-                    ObligationStatus::Failed,
-                    v.to_string(),
-                    None,
-                );
-                let ob = format!("lemma::{}", lemma.name);
-                ledger.failures.push(FailureRecord {
-                    obligation: ob.clone(),
-                    owner: Some(lemma.name.clone()),
-                    clause: Some(ob),
-                    path_id: Some(goal_key.path_id.clone()),
-                    phase: "proof-kernel".to_owned(),
-                    kind: v.failure_kind(),
-                    reason: v.to_string(),
-                    counterexample: None,
-                });
-                observed_goals.push(ObservedProofGoal {
-                    owner_def: owner_slice.owner_def,
-                    goal_key,
-                    contract_fp,
-                    result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
-                    dependency_slice_fp: owner_slice.dependency_slice_fp,
-                    deps: owner_slice.deps,
-                    status: ObligationStatus::Failed,
-                    origin: ProofOrigin::Fresh,
-                });
-                violations.push(v);
-            }
+    }
+    for law in &spec.laws {
+        if all_theorem_names.insert(law.name.clone()) {
+            theorem_nodes.push(law.name.clone());
+            theorem_map.insert(law.name.clone(), TheoremItem::Law(law));
         }
     }
 
-    // Check every `#law` (including Trait laws).
-    for law in &spec.laws {
-        let synthetic = LemmaDecl {
+    let mut theorem_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for name in &theorem_nodes {
+        let mut deps = BTreeSet::new();
+        match &theorem_map[name] {
+            TheoremItem::Lemma(l) => {
+                collect_proof_step_deps(&l.proof, &all_theorem_names, &mut deps);
+                if let Some(expr) = &l.body_expr {
+                    collect_expr_call_deps(expr, &all_theorem_names, &mut deps);
+                }
+            }
+            TheoremItem::Law(law) => {
+                collect_proof_step_deps(&law.proof, &all_theorem_names, &mut deps);
+            }
+        }
+        theorem_deps.insert(name.clone(), deps);
+    }
+
+    // Tarjan's SCC returns components in reverse topological order (dependencies BEFORE dependents).
+    let sccs = tarjan_sccs(&theorem_nodes, &theorem_deps);
+
+    let synth_law_lemma = |law: &LawDecl| -> LemmaDecl {
+        LemmaDecl {
             name: format!("law::{}", law.name),
             generics: Vec::new(),
             params: law.params.clone(),
@@ -551,119 +525,608 @@ pub fn check_proof_kernel_with_cache(
             is_public: law.is_public,
             origin: law.origin.clone(),
             span: law.span,
-        };
-        let contract_fp = fp_law_contract(law);
-        let owner_slice = compute_law_dependency_slice(law, spec, &lemma_summaries, pw);
-        let goal_key = ProofGoalKey {
-            owner_def: owner_slice.owner_def.clone(),
-            program_point: "law".to_owned(),
-            obligation_kind: "law".to_owned(),
-            path_id: "summary".to_owned(),
-            exit_phase: "kernel".to_owned(),
-        };
-        match check_single_lemma(
-            &synthetic,
-            &models,
-            &proved_theorems,
-            &owner_slice,
-            pw,
-            solver,
-            strict,
-            cache,
-            stats,
-        ) {
-            Ok((rec, status)) => {
-                let origin = rec.origin;
-                let steps = rec.steps;
-                proved_theorems.insert(
-                    law.name.clone(),
-                    ProvedTheorem {
-                        params: law.params.iter().map(|(n, _)| n.clone()).collect(),
-                        requires: Vec::new(),
-                        ensures: vec![law.prop.clone()],
-                    },
-                );
-                lemma_summaries.insert(
-                    law.name.clone(),
-                    LemmaDepSummary {
-                        contract_fp,
-                        proved: status.satisfies_unbounded(strict),
-                        satisfies_strict: status.satisfies_strict(),
-                    },
-                );
-                ledger.record_obligation(
-                    rec.obligation.clone(),
-                    "trait-law",
-                    status,
-                    format!("checked by {}", rec.engine),
-                    None,
-                );
-                ledger.kernel_checked_lemmas.push(rec);
-                observed_goals.push(ObservedProofGoal {
-                    owner_def: owner_slice.owner_def,
-                    goal_key,
-                    contract_fp,
-                    result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
-                    dependency_slice_fp: owner_slice.dependency_slice_fp,
-                    deps: owner_slice.deps,
-                    status,
-                    origin,
-                });
+        }
+    };
+
+    for scc in sccs {
+        let cyclic = is_cyclic_scc(&scc, &theorem_deps);
+        if !cyclic {
+            let name = &scc[0];
+            match &theorem_map[name] {
+                TheoremItem::Lemma(lemma) => {
+                    let contract_fp = fp_lemma_contract(lemma);
+                    let owner_slice =
+                        compute_lemma_dependency_slice(lemma, spec, &lemma_summaries, pw);
+                    let goal_key = ProofGoalKey {
+                        owner_def: owner_slice.owner_def.clone(),
+                        program_point: "lemma".to_owned(),
+                        obligation_kind: "lemma".to_owned(),
+                        path_id: "summary".to_owned(),
+                        exit_phase: "kernel".to_owned(),
+                    };
+                    match check_single_lemma(
+                        lemma,
+                        &models,
+                        &illegal_models,
+                        &verified_recursive_models,
+                        &proved_theorems,
+                        None,
+                        ir_mod,
+                        &owner_slice,
+                        pw,
+                        solver,
+                        strict,
+                        cache,
+                        stats,
+                    ) {
+                        Ok((rec, status, used_assumptions)) => {
+                            let origin = rec.origin;
+                            let steps = rec.steps;
+                            proved_theorems.insert(
+                                lemma.name.clone(),
+                                ProvedTheorem {
+                                    params: lemma.params.iter().map(|(n, _)| n.clone()).collect(),
+                                    requires: lemma.requires.clone(),
+                                    ensures: lemma.ensures.clone(),
+                                    used_assumptions: used_assumptions.clone(),
+                                },
+                            );
+                            lemma_summaries.insert(
+                                lemma.name.clone(),
+                                LemmaDepSummary {
+                                    contract_fp,
+                                    proved: status.satisfies_unbounded(strict),
+                                    satisfies_strict: status.satisfies_strict(),
+                                },
+                            );
+                            ledger.record_obligation(
+                                rec.obligation.clone(),
+                                "proof-kernel",
+                                status,
+                                format!("checked by {}", rec.engine),
+                                None,
+                            );
+                            for ax in &used_assumptions {
+                                ledger.mark_obligation_assumption(&rec.obligation, ax.clone());
+                            }
+                            ledger.kernel_checked_lemmas.push(rec);
+                            observed_goals.push(ObservedProofGoal {
+                                owner_def: owner_slice.owner_def,
+                                goal_key,
+                                contract_fp,
+                                result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+                                dependency_slice_fp: owner_slice.dependency_slice_fp,
+                                deps: owner_slice.deps,
+                                status,
+                                origin,
+                            });
+                        }
+                        Err(v) => {
+                            lemma_summaries.insert(
+                                lemma.name.clone(),
+                                LemmaDepSummary {
+                                    contract_fp,
+                                    proved: false,
+                                    satisfies_strict: false,
+                                },
+                            );
+                            let ob = format!("lemma::{}", lemma.name);
+                            ledger.record_obligation(
+                                ob.clone(),
+                                "proof-kernel",
+                                ObligationStatus::Failed,
+                                v.to_string(),
+                                None,
+                            );
+                            ledger.failures.push(FailureRecord {
+                                obligation: ob.clone(),
+                                owner: Some(lemma.name.clone()),
+                                clause: Some(ob),
+                                path_id: Some(goal_key.path_id.clone()),
+                                phase: "proof-kernel".to_owned(),
+                                kind: v.failure_kind(),
+                                reason: v.to_string(),
+                                counterexample: None,
+                            });
+                            observed_goals.push(ObservedProofGoal {
+                                owner_def: owner_slice.owner_def,
+                                goal_key,
+                                contract_fp,
+                                result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                                dependency_slice_fp: owner_slice.dependency_slice_fp,
+                                deps: owner_slice.deps,
+                                status: ObligationStatus::Failed,
+                                origin: ProofOrigin::Fresh,
+                            });
+                            violations.push(v);
+                        }
+                    }
+                }
+                TheoremItem::Law(law) => {
+                    let synthetic = synth_law_lemma(law);
+                    let contract_fp = fp_law_contract(law);
+                    let owner_slice = compute_law_dependency_slice(law, spec, &lemma_summaries, pw);
+                    let goal_key = ProofGoalKey {
+                        owner_def: owner_slice.owner_def.clone(),
+                        program_point: "law".to_owned(),
+                        obligation_kind: "law".to_owned(),
+                        path_id: "summary".to_owned(),
+                        exit_phase: "kernel".to_owned(),
+                    };
+                    match check_single_lemma(
+                        &synthetic,
+                        &models,
+                        &illegal_models,
+                        &verified_recursive_models,
+                        &proved_theorems,
+                        None,
+                        ir_mod,
+                        &owner_slice,
+                        pw,
+                        solver,
+                        strict,
+                        cache,
+                        stats,
+                    ) {
+                        Ok((rec, status, used_assumptions)) => {
+                            let origin = rec.origin;
+                            let steps = rec.steps;
+                            proved_theorems.insert(
+                                law.name.clone(),
+                                ProvedTheorem {
+                                    params: law.params.iter().map(|(n, _)| n.clone()).collect(),
+                                    requires: Vec::new(),
+                                    ensures: vec![law.prop.clone()],
+                                    used_assumptions: used_assumptions.clone(),
+                                },
+                            );
+                            lemma_summaries.insert(
+                                law.name.clone(),
+                                LemmaDepSummary {
+                                    contract_fp,
+                                    proved: status.satisfies_unbounded(strict),
+                                    satisfies_strict: status.satisfies_strict(),
+                                },
+                            );
+                            ledger.record_obligation(
+                                rec.obligation.clone(),
+                                "trait-law",
+                                status,
+                                format!("checked by {}", rec.engine),
+                                None,
+                            );
+                            for ax in &used_assumptions {
+                                ledger.mark_obligation_assumption(&rec.obligation, ax.clone());
+                            }
+                            ledger.kernel_checked_lemmas.push(rec);
+                            observed_goals.push(ObservedProofGoal {
+                                owner_def: owner_slice.owner_def,
+                                goal_key,
+                                contract_fp,
+                                result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+                                dependency_slice_fp: owner_slice.dependency_slice_fp,
+                                deps: owner_slice.deps,
+                                status,
+                                origin,
+                            });
+                        }
+                        Err(v) => {
+                            lemma_summaries.insert(
+                                law.name.clone(),
+                                LemmaDepSummary {
+                                    contract_fp,
+                                    proved: false,
+                                    satisfies_strict: false,
+                                },
+                            );
+                            let law_ob = format!("lemma::{}", synthetic.name);
+                            ledger.record_obligation(
+                                law_ob.clone(),
+                                "trait-law",
+                                ObligationStatus::Failed,
+                                v.to_string(),
+                                None,
+                            );
+                            ledger.failures.push(FailureRecord {
+                                obligation: law_ob.clone(),
+                                owner: Some(owner_slice.owner_def.clone()),
+                                clause: Some(law_ob),
+                                path_id: Some(goal_key.path_id.clone()),
+                                phase: "trait-law".to_owned(),
+                                kind: v.failure_kind(),
+                                reason: v.to_string(),
+                                counterexample: None,
+                            });
+                            observed_goals.push(ObservedProofGoal {
+                                owner_def: owner_slice.owner_def,
+                                goal_key,
+                                contract_fp,
+                                result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                                dependency_slice_fp: owner_slice.dependency_slice_fp,
+                                deps: owner_slice.deps,
+                                status: ObligationStatus::Failed,
+                                origin: ProofOrigin::Fresh,
+                            });
+                            violations.push(v);
+                        }
+                    }
+                }
             }
-            Err(v) => {
-                lemma_summaries.insert(
-                    law.name.clone(),
-                    LemmaDepSummary {
+            continue;
+        }
+
+        // Cyclic SCC (`scc.len() > 1` or self-loop): ONLY permit kernel-verified well-founded
+        // induction when EVERY member is a `#lemma` with an explicit `decreases` measure!
+        let all_wf_inductive_lemmas = scc.iter().all(|n| {
+            matches!(
+                theorem_map.get(n),
+                Some(TheoremItem::Lemma(l))
+                    if l.decreases.is_some() && l.body_expr.is_none() && !l.proof.is_empty()
+            )
+        });
+
+        if all_wf_inductive_lemmas {
+            let mut scc_members: BTreeMap<String, SccLemmaSpec> = BTreeMap::new();
+            for n in &scc {
+                if let Some(TheoremItem::Lemma(l)) = theorem_map.get(n) {
+                    scc_members.insert(
+                        l.name.clone(),
+                        SccLemmaSpec {
+                            params: l.params.iter().map(|(p, _)| p.clone()).collect(),
+                            requires: l.requires.clone(),
+                            ensures: l.ensures.clone(),
+                            decreases: l.decreases.clone().expect("checked is_some"),
+                        },
+                    );
+                }
+            }
+
+            let mut scc_results = Vec::new();
+            let mut scc_failed = false;
+            for n in &scc {
+                let TheoremItem::Lemma(lemma) = theorem_map[n] else {
+                    unreachable!()
+                };
+                let contract_fp = fp_lemma_contract(lemma);
+                let owner_slice = compute_lemma_dependency_slice(lemma, spec, &lemma_summaries, pw);
+                let goal_key = ProofGoalKey {
+                    owner_def: owner_slice.owner_def.clone(),
+                    program_point: "lemma".to_owned(),
+                    obligation_kind: "lemma".to_owned(),
+                    path_id: "summary".to_owned(),
+                    exit_phase: "kernel".to_owned(),
+                };
+                let scc_ctx = SccInductCtx {
+                    caller_name: lemma.name.clone(),
+                    caller_decreases: lemma.decreases.clone().expect("checked is_some"),
+                    members: &scc_members,
+                };
+                match check_single_lemma(
+                    lemma,
+                    &models,
+                    &illegal_models,
+                    &verified_recursive_models,
+                    &proved_theorems,
+                    Some(&scc_ctx),
+                    ir_mod,
+                    &owner_slice,
+                    pw,
+                    solver,
+                    strict,
+                    cache,
+                    stats,
+                ) {
+                    Ok((rec, status, used_assumptions)) => {
+                        scc_results.push((
+                            lemma,
+                            contract_fp,
+                            owner_slice,
+                            goal_key,
+                            rec,
+                            status,
+                            used_assumptions,
+                        ));
+                    }
+                    Err(v) => {
+                        scc_failed = true;
+                        lemma_summaries.insert(
+                            lemma.name.clone(),
+                            LemmaDepSummary {
+                                contract_fp,
+                                proved: false,
+                                satisfies_strict: false,
+                            },
+                        );
+                        let ob = format!("lemma::{}", lemma.name);
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "proof-kernel",
+                            ObligationStatus::Failed,
+                            v.to_string(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob.clone(),
+                            owner: Some(lemma.name.clone()),
+                            clause: Some(ob),
+                            path_id: Some(goal_key.path_id.clone()),
+                            phase: "proof-kernel".to_owned(),
+                            kind: v.failure_kind(),
+                            reason: v.to_string(),
+                            counterexample: None,
+                        });
+                        observed_goals.push(ObservedProofGoal {
+                            owner_def: owner_slice.owner_def,
+                            goal_key,
+                            contract_fp,
+                            result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                            dependency_slice_fp: owner_slice.dependency_slice_fp,
+                            deps: owner_slice.deps,
+                            status: ObligationStatus::Failed,
+                            origin: ProofOrigin::Fresh,
+                        });
+                        violations.push(v);
+                    }
+                }
+            }
+
+            if scc_failed {
+                // Soundness: if ANY member of a mutually recursive SCC failed, reject ALL members!
+                for (lemma, contract_fp, owner_slice, goal_key, _, _, _) in scc_results {
+                    lemma_summaries.insert(
+                        lemma.name.clone(),
+                        LemmaDepSummary {
+                            contract_fp,
+                            proved: false,
+                            satisfies_strict: false,
+                        },
+                    );
+                    let ob = format!("lemma::{}", lemma.name);
+                    let reason = format!(
+                        "[K6] mutually inductive SCC containing `{}` failed verification",
+                        lemma.name
+                    );
+                    ledger.record_obligation(
+                        ob.clone(),
+                        "proof-kernel",
+                        ObligationStatus::Failed,
+                        reason.clone(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        owner: Some(lemma.name.clone()),
+                        clause: Some(ob),
+                        path_id: Some(goal_key.path_id.clone()),
+                        phase: "proof-kernel".to_owned(),
+                        kind: FailureKind::KernelViolation,
+                        reason,
+                        counterexample: None,
+                    });
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: owner_slice.owner_def,
+                        goal_key,
                         contract_fp,
-                        proved: false,
-                        satisfies_strict: false,
-                    },
-                );
-                let law_ob = format!("lemma::{}", synthetic.name);
-                ledger.record_obligation(
-                    law_ob.clone(),
-                    "trait-law",
-                    ObligationStatus::Failed,
-                    v.to_string(),
-                    None,
-                );
-                ledger.failures.push(FailureRecord {
-                    obligation: law_ob.clone(),
-                    owner: Some(owner_slice.owner_def.clone()),
-                    clause: Some(law_ob),
-                    path_id: Some(goal_key.path_id.clone()),
-                    phase: "trait-law".to_owned(),
-                    kind: v.failure_kind(),
-                    reason: v.to_string(),
-                    counterexample: None,
-                });
-                observed_goals.push(ObservedProofGoal {
-                    owner_def: owner_slice.owner_def,
-                    goal_key,
-                    contract_fp,
-                    result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
-                    dependency_slice_fp: owner_slice.dependency_slice_fp,
-                    deps: owner_slice.deps,
-                    status: ObligationStatus::Failed,
-                    origin: ProofOrigin::Fresh,
-                });
-                violations.push(v);
+                        result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                        dependency_slice_fp: owner_slice.dependency_slice_fp,
+                        deps: owner_slice.deps,
+                        status: ObligationStatus::Failed,
+                        origin: ProofOrigin::Fresh,
+                    });
+                }
+            } else {
+                // Union transitive assumptions across the entire mutually recursive SCC!
+                let mut scc_assumptions: BTreeSet<String> = BTreeSet::new();
+                for (_, _, _, _, _, _, ua) in &scc_results {
+                    scc_assumptions.extend(ua.iter().cloned());
+                }
+                for (lemma, contract_fp, owner_slice, goal_key, rec, status, _) in scc_results {
+                    let origin = rec.origin;
+                    let steps = rec.steps;
+                    proved_theorems.insert(
+                        lemma.name.clone(),
+                        ProvedTheorem {
+                            params: lemma.params.iter().map(|(n, _)| n.clone()).collect(),
+                            requires: lemma.requires.clone(),
+                            ensures: lemma.ensures.clone(),
+                            used_assumptions: scc_assumptions.clone(),
+                        },
+                    );
+                    lemma_summaries.insert(
+                        lemma.name.clone(),
+                        LemmaDepSummary {
+                            contract_fp,
+                            proved: status.satisfies_unbounded(strict),
+                            satisfies_strict: status.satisfies_strict(),
+                        },
+                    );
+                    ledger.record_obligation(
+                        rec.obligation.clone(),
+                        "proof-kernel",
+                        status,
+                        format!("checked by {}", rec.engine),
+                        None,
+                    );
+                    for ax in &scc_assumptions {
+                        ledger.mark_obligation_assumption(&rec.obligation, ax.clone());
+                    }
+                    ledger.kernel_checked_lemmas.push(rec);
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: owner_slice.owner_def,
+                        goal_key,
+                        contract_fp,
+                        result_fp: goal_result_fp(status, status.satisfies_strict(), steps),
+                        dependency_slice_fp: owner_slice.dependency_slice_fp,
+                        deps: owner_slice.deps,
+                        status,
+                        origin,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Unjustified cyclic SCC: reject EVERY member!
+        if scc.len() > 1 {
+            let mut cycle = scc.clone();
+            cycle.push(scc[0].clone());
+            let v = KernelViolation::K6CircularLemmaDependency { cycle };
+            let mod_ob = format!("proof_kernel::{}", spec.module_name);
+            ledger.record_obligation(
+                mod_ob.clone(),
+                "proof-kernel",
+                ObligationStatus::Failed,
+                v.to_string(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: mod_ob.clone(),
+                owner: Some(spec.module_name.clone()),
+                clause: Some(mod_ob),
+                path_id: None,
+                phase: "proof-kernel".to_owned(),
+                kind: v.failure_kind(),
+                reason: v.to_string(),
+                counterexample: None,
+            });
+            for n in &scc {
+                match &theorem_map[n] {
+                    TheoremItem::Lemma(lemma) => {
+                        let contract_fp = fp_lemma_contract(lemma);
+                        lemma_summaries.insert(
+                            lemma.name.clone(),
+                            LemmaDepSummary {
+                                contract_fp,
+                                proved: false,
+                                satisfies_strict: false,
+                            },
+                        );
+                        let ob = format!("lemma::{}", lemma.name);
+                        ledger.record_obligation(
+                            ob,
+                            "proof-kernel",
+                            ObligationStatus::Failed,
+                            v.to_string(),
+                            None,
+                        );
+                    }
+                    TheoremItem::Law(law) => {
+                        let contract_fp = fp_law_contract(law);
+                        lemma_summaries.insert(
+                            law.name.clone(),
+                            LemmaDepSummary {
+                                contract_fp,
+                                proved: false,
+                                satisfies_strict: false,
+                            },
+                        );
+                        let ob = format!("lemma::law::{}", law.name);
+                        ledger.record_obligation(
+                            ob,
+                            "trait-law",
+                            ObligationStatus::Failed,
+                            v.to_string(),
+                            None,
+                        );
+                    }
+                }
+            }
+            violations.push(v);
+        } else {
+            // Direct self-loop without `decreases` -> emit K2 violation on the lemma/law!
+            let n = &scc[0];
+            match &theorem_map[n] {
+                TheoremItem::Lemma(lemma) => {
+                    let contract_fp = fp_lemma_contract(lemma);
+                    let v = KernelViolation::K2NonTerminatingLemma {
+                        name: lemma.name.clone(),
+                        reason: format!(
+                            "direct self-recursion in `{}` without a verified `decreases` measure or structural `induct`",
+                            lemma.name
+                        ),
+                    };
+                    lemma_summaries.insert(
+                        lemma.name.clone(),
+                        LemmaDepSummary {
+                            contract_fp,
+                            proved: false,
+                            satisfies_strict: false,
+                        },
+                    );
+                    let ob = format!("lemma::{}", lemma.name);
+                    ledger.record_obligation(
+                        ob.clone(),
+                        "proof-kernel",
+                        ObligationStatus::Failed,
+                        v.to_string(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        owner: Some(lemma.name.clone()),
+                        clause: Some(ob),
+                        path_id: Some("summary".to_owned()),
+                        phase: "proof-kernel".to_owned(),
+                        kind: v.failure_kind(),
+                        reason: v.to_string(),
+                        counterexample: None,
+                    });
+                    violations.push(v);
+                }
+                TheoremItem::Law(law) => {
+                    let contract_fp = fp_law_contract(law);
+                    let v = KernelViolation::K2NonTerminatingLemma {
+                        name: law.name.clone(),
+                        reason: format!("circular self-reference in `#law {}`", law.name),
+                    };
+                    lemma_summaries.insert(
+                        law.name.clone(),
+                        LemmaDepSummary {
+                            contract_fp,
+                            proved: false,
+                            satisfies_strict: false,
+                        },
+                    );
+                    let ob = format!("lemma::law::{}", law.name);
+                    ledger.record_obligation(
+                        ob.clone(),
+                        "trait-law",
+                        ObligationStatus::Failed,
+                        v.to_string(),
+                        None,
+                    );
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.clone(),
+                        owner: Some(format!("law::{}", law.name)),
+                        clause: Some(ob),
+                        path_id: Some("summary".to_owned()),
+                        phase: "trait-law".to_owned(),
+                        kind: v.failure_kind(),
+                        reason: v.to_string(),
+                        counterexample: None,
+                    });
+                    violations.push(v);
+                }
             }
         }
     }
 
     // K1: Audit lemma references (`apply` / `rw`) inside function `#spec` `#proof` blocks and
-    // standalone `#proof <target>` decls so deleting or revoking a consumed `#lemma` fails closed!
+    // standalone `#proof <target>` decls so deleting or revoking a consumed `#lemma` fails closed
+    // and transitive `#axiom` assumptions are propagated!
     let mut check_attached_proof_lemmas = |ledger: &mut TrustLedger,
                                            target_name: &str,
                                            steps: &[ProofStep]|
-     -> bool {
+     -> (bool, BTreeSet<String>) {
         let mut ok = true;
+        let mut used_assumptions = BTreeSet::new();
         let mut referenced_lemmas = BTreeSet::new();
         let mut _expr_refs = BTreeSet::new();
         collect_proof_step_refs(steps, &mut referenced_lemmas, &mut _expr_refs);
         for dep in referenced_lemmas {
-            if !proved_theorems.contains_key(&dep) {
+            if let Some(thm) = proved_theorems.get(&dep) {
+                used_assumptions.extend(thm.used_assumptions.iter().cloned());
+            } else {
                 ok = false;
                 let v = KernelViolation::K1UnconstructedProof {
                     name: target_name.to_owned(),
@@ -692,22 +1155,34 @@ pub fn check_proof_kernel_with_cache(
                 violations.push(v);
             }
         }
-        ok
+        (ok, used_assumptions)
     };
     for sp in &spec.specs {
         let target_name = sp.target.join(".");
         for cl in &sp.clauses {
             if let FormalClause::ProofBlock(steps) = cl {
-                check_attached_proof_lemmas(ledger, &target_name, steps);
+                let (_, used) = check_attached_proof_lemmas(ledger, &target_name, steps);
+                for ax in used {
+                    for ob in ledger
+                        .obligations
+                        .iter_mut()
+                        .filter(|o| o.block_id == Some(sp.block_id))
+                    {
+                        ob.used_assumptions.insert(ax.clone());
+                    }
+                }
             }
         }
     }
     for (idx, pf) in spec.proofs.iter().enumerate() {
         let target_name = pf.target.join(".");
-        let mut pf_ok = check_attached_proof_lemmas(ledger, &target_name, &pf.steps);
+        let (mut pf_ok, mut pf_assumptions) =
+            check_attached_proof_lemmas(ledger, &target_name, &pf.steps);
         for cl in &pf.clauses {
             if let FormalClause::ProofBlock(steps) = cl {
-                pf_ok &= check_attached_proof_lemmas(ledger, &target_name, steps);
+                let (ok2, ua2) = check_attached_proof_lemmas(ledger, &target_name, steps);
+                pf_ok &= ok2;
+                pf_assumptions.extend(ua2);
             }
         }
         let pf_ob = format!("proof::{target_name}::{idx}");
@@ -718,6 +1193,9 @@ pub fn check_proof_kernel_with_cache(
                 ObligationStatus::ProvedKernel,
                 format!("standalone `#proof {target_name}` #{idx} audited by K1 proof kernel"),
             );
+            for ax in &pf_assumptions {
+                ledger.mark_obligation_assumption(&pf_ob, ax.clone());
+            }
         } else {
             ledger.record_obligation(
                 pf_ob,
@@ -793,6 +1271,23 @@ struct ProvedTheorem {
     params: Vec<String>,
     requires: Vec<FormalExpr>,
     ensures: Vec<FormalExpr>,
+    used_assumptions: BTreeSet<String>,
+}
+
+/// Specification of a lemma participating in a well-founded recursive SCC (`decreases`).
+#[derive(Clone, Debug)]
+struct SccLemmaSpec {
+    params: Vec<String>,
+    requires: Vec<FormalExpr>,
+    ensures: Vec<FormalExpr>,
+    decreases: FormalExpr,
+}
+
+/// Context for kernel-verified well-founded recursion over a cyclic `#lemma` SCC.
+struct SccInductCtx<'a> {
+    caller_name: String,
+    caller_decreases: FormalExpr,
+    members: &'a BTreeMap<String, SccLemmaSpec>,
 }
 
 struct KernelStepState<'a> {
@@ -802,25 +1297,33 @@ struct KernelStepState<'a> {
     strict: bool,
     cache: Option<&'a dyn ProofReuseCache>,
     stats: &'a mut ProofReuseStats,
+    ir: Option<&'a IrModule>,
+    generics: &'a [String],
+    verified_recursive_models: &'a BTreeSet<String>,
     step_count: usize,
     used_smt_alethe: bool,
     used_smt_trusted: bool,
     smt_total: usize,
     smt_replayed: usize,
+    used_assumptions: BTreeSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_single_lemma(
     lemma: &LemmaDecl,
     models: &BTreeMap<String, &ModelFnDecl>,
+    illegal_models: &BTreeSet<String>,
+    verified_recursive_models: &BTreeSet<String>,
     proved: &BTreeMap<String, ProvedTheorem>,
+    scc_ctx: Option<&SccInductCtx<'_>>,
+    ir: Option<&IrModule>,
     owner_slice: &OwnerDependencySlice,
     pointer_width: u32,
     solver: SmtSolver,
     strict: bool,
     cache: Option<&dyn ProofReuseCache>,
     stats: &mut ProofReuseStats,
-) -> Result<(ProofRecord, ObligationStatus), KernelViolation> {
+) -> Result<(ProofRecord, ObligationStatus, BTreeSet<String>), KernelViolation> {
     // K2: Reject bare recursive body without termination proof (`#lemma impossible() -> Proof<False> { impossible() }`).
     if let Some(body) = &lemma.body_expr {
         let mut calls = BTreeSet::new();
@@ -852,16 +1355,53 @@ fn check_single_lemma(
         });
     }
 
-    // K2: Check if proof steps self-apply `lemma.name` directly (forbidden outside strict `ih`!).
-    for step in &lemma.proof {
-        if step_calls_self(step, &lemma.name) {
-            return Err(KernelViolation::K2NonTerminatingLemma {
-                name: lemma.name.clone(),
+    // F4: Reject any lemma referencing an unverified/illegal recursive `#model`!
+    if !illegal_models.is_empty() {
+        let mut bad_refs = BTreeSet::new();
+        for r in &lemma.requires {
+            collect_expr_call_deps(r, illegal_models, &mut bad_refs);
+        }
+        for e in &lemma.ensures {
+            collect_expr_call_deps(e, illegal_models, &mut bad_refs);
+        }
+        if let Some(dec) = &lemma.decreases {
+            collect_expr_call_deps(dec, illegal_models, &mut bad_refs);
+        }
+        collect_proof_step_expr_call_deps(&lemma.proof, illegal_models, &mut bad_refs);
+        if !bad_refs.is_empty() {
+            return Err(KernelViolation::K2IllegalRecursiveModel {
+                models: bad_refs.into_iter().collect(),
                 reason: format!(
-                    "direct self-application of `{}` is forbidden; use `induct <var>` with strict sub-term `ih`",
+                    "lemma `{}` depends on illegal non-well-founded recursive `#model`",
                     lemma.name
                 ),
             });
+        }
+    }
+
+    // F5: Validate ALL lemma parameter types upfront (reject unknown/undeclared types!).
+    for (pname, pty) in &lemma.params {
+        if let Err(err) = resolve_kernel_ty(pty, &lemma.generics, ir) {
+            return Err(KernelViolation::K8ProofStepFailed {
+                lemma: lemma.name.clone(),
+                reason: format!("invalid type `{pty}` on parameter `{pname}`: {err}"),
+            });
+        }
+    }
+
+    // K2: Check if proof steps self-apply `lemma.name` directly (forbidden outside verified
+    // `decreases` SCC induction or structural `induct`!).
+    if scc_ctx.is_none() {
+        for step in &lemma.proof {
+            if step_calls_self(step, &lemma.name) {
+                return Err(KernelViolation::K2NonTerminatingLemma {
+                    name: lemma.name.clone(),
+                    reason: format!(
+                        "direct self-application of `{}` is forbidden; use `induct <var>` with strict sub-term `ih` or a verified `decreases` measure",
+                        lemma.name
+                    ),
+                });
+            }
         }
     }
 
@@ -873,12 +1413,28 @@ fn check_single_lemma(
         strict,
         cache,
         stats,
+        ir,
+        generics: &lemma.generics,
+        verified_recursive_models,
         step_count: 0,
         used_smt_alethe: false,
         used_smt_trusted: false,
         smt_total: 0,
         smt_replayed: 0,
+        used_assumptions: BTreeSet::new(),
     };
+
+    // F5: Verify left-to-right Domain of Definition `D(requires[k])` under `requires[0..k]`!
+    if lemma.requires.iter().any(formal_has_partial_ops) {
+        verify_requires_domains(
+            &lemma.name,
+            &lemma.params,
+            &lemma.requires,
+            models,
+            &mut kstate,
+        )?;
+    }
+
     for (goal_idx, goal) in lemma.ensures.iter().enumerate() {
         check_proof_steps(
             &lemma.name,
@@ -889,6 +1445,7 @@ fn check_single_lemma(
             models,
             proved,
             None,
+            scc_ctx,
             goal_idx,
             "root",
             &mut kstate,
@@ -930,6 +1487,7 @@ fn check_single_lemma(
             origin,
         },
         status,
+        kstate.used_assumptions,
     ))
 }
 
@@ -951,6 +1509,7 @@ fn check_proof_steps(
     models: &BTreeMap<String, &ModelFnDecl>,
     proved: &BTreeMap<String, ProvedTheorem>,
     ind_ctx: Option<&InductCtx>,
+    scc_ctx: Option<&SccInductCtx<'_>>,
     goal_idx: usize,
     path_tag: &str,
     kstate: &mut KernelStepState<'_>,
@@ -971,8 +1530,23 @@ fn check_proof_steps(
         let is_last = idx + 1 == steps.len();
         match step {
             ProofStep::Refl => {
-                let norm = normalize_expr(&cur_goal, models, &BTreeMap::new(), None);
-                if is_refl_eq(&norm) {
+                let norm = normalize_expr_with_wf(
+                    &cur_goal,
+                    models,
+                    kstate.verified_recursive_models,
+                    &BTreeMap::new(),
+                    None,
+                );
+                if check_refl_sound(
+                    lemma_name,
+                    &cur_goal,
+                    &norm,
+                    params,
+                    &local_hyps,
+                    models,
+                    ind_ctx,
+                    kstate,
+                )? {
                     return Ok(());
                 }
                 return Err(KernelViolation::K8ProofStepFailed {
@@ -1019,6 +1593,7 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     None,
+                    scc_ctx,
                     goal_idx,
                     &base_path,
                     kstate,
@@ -1055,6 +1630,7 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     Some(&ctx),
+                    scc_ctx,
                     goal_idx,
                     &step_path,
                     kstate,
@@ -1085,17 +1661,33 @@ fn check_proof_steps(
                     };
                     let mut assumptions = BTreeMap::new();
                     assumptions.insert(expr_key(expr), assume_val);
-                    let reduced = normalize_expr(&cur_goal, models, &assumptions, ind_ctx);
+                    let reduced = normalize_expr_with_wf(
+                        &cur_goal,
+                        models,
+                        kstate.verified_recursive_models,
+                        &assumptions,
+                        ind_ctx,
+                    );
+                    let mut branch_hyps = local_hyps.clone();
+                    if assume_val {
+                        branch_hyps.push(expr.clone());
+                    } else {
+                        branch_hyps.push(FormalExpr::Unary {
+                            op: FormalUnOp::Not,
+                            expr: Box::new(expr.clone()),
+                        });
+                    }
                     let case_path = format!("{path_tag}/cases_{idx}_{label}");
                     check_proof_steps(
                         lemma_name,
                         params,
-                        &local_hyps,
+                        &branch_hyps,
                         &reduced,
                         branch_steps,
                         models,
                         &local_proved,
                         ind_ctx,
+                        scc_ctx,
                         goal_idx,
                         &case_path,
                         kstate,
@@ -1131,8 +1723,23 @@ fn check_proof_steps(
                         ),
                     });
                 }
-                let norm = normalize_expr(&cur_goal, models, &BTreeMap::new(), Some(ctx));
-                if is_refl_eq(&norm) {
+                let norm = normalize_expr_with_wf(
+                    &cur_goal,
+                    models,
+                    kstate.verified_recursive_models,
+                    &BTreeMap::new(),
+                    Some(ctx),
+                );
+                if check_refl_sound(
+                    lemma_name,
+                    &cur_goal,
+                    &norm,
+                    params,
+                    &local_hyps,
+                    models,
+                    Some(ctx),
+                    kstate,
+                )? {
                     return Ok(());
                 }
                 let unfolded_ih = InductCtx {
@@ -1140,13 +1747,23 @@ fn check_proof_steps(
                     tail_var: ctx.tail_var.clone(),
                     ih_goal: unfold_non_recursive_models(&ctx.ih_goal, models),
                 };
-                let unfolded = normalize_expr(
+                let unfolded = normalize_expr_with_wf(
                     &unfold_non_recursive_models(&norm, models),
                     models,
+                    kstate.verified_recursive_models,
                     &BTreeMap::new(),
                     Some(&unfolded_ih),
                 );
-                if is_refl_eq(&unfolded) {
+                if check_refl_sound(
+                    lemma_name,
+                    &cur_goal,
+                    &unfolded,
+                    params,
+                    &local_hyps,
+                    models,
+                    Some(&unfolded_ih),
+                    kstate,
+                )? {
                     return Ok(());
                 }
                 return Err(KernelViolation::K8ProofStepFailed {
@@ -1157,7 +1774,140 @@ fn check_proof_steps(
                 });
             }
             ProofStep::Apply { lemma, args } => {
-                let Some(thm) = local_proved.get(lemma) else {
+                // Check well-founded cyclic SCC inductive call first when `scc_ctx` is active!
+                if let Some(sctx) = scc_ctx
+                    && let Some(target_spec) = sctx.members.get(lemma)
+                {
+                    if args.len() != target_spec.params.len() {
+                        return Err(KernelViolation::K8ProofStepFailed {
+                            lemma: lemma_name.to_owned(),
+                            reason: format!(
+                                "`apply {lemma}` arity mismatch: expected {} argument(s), got {}",
+                                target_spec.params.len(),
+                                args.len()
+                            ),
+                        });
+                    }
+                    // Verify well-founded measure strict decrease:
+                    // `0 <= M_target[args] && M_target[args] < M_caller` under `local_hyps`!
+                    let inst_dec = subst_many(&target_spec.decreases, &target_spec.params, args);
+                    let decrease_prop = FormalExpr::Binary {
+                        op: FormalBinOp::And,
+                        lhs: Box::new(FormalExpr::Binary {
+                            op: FormalBinOp::Le,
+                            lhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                            rhs: Box::new(inst_dec.clone()),
+                        }),
+                        rhs: Box::new(FormalExpr::Binary {
+                            op: FormalBinOp::Lt,
+                            lhs: Box::new(inst_dec),
+                            rhs: Box::new(sctx.caller_decreases.clone()),
+                        }),
+                    };
+                    let dec_ok = discharge_lemma_smt_goal(
+                        lemma_name,
+                        params,
+                        &local_hyps,
+                        &decrease_prop,
+                        models,
+                        format!("ensures_{goal_idx}::step_{idx}::decreases_{lemma}"),
+                        "lemma_decreases",
+                        path_tag,
+                        kstate,
+                    )
+                    .is_ok();
+                    if !dec_ok {
+                        return Err(KernelViolation::K2NonTerminatingLemma {
+                            name: sctx.caller_name.clone(),
+                            reason: format!(
+                                "inductive `apply {lemma}` failed well-founded strict decrease check on `decreases` measure"
+                            ),
+                        });
+                    }
+                    for (ri, req) in target_spec.requires.iter().enumerate() {
+                        let inst_req = subst_many(req, &target_spec.params, args);
+                        let req_norm = normalize_expr_with_wf(
+                            &inst_req,
+                            models,
+                            kstate.verified_recursive_models,
+                            &BTreeMap::new(),
+                            ind_ctx,
+                        );
+                        let req_ok = check_refl_sound(
+                            lemma_name,
+                            &inst_req,
+                            &req_norm,
+                            params,
+                            &local_hyps,
+                            models,
+                            ind_ctx,
+                            kstate,
+                        )
+                        .unwrap_or(false)
+                            || local_hyps
+                                .iter()
+                                .any(|h| exprs_equiv(h, &inst_req, models, ind_ctx))
+                            || discharge_lemma_smt_goal(
+                                lemma_name,
+                                params,
+                                &local_hyps,
+                                &inst_req,
+                                models,
+                                format!("ensures_{goal_idx}::step_{idx}::scc_req_{ri}"),
+                                "lemma_scc_req",
+                                path_tag,
+                                kstate,
+                            )
+                            .is_ok();
+                        if !req_ok {
+                            return Err(KernelViolation::K8ProofStepFailed {
+                                lemma: lemma_name.to_owned(),
+                                reason: format!(
+                                    "inductive `apply {lemma}` failed: instantiated precondition `{inst_req:?}` is not satisfied"
+                                ),
+                            });
+                        }
+                    }
+                    let mut ih_hyps = local_hyps.clone();
+                    let mut matched = false;
+                    for ens in &target_spec.ensures {
+                        let inst_ens = subst_many(ens, &target_spec.params, args);
+                        if exprs_equiv(&inst_ens, &cur_goal, models, ind_ctx) {
+                            matched = true;
+                            break;
+                        }
+                        ih_hyps.push(inst_ens);
+                    }
+                    if !matched {
+                        // Also allow closing `cur_goal` via SMT using the instantiated IH postcondition!
+                        if discharge_lemma_smt_goal(
+                            lemma_name,
+                            params,
+                            &ih_hyps,
+                            &cur_goal,
+                            models,
+                            format!("ensures_{goal_idx}::step_{idx}::scc_ih_close"),
+                            "lemma_scc_ih",
+                            path_tag,
+                            kstate,
+                        )
+                        .is_ok()
+                        {
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        return Err(KernelViolation::K8ProofStepFailed {
+                            lemma: lemma_name.to_owned(),
+                            reason: format!(
+                                "inductive `apply {lemma}` failed: instantiated IH does not entail goal `{cur_goal:?}`"
+                            ),
+                        });
+                    }
+                    return Ok(());
+                }
+
+                let Some(thm) = local_proved.get(lemma).cloned() else {
                     return Err(KernelViolation::K1UnconstructedProof {
                         name: lemma_name.to_owned(),
                         reason: format!("proof references unproved or unknown lemma `{lemma}`"),
@@ -1176,8 +1926,24 @@ fn check_proof_steps(
                 // Instantiate theorem preconditions & postconditions with simultaneous substitution.
                 for req in &thm.requires {
                     let inst_req = subst_many(req, &thm.params, args);
-                    let req_norm = normalize_expr(&inst_req, models, &BTreeMap::new(), ind_ctx);
-                    let req_ok = is_refl_eq(&req_norm)
+                    let req_norm = normalize_expr_with_wf(
+                        &inst_req,
+                        models,
+                        kstate.verified_recursive_models,
+                        &BTreeMap::new(),
+                        ind_ctx,
+                    );
+                    let req_ok = check_refl_sound(
+                        lemma_name,
+                        &inst_req,
+                        &req_norm,
+                        params,
+                        &local_hyps,
+                        models,
+                        ind_ctx,
+                        kstate,
+                    )
+                    .unwrap_or(false)
                         || local_hyps
                             .iter()
                             .any(|h| exprs_equiv(h, &inst_req, models, ind_ctx));
@@ -1202,10 +1968,14 @@ fn check_proof_steps(
                         ),
                     });
                 }
+                // Propagate assumption taint transitively!
+                kstate
+                    .used_assumptions
+                    .extend(thm.used_assumptions.iter().cloned());
                 return Ok(());
             }
             ProofStep::Rw { lemma, reverse } => {
-                let Some(thm) = local_proved.get(lemma) else {
+                let Some(thm) = local_proved.get(lemma).cloned() else {
                     return Err(KernelViolation::K1UnconstructedProof {
                         name: lemma_name.to_owned(),
                         reason: format!("`rw` references unproved or unknown lemma `{lemma}`"),
@@ -1246,77 +2016,45 @@ fn check_proof_steps(
                         ),
                     });
                 }
+                // Propagate assumption taint transitively!
+                kstate
+                    .used_assumptions
+                    .extend(thm.used_assumptions.iter().cloned());
                 cur_goal = rewritten;
-                if is_last
-                    && is_refl_eq(&normalize_expr(
+                if is_last {
+                    let norm = normalize_expr_with_wf(
                         &cur_goal,
                         models,
+                        kstate.verified_recursive_models,
                         &BTreeMap::new(),
                         ind_ctx,
-                    ))
-                {
-                    return Ok(());
+                    );
+                    if check_refl_sound(
+                        lemma_name,
+                        &cur_goal,
+                        &norm,
+                        params,
+                        &local_hyps,
+                        models,
+                        ind_ctx,
+                        kstate,
+                    )? {
+                        return Ok(());
+                    }
                 }
             }
             ProofStep::Smt => {
-                let vc = build_lemma_smt_vc(
+                discharge_lemma_smt_goal(
                     lemma_name,
                     params,
                     &local_hyps,
                     &cur_goal,
                     models,
-                    kstate.pointer_width,
-                );
-                let gkey = ProofGoalKey {
-                    owner_def: kstate.owner_slice.owner_def.clone(),
-                    program_point: format!("ensures_{goal_idx}::step_{idx}"),
-                    obligation_kind: "lemma_smt".to_owned(),
-                    path_id: path_tag.to_owned(),
-                    exit_phase: "kernel".to_owned(),
-                };
-                let (res, origin) = check_vc_with_cache(
-                    &vc,
-                    &gkey,
-                    kstate.owner_slice.dependency_slice_fp,
-                    kstate.pointer_width,
-                    kstate.solver,
-                    kstate.strict,
-                    kstate.cache,
-                    Some(kstate.stats),
-                );
-                kstate.smt_total += 1;
-                if origin == ProofOrigin::Replayed {
-                    kstate.smt_replayed += 1;
-                }
-                if !res.is_proved(kstate.strict) {
-                    let fkind = res.failure_kind();
-                    if !fkind.is_genuine_property_rejection() {
-                        return Err(KernelViolation::SmtBackendFailed {
-                            lemma: lemma_name.to_owned(),
-                            kind: fkind,
-                            reason: res.error.unwrap_or_else(|| {
-                                format!(
-                                    "SMT backend did not discharge step (status={:?}, vacuity={:?})",
-                                    res.conclusion, res.vacuity
-                                )
-                            }),
-                        });
-                    }
-                    return Err(KernelViolation::K8ProofStepFailed {
-                        lemma: lemma_name.to_owned(),
-                        reason: res.error.unwrap_or_else(|| {
-                            format!(
-                                "SMT refutation failed (status={:?}, vacuity={:?})",
-                                res.conclusion, res.vacuity
-                            )
-                        }),
-                    });
-                }
-                if res.alethe_report.is_some() {
-                    kstate.used_smt_alethe = true;
-                } else {
-                    kstate.used_smt_trusted = true;
-                }
+                    format!("ensures_{goal_idx}::step_{idx}"),
+                    "lemma_smt",
+                    path_tag,
+                    kstate,
+                )?;
                 return Ok(());
             }
             ProofStep::Calc(chain) => {
@@ -1326,7 +2064,13 @@ fn check_proof_steps(
                         reason: "`calc` requires at least 2 expressions".to_owned(),
                     });
                 }
-                let norm_goal = normalize_expr(&cur_goal, models, &BTreeMap::new(), ind_ctx);
+                let norm_goal = normalize_expr_with_wf(
+                    &cur_goal,
+                    models,
+                    kstate.verified_recursive_models,
+                    &BTreeMap::new(),
+                    ind_ctx,
+                );
                 let FormalExpr::Binary {
                     op: FormalBinOp::Eq,
                     lhs: goal_lhs,
@@ -1338,10 +2082,17 @@ fn check_proof_steps(
                         reason: format!("`calc` requires an equality goal, got `{norm_goal:?}`"),
                     });
                 };
-                let first_norm = normalize_expr(&chain[0], models, &BTreeMap::new(), ind_ctx);
-                let last_norm = normalize_expr(
+                let first_norm = normalize_expr_with_wf(
+                    &chain[0],
+                    models,
+                    kstate.verified_recursive_models,
+                    &BTreeMap::new(),
+                    ind_ctx,
+                );
+                let last_norm = normalize_expr_with_wf(
                     chain.last().expect("len >= 2"),
                     models,
+                    kstate.verified_recursive_models,
                     &BTreeMap::new(),
                     ind_ctx,
                 );
@@ -1359,66 +2110,41 @@ fn check_proof_steps(
                         lhs: Box::new(pair[0].clone()),
                         rhs: Box::new(pair[1].clone()),
                     };
-                    if is_refl_eq(&normalize_expr(&eq, models, &BTreeMap::new(), ind_ctx)) {
+                    let norm_eq = normalize_expr_with_wf(
+                        &eq,
+                        models,
+                        kstate.verified_recursive_models,
+                        &BTreeMap::new(),
+                        ind_ctx,
+                    );
+                    if check_refl_sound(
+                        lemma_name,
+                        &eq,
+                        &norm_eq,
+                        params,
+                        &local_hyps,
+                        models,
+                        ind_ctx,
+                        kstate,
+                    )? {
                         continue;
                     }
-                    let vc = build_lemma_smt_vc(
+                    discharge_lemma_smt_goal(
                         lemma_name,
                         params,
                         &local_hyps,
                         &eq,
                         models,
-                        kstate.pointer_width,
-                    );
-                    let gkey = ProofGoalKey {
-                        owner_def: kstate.owner_slice.owner_def.clone(),
-                        program_point: format!("ensures_{goal_idx}::step_{idx}::calc_{pair_idx}"),
-                        obligation_kind: "lemma_calc".to_owned(),
-                        path_id: path_tag.to_owned(),
-                        exit_phase: "kernel".to_owned(),
-                    };
-                    let (res, origin) = check_vc_with_cache(
-                        &vc,
-                        &gkey,
-                        kstate.owner_slice.dependency_slice_fp,
-                        kstate.pointer_width,
-                        kstate.solver,
-                        kstate.strict,
-                        kstate.cache,
-                        Some(kstate.stats),
-                    );
-                    kstate.smt_total += 1;
-                    if origin == ProofOrigin::Replayed {
-                        kstate.smt_replayed += 1;
-                    }
-                    if !res.is_proved(kstate.strict) {
-                        let fkind = res.failure_kind();
-                        if !fkind.is_genuine_property_rejection() {
-                            return Err(KernelViolation::SmtBackendFailed {
-                                lemma: lemma_name.to_owned(),
-                                kind: fkind,
-                                reason: res.error.unwrap_or_else(|| {
-                                    format!(
-                                        "SMT backend did not discharge `calc` step (status={:?}, vacuity={:?})",
-                                        res.conclusion, res.vacuity
-                                    )
-                                }),
-                            });
-                        }
-                        return Err(KernelViolation::K8ProofStepFailed {
-                            lemma: lemma_name.to_owned(),
-                            reason: "adjacent step in `calc` chain is not valid".to_owned(),
-                        });
-                    }
-                    if res.alethe_report.is_some() {
-                        kstate.used_smt_alethe = true;
-                    } else {
-                        kstate.used_smt_trusted = true;
-                    }
+                        format!("ensures_{goal_idx}::step_{idx}::calc_{pair_idx}"),
+                        "lemma_calc",
+                        path_tag,
+                        kstate,
+                    )?;
                 }
                 return Ok(());
             }
             ProofStep::Have { name, prop, by } => {
+                let before_assumptions = kstate.used_assumptions.clone();
                 let have_path = format!("{path_tag}/have_{idx}_{name}");
                 check_proof_steps(
                     lemma_name,
@@ -1429,10 +2155,16 @@ fn check_proof_steps(
                     models,
                     &local_proved,
                     ind_ctx,
+                    scc_ctx,
                     goal_idx,
                     &have_path,
                     kstate,
                 )?;
+                let have_assumptions: BTreeSet<String> = kstate
+                    .used_assumptions
+                    .difference(&before_assumptions)
+                    .cloned()
+                    .collect();
                 local_hyps.push(prop.clone());
                 if !name.is_empty() {
                     local_proved.insert(
@@ -1441,65 +2173,40 @@ fn check_proof_steps(
                             params: Vec::new(),
                             requires: Vec::new(),
                             ensures: vec![prop.clone()],
+                            used_assumptions: have_assumptions,
                         },
                     );
                 }
             }
             ProofStep::Assert(e) => {
-                if !is_refl_eq(&normalize_expr(e, models, &BTreeMap::new(), ind_ctx)) {
-                    let vc = build_lemma_smt_vc(
+                let norm_e = normalize_expr_with_wf(
+                    e,
+                    models,
+                    kstate.verified_recursive_models,
+                    &BTreeMap::new(),
+                    ind_ctx,
+                );
+                if !check_refl_sound(
+                    lemma_name,
+                    e,
+                    &norm_e,
+                    params,
+                    &local_hyps,
+                    models,
+                    ind_ctx,
+                    kstate,
+                )? {
+                    discharge_lemma_smt_goal(
                         lemma_name,
                         params,
                         &local_hyps,
                         e,
                         models,
-                        kstate.pointer_width,
-                    );
-                    let gkey = ProofGoalKey {
-                        owner_def: kstate.owner_slice.owner_def.clone(),
-                        program_point: format!("ensures_{goal_idx}::step_{idx}::assert"),
-                        obligation_kind: "lemma_assert".to_owned(),
-                        path_id: path_tag.to_owned(),
-                        exit_phase: "kernel".to_owned(),
-                    };
-                    let (res, origin) = check_vc_with_cache(
-                        &vc,
-                        &gkey,
-                        kstate.owner_slice.dependency_slice_fp,
-                        kstate.pointer_width,
-                        kstate.solver,
-                        kstate.strict,
-                        kstate.cache,
-                        Some(kstate.stats),
-                    );
-                    kstate.smt_total += 1;
-                    if origin == ProofOrigin::Replayed {
-                        kstate.smt_replayed += 1;
-                    }
-                    if !res.is_proved(kstate.strict) {
-                        let fkind = res.failure_kind();
-                        if !fkind.is_genuine_property_rejection() {
-                            return Err(KernelViolation::SmtBackendFailed {
-                                lemma: lemma_name.to_owned(),
-                                kind: fkind,
-                                reason: res.error.unwrap_or_else(|| {
-                                    format!(
-                                        "SMT backend did not discharge `assert` step (status={:?}, vacuity={:?})",
-                                        res.conclusion, res.vacuity
-                                    )
-                                }),
-                            });
-                        }
-                        return Err(KernelViolation::K8ProofStepFailed {
-                            lemma: lemma_name.to_owned(),
-                            reason: "proof `assert` failed SMT verification".to_owned(),
-                        });
-                    }
-                    if res.alethe_report.is_some() {
-                        kstate.used_smt_alethe = true;
-                    } else {
-                        kstate.used_smt_trusted = true;
-                    }
+                        format!("ensures_{goal_idx}::step_{idx}::assert"),
+                        "lemma_assert",
+                        path_tag,
+                        kstate,
+                    )?;
                 }
                 local_hyps.push(e.clone());
             }
@@ -1742,7 +2449,263 @@ fn expr_has_lambda(e: &FormalExpr) -> bool {
     }
 }
 
-fn unfold_smt_models(e: &FormalExpr, models: &BTreeMap<String, &ModelFnDecl>) -> FormalExpr {
+fn resolve_kernel_ty(
+    ty: &str,
+    generics: &[String],
+    ir: Option<&IrModule>,
+) -> Result<LogicTy, String> {
+    let trimmed = ty.trim();
+    if trimmed.is_empty() {
+        return Err("missing type annotation".to_owned());
+    }
+    if trimmed.starts_with("Proof<") && trimmed.ends_with('>') {
+        return Ok(LogicTy::Unit);
+    }
+    if generics.iter().any(|g| g == trimmed) {
+        return Ok(LogicTy::Adt(trimmed.to_owned()));
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("Seq<")
+        .and_then(|s| s.strip_suffix('>'))
+        && generics.iter().any(|g| g == inner.trim())
+    {
+        return Ok(LogicTy::Seq(Box::new(LogicTy::Adt(
+            inner.trim().to_owned(),
+        ))));
+    }
+    resolve_formal_ty(trimmed, ir)
+}
+
+fn formal_has_partial_ops(e: &FormalExpr) -> bool {
+    match e {
+        FormalExpr::Binary {
+            op: FormalBinOp::Div | FormalBinOp::Mod | FormalBinOp::Shl | FormalBinOp::Shr,
+            ..
+        }
+        | FormalExpr::Index { .. }
+        | FormalExpr::Slice { .. }
+        | FormalExpr::Cast { .. } => true,
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            formal_has_partial_ops(lhs) || formal_has_partial_ops(rhs)
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => formal_has_partial_ops(expr),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            formal_has_partial_ops(cond)
+                || formal_has_partial_ops(then_br)
+                || formal_has_partial_ops(else_br)
+        }
+        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
+            xs.iter().any(formal_has_partial_ops)
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            formal_has_partial_ops(receiver) || args.iter().any(formal_has_partial_ops)
+        }
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => false,
+    }
+}
+
+fn expr_node_count(e: &FormalExpr) -> usize {
+    match e {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => 1,
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => 1 + expr_node_count(expr),
+        FormalExpr::Binary { lhs, rhs, .. }
+        | FormalExpr::Index {
+            base: lhs,
+            index: rhs,
+        } => 1 + expr_node_count(lhs) + expr_node_count(rhs),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => 1 + expr_node_count(cond) + expr_node_count(then_br) + expr_node_count(else_br),
+        FormalExpr::Slice { base, start, end } => {
+            1 + expr_node_count(base)
+                + start.as_deref().map_or(0, expr_node_count)
+                + end.as_deref().map_or(0, expr_node_count)
+        }
+        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
+            1 + xs.iter().map(expr_node_count).sum::<usize>()
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            1 + expr_node_count(receiver) + args.iter().map(expr_node_count).sum::<usize>()
+        }
+    }
+}
+
+fn unfold_verified_models_once(
+    e: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive: &BTreeSet<String>,
+) -> FormalExpr {
+    match e {
+        FormalExpr::Call { callee, args } => {
+            let nargs: Vec<FormalExpr> = args
+                .iter()
+                .map(|a| unfold_verified_models_once(a, models, verified_recursive))
+                .collect();
+            if let Some(md) = models.get(callee)
+                && let Some(body) = &md.body
+                && md.params.len() == nargs.len()
+                && !expr_has_lambda(body)
+                && (verified_recursive.contains(callee) || !expr_mentions_call(body, callee))
+            {
+                let mut env = BTreeMap::new();
+                for ((pname, _), aval) in md.params.iter().zip(&nargs) {
+                    env.insert(pname.clone(), aval.clone());
+                }
+                return subst_simultaneous(body, &env);
+            }
+            FormalExpr::Call {
+                callee: callee.clone(),
+                args: nargs,
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(unfold_verified_models_once(lhs, models, verified_recursive)),
+            rhs: Box::new(unfold_verified_models_once(rhs, models, verified_recursive)),
+        },
+        FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(unfold_verified_models_once(
+                expr,
+                models,
+                verified_recursive,
+            )),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c = unfold_verified_models_once(cond, models, verified_recursive);
+            match fold_const_formal(&c) {
+                FormalExpr::Bool(true) => {
+                    unfold_verified_models_once(then_br, models, verified_recursive)
+                }
+                FormalExpr::Bool(false) => {
+                    unfold_verified_models_once(else_br, models, verified_recursive)
+                }
+                _ => FormalExpr::If {
+                    cond: Box::new(c),
+                    then_br: Box::new(unfold_verified_models_once(
+                        then_br,
+                        models,
+                        verified_recursive,
+                    )),
+                    else_br: Box::new(unfold_verified_models_once(
+                        else_br,
+                        models,
+                        verified_recursive,
+                    )),
+                },
+            }
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(unfold_verified_models_once(
+                receiver,
+                models,
+                verified_recursive,
+            )),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| unfold_verified_models_once(a, models, verified_recursive))
+                .collect(),
+        },
+        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
+            xs.iter()
+                .map(|x| unfold_verified_models_once(x, models, verified_recursive))
+                .collect(),
+        ),
+        FormalExpr::Index { base, index } => FormalExpr::Index {
+            base: Box::new(unfold_verified_models_once(
+                base,
+                models,
+                verified_recursive,
+            )),
+            index: Box::new(unfold_verified_models_once(
+                index,
+                models,
+                verified_recursive,
+            )),
+        },
+        FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+            base: Box::new(unfold_verified_models_once(
+                base,
+                models,
+                verified_recursive,
+            )),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(unfold_verified_models_once(s, models, verified_recursive))),
+            end: end
+                .as_ref()
+                .map(|en| Box::new(unfold_verified_models_once(en, models, verified_recursive))),
+        },
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => FormalExpr::Quant {
+            kind: *kind,
+            var: var.clone(),
+            ty: ty.clone(),
+            body: Box::new(unfold_verified_models_once(
+                body,
+                models,
+                verified_recursive,
+            )),
+        },
+        FormalExpr::Cast { expr, ty } => FormalExpr::Cast {
+            expr: Box::new(unfold_verified_models_once(
+                expr,
+                models,
+                verified_recursive,
+            )),
+            ty: ty.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn unfold_smt_models(
+    e: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive: &BTreeSet<String>,
+) -> FormalExpr {
     let smt_models: BTreeMap<String, &ModelFnDecl> = models
         .iter()
         .filter(|(_, m)| m.body.as_ref().is_some_and(|b| !expr_has_lambda(b)))
@@ -1752,93 +2715,1240 @@ fn unfold_smt_models(e: &FormalExpr, models: &BTreeMap<String, &ModelFnDecl>) ->
         return e.clone();
     }
     let mut cur = e.clone();
+    // Unfold non-recursive models first.
     for _ in 0..8 {
         let next = unfold_non_recursive_models(&cur, &smt_models);
-        if next == cur {
+        if next == cur || expr_node_count(&next) > 2048 {
             break;
         }
         cur = next;
     }
+    // Bounded unfolding for verified well-founded recursive models ONLY (NEVER illegal models!).
+    if !verified_recursive.is_empty() {
+        for _ in 0..4 {
+            let next = unfold_verified_models_once(&cur, &smt_models, verified_recursive);
+            let folded = fold_const_formal(&next);
+            if folded == cur || expr_node_count(&folded) > 1024 {
+                break;
+            }
+            cur = folded;
+        }
+    }
     cur
 }
 
-fn build_lemma_smt_vc(
+/// Sound Ackermannization of residual calls to **verified recursive `#model`s**:
+/// replaces each residual call `m(a1, ..., ak)` with a fresh typed placeholder variable
+/// `__rcall_i : ret_ty` and emits pairwise congruence axioms
+/// `(a1 == b1 && ... && ak == bk) ==> (__rcall_i == __rcall_j)`.
+/// Stays inside pure `QF_LIA` / `QF_SLIA` and NEVER introduces false axioms!
+struct ResidualModelAckermann<'a> {
+    models: &'a BTreeMap<String, &'a ModelFnDecl>,
+    verified_recursive: &'a BTreeSet<String>,
+    ir: Option<&'a IrModule>,
+    /// `(callee, args) -> (placeholder_ident, ret_ty)`
+    instances: Vec<(String, Vec<FormalExpr>, String, LogicTy)>,
+}
+
+impl<'a> ResidualModelAckermann<'a> {
+    fn rewrite(&mut self, e: &FormalExpr) -> FormalExpr {
+        match e {
+            FormalExpr::Call { callee, args } => {
+                let rargs: Vec<FormalExpr> = args.iter().map(|a| self.rewrite(a)).collect();
+                if self.verified_recursive.contains(callee)
+                    && let Some(md) = self.models.get(callee)
+                    && md.params.len() == rargs.len()
+                {
+                    if let Some((_, _, ident, _)) = self
+                        .instances
+                        .iter()
+                        .find(|(c, a, _, _)| c == callee && a == &rargs)
+                    {
+                        return FormalExpr::Ident(ident.clone());
+                    }
+                    let ret_ty = md
+                        .return_ty
+                        .as_deref()
+                        .and_then(|t| resolve_formal_ty(t, self.ir).ok())
+                        .unwrap_or(LogicTy::Int(IntWidth::MathInt));
+                    let ident = format!("__rcall_{}", self.instances.len());
+                    self.instances
+                        .push((callee.clone(), rargs, ident.clone(), ret_ty));
+                    return FormalExpr::Ident(ident);
+                }
+                FormalExpr::Call {
+                    callee: callee.clone(),
+                    args: rargs,
+                }
+            }
+            FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite(expr)),
+            },
+            FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+                op: *op,
+                lhs: Box::new(self.rewrite(lhs)),
+                rhs: Box::new(self.rewrite(rhs)),
+            },
+            FormalExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => FormalExpr::If {
+                cond: Box::new(self.rewrite(cond)),
+                then_br: Box::new(self.rewrite(then_br)),
+                else_br: Box::new(self.rewrite(else_br)),
+            },
+            FormalExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => FormalExpr::MethodCall {
+                receiver: Box::new(self.rewrite(receiver)),
+                method: method.clone(),
+                args: args.iter().map(|a| self.rewrite(a)).collect(),
+            },
+            FormalExpr::ListLit(xs) => {
+                FormalExpr::ListLit(xs.iter().map(|x| self.rewrite(x)).collect())
+            }
+            FormalExpr::Index { base, index } => FormalExpr::Index {
+                base: Box::new(self.rewrite(base)),
+                index: Box::new(self.rewrite(index)),
+            },
+            FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+                base: Box::new(self.rewrite(base)),
+                start: start.as_ref().map(|s| Box::new(self.rewrite(s))),
+                end: end.as_ref().map(|en| Box::new(self.rewrite(en))),
+            },
+            FormalExpr::Cast { expr, ty } => FormalExpr::Cast {
+                expr: Box::new(self.rewrite(expr)),
+                ty: ty.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn congruence_axioms(&self) -> Vec<FormalExpr> {
+        let mut out = Vec::new();
+        for i in 0..self.instances.len() {
+            for j in (i + 1)..self.instances.len() {
+                if self.instances[i].0 != self.instances[j].0 {
+                    continue;
+                }
+                let args_i = &self.instances[i].1;
+                let args_j = &self.instances[j].1;
+                if args_i.len() != args_j.len() {
+                    continue;
+                }
+                let eq_res = FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: Box::new(FormalExpr::Ident(self.instances[i].2.clone())),
+                    rhs: Box::new(FormalExpr::Ident(self.instances[j].2.clone())),
+                };
+                if args_i.is_empty() {
+                    out.push(eq_res);
+                } else {
+                    let mut conj: Option<FormalExpr> = None;
+                    for (ai, aj) in args_i.iter().zip(args_j.iter()) {
+                        let eq_a = FormalExpr::Binary {
+                            op: FormalBinOp::Eq,
+                            lhs: Box::new(ai.clone()),
+                            rhs: Box::new(aj.clone()),
+                        };
+                        conj = Some(match conj {
+                            None => eq_a,
+                            Some(prev) => FormalExpr::Binary {
+                                op: FormalBinOp::And,
+                                lhs: Box::new(prev),
+                                rhs: Box::new(eq_a),
+                            },
+                        });
+                    }
+                    out.push(FormalExpr::Binary {
+                        op: FormalBinOp::Implies,
+                        lhs: Box::new(conj.expect("non-empty")),
+                        rhs: Box::new(eq_res),
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+struct BuiltLemmaVc {
+    vc: SmtVc,
+    /// Optional pre-simplification domain obligation `D(goal)` (when non-trivial).
+    domain_vc: Option<SmtVc>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lemma_smt_vc_typed(
     name: &str,
     params: &[(String, String)],
+    generics: &[String],
     requires: &[FormalExpr],
     goal: &FormalExpr,
     models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive: &BTreeSet<String>,
+    ir: Option<&IrModule>,
     pointer_width: u32,
-) -> SmtVc {
+    allow_vacuous: bool,
+) -> Result<BuiltLemmaVc, String> {
     let pw = normalize_pointer_width(pointer_width);
     let mut env = crate::verify::SymEnv {
         pointer_width: pw,
         ..crate::verify::SymEnv::default()
     };
-    let mut param_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut range_hyps: Vec<String> = Vec::new();
     let mut uses_seq = false;
+    let mut uses_fp_or_bv = false;
+
     for (p, ty) in params {
-        let smt_ty = if ty.starts_with("Seq<") {
+        let logic_ty = resolve_kernel_ty(ty, generics, ir)?;
+        let smt_ty = logic_ty.smt_sort();
+        if matches!(logic_ty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
             uses_seq = true;
-            "(Seq Int)"
-        } else if ty == "bool" {
-            "Bool"
-        } else {
-            "Int"
-        };
+        }
+        if matches!(logic_ty, LogicTy::Float(_)) {
+            uses_fp_or_bv = true;
+        }
         let sym = env.alloc_sym(smt_ty, p.clone());
-        param_map.insert(p.clone(), sym);
+        // Emit exact machine integer range bounds (`0 <= x <= 255` for `u8`, etc. via `FormalInt`)!
+        if let Some(guard) = logic_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        bound_params.insert(p.clone(), (sym, logic_ty));
+    }
+
+    // Unfold verified models and Ackermannize any residual verified recursive model calls.
+    let mut ack = ResidualModelAckermann {
+        models,
+        verified_recursive,
+        ir,
+        instances: Vec::new(),
+    };
+    let unfolded_reqs: Vec<FormalExpr> = requires
+        .iter()
+        .map(|r| {
+            let u = unfold_smt_models(r, models, verified_recursive);
+            ack.rewrite(&u)
+        })
+        .collect();
+    let unfolded_goal_raw = unfold_smt_models(goal, models, verified_recursive);
+    let unfolded_goal = ack.rewrite(&unfolded_goal_raw);
+    let cong_axioms = ack.congruence_axioms();
+
+    for (_, _, rcall_ident, rcall_ty) in &ack.instances {
+        let sym = env.alloc_sym(rcall_ty.smt_sort(), rcall_ident.clone());
+        if matches!(rcall_ty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+            uses_seq = true;
+        }
+        if matches!(rcall_ty, LogicTy::Float(_)) {
+            uses_fp_or_bv = true;
+        }
+        if let Some(guard) = rcall_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        bound_params.insert(rcall_ident.clone(), (sym, rcall_ty.clone()));
+    }
+
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut qvar_counter = 0usize;
+
+    let mut lower_in_lemma = |e: &FormalExpr| -> Result<LogicExpr, String> {
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_env,
+            entry: &empty_env,
+            func: None,
+            ir,
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut env.declared,
+            bound_vars: bound_params.clone(),
+            qvar_counter,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let logic = ctx.lower_to_logic(e).map_err(|err| err.into_string())?;
+        qvar_counter = ctx.qvar_counter;
+        Ok(logic)
+    };
+
+    let goal_logic = lower_in_lemma(&unfolded_goal)?;
+    let dom_env = DomainEnv::with_pointer_width(pw);
+    let goal_dom = domain_of_definition(&goal_logic, &dom_env);
+    let concl = goal_logic.emit_smt_for_width(pw);
+
+    let mut hyps = range_hyps;
+    for r in &unfolded_reqs {
+        let r_logic = lower_in_lemma(r)?;
+        hyps.push(r_logic.emit_smt_for_width(pw));
+    }
+    for ax in &cong_axioms {
+        let ax_logic = lower_in_lemma(ax)?;
+        hyps.push(ax_logic.emit_smt_for_width(pw));
+    }
+
+    let select_logic = |concl_s: &str, hyps_s: &[String], declared: &BTreeMap<String, String>| {
+        let all_strs = std::iter::once(concl_s).chain(hyps_s.iter().map(String::as_str));
+        let mut q = false;
+        let mut seq = uses_seq;
+        let mut fp_bv = uses_fp_or_bv;
+        for s in all_strs {
+            if s.contains("(forall ") || s.contains("(exists ") {
+                q = true;
+            }
+            if s.contains("seq.") {
+                seq = true;
+            }
+            if s.contains("fp.") || s.contains("int2bv") || s.contains("bv2nat") {
+                fp_bv = true;
+            }
+        }
+        if declared.values().any(|s| s.contains("Seq")) {
+            seq = true;
+        }
+        if declared.values().any(|s| s.contains("FloatingPoint")) {
+            fp_bv = true;
+        }
+        if q || fp_bv {
+            "ALL"
+        } else if seq {
+            "QF_SLIA"
+        } else {
+            "QF_LIA"
+        }
+    };
+
+    let decls = env.declarations();
+    let domain_vc = if is_trivially_true(&goal_dom) {
+        None
+    } else {
+        let dom_smt = goal_dom.emit_smt_for_width(pw);
+        let dom_logic = select_logic(&dom_smt, &hyps, &env.declared);
+        Some(SmtVc {
+            name: format!("{name}::domain"),
+            logic: dom_logic.to_owned(),
+            declarations: decls.clone(),
+            hypotheses: hyps.clone(),
+            conclusion: dom_smt,
+            allow_vacuous,
+        })
+    };
+
+    let logic = select_logic(&concl, &hyps, &env.declared);
+    let vc = SmtVc {
+        name: name.to_owned(),
+        logic: logic.to_owned(),
+        declarations: decls,
+        hypotheses: hyps,
+        conclusion: concl,
+        allow_vacuous,
+    };
+    Ok(BuiltLemmaVc { vc, domain_vc })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discharge_lemma_smt_goal(
+    lemma_name: &str,
+    params: &[(String, String)],
+    local_hyps: &[FormalExpr],
+    goal: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    program_point: String,
+    obligation_kind: &str,
+    path_tag: &str,
+    kstate: &mut KernelStepState<'_>,
+) -> Result<(), KernelViolation> {
+    let built = build_lemma_smt_vc_typed(
+        lemma_name,
+        params,
+        kstate.generics,
+        local_hyps,
+        goal,
+        models,
+        kstate.verified_recursive_models,
+        kstate.ir,
+        kstate.pointer_width,
+        false,
+    )
+    .map_err(|reason| KernelViolation::SmtBackendFailed {
+        lemma: lemma_name.to_owned(),
+        kind: FailureKind::SolverError,
+        reason: format!("failed lowering lemma formula: {reason}"),
+    })?;
+
+    // 1. Pre-simplification Domain of Definition `D(goal)` MUST hold BEFORE discharging `goal`!
+    if let Some(dom_vc) = &built.domain_vc {
+        let dom_gkey = ProofGoalKey {
+            owner_def: kstate.owner_slice.owner_def.clone(),
+            program_point: format!("{program_point}::domain"),
+            obligation_kind: format!("{obligation_kind}_domain"),
+            path_id: path_tag.to_owned(),
+            exit_phase: "kernel".to_owned(),
+        };
+        let (dres, dorigin) = check_vc_with_cache(
+            dom_vc,
+            &dom_gkey,
+            kstate.owner_slice.dependency_slice_fp,
+            kstate.pointer_width,
+            kstate.solver,
+            kstate.strict,
+            kstate.cache,
+            Some(kstate.stats),
+        );
+        kstate.smt_total += 1;
+        if dorigin == ProofOrigin::Replayed {
+            kstate.smt_replayed += 1;
+        }
+        if !dres.is_proved(kstate.strict) {
+            let fkind = dres.failure_kind();
+            if !fkind.is_genuine_property_rejection() {
+                return Err(KernelViolation::SmtBackendFailed {
+                    lemma: lemma_name.to_owned(),
+                    kind: fkind,
+                    reason: dres.error.unwrap_or_else(|| {
+                        format!(
+                            "SMT backend did not discharge domain obligation D(e) (status={:?}, vacuity={:?})",
+                            dres.conclusion, dres.vacuity
+                        )
+                    }),
+                });
+            }
+            return Err(KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason: dres.error.unwrap_or_else(|| {
+                    "pre-simplification domain of definition D(e) failed (undefined operation such as div/mod by zero or out-of-bounds index)".to_owned()
+                }),
+            });
+        }
+        if dres.alethe_report.is_some() {
+            kstate.used_smt_alethe = true;
+        } else {
+            kstate.used_smt_trusted = true;
+        }
+    }
+
+    // 2. Discharge the goal itself.
+    let gkey = ProofGoalKey {
+        owner_def: kstate.owner_slice.owner_def.clone(),
+        program_point,
+        obligation_kind: obligation_kind.to_owned(),
+        path_id: path_tag.to_owned(),
+        exit_phase: "kernel".to_owned(),
+    };
+    let (res, origin) = check_vc_with_cache(
+        &built.vc,
+        &gkey,
+        kstate.owner_slice.dependency_slice_fp,
+        kstate.pointer_width,
+        kstate.solver,
+        kstate.strict,
+        kstate.cache,
+        Some(kstate.stats),
+    );
+    kstate.smt_total += 1;
+    if origin == ProofOrigin::Replayed {
+        kstate.smt_replayed += 1;
+    }
+    if !res.is_proved(kstate.strict) {
+        let fkind = res.failure_kind();
+        if !fkind.is_genuine_property_rejection() {
+            return Err(KernelViolation::SmtBackendFailed {
+                lemma: lemma_name.to_owned(),
+                kind: fkind,
+                reason: res.error.unwrap_or_else(|| {
+                    format!(
+                        "SMT backend did not discharge step (status={:?}, vacuity={:?})",
+                        res.conclusion, res.vacuity
+                    )
+                }),
+            });
+        }
+        return Err(KernelViolation::K8ProofStepFailed {
+            lemma: lemma_name.to_owned(),
+            reason: res.error.unwrap_or_else(|| {
+                format!(
+                    "SMT refutation failed (status={:?}, vacuity={:?})",
+                    res.conclusion, res.vacuity
+                )
+            }),
+        });
+    }
+    if res.alethe_report.is_some() {
+        kstate.used_smt_alethe = true;
+    } else {
+        kstate.used_smt_trusted = true;
+    }
+    Ok(())
+}
+
+/// Verifies left-to-right Domain of Definition `D(requires[k])` under `requires[0..k]`.
+fn verify_requires_domains(
+    lemma_name: &str,
+    params: &[(String, String)],
+    requires: &[FormalExpr],
+    models: &BTreeMap<String, &ModelFnDecl>,
+    kstate: &mut KernelStepState<'_>,
+) -> Result<(), KernelViolation> {
+    let pw = normalize_pointer_width(kstate.pointer_width);
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut range_hyps: Vec<String> = Vec::new();
+    for (p, ty) in params {
+        let logic_ty = resolve_kernel_ty(ty, kstate.generics, kstate.ir).map_err(|reason| {
+            KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason,
+            }
+        })?;
+        let sym = env.alloc_sym(logic_ty.smt_sort(), p.clone());
+        if let Some(guard) = logic_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        bound_params.insert(p.clone(), (sym, logic_ty));
     }
     let empty_env = crate::verify::SymEnv {
         pointer_width: pw,
         ..crate::verify::SymEnv::default()
     };
-    let mut encode_in_lemma = |e: &FormalExpr| -> String {
-        let unfolded = unfold_smt_models(e, models);
+    let empty_extra = BTreeMap::new();
+    let mut qvar_counter = 0usize;
+    let mut lowered_reqs = Vec::with_capacity(requires.len());
+    for req in requires {
+        let unfolded = unfold_smt_models(req, models, kstate.verified_recursive_models);
         let mut ctx = crate::expr::FormalEvalCtx {
             cur: &empty_env,
             entry: &empty_env,
             func: None,
-            ir: None,
-            extra: &param_map,
+            ir: kstate.ir,
+            extra: &empty_extra,
             contrib_deltas: None,
             declared: &mut env.declared,
-            bound_vars: BTreeMap::new(),
-            qvar_counter: 0,
+            bound_vars: bound_params.clone(),
+            qvar_counter,
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        ctx.lower_and_emit(&unfolded)
-            .unwrap_or_else(|_| "__unsupported_formal_expr".to_owned())
-    };
-    let concl = encode_in_lemma(goal);
-    let hyps: Vec<String> = requires.iter().map(&mut encode_in_lemma).collect();
-    let uses_quant = concl.contains("(forall ")
-        || concl.contains("(exists ")
-        || hyps
-            .iter()
-            .any(|h| h.contains("(forall ") || h.contains("(exists "));
-    if concl.contains("seq.")
-        || hyps.iter().any(|h| h.contains("seq."))
-        || env.declared.values().any(|s| s.contains("Seq"))
-    {
-        uses_seq = true;
+        let logic =
+            ctx.lower_to_logic(&unfolded)
+                .map_err(|err| KernelViolation::K8ProofStepFailed {
+                    lemma: lemma_name.to_owned(),
+                    reason: format!("invalid `requires` clause: {}", err.into_string()),
+                })?;
+        qvar_counter = ctx.qvar_counter;
+        lowered_reqs.push(logic);
     }
-    let logic = if uses_quant {
-        "ALL"
-    } else if uses_seq {
-        "QF_SLIA"
-    } else {
-        "QF_LIA"
+    let dom_env = DomainEnv::with_pointer_width(pw);
+    let obligations = requires_domain_obligations(&lowered_reqs, &dom_env);
+    for (idx, (prior, dom)) in obligations.into_iter().enumerate() {
+        if is_trivially_true(&dom) {
+            continue;
+        }
+        let mut hyps = range_hyps.clone();
+        for p in prior {
+            hyps.push(p.emit_smt_for_width(pw));
+        }
+        let dom_smt = dom.emit_smt_for_width(pw);
+        let logic = if dom_smt.contains("(forall ")
+            || dom_smt.contains("(exists ")
+            || dom_smt.contains("fp.")
+            || hyps
+                .iter()
+                .any(|h| h.contains("(forall ") || h.contains("fp."))
+        {
+            "ALL"
+        } else if dom_smt.contains("seq.")
+            || hyps.iter().any(|h| h.contains("seq."))
+            || env.declared.values().any(|s| s.contains("Seq"))
+        {
+            "QF_SLIA"
+        } else {
+            "QF_LIA"
+        };
+        let vc = SmtVc {
+            name: format!("{lemma_name}::requires_{idx}::domain"),
+            logic: logic.to_owned(),
+            declarations: env.declarations(),
+            hypotheses: hyps,
+            conclusion: dom_smt,
+            allow_vacuous: false,
+        };
+        let res = check_vc(&vc, kstate.solver, kstate.strict);
+        if !res.is_proved(kstate.strict) {
+            return Err(KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason: format!(
+                    "left-to-right domain of definition `D(requires[{idx}])` failed for `{lemma_name}`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks type well-formedness of a `FormalExpr` for `refl` soundness (Items 01, 02, 05):
+/// rejects undeclared identifiers, ill-typed operations (`true + 1`, `bool == i64`),
+/// unknown types, and returns the resolved `LogicTy`.
+fn infer_kernel_expr_ty(
+    e: &FormalExpr,
+    var_tys: &BTreeMap<String, LogicTy>,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    generics: &[String],
+    ir: Option<&IrModule>,
+    allow_model_internal_calls: bool,
+) -> Result<LogicTy, String> {
+    match e {
+        FormalExpr::Bool(_) => Ok(LogicTy::Bool),
+        FormalExpr::Int(_) => Ok(LogicTy::Int(IntWidth::MathInt)),
+        FormalExpr::Str(_) => Ok(LogicTy::Str),
+        FormalExpr::EmptySeq => Ok(LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))),
+        FormalExpr::Ident(id) => var_tys
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("undeclared identifier `{id}` in proof expression")),
+        FormalExpr::ListLit(xs) => {
+            let mut elem_ty = LogicTy::Int(IntWidth::MathInt);
+            for (i, x) in xs.iter().enumerate() {
+                let t = infer_kernel_expr_ty(
+                    x,
+                    var_tys,
+                    models,
+                    generics,
+                    ir,
+                    allow_model_internal_calls,
+                )?;
+                if i == 0 {
+                    elem_ty = t;
+                }
+            }
+            Ok(LogicTy::Seq(Box::new(elem_ty)))
+        }
+        FormalExpr::Unary { op, expr } => {
+            let t = infer_kernel_expr_ty(
+                expr,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            match op {
+                FormalUnOp::Not => {
+                    if t != LogicTy::Bool {
+                        return Err(format!("boolean `!` expects `bool`, found `{t:?}`"));
+                    }
+                    Ok(LogicTy::Bool)
+                }
+                FormalUnOp::Neg => {
+                    if !matches!(t, LogicTy::Int(_) | LogicTy::Float(_)) {
+                        return Err(format!("unary `-` expects numeric type, found `{t:?}`"));
+                    }
+                    Ok(t)
+                }
+                FormalUnOp::WrappingNeg | FormalUnOp::BitNot => {
+                    if !matches!(t, LogicTy::Int(_)) {
+                        return Err(format!("integer unary op expects integer, found `{t:?}`"));
+                    }
+                    Ok(t)
+                }
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let lt = infer_kernel_expr_ty(
+                lhs,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            let rt = infer_kernel_expr_ty(
+                rhs,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            match op {
+                FormalBinOp::Add
+                | FormalBinOp::Sub
+                | FormalBinOp::Mul
+                | FormalBinOp::Div
+                | FormalBinOp::Mod => match (&lt, &rt) {
+                    (LogicTy::Int(_), LogicTy::Int(_)) => Ok(LogicTy::Int(IntWidth::MathInt)),
+                    (LogicTy::Float(a), LogicTy::Float(b)) if a == b => Ok(LogicTy::Float(*a)),
+                    _ => Err(format!(
+                        "arithmetic operator `{op:?}` requires matching numeric operands, found `{lt:?}` and `{rt:?}`"
+                    )),
+                },
+                FormalBinOp::WrappingAdd
+                | FormalBinOp::WrappingSub
+                | FormalBinOp::WrappingMul
+                | FormalBinOp::BitAnd
+                | FormalBinOp::BitOr
+                | FormalBinOp::BitXor
+                | FormalBinOp::Shl
+                | FormalBinOp::Shr => {
+                    if !matches!(lt, LogicTy::Int(_)) || !matches!(rt, LogicTy::Int(_)) {
+                        return Err(format!(
+                            "integer operator `{op:?}` requires integer operands, found `{lt:?}` and `{rt:?}`"
+                        ));
+                    }
+                    Ok(lt)
+                }
+                FormalBinOp::Concat => {
+                    if !matches!(lt, LogicTy::Seq(_) | LogicTy::Array { .. })
+                        || !matches!(rt, LogicTy::Seq(_) | LogicTy::Array { .. })
+                    {
+                        return Err(format!(
+                            "`++` requires sequence operands, found `{lt:?}` and `{rt:?}`"
+                        ));
+                    }
+                    Ok(lt)
+                }
+                FormalBinOp::And | FormalBinOp::Or | FormalBinOp::Implies | FormalBinOp::Iff => {
+                    if lt != LogicTy::Bool || rt != LogicTy::Bool {
+                        return Err(format!(
+                            "logical operator `{op:?}` requires `bool` operands, found `{lt:?}` and `{rt:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Bool)
+                }
+                FormalBinOp::Lt | FormalBinOp::Le | FormalBinOp::Gt | FormalBinOp::Ge => {
+                    let ok = matches!((&lt, &rt), (LogicTy::Int(_), LogicTy::Int(_)))
+                        || matches!((&lt, &rt), (LogicTy::Float(a), LogicTy::Float(b)) if a == b);
+                    if !ok {
+                        return Err(format!(
+                            "comparison `{op:?}` requires compatible numeric operands, found `{lt:?}` and `{rt:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Bool)
+                }
+                FormalBinOp::Eq | FormalBinOp::Ne => {
+                    let compat = match (&lt, &rt) {
+                        (LogicTy::Bool, LogicTy::Bool)
+                        | (LogicTy::Int(_), LogicTy::Int(_))
+                        | (LogicTy::Str, LogicTy::Str)
+                        | (LogicTy::Unit, LogicTy::Unit) => true,
+                        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
+                        (
+                            LogicTy::Seq(_) | LogicTy::Array { .. },
+                            LogicTy::Seq(_) | LogicTy::Array { .. },
+                        ) => true,
+                        (LogicTy::Adt(a), LogicTy::Adt(b)) => a == b,
+                        _ => false,
+                    };
+                    if !compat {
+                        return Err(format!(
+                            "equality `{op:?}` type mismatch: `{lt:?}` vs `{rt:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Bool)
+                }
+            }
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let ct = infer_kernel_expr_ty(
+                cond,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if ct != LogicTy::Bool {
+                return Err(format!("`if` condition must be `bool`, found `{ct:?}`"));
+            }
+            let tt = infer_kernel_expr_ty(
+                then_br,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            let et = infer_kernel_expr_ty(
+                else_br,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if std::mem::discriminant(&tt) != std::mem::discriminant(&et) {
+                return Err(format!("`if` branch type mismatch: `{tt:?}` vs `{et:?}`"));
+            }
+            Ok(tt)
+        }
+        FormalExpr::Cast { expr, ty } => {
+            let _ = infer_kernel_expr_ty(
+                expr,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            resolve_kernel_ty(ty, generics, ir)
+        }
+        FormalExpr::Field { base, .. } => {
+            let bt = infer_kernel_expr_ty(
+                base,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if matches!(bt, LogicTy::Bool | LogicTy::Unit | LogicTy::Unknown) {
+                return Err(format!("invalid field access on `{bt:?}`"));
+            }
+            Ok(LogicTy::Int(IntWidth::MathInt))
+        }
+        FormalExpr::Deref(inner)
+        | FormalExpr::Old(inner)
+        | FormalExpr::Final(inner)
+        | FormalExpr::Contribution(inner) => infer_kernel_expr_ty(
+            inner,
+            var_tys,
+            models,
+            generics,
+            ir,
+            allow_model_internal_calls,
+        ),
+        FormalExpr::Index { base, index } => {
+            let bt = infer_kernel_expr_ty(
+                base,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            let it = infer_kernel_expr_ty(
+                index,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if !matches!(it, LogicTy::Int(_)) {
+                return Err(format!("index must be integer, found `{it:?}`"));
+            }
+            match bt {
+                LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => Ok(*elem),
+                _ => Err(format!("cannot index non-sequence type `{bt:?}`")),
+            }
+        }
+        FormalExpr::Slice { base, start, end } => {
+            let bt = infer_kernel_expr_ty(
+                base,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if let Some(s) = start {
+                let st = infer_kernel_expr_ty(
+                    s,
+                    var_tys,
+                    models,
+                    generics,
+                    ir,
+                    allow_model_internal_calls,
+                )?;
+                if !matches!(st, LogicTy::Int(_)) {
+                    return Err(format!("slice start must be integer, found `{st:?}`"));
+                }
+            }
+            if let Some(en) = end {
+                let et = infer_kernel_expr_ty(
+                    en,
+                    var_tys,
+                    models,
+                    generics,
+                    ir,
+                    allow_model_internal_calls,
+                )?;
+                if !matches!(et, LogicTy::Int(_)) {
+                    return Err(format!("slice end must be integer, found `{et:?}`"));
+                }
+            }
+            match bt {
+                LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => Ok(LogicTy::Seq(elem)),
+                _ => Err(format!("cannot slice non-sequence type `{bt:?}`")),
+            }
+        }
+        FormalExpr::Call { callee, args } => {
+            for a in args {
+                let _ = infer_kernel_expr_ty(
+                    a,
+                    var_tys,
+                    models,
+                    generics,
+                    ir,
+                    allow_model_internal_calls,
+                )?;
+            }
+            if let Some(md) = models.get(callee) {
+                if md.params.len() != args.len() {
+                    return Err(format!(
+                        "call `{callee}` arity mismatch: expected {}, got {}",
+                        md.params.len(),
+                        args.len()
+                    ));
+                }
+                if let Some(rty) = &md.return_ty {
+                    return resolve_kernel_ty(rty, generics, ir);
+                }
+                return Ok(LogicTy::Int(IntWidth::MathInt));
+            }
+            if allow_model_internal_calls {
+                return Ok(LogicTy::Bool);
+            }
+            Err(format!("unknown call `{callee}` in proof expression"))
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let rt = infer_kernel_expr_ty(
+                receiver,
+                var_tys,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            match method.as_str() {
+                "len" if args.is_empty() => Ok(LogicTy::Int(IntWidth::MathInt)),
+                "filter" if args.len() == 1 => {
+                    let elem_ty = match &rt {
+                        LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
+                        _ => return Err(format!("`filter` requires sequence, found `{rt:?}`")),
+                    };
+                    if let FormalExpr::Lambda {
+                        params: lparams,
+                        body,
+                    } = &args[0]
+                    {
+                        let mut inner = var_tys.clone();
+                        for lp in lparams {
+                            inner.insert(lp.clone(), elem_ty.clone());
+                        }
+                        let _ = infer_kernel_expr_ty(body, &inner, models, generics, ir, true)?;
+                    }
+                    Ok(rt)
+                }
+                "map" if args.len() == 1 => {
+                    let elem_ty = match &rt {
+                        LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
+                        _ => return Err(format!("`map` requires sequence, found `{rt:?}`")),
+                    };
+                    if let FormalExpr::Lambda {
+                        params: lparams,
+                        body,
+                    } = &args[0]
+                    {
+                        let mut inner = var_tys.clone();
+                        for lp in lparams {
+                            inner.insert(lp.clone(), elem_ty.clone());
+                        }
+                        let out_elem =
+                            infer_kernel_expr_ty(body, &inner, models, generics, ir, true)?;
+                        return Ok(LogicTy::Seq(Box::new(out_elem)));
+                    }
+                    Ok(rt)
+                }
+                _ => {
+                    for a in args {
+                        let _ = infer_kernel_expr_ty(
+                            a,
+                            var_tys,
+                            models,
+                            generics,
+                            ir,
+                            allow_model_internal_calls,
+                        )?;
+                    }
+                    Ok(rt)
+                }
+            }
+        }
+        FormalExpr::Lambda { params, body } => {
+            let mut inner = var_tys.clone();
+            for p in params {
+                inner.insert(p.clone(), LogicTy::Int(IntWidth::MathInt));
+            }
+            infer_kernel_expr_ty(body, &inner, models, generics, ir, true)
+        }
+        FormalExpr::Quant { var, ty, body, .. } => {
+            let q_ty = resolve_kernel_ty(ty, generics, ir)?;
+            let mut inner = var_tys.clone();
+            inner.insert(var.clone(), q_ty);
+            let bt = infer_kernel_expr_ty(
+                body,
+                &inner,
+                models,
+                generics,
+                ir,
+                allow_model_internal_calls,
+            )?;
+            if bt != LogicTy::Bool {
+                return Err(format!("quantifier body must be `bool`, found `{bt:?}`"));
+            }
+            Ok(LogicTy::Bool)
+        }
+    }
+}
+
+/// Sound reflexivity check (Items 01, 02, 05 & §3.4):
+/// ONLY closes a goal when:
+/// 1. `norm_goal` is `Bool(true)` or `lhs == rhs` with identical normalized sides;
+/// 2. Both `orig_goal` and `norm_goal` are well-typed under declared params + `ind_ctx`
+///    (no unknown types, no undeclared identifiers, exact type match — NEVER `true + 1 == true + 1`);
+/// 3. Pre-simplification Domain of Definition `D(orig_goal)` (via `domain_of_definition`) is
+///    proved under current context (NEVER `x / 0 == x / 0` or `arr[999] == arr[999]`);
+/// 4. Equality on the operand type is actually reflexive: for `f32`/`f64`, REJECTS `x == x`
+///    unless `(not (fp.isNaN x))` is proved under current context!
+#[allow(clippy::too_many_arguments)]
+fn check_refl_sound(
+    lemma_name: &str,
+    orig_goal: &FormalExpr,
+    norm_goal: &FormalExpr,
+    params: &[(String, String)],
+    local_hyps: &[FormalExpr],
+    models: &BTreeMap<String, &ModelFnDecl>,
+    ind_ctx: Option<&InductCtx>,
+    kstate: &mut KernelStepState<'_>,
+) -> Result<bool, KernelViolation> {
+    let eq_sides = match norm_goal {
+        FormalExpr::Bool(true) => None,
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs,
+            rhs,
+        } if lhs == rhs => Some((lhs.as_ref(), rhs.as_ref())),
+        _ => return Ok(false),
     };
-    SmtVc {
-        name: name.to_owned(),
-        logic: logic.to_owned(),
+
+    // 1. Build typing environment from declared lemma params + active structural induction vars.
+    let mut var_tys: BTreeMap<String, LogicTy> = BTreeMap::new();
+    for (p, ty) in params {
+        let lt = resolve_kernel_ty(ty, kstate.generics, kstate.ir).map_err(|err| {
+            KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason: format!("`refl` rejected: invalid parameter type `{ty}`: {err}"),
+            }
+        })?;
+        var_tys.insert(p.clone(), lt);
+    }
+    if let Some(ctx) = ind_ctx
+        && let Some(ind_ty) = var_tys.get(&ctx.ind_var).cloned()
+    {
+        match &ind_ty {
+            LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => {
+                var_tys.insert("head".to_owned(), (**elem).clone());
+                var_tys.insert(ctx.tail_var.clone(), ind_ty);
+            }
+            _ => {
+                var_tys.insert("head".to_owned(), LogicTy::Int(IntWidth::MathInt));
+                var_tys.insert(ctx.tail_var.clone(), ind_ty);
+            }
+        }
+    }
+
+    // 2. Type-check BOTH unsimplified `orig_goal` AND `norm_goal`!
+    let _orig_ty = infer_kernel_expr_ty(
+        orig_goal,
+        &var_tys,
+        models,
+        kstate.generics,
+        kstate.ir,
+        false,
+    )
+    .map_err(|err| KernelViolation::K8ProofStepFailed {
+        lemma: lemma_name.to_owned(),
+        reason: format!("`refl` rejected ill-typed expression: {err}"),
+    })?;
+    let _norm_ty = infer_kernel_expr_ty(
+        norm_goal,
+        &var_tys,
+        models,
+        kstate.generics,
+        kstate.ir,
+        false,
+    )
+    .map_err(|err| KernelViolation::K8ProofStepFailed {
+        lemma: lemma_name.to_owned(),
+        reason: format!("`refl` rejected ill-typed normalized expression: {err}"),
+    })?;
+
+    // 3. Check IEEE-754 floating-point non-reflexivity (Item 05): `NaN == NaN` is FALSE!
+    if let Some((lhs, _rhs)) = eq_sides {
+        let lhs_ty = infer_kernel_expr_ty(lhs, &var_tys, models, kstate.generics, kstate.ir, false)
+            .map_err(|err| KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason: format!("`refl` rejected ill-typed equality operand: {err}"),
+            })?;
+        if matches!(lhs_ty, LogicTy::Float(FloatWidth::F32 | FloatWidth::F64)) {
+            // Check whether `(not (fp.isNaN lhs))` is provable under current `local_hyps`!
+            let not_nan_ok = check_float_not_nan_under_hyps(
+                lemma_name,
+                params,
+                kstate.generics,
+                local_hyps,
+                lhs,
+                models,
+                kstate.verified_recursive_models,
+                kstate.ir,
+                kstate.pointer_width,
+                kstate.solver,
+                kstate.strict,
+            );
+            if !not_nan_ok {
+                return Err(KernelViolation::K8ProofStepFailed {
+                    lemma: lemma_name.to_owned(),
+                    reason: format!(
+                        "`refl` rejected on IEEE float (`{lhs_ty:?}`): `x == x` is NOT reflexive without proving `!is_nan(x)`"
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Pre-simplification Domain of Definition `D(orig_goal)` MUST hold (Item 02)!
+    if formal_has_partial_ops(orig_goal) || formal_has_partial_ops(norm_goal) {
+        let built = build_lemma_smt_vc_typed(
+            lemma_name,
+            params,
+            kstate.generics,
+            local_hyps,
+            orig_goal,
+            models,
+            kstate.verified_recursive_models,
+            kstate.ir,
+            kstate.pointer_width,
+            false,
+        )
+        .map_err(|reason| KernelViolation::K8ProofStepFailed {
+            lemma: lemma_name.to_owned(),
+            reason: format!(
+                "`refl` rejected: cannot verify pre-simplification domain D(e): {reason}"
+            ),
+        })?;
+        if let Some(dom_vc) = &built.domain_vc {
+            let res = check_vc(dom_vc, kstate.solver, kstate.strict);
+            if !res.is_proved(kstate.strict) {
+                return Err(KernelViolation::K8ProofStepFailed {
+                    lemma: lemma_name.to_owned(),
+                    reason: "`refl` rejected: pre-simplification domain of definition D(lhs) ∧ D(rhs) failed (e.g., div/mod by zero or out-of-bounds index)".to_owned(),
+                });
+            }
+            if res.alethe_report.is_some() {
+                kstate.used_smt_alethe = true;
+            } else {
+                kstate.used_smt_trusted = true;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_float_not_nan_under_hyps(
+    lemma_name: &str,
+    params: &[(String, String)],
+    generics: &[String],
+    local_hyps: &[FormalExpr],
+    lhs: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive: &BTreeSet<String>,
+    ir: Option<&IrModule>,
+    pointer_width: u32,
+    solver: SmtSolver,
+    strict: bool,
+) -> bool {
+    let pw = normalize_pointer_width(pointer_width);
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut hyps = Vec::new();
+    for (p, ty) in params {
+        let Ok(lt) = resolve_kernel_ty(ty, generics, ir) else {
+            return false;
+        };
+        let sym = env.alloc_sym(lt.smt_sort(), p.clone());
+        if let Some(guard) = lt.range_guard_for_width(&sym, pw) {
+            hyps.push(guard);
+        }
+        bound_params.insert(p.clone(), (sym, lt));
+    }
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut qvar_counter = 0usize;
+    let mut lower = |e: &FormalExpr| -> Option<LogicExpr> {
+        let u = unfold_smt_models(e, models, verified_recursive);
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_env,
+            entry: &empty_env,
+            func: None,
+            ir,
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut env.declared,
+            bound_vars: bound_params.clone(),
+            qvar_counter,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let l = ctx.lower_to_logic(&u).ok()?;
+        qvar_counter = ctx.qvar_counter;
+        Some(l)
+    };
+    let Some(lhs_logic) = lower(lhs) else {
+        return false;
+    };
+    for h in local_hyps {
+        let Some(hl) = lower(h) else {
+            return false;
+        };
+        hyps.push(hl.emit_smt_for_width(pw));
+    }
+    let concl = format!("(not (fp.isNaN {}))", lhs_logic.emit_smt_for_width(pw));
+    let vc = SmtVc {
+        name: format!("{lemma_name}::float_not_nan"),
+        logic: "ALL".to_owned(),
         declarations: env.declarations(),
         hypotheses: hyps,
         conclusion: concl,
         allow_vacuous: false,
-    }
+    };
+    check_vc(&vc, solver, strict).is_proved(strict)
 }
 
 // ---- Equational Normalizer for Structural Sequence Induction ----------------
@@ -2154,29 +4264,143 @@ fn expr_key(e: &FormalExpr) -> String {
     format!("{e:?}")
 }
 
+/// Evaluates pure, total constant subexpressions (using exact arbitrary-precision `FormalInt`).
+/// Never folds division/modulo by zero or any potentially partial operation.
+fn fold_const_formal(e: &FormalExpr) -> FormalExpr {
+    match e {
+        FormalExpr::Unary { op, expr } => {
+            let inner = fold_const_formal(expr);
+            match (op, &inner) {
+                (FormalUnOp::Not, FormalExpr::Bool(b)) => FormalExpr::Bool(!b),
+                (FormalUnOp::Neg, FormalExpr::Int(v)) => FormalExpr::Int(v.negate()),
+                _ => FormalExpr::Unary {
+                    op: *op,
+                    expr: Box::new(inner),
+                },
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let l = fold_const_formal(lhs);
+            let r = fold_const_formal(rhs);
+            match (op, &l, &r) {
+                (FormalBinOp::Add, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Int(a.add(b))
+                }
+                (FormalBinOp::Sub, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Int(a.sub(b))
+                }
+                (FormalBinOp::Mul, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Int(a.mul(b))
+                }
+                (FormalBinOp::Eq, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a == b)
+                }
+                (FormalBinOp::Ne, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a != b)
+                }
+                (FormalBinOp::Lt, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a < b)
+                }
+                (FormalBinOp::Le, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a <= b)
+                }
+                (FormalBinOp::Gt, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a > b)
+                }
+                (FormalBinOp::Ge, FormalExpr::Int(a), FormalExpr::Int(b)) => {
+                    FormalExpr::Bool(a >= b)
+                }
+                (FormalBinOp::Eq, FormalExpr::Bool(a), FormalExpr::Bool(b)) => {
+                    FormalExpr::Bool(a == b)
+                }
+                (FormalBinOp::Ne, FormalExpr::Bool(a), FormalExpr::Bool(b)) => {
+                    FormalExpr::Bool(a != b)
+                }
+                (FormalBinOp::And, FormalExpr::Bool(false), _) => FormalExpr::Bool(false),
+                (FormalBinOp::And, FormalExpr::Bool(true), _) => r,
+                (FormalBinOp::Or, FormalExpr::Bool(true), _) => FormalExpr::Bool(true),
+                (FormalBinOp::Or, FormalExpr::Bool(false), _) => r,
+                (FormalBinOp::Implies, FormalExpr::Bool(false), _) => FormalExpr::Bool(true),
+                (FormalBinOp::Implies, FormalExpr::Bool(true), _) => r,
+                (FormalBinOp::Iff, FormalExpr::Bool(a), FormalExpr::Bool(b)) => {
+                    FormalExpr::Bool(a == b)
+                }
+                _ => FormalExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                },
+            }
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c = fold_const_formal(cond);
+            match c {
+                FormalExpr::Bool(true) => fold_const_formal(then_br),
+                FormalExpr::Bool(false) => fold_const_formal(else_br),
+                _ => FormalExpr::If {
+                    cond: Box::new(c),
+                    then_br: Box::new(fold_const_formal(then_br)),
+                    else_br: Box::new(fold_const_formal(else_br)),
+                },
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_concrete_formal_value(e: &FormalExpr) -> bool {
+    match e {
+        FormalExpr::Int(_) | FormalExpr::Bool(_) | FormalExpr::EmptySeq => true,
+        FormalExpr::ListLit(xs) => xs.iter().all(is_concrete_formal_value),
+        _ => false,
+    }
+}
+
 /// Normalizes sequence/filter/map/concat/model expressions under:
 /// - `[] ++ y = y`, `x ++ [] = x`, `(a ++ b) ++ c = a ++ (b ++ c)`
 /// - `[].filter(p) = []`, `[].map(f) = []`
 /// - `([h] ++ t).filter(p) = (if p(h) { [h] } else { [] }) ++ t.filter(p)`
 /// - `([h] ++ t).map(f) = [f(h)] ++ t.map(f)`
 /// - `(x ++ y).map(f) = x.map(f) ++ y.map(f)`
-/// - `#model fn` unfolding (bounded depth)
+/// - `#model fn` unfolding (bounded depth; verified recursive models unfold only on concrete args)
 /// - Strict sub-term IH rewrite when `ind_ctx` is active!
-fn normalize_expr(
+fn normalize_expr_with_wf(
     e: &FormalExpr,
     models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive_models: &BTreeSet<String>,
     bool_assumptions: &BTreeMap<String, bool>,
     ind_ctx: Option<&InductCtx>,
 ) -> FormalExpr {
     let mut cur = e.clone();
-    for _ in 0..16 {
-        let next = normalize_once(&cur, models, bool_assumptions, ind_ctx);
+    for _ in 0..24 {
+        let next = normalize_once_with_wf(
+            &cur,
+            models,
+            verified_recursive_models,
+            bool_assumptions,
+            ind_ctx,
+        );
         if next == cur {
             break;
         }
         cur = next;
     }
     cur
+}
+
+#[allow(dead_code)]
+fn normalize_expr(
+    e: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    bool_assumptions: &BTreeMap<String, bool>,
+    ind_ctx: Option<&InductCtx>,
+) -> FormalExpr {
+    let empty_wf = BTreeSet::new();
+    normalize_expr_with_wf(e, models, &empty_wf, bool_assumptions, ind_ctx)
 }
 
 fn expr_mentions_call(e: &FormalExpr, target: &str) -> bool {
@@ -2194,6 +4418,7 @@ fn expr_mentions_call(e: &FormalExpr, target: &str) -> bool {
         FormalExpr::Unary { expr, .. }
         | FormalExpr::Field { base: expr, .. }
         | FormalExpr::Deref(expr)
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)
         | FormalExpr::Contribution(expr)
@@ -2292,9 +4517,10 @@ fn unfold_non_recursive_models(
     }
 }
 
-fn normalize_once(
+fn normalize_once_with_wf(
     e: &FormalExpr,
     models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive_models: &BTreeSet<String>,
     bool_assumptions: &BTreeMap<String, bool>,
     ind_ctx: Option<&InductCtx>,
 ) -> FormalExpr {
@@ -2316,8 +4542,20 @@ fn normalize_once(
 
     match e {
         FormalExpr::Binary { op, lhs, rhs } => {
-            let l = normalize_once(lhs, models, bool_assumptions, ind_ctx);
-            let r = normalize_once(rhs, models, bool_assumptions, ind_ctx);
+            let l = normalize_once_with_wf(
+                lhs,
+                models,
+                verified_recursive_models,
+                bool_assumptions,
+                ind_ctx,
+            );
+            let r = normalize_once_with_wf(
+                rhs,
+                models,
+                verified_recursive_models,
+                bool_assumptions,
+                ind_ctx,
+            );
             if *op == FormalBinOp::Concat {
                 if l == FormalExpr::EmptySeq {
                     return r;
@@ -2343,44 +4581,83 @@ fn normalize_once(
                     };
                 }
             }
-            FormalExpr::Binary {
+            fold_const_formal(&FormalExpr::Binary {
                 op: *op,
                 lhs: Box::new(l),
                 rhs: Box::new(r),
-            }
+            })
         }
         FormalExpr::If {
             cond,
             then_br,
             else_br,
         } => {
-            let c = normalize_once(cond, models, bool_assumptions, ind_ctx);
+            let c = normalize_once_with_wf(
+                cond,
+                models,
+                verified_recursive_models,
+                bool_assumptions,
+                ind_ctx,
+            );
             match c {
-                FormalExpr::Bool(true) => {
-                    normalize_once(then_br, models, bool_assumptions, ind_ctx)
-                }
-                FormalExpr::Bool(false) => {
-                    normalize_once(else_br, models, bool_assumptions, ind_ctx)
-                }
+                FormalExpr::Bool(true) => normalize_once_with_wf(
+                    then_br,
+                    models,
+                    verified_recursive_models,
+                    bool_assumptions,
+                    ind_ctx,
+                ),
+                FormalExpr::Bool(false) => normalize_once_with_wf(
+                    else_br,
+                    models,
+                    verified_recursive_models,
+                    bool_assumptions,
+                    ind_ctx,
+                ),
                 _ => FormalExpr::If {
                     cond: Box::new(c),
-                    then_br: Box::new(normalize_once(then_br, models, bool_assumptions, ind_ctx)),
-                    else_br: Box::new(normalize_once(else_br, models, bool_assumptions, ind_ctx)),
+                    then_br: Box::new(normalize_once_with_wf(
+                        then_br,
+                        models,
+                        verified_recursive_models,
+                        bool_assumptions,
+                        ind_ctx,
+                    )),
+                    else_br: Box::new(normalize_once_with_wf(
+                        else_br,
+                        models,
+                        verified_recursive_models,
+                        bool_assumptions,
+                        ind_ctx,
+                    )),
                 },
             }
         }
         FormalExpr::Call { callee, args } => {
             let nargs: Vec<FormalExpr> = args
                 .iter()
-                .map(|a| normalize_once(a, models, bool_assumptions, ind_ctx))
+                .map(|a| {
+                    normalize_once_with_wf(
+                        a,
+                        models,
+                        verified_recursive_models,
+                        bool_assumptions,
+                        ind_ctx,
+                    )
+                })
                 .collect();
-            // Unfold `#model fn` ONLY when its first argument is concrete (`[]` or `[h] ++ t`)
-            // so `wanted(tail ++ b, q)` stays folded and matches the strict sub-term IH!
+            // Unfold `#model fn` ONLY when safe:
+            // - For non-recursive models: when arg0 is concrete seq (`[]`, `[h]`, `[h] ++ t`)
+            //   so `wanted(tail ++ b, q)` stays folded and matches the strict sub-term IH,
+            //   or when all args are concrete constants.
+            // - For verified well-founded recursive models: ONLY when all args are concrete
+            //   constants (or concrete seq head) so concrete evaluation (`even(4) == true`)
+            //   terminates cleanly without infinite symbolic unfolding.
             if let Some(md) = models.get(callee)
                 && let Some(body) = &md.body
                 && md.params.len() == nargs.len()
             {
-                let should_unfold = nargs.first().is_some_and(|a0| {
+                let first_is_seq_ctor = nargs.first().is_some_and(|a0| {
                     matches!(a0, FormalExpr::EmptySeq | FormalExpr::ListLit(_))
                         || matches!(
                             a0,
@@ -2391,6 +4668,12 @@ fn normalize_once(
                             } if matches!(lhs.as_ref(), FormalExpr::ListLit(_))
                         )
                 });
+                let all_concrete = !nargs.is_empty() && nargs.iter().all(is_concrete_formal_value);
+                let should_unfold = if verified_recursive_models.contains(callee) {
+                    all_concrete
+                } else {
+                    first_is_seq_ctor || all_concrete
+                };
                 if should_unfold {
                     let mut env = BTreeMap::new();
                     for ((pname, _), aval) in md.params.iter().zip(&nargs) {
@@ -2409,10 +4692,24 @@ fn normalize_once(
             method,
             args,
         } => {
-            let recv = normalize_once(receiver, models, bool_assumptions, ind_ctx);
+            let recv = normalize_once_with_wf(
+                receiver,
+                models,
+                verified_recursive_models,
+                bool_assumptions,
+                ind_ctx,
+            );
             let nargs: Vec<FormalExpr> = args
                 .iter()
-                .map(|a| normalize_once(a, models, bool_assumptions, ind_ctx))
+                .map(|a| {
+                    normalize_once_with_wf(
+                        a,
+                        models,
+                        verified_recursive_models,
+                        bool_assumptions,
+                        ind_ctx,
+                    )
+                })
                 .collect();
             match method.as_str() {
                 "filter" if nargs.len() == 1 => {
@@ -2535,30 +4832,19 @@ fn normalize_once(
             }
         }
         FormalExpr::Unary { op, expr } => {
-            let inner = normalize_once(expr, models, bool_assumptions, ind_ctx);
-            if *op == FormalUnOp::Not
-                && let FormalExpr::Bool(b) = inner
-            {
-                return FormalExpr::Bool(!b);
-            }
-            FormalExpr::Unary {
+            let inner = normalize_once_with_wf(
+                expr,
+                models,
+                verified_recursive_models,
+                bool_assumptions,
+                ind_ctx,
+            );
+            fold_const_formal(&FormalExpr::Unary {
                 op: *op,
                 expr: Box::new(inner),
-            }
+            })
         }
         other => other.clone(),
-    }
-}
-
-fn is_refl_eq(e: &FormalExpr) -> bool {
-    match e {
-        FormalExpr::Bool(true) => true,
-        FormalExpr::Binary {
-            op: FormalBinOp::Eq,
-            lhs,
-            rhs,
-        } => lhs == rhs,
-        _ => false,
     }
 }
 
@@ -2594,6 +4880,45 @@ fn collect_proof_step_deps(
     }
 }
 
+fn collect_proof_step_expr_call_deps(
+    steps: &[ProofStep],
+    known: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for s in steps {
+        match s {
+            ProofStep::Apply { args, .. } | ProofStep::UseIh { args } => {
+                for a in args {
+                    collect_expr_call_deps(a, known, out);
+                }
+            }
+            ProofStep::Have { prop, by, .. } => {
+                collect_expr_call_deps(prop, known, out);
+                collect_proof_step_expr_call_deps(by, known, out);
+            }
+            ProofStep::Assert(prop) | ProofStep::Consume(prop) => {
+                collect_expr_call_deps(prop, known, out);
+            }
+            ProofStep::Cases { expr, branches } => {
+                collect_expr_call_deps(expr, known, out);
+                for (_, bs) in branches {
+                    collect_proof_step_expr_call_deps(bs, known, out);
+                }
+            }
+            ProofStep::Calc(terms) => {
+                for t in terms {
+                    collect_expr_call_deps(t, known, out);
+                }
+            }
+            ProofStep::Induct { base, step, .. } => {
+                collect_proof_step_expr_call_deps(base, known, out);
+                collect_proof_step_expr_call_deps(step, known, out);
+            }
+            ProofStep::Refl | ProofStep::Smt | ProofStep::Rw { .. } => {}
+        }
+    }
+}
+
 fn collect_expr_call_deps(expr: &FormalExpr, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     match expr {
         FormalExpr::Call { callee, args } => {
@@ -2614,7 +4939,15 @@ fn collect_expr_call_deps(expr: &FormalExpr, known: &BTreeSet<String>, out: &mut
             collect_expr_call_deps(lhs, known, out);
             collect_expr_call_deps(rhs, known, out);
         }
-        FormalExpr::Unary { expr, .. } => collect_expr_call_deps(expr, known, out),
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => collect_expr_call_deps(expr, known, out),
         FormalExpr::If {
             cond,
             then_br,
@@ -2623,6 +4956,24 @@ fn collect_expr_call_deps(expr: &FormalExpr, known: &BTreeSet<String>, out: &mut
             collect_expr_call_deps(cond, known, out);
             collect_expr_call_deps(then_br, known, out);
             collect_expr_call_deps(else_br, known, out);
+        }
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                collect_expr_call_deps(x, known, out);
+            }
+        }
+        FormalExpr::Index { base, index } => {
+            collect_expr_call_deps(base, known, out);
+            collect_expr_call_deps(index, known, out);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_expr_call_deps(base, known, out);
+            if let Some(s) = start {
+                collect_expr_call_deps(s, known, out);
+            }
+            if let Some(en) = end {
+                collect_expr_call_deps(en, known, out);
+            }
         }
         _ => {}
     }
@@ -2643,47 +4994,700 @@ fn step_calls_self(step: &ProofStep, self_name: &str) -> bool {
     }
 }
 
-fn find_cycle(graph: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>> {
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-    let mut stack: Vec<String> = Vec::new();
-    fn dfs<'a>(
-        node: &'a str,
-        graph: &'a BTreeMap<String, BTreeSet<String>>,
-        state: &mut BTreeMap<&'a str, u8>,
-        stack: &mut Vec<String>,
-    ) -> Option<Vec<String>> {
-        state.insert(node, 1);
-        stack.push(node.to_owned());
-        if let Some(neighbors) = graph.get(node) {
-            for nb in neighbors {
-                match state.get(nb.as_str()).copied().unwrap_or(0) {
-                    1 => {
-                        let start = stack.iter().position(|x| x == nb).unwrap_or(0);
-                        let mut cyc = stack[start..].to_vec();
-                        cyc.push(nb.clone());
-                        return Some(cyc);
-                    }
-                    0 => {
-                        if let Some(cyc) = dfs(nb, graph, state, stack) {
-                            return Some(cyc);
-                        }
-                    }
-                    _ => {}
+/// Deterministic Tarjan's strongly connected components algorithm.
+/// For a dependency graph where `u -> v` means "`u` depends on `v`", returns SCCs in
+/// reverse topological order (dependencies BEFORE dependents).
+fn tarjan_sccs(nodes: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+    struct State<'a> {
+        edges: &'a BTreeMap<String, BTreeSet<String>>,
+        index: usize,
+        indices: BTreeMap<String, usize>,
+        lowlink: BTreeMap<String, usize>,
+        on_stack: BTreeSet<String>,
+        stack: Vec<String>,
+        sccs: Vec<Vec<String>>,
+    }
+
+    fn strongconnect(v: &str, st: &mut State<'_>) {
+        let v_idx = st.index;
+        st.index += 1;
+        st.indices.insert(v.to_owned(), v_idx);
+        st.lowlink.insert(v.to_owned(), v_idx);
+        st.stack.push(v.to_owned());
+        st.on_stack.insert(v.to_owned());
+
+        let neighbors: Vec<String> = st
+            .edges
+            .get(v)
+            .map(|ns| ns.iter().cloned().collect())
+            .unwrap_or_default();
+        for w in neighbors {
+            if !st.indices.contains_key(&w) {
+                strongconnect(&w, st);
+                let w_low = st.lowlink[&w];
+                if let Some(v_low) = st.lowlink.get_mut(v)
+                    && w_low < *v_low
+                {
+                    *v_low = w_low;
+                }
+            } else if st.on_stack.contains(&w) {
+                let w_idx = st.indices[&w];
+                if let Some(v_low) = st.lowlink.get_mut(v)
+                    && w_idx < *v_low
+                {
+                    *v_low = w_idx;
                 }
             }
         }
-        stack.pop();
-        state.insert(node, 2);
-        None
-    }
-    for node in graph.keys() {
-        if state.get(node.as_str()).copied().unwrap_or(0) == 0
-            && let Some(cyc) = dfs(node, graph, &mut state, &mut stack)
-        {
-            return Some(cyc);
+
+        if st.lowlink[v] == st.indices[v] {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                let done = w == v;
+                comp.push(w);
+                if done {
+                    break;
+                }
+            }
+            comp.sort();
+            st.sccs.push(comp);
         }
     }
-    None
+
+    let mut st = State {
+        edges,
+        index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        on_stack: BTreeSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for node in nodes {
+        if !st.indices.contains_key(node) {
+            strongconnect(node, &mut st);
+        }
+    }
+    st.sccs
+}
+
+fn is_cyclic_scc(scc: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
+    if scc.len() > 1 {
+        return true;
+    }
+    if let Some(only) = scc.first() {
+        return edges.get(only).is_some_and(|ns| ns.contains(only));
+    }
+    false
+}
+
+/// Recursive call site extracted from a `#model` body together with its path guards.
+#[derive(Clone, Debug)]
+struct ModelCallSite {
+    caller: String,
+    callee: String,
+    args: Vec<FormalExpr>,
+    guards: Vec<FormalExpr>,
+}
+
+fn collect_model_call_sites(
+    caller: &str,
+    expr: &FormalExpr,
+    scc_set: &BTreeSet<String>,
+    guards: &mut Vec<FormalExpr>,
+    out: &mut Vec<ModelCallSite>,
+) {
+    match expr {
+        FormalExpr::Call { callee, args } => {
+            for a in args {
+                collect_model_call_sites(caller, a, scc_set, guards, out);
+            }
+            if scc_set.contains(callee) {
+                out.push(ModelCallSite {
+                    caller: caller.to_owned(),
+                    callee: callee.clone(),
+                    args: args.clone(),
+                    guards: guards.clone(),
+                });
+            }
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_model_call_sites(caller, cond, scc_set, guards, out);
+            guards.push(cond.as_ref().clone());
+            collect_model_call_sites(caller, then_br, scc_set, guards, out);
+            guards.pop();
+            guards.push(FormalExpr::Unary {
+                op: FormalUnOp::Not,
+                expr: cond.clone(),
+            });
+            collect_model_call_sites(caller, else_br, scc_set, guards, out);
+            guards.pop();
+        }
+        FormalExpr::Binary {
+            op: FormalBinOp::And,
+            lhs,
+            rhs,
+        }
+        | FormalExpr::Binary {
+            op: FormalBinOp::Implies,
+            lhs,
+            rhs,
+        } => {
+            collect_model_call_sites(caller, lhs, scc_set, guards, out);
+            guards.push(lhs.as_ref().clone());
+            collect_model_call_sites(caller, rhs, scc_set, guards, out);
+            guards.pop();
+        }
+        FormalExpr::Binary {
+            op: FormalBinOp::Or,
+            lhs,
+            rhs,
+        } => {
+            collect_model_call_sites(caller, lhs, scc_set, guards, out);
+            guards.push(FormalExpr::Unary {
+                op: FormalUnOp::Not,
+                expr: lhs.clone(),
+            });
+            collect_model_call_sites(caller, rhs, scc_set, guards, out);
+            guards.pop();
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            collect_model_call_sites(caller, lhs, scc_set, guards, out);
+            collect_model_call_sites(caller, rhs, scc_set, guards, out);
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => {
+            collect_model_call_sites(caller, expr, scc_set, guards, out);
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            collect_model_call_sites(caller, receiver, scc_set, guards, out);
+            for a in args {
+                collect_model_call_sites(caller, a, scc_set, guards, out);
+            }
+        }
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                collect_model_call_sites(caller, x, scc_set, guards, out);
+            }
+        }
+        FormalExpr::Index { base, index } => {
+            collect_model_call_sites(caller, base, scc_set, guards, out);
+            collect_model_call_sites(caller, index, scc_set, guards, out);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_model_call_sites(caller, base, scc_set, guards, out);
+            if let Some(s) = start {
+                collect_model_call_sites(caller, s, scc_set, guards, out);
+            }
+            if let Some(en) = end {
+                collect_model_call_sites(caller, en, scc_set, guards, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Candidate natural-number / integer measures synthesized for a `#model fn` in a cyclic SCC.
+fn candidate_model_measures(md: &ModelFnDecl, ir_mod: Option<&IrModule>) -> Vec<FormalExpr> {
+    let mut out = Vec::new();
+    for (pname, pty) in &md.params {
+        if let Ok(lty) = resolve_kernel_ty(pty, &md.generics, ir_mod) {
+            match lty {
+                LogicTy::Int(_) => {
+                    out.push(FormalExpr::Ident(pname.clone()));
+                }
+                LogicTy::Seq(_) | LogicTy::Array { .. } => {
+                    out.push(FormalExpr::MethodCall {
+                        receiver: Box::new(FormalExpr::Ident(pname.clone())),
+                        method: "len".to_owned(),
+                        args: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Checks if a single formula holds for a `#model` termination proof obligation under
+/// `caller`'s typed parameters and path guards.
+#[allow(clippy::too_many_arguments)]
+fn check_model_wf_smt(
+    tag: &str,
+    caller: &ModelFnDecl,
+    guards: &[FormalExpr],
+    goal: &FormalExpr,
+    safe_models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive_models: &BTreeSet<String>,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+    check_domain: bool,
+) -> bool {
+    let Ok(built) = build_lemma_smt_vc_typed(
+        tag,
+        &caller.params,
+        &caller.generics,
+        guards,
+        goal,
+        safe_models,
+        verified_recursive_models,
+        ir_mod,
+        pw,
+        true,
+    ) else {
+        return false;
+    };
+    if check_domain
+        && let Some(dom_vc) = &built.domain_vc
+        && !check_vc(dom_vc, solver, strict).is_proved(strict)
+    {
+        return false;
+    }
+    check_vc(&built.vc, solver, strict).is_proved(strict)
+}
+
+/// Verifies whether a cyclic SCC of `#model` functions has a sound well-founded measure
+/// `(M_f, rank(f))` with call-site domain legality `D(args)` and callee machine-type bounds.
+#[allow(clippy::too_many_arguments)]
+fn verify_model_scc_well_founded(
+    scc: &[String],
+    all_models: &BTreeMap<String, &ModelFnDecl>,
+    safe_models: &BTreeMap<String, &ModelFnDecl>,
+    verified_recursive_models: &BTreeSet<String>,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<(), String> {
+    let scc_set: BTreeSet<String> = scc.iter().cloned().collect();
+    let mut call_sites: Vec<ModelCallSite> = Vec::new();
+    for name in scc {
+        let Some(md) = all_models.get(name) else {
+            return Err(format!("missing `#model` declaration for `{name}`"));
+        };
+        let Some(body) = &md.body else {
+            return Err(format!("cyclic `#model` `{name}` has no body"));
+        };
+        let mut guards = Vec::new();
+        collect_model_call_sites(name, body, &scc_set, &mut guards, &mut call_sites);
+    }
+
+    if call_sites.is_empty() {
+        return Err("cyclic `#model` SCC has no inspectable recursive call sites".to_owned());
+    }
+
+    // Step 1: Verify arity, call-site domain legality `D(args)`, and callee parameter machine-type bounds
+    // for EVERY intra-SCC call site BEFORE accepting any termination measure!
+    for (idx, cs) in call_sites.iter().enumerate() {
+        let caller = all_models[&cs.caller];
+        let callee = all_models[&cs.callee];
+        if cs.args.len() != callee.params.len() {
+            return Err(format!(
+                "recursive call `{} -> {}` has {} args, expected {}",
+                cs.caller,
+                cs.callee,
+                cs.args.len(),
+                callee.params.len()
+            ));
+        }
+        // Check `D(arg)` and callee machine integer bounds for each argument.
+        for (arg_i, (arg, (_, pty))) in cs.args.iter().zip(&callee.params).enumerate() {
+            let tag = format!("model_wf::{}::call{}_arg{}", cs.caller, idx, arg_i);
+            let trivial_eq = FormalExpr::Binary {
+                op: FormalBinOp::Eq,
+                lhs: Box::new(arg.clone()),
+                rhs: Box::new(arg.clone()),
+            };
+            if let Ok(built) = build_lemma_smt_vc_typed(
+                &tag,
+                &caller.params,
+                &caller.generics,
+                &cs.guards,
+                &trivial_eq,
+                safe_models,
+                verified_recursive_models,
+                ir_mod,
+                pw,
+                true,
+            ) {
+                if let Some(dom_vc) = &built.domain_vc
+                    && !check_vc(dom_vc, solver, strict).is_proved(strict)
+                {
+                    return Err(format!(
+                        "recursive call `{} -> {}` argument #{} fails call-site domain of definition D(arg)",
+                        cs.caller,
+                        cs.callee,
+                        arg_i + 1
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "recursive call `{} -> {}` argument #{} could not be lowered for domain verification",
+                    cs.caller,
+                    cs.callee,
+                    arg_i + 1
+                ));
+            }
+            // If callee param is a machine integer type, verify argument is in callee's exact range!
+            if let Ok(LogicTy::Int(w)) = resolve_kernel_ty(pty, &callee.generics, ir_mod)
+                && let Some((min_v, max_v)) = w.bounds(pw)
+            {
+                let range_goal = FormalExpr::Binary {
+                    op: FormalBinOp::And,
+                    lhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(FormalExpr::Int(min_v)),
+                        rhs: Box::new(arg.clone()),
+                    }),
+                    rhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(arg.clone()),
+                        rhs: Box::new(FormalExpr::Int(max_v)),
+                    }),
+                };
+                let btag = format!("model_wf::{}::call{}_bounds{}", cs.caller, idx, arg_i);
+                if !check_model_wf_smt(
+                    &btag,
+                    caller,
+                    &cs.guards,
+                    &range_goal,
+                    safe_models,
+                    verified_recursive_models,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                    true,
+                ) {
+                    return Err(format!(
+                        "recursive call `{} -> {}` argument #{} may violate callee `{}` domain bounds",
+                        cs.caller,
+                        cs.callee,
+                        arg_i + 1,
+                        pty
+                    ));
+                }
+            }
+        }
+    }
+
+    // Step 2: Synthesize candidate well-founded integer measures for each `#model` in the SCC.
+    let mut per_fn_candidates: Vec<Vec<FormalExpr>> = Vec::with_capacity(scc.len());
+    for name in scc {
+        let cands = candidate_model_measures(all_models[name], ir_mod);
+        if cands.is_empty() {
+            return Err(format!(
+                "recursive `#model` `{name}` has no well-founded decreasing integer/sequence parameter"
+            ));
+        }
+        per_fn_candidates.push(cands);
+    }
+
+    // Build bounded list of candidate assignments `{ fn_name -> measure_expr }` (cap at 32).
+    let mut assignments: Vec<BTreeMap<String, FormalExpr>> = Vec::new();
+    let min_cands = per_fn_candidates.iter().map(Vec::len).min().unwrap_or(0);
+    for aligned_idx in 0..min_cands {
+        let mut assign = BTreeMap::new();
+        for (name, cands) in scc.iter().zip(&per_fn_candidates) {
+            assign.insert(name.clone(), cands[aligned_idx].clone());
+        }
+        assignments.push(assign);
+    }
+    fn enum_combos(
+        idx: usize,
+        scc: &[String],
+        per_fn: &[Vec<FormalExpr>],
+        cur: &mut BTreeMap<String, FormalExpr>,
+        out: &mut Vec<BTreeMap<String, FormalExpr>>,
+    ) {
+        if out.len() >= 32 {
+            return;
+        }
+        if idx == scc.len() {
+            if !out.contains(cur) {
+                out.push(cur.clone());
+            }
+            return;
+        }
+        for c in &per_fn[idx] {
+            cur.insert(scc[idx].clone(), c.clone());
+            enum_combos(idx + 1, scc, per_fn, cur, out);
+            if out.len() >= 32 {
+                return;
+            }
+        }
+    }
+    let mut cur_assign = BTreeMap::new();
+    enum_combos(
+        0,
+        scc,
+        &per_fn_candidates,
+        &mut cur_assign,
+        &mut assignments,
+    );
+
+    // Step 3: Test each candidate measure assignment.
+    for assign in &assignments {
+        let mut all_ok = true;
+        let mut non_strict_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for name in scc {
+            non_strict_edges.insert(name.clone(), BTreeSet::new());
+        }
+
+        for (idx, cs) in call_sites.iter().enumerate() {
+            let caller = all_models[&cs.caller];
+            let callee = all_models[&cs.callee];
+            let caller_m = &assign[&cs.caller];
+            let mut sub_env = BTreeMap::new();
+            for ((pname, _), arg) in callee.params.iter().zip(&cs.args) {
+                sub_env.insert(pname.clone(), arg.clone());
+            }
+            let callee_m = subst_simultaneous(&assign[&cs.callee], &sub_env);
+
+            // Well-foundedness: both `0 <= callee_m` and `0 <= caller_m` must hold at call site!
+            let nonneg_goal = FormalExpr::Binary {
+                op: FormalBinOp::And,
+                lhs: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Le,
+                    lhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                    rhs: Box::new(callee_m.clone()),
+                }),
+                rhs: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Le,
+                    lhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                    rhs: Box::new(caller_m.clone()),
+                }),
+            };
+            let nntag = format!("model_wf::{}::call{}_nonneg", cs.caller, idx);
+            if !check_model_wf_smt(
+                &nntag,
+                caller,
+                &cs.guards,
+                &nonneg_goal,
+                safe_models,
+                verified_recursive_models,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+                true,
+            ) {
+                all_ok = false;
+                break;
+            }
+
+            // Strict decrease: `callee_m < caller_m`.
+            let strict_goal = FormalExpr::Binary {
+                op: FormalBinOp::Lt,
+                lhs: Box::new(callee_m.clone()),
+                rhs: Box::new(caller_m.clone()),
+            };
+            let stag = format!("model_wf::{}::call{}_strict", cs.caller, idx);
+            if check_model_wf_smt(
+                &stag,
+                caller,
+                &cs.guards,
+                &strict_goal,
+                safe_models,
+                verified_recursive_models,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+                true,
+            ) {
+                continue;
+            }
+
+            // Non-strict decrease `callee_m <= caller_m` (only valid if non-strict graph is acyclic).
+            if cs.caller == cs.callee {
+                all_ok = false;
+                break;
+            }
+            let le_goal = FormalExpr::Binary {
+                op: FormalBinOp::Le,
+                lhs: Box::new(callee_m),
+                rhs: Box::new(caller_m.clone()),
+            };
+            let ltag = format!("model_wf::{}::call{}_le", cs.caller, idx);
+            if check_model_wf_smt(
+                &ltag,
+                caller,
+                &cs.guards,
+                &le_goal,
+                safe_models,
+                verified_recursive_models,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+                true,
+            ) {
+                non_strict_edges
+                    .entry(cs.caller.clone())
+                    .or_default()
+                    .insert(cs.callee.clone());
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+
+        if all_ok {
+            let ns_sccs = tarjan_sccs(scc, &non_strict_edges);
+            let has_non_strict_cycle = ns_sccs.iter().any(|c| is_cyclic_scc(c, &non_strict_edges));
+            if !has_non_strict_cycle {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(format!(
+        "no well-founded decreasing measure found for recursive `#model` SCC [{}] (every recursive call must strictly decrease a non-negative measure or lexicographic rank and satisfy call-site domains)",
+        scc.join(", ")
+    ))
+}
+
+/// Public F4 recursive `#model` legality checker for callers (such as Lean 4 export and proof kernel)
+/// to obtain the set of illegal recursive `#model` names and violations before any model equation
+/// is registered, unfolded, or exported.
+pub fn check_model_recursion_legality(
+    spec: &SpecModule,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> (BTreeSet<String>, Vec<KernelViolation>) {
+    let (illegal, _verified_rec, violations) =
+        check_model_recursion_legality_full(spec, ir_mod, solver, strict, pw);
+    (illegal, violations)
+}
+
+fn check_model_recursion_legality_full(
+    spec: &SpecModule,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<KernelViolation>) {
+    let mut all_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
+    let mut model_nodes: Vec<String> = Vec::new();
+
+    for m in &spec.models {
+        if all_models.insert(m.name.clone(), m).is_none() {
+            model_nodes.push(m.name.clone());
+        }
+    }
+    for tc in &spec.trait_contracts {
+        for m in &tc.models {
+            if all_models.insert(m.name.clone(), m).is_none() {
+                model_nodes.push(m.name.clone());
+            }
+        }
+    }
+    for ib in &spec.impl_bindings {
+        for m in &ib.models {
+            if all_models.insert(m.name.clone(), m).is_none() {
+                model_nodes.push(m.name.clone());
+            }
+        }
+    }
+
+    let known_models: BTreeSet<String> = all_models.keys().cloned().collect();
+    let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, md) in &all_models {
+        let mut deps = BTreeSet::new();
+        if let Some(body) = &md.body {
+            collect_expr_call_deps(body, &known_models, &mut deps);
+        }
+        call_graph.insert(name.clone(), deps);
+    }
+
+    // Process SCCs in Tarjan reverse topological order (callees before callers).
+    let sccs = tarjan_sccs(&model_nodes, &call_graph);
+    let mut illegal_models: BTreeSet<String> = BTreeSet::new();
+    let mut verified_recursive_models: BTreeSet<String> = BTreeSet::new();
+    let mut safe_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
+    let mut violations: Vec<KernelViolation> = Vec::new();
+
+    for scc in sccs {
+        if !is_cyclic_scc(&scc, &call_graph) {
+            let name = &scc[0];
+            // Acyclic model: safe to expose to subsequent SCCs unless it calls an illegal model.
+            let calls_illegal = call_graph
+                .get(name)
+                .is_some_and(|ds| ds.iter().any(|d| illegal_models.contains(d)));
+            if !calls_illegal && let Some(md) = all_models.get(name) {
+                safe_models.insert(name.clone(), md);
+            }
+            continue;
+        }
+
+        // Cyclic SCC: reject immediately if any member calls an already-illegal model,
+        // otherwise verify well-foundedness + call-site domain legality.
+        let calls_illegal = scc.iter().any(|m| {
+            call_graph
+                .get(m)
+                .is_some_and(|ds| ds.iter().any(|d| illegal_models.contains(d)))
+        });
+        if calls_illegal {
+            for m in &scc {
+                illegal_models.insert(m.clone());
+            }
+            violations.push(KernelViolation::K2IllegalRecursiveModel {
+                models: scc,
+                reason: "recursive `#model` SCC depends on an illegal recursive `#model`"
+                    .to_owned(),
+            });
+            continue;
+        }
+
+        match verify_model_scc_well_founded(
+            &scc,
+            &all_models,
+            &safe_models,
+            &verified_recursive_models,
+            ir_mod,
+            solver,
+            strict,
+            pw,
+        ) {
+            Ok(()) => {
+                for m in &scc {
+                    verified_recursive_models.insert(m.clone());
+                    if let Some(md) = all_models.get(m) {
+                        safe_models.insert(m.clone(), md);
+                    }
+                }
+            }
+            Err(reason) => {
+                for m in &scc {
+                    illegal_models.insert(m.clone());
+                }
+                violations.push(KernelViolation::K2IllegalRecursiveModel {
+                    models: scc,
+                    reason,
+                });
+            }
+        }
+    }
+
+    (illegal_models, verified_recursive_models, violations)
 }
 
 #[cfg(test)]

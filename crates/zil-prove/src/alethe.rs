@@ -244,6 +244,156 @@ fn parse_sexprs(input: &str) -> Result<Vec<SExpr>, AletheError> {
     Ok(stack.pop().expect("root"))
 }
 
+/// Parsed SMT-LIB2 sort classification for Alethe sort-consistency checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKind {
+    Int,
+    Real,
+    Bool,
+    Seq,
+    Float,
+    Other,
+}
+
+/// Sort environment extracted from VC SMT-LIB2 declarations and logic.
+#[derive(Clone, Debug)]
+struct AletheSortEnv {
+    symbols: BTreeMap<String, SortKind>,
+    /// When `true`, integer tightening (`P < 0 <=> P + 1 <= 0`, `not (P >= 0) <=> -P - 1 >= 0`)
+    /// is ONLY permitted when EVERY variable/atom in the polynomial is provably `SortKind::Int`.
+    require_declared_int_sorts: bool,
+    /// Explicitly forbids integer tightening when the VC logic is pure real arithmetic.
+    real_only_logic: bool,
+}
+
+impl AletheSortEnv {
+    fn legacy_untyped() -> Self {
+        Self {
+            symbols: BTreeMap::new(),
+            require_declared_int_sorts: false,
+            real_only_logic: false,
+        }
+    }
+
+    fn from_declarations(declarations: &[String], logic: &str) -> Result<Self, AletheError> {
+        let mut symbols = BTreeMap::new();
+        for decl in declarations {
+            let trimmed = decl.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let forms = parse_sexprs(trimmed)?;
+            for form in forms {
+                let Some(items) = form.as_list() else {
+                    continue;
+                };
+                match items.first().and_then(SExpr::as_atom) {
+                    Some("declare-const") if items.len() == 3 => {
+                        if let Some(name) = items[1].as_atom() {
+                            symbols.insert(name.to_owned(), parse_sort_sexpr(&items[2]));
+                        }
+                    }
+                    Some("declare-fun") if items.len() == 4 => {
+                        if let Some(name) = items[1].as_atom() {
+                            symbols.insert(name.to_owned(), parse_sort_sexpr(&items[3]));
+                        }
+                    }
+                    Some("define-fun") if items.len() >= 5 => {
+                        if let Some(name) = items[1].as_atom() {
+                            symbols.insert(name.to_owned(), parse_sort_sexpr(&items[3]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let upper = logic.trim().to_ascii_uppercase();
+        let real_only_logic = matches!(
+            upper.as_str(),
+            "QF_LRA" | "LRA" | "QF_NRA" | "NRA" | "QF_RDL" | "RDL" | "QF_UFLRA" | "UFLRA"
+        );
+        Ok(Self {
+            symbols,
+            require_declared_int_sorts: true,
+            real_only_logic,
+        })
+    }
+
+    fn term_is_int(&self, e: &SExpr) -> bool {
+        if self.real_only_logic {
+            return false;
+        }
+        if parse_int_const(e).is_some() {
+            return true;
+        }
+        match e {
+            SExpr::Atom(name) => {
+                // Decimal literals (e.g. `0.5`) are Real, never Int.
+                if name.contains('.') && name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+                if let Some(&sort) = self.symbols.get(name) {
+                    sort == SortKind::Int
+                } else {
+                    !self.require_declared_int_sorts
+                }
+            }
+            SExpr::List(items) => {
+                let Some(head) = items.first().and_then(SExpr::as_atom) else {
+                    return false;
+                };
+                if let Some(op) = parse_smt_op(head) {
+                    match op {
+                        SmtOp::SeqLen => true,
+                        SmtOp::IntDiv | SmtOp::IntMod => true,
+                        SmtOp::Div => false, // Real division `/` yields Real
+                        SmtOp::Add | SmtOp::Sub | SmtOp::Mul => {
+                            items[1..].iter().all(|arg| self.term_is_int(arg))
+                        }
+                        SmtOp::Ite if items.len() == 4 => {
+                            self.term_is_int(&items[2]) && self.term_is_int(&items[3])
+                        }
+                        _ => false,
+                    }
+                } else if head == "to_int" || head == "bv2nat" {
+                    true
+                } else if head == "to_real" || head == "fp.to_real" {
+                    false
+                } else if let Some(&sort) = self.symbols.get(head) {
+                    sort == SortKind::Int
+                } else {
+                    !self.require_declared_int_sorts
+                }
+            }
+        }
+    }
+
+    fn poly_all_int(&self, poly: &LinPoly) -> bool {
+        if self.real_only_logic || !poly.is_integer() {
+            return false;
+        }
+        poly.coeffs.keys().all(|term| self.term_is_int(term))
+    }
+}
+
+fn parse_sort_sexpr(s: &SExpr) -> SortKind {
+    match s {
+        SExpr::Atom(a) => match a.as_str() {
+            "Int" => SortKind::Int,
+            "Real" => SortKind::Real,
+            "Bool" => SortKind::Bool,
+            _ => SortKind::Other,
+        },
+        SExpr::List(items) => match items.first().and_then(SExpr::as_atom) {
+            Some("Seq") => SortKind::Seq,
+            Some("_") if items.get(1).and_then(SExpr::as_atom) == Some("FloatingPoint") => {
+                SortKind::Float
+            }
+            _ => SortKind::Other,
+        },
+    }
+}
+
 /// Expands `(! term :named @p_k)` sharing binders and canonicalizes `str.*` <-> `seq.*`
 /// aliases emitted by cvc5's sequence theory printer.
 fn expand_named(
@@ -271,6 +421,15 @@ fn expand_named(
                 && let Some(alias) = items[3].as_atom()
             {
                 let expanded = expand_named(&items[1], named, depth + 1)?;
+                if let Some(existing) = named.get(alias)
+                    && existing != &expanded
+                {
+                    return Err(AletheError {
+                        message: format!(
+                            "conflicting redefinition of Alethe `:named` alias `{alias}`"
+                        ),
+                    });
+                }
                 named.insert(alias.to_owned(), expanded.clone());
                 return Ok(expanded);
             }
@@ -316,6 +475,8 @@ struct AnchorFrame {
     assumptions: Vec<(String, SExpr)>,
     local_ids: Vec<String>,
     last_clause: Option<Vec<SExpr>>,
+    last_depends_on_goal: bool,
+    saved_named_terms: BTreeMap<String, SExpr>,
 }
 
 /// Independently and **semantically** verifies an Alethe proof text produced by `cvc5`
@@ -324,6 +485,62 @@ struct AnchorFrame {
 pub fn verify_alethe_proof(
     proof_text: &str,
     expected_asserts: &[String],
+) -> Result<AletheCheckReport, AletheError> {
+    verify_alethe_proof_internal(
+        proof_text,
+        expected_asserts,
+        &AletheSortEnv::legacy_untyped(),
+        None,
+        true,
+    )
+}
+
+/// Hardened independent Alethe proof-object verifier enforcing:
+/// - declaration & logic sort consistency (never applying integer tightening to `Real` symbols),
+/// - exact negated-conclusion dependency when `allow_vacuous == false`,
+/// - scoped `:named` aliases across `anchor`/`subproof` boundaries,
+/// - full semantic verification of every proof rule.
+pub fn verify_alethe_proof_checked(
+    proof_text: &str,
+    expected_asserts: &[String],
+    declarations: &[String],
+    logic: &str,
+    negated_goal: Option<&str>,
+    allow_vacuous: bool,
+) -> Result<AletheCheckReport, AletheError> {
+    let sort_env = AletheSortEnv::from_declarations(declarations, logic)?;
+    let neg_goal_sexpr = match negated_goal {
+        Some(raw) => {
+            let mut parsed = parse_sexprs(raw)?;
+            if parsed.len() != 1 {
+                return Err(AletheError {
+                    message: format!("expected single S-expr negated goal, got `{raw}`"),
+                });
+            }
+            let mut dummy_named = BTreeMap::new();
+            Some(expand_named(
+                &parsed.pop().expect("len 1"),
+                &mut dummy_named,
+                0,
+            )?)
+        }
+        None => None,
+    };
+    verify_alethe_proof_internal(
+        proof_text,
+        expected_asserts,
+        &sort_env,
+        neg_goal_sexpr.as_ref(),
+        allow_vacuous,
+    )
+}
+
+fn verify_alethe_proof_internal(
+    proof_text: &str,
+    expected_asserts: &[String],
+    sort_env: &AletheSortEnv,
+    negated_goal: Option<&SExpr>,
+    allow_vacuous: bool,
 ) -> Result<AletheCheckReport, AletheError> {
     let sexprs = parse_sexprs(proof_text)?;
     if sexprs.is_empty() {
@@ -334,12 +551,14 @@ pub fn verify_alethe_proof(
     let allowed_assumptions = parse_expected_asserts(expected_asserts)?;
 
     let mut defined_clauses: BTreeMap<String, Vec<SExpr>> = BTreeMap::new();
+    let mut depends_on_goal: BTreeMap<String, bool> = BTreeMap::new();
     let mut named_terms: BTreeMap<String, SExpr> = BTreeMap::new();
     let mut rules_used: BTreeSet<String> = BTreeSet::new();
     let mut anchor_stack: Vec<AnchorFrame> = Vec::new();
     let mut top_assumptions = 0usize;
     let mut steps = 0usize;
     let mut derived_empty_clause = false;
+    let mut empty_clause_used_goal = false;
 
     for form in &sexprs {
         let Some(items) = form.as_list() else {
@@ -371,9 +590,10 @@ pub fn verify_alethe_proof(
                     });
                 }
                 let formula = expand_named(&items[2], &mut named_terms, 0)?;
-                if let Some(frame) = anchor_stack.last_mut() {
+                let is_goal_assume = if let Some(frame) = anchor_stack.last_mut() {
                     frame.assumptions.push((id.to_owned(), formula.clone()));
                     frame.local_ids.push(id.to_owned());
+                    false
                 } else {
                     // Exact assumption content verification against asserted VC formulas!
                     if !allowed_assumptions.contains(&formula) {
@@ -384,8 +604,10 @@ pub fn verify_alethe_proof(
                         });
                     }
                     top_assumptions += 1;
-                }
+                    negated_goal.is_some_and(|ng| ng == &formula)
+                };
                 defined_clauses.insert(id.to_owned(), vec![formula]);
+                depends_on_goal.insert(id.to_owned(), is_goal_assume);
             }
             Some("anchor") => {
                 let mut target_step = None;
@@ -413,6 +635,8 @@ pub fn verify_alethe_proof(
                     assumptions: Vec::new(),
                     local_ids: Vec::new(),
                     last_clause: None,
+                    last_depends_on_goal: false,
+                    saved_named_terms: named_terms.clone(),
                 });
             }
             Some("step") => {
@@ -441,14 +665,12 @@ pub fn verify_alethe_proof(
                         message: format!("step `{id}` clause must begin with `cl`"),
                     });
                 }
-                let mut clause: Vec<SExpr> = Vec::with_capacity(cl_list.len().saturating_sub(1));
-                for lit in &cl_list[1..] {
-                    clause.push(expand_named(lit, &mut named_terms, 0)?);
-                }
 
+                // First scan step metadata so `:rule subproof` restores outer `:named` scope
+                // BEFORE expanding the closing subproof step's own clause & `:args`.
                 let mut rule_name: Option<&str> = None;
                 let mut premises: Vec<&str> = Vec::new();
-                let mut rule_args: Vec<SExpr> = Vec::new();
+                let mut raw_rule_args: Vec<&SExpr> = Vec::new();
                 let mut discharge_ids: Vec<&str> = Vec::new();
                 let mut idx = 3usize;
                 while idx < items.len() {
@@ -480,7 +702,7 @@ pub fn verify_alethe_proof(
                                 });
                             };
                             for a in alist {
-                                rule_args.push(expand_named(a, &mut named_terms, 0)?);
+                                raw_rule_args.push(a);
                             }
                             idx += 2;
                         }
@@ -513,21 +735,9 @@ pub fn verify_alethe_proof(
                     });
                 };
 
-                // Enforce strict DAG order: every premise MUST already be defined & in scope.
-                let mut prem_clauses: Vec<&[SExpr]> = Vec::with_capacity(premises.len());
-                for pid in &premises {
-                    let Some(pc) = defined_clauses.get(*pid) else {
-                        return Err(AletheError {
-                            message: format!(
-                                "step `{id}` references undefined, out-of-scope, or forward premise `{pid}`"
-                            ),
-                        });
-                    };
-                    prem_clauses.push(pc.as_slice());
-                }
-
-                // Semantic verification of EVERY accepted rule (ZERO blind rules!).
-                let effective_rule = if rule == "subproof" {
+                // For `:rule subproof`, pop the anchor frame and restore outer `:named` scope
+                // so inner `:named` aliases never leak into or overwrite outer scope!
+                let popped_frame = if rule == "subproof" {
                     let Some(frame) = anchor_stack.pop() else {
                         return Err(AletheError {
                             message: format!("step `{id}` :rule subproof without matching anchor"),
@@ -541,24 +751,72 @@ pub fn verify_alethe_proof(
                             ),
                         });
                     }
+                    named_terms = frame.saved_named_terms.clone();
+                    Some(frame)
+                } else {
+                    None
+                };
+
+                let mut clause: Vec<SExpr> = Vec::with_capacity(cl_list.len().saturating_sub(1));
+                for lit in &cl_list[1..] {
+                    clause.push(expand_named(lit, &mut named_terms, 0)?);
+                }
+                let mut rule_args: Vec<SExpr> = Vec::with_capacity(raw_rule_args.len());
+                for a in raw_rule_args {
+                    rule_args.push(expand_named(a, &mut named_terms, 0)?);
+                }
+
+                // Enforce strict DAG order: every premise MUST already be defined & in scope.
+                let mut prem_clauses: Vec<&[SExpr]> = Vec::with_capacity(premises.len());
+                let mut step_depends_on_goal = false;
+                for pid in &premises {
+                    let Some(pc) = defined_clauses.get(*pid) else {
+                        return Err(AletheError {
+                            message: format!(
+                                "step `{id}` references undefined, out-of-scope, or forward premise `{pid}`"
+                            ),
+                        });
+                    };
+                    if depends_on_goal.get(*pid).copied().unwrap_or(false) {
+                        step_depends_on_goal = true;
+                    }
+                    prem_clauses.push(pc.as_slice());
+                }
+
+                // Semantic verification of EVERY accepted rule (ZERO blind rules!).
+                let effective_rule = if let Some(frame) = popped_frame {
                     verify_subproof_step(id, &frame, &discharge_ids, &clause)?;
+                    step_depends_on_goal |= frame.last_depends_on_goal;
                     // Pop subproof-local IDs so outer steps cannot reference discharged assumptions!
                     for lid in &frame.local_ids {
                         defined_clauses.remove(lid);
+                        depends_on_goal.remove(lid);
                     }
                     "subproof"
                 } else {
-                    verify_rule_semantically(id, rule, &prem_clauses, &rule_args, &clause)?
+                    verify_rule_semantically(
+                        id,
+                        rule,
+                        &prem_clauses,
+                        &rule_args,
+                        &clause,
+                        sort_env,
+                    )?
                 };
 
                 if let Some(frame) = anchor_stack.last_mut() {
                     frame.local_ids.push(id.to_owned());
                     frame.last_clause = Some(clause.clone());
+                    frame.last_depends_on_goal = step_depends_on_goal;
                 } else if clause.is_empty() {
                     derived_empty_clause = true;
+                    if step_depends_on_goal {
+                        empty_clause_used_goal = true;
+                    }
                 }
 
                 defined_clauses.insert(id.to_owned(), clause);
+                depends_on_goal.insert(id.to_owned(), step_depends_on_goal);
                 rules_used.insert(effective_rule.to_owned());
                 steps += 1;
             }
@@ -578,6 +836,11 @@ pub fn verify_alethe_proof(
     if !derived_empty_clause {
         return Err(AletheError {
             message: "Alethe proof did not derive the empty clause `(cl)` at top level".to_owned(),
+        });
+    }
+    if !allow_vacuous && negated_goal.is_some() && !empty_clause_used_goal {
+        return Err(AletheError {
+            message: "Alethe proof derived `(cl)` without depending on the negated conclusion assertion (vacuous proof rejected)".to_owned(),
         });
     }
     Ok(AletheCheckReport {
@@ -639,6 +902,7 @@ fn verify_rule_semantically<'a>(
     premises: &[&[SExpr]],
     rule_args: &[SExpr],
     clause: &[SExpr],
+    sort_env: &AletheSortEnv,
 ) -> Result<&'a str, AletheError> {
     match rule {
         "resolution" | "th_resolution" => {
@@ -1295,7 +1559,7 @@ fn verify_rule_semantically<'a>(
             }
         }
         "la_generic" => {
-            verify_la_generic(id, clause, rule_args)?;
+            verify_la_generic(id, clause, rule_args, sort_env)?;
             Ok(rule)
         }
         "all_simplify" | "equiv_simplify" | "eq_simplify" | "and_simplify" | "or_simplify"
@@ -1305,8 +1569,8 @@ fn verify_rule_semantically<'a>(
             if clause.len() == 1
                 && let Some((lhs, rhs)) = as_eq(&clause[0])
             {
-                let nl = normalize_alethe_term(lhs);
-                let nr = normalize_alethe_term(rhs);
+                let nl = normalize_alethe_term(lhs, sort_env);
+                let nr = normalize_alethe_term(rhs, sort_env);
                 if nl == nr
                     || check_propositional_equiv(&nl, &nr)
                     || verify_ground_constant_eq(clause)
@@ -1336,7 +1600,7 @@ fn verify_rule_semantically<'a>(
                 Ok("zil_checked_ground_eval")
             } else if clause.len() == 1
                 && let Some((lhs, rhs)) = as_eq(&clause[0])
-                && normalize_alethe_term(lhs) == normalize_alethe_term(rhs)
+                && normalize_alethe_term(lhs, sort_env) == normalize_alethe_term(rhs, sort_env)
             {
                 Ok("zil_checked_algebraic_eq")
             } else {
@@ -1724,7 +1988,12 @@ fn negate_linear_lit(lit: &SExpr) -> Option<(LinPoly, NegRelKind)> {
 /// positive multiplier `|c_i| > 0` on every inequality, and checks that all variable
 /// coefficients cancel to `0` while the constant term derives a strict contradiction
 /// (`const_sum > 0` for `const_sum <= 0`, or `const_sum >= 0` when at least one `< 0` lit is used).
-fn verify_la_generic(id: &str, clause: &[SExpr], rule_args: &[SExpr]) -> Result<(), AletheError> {
+fn verify_la_generic(
+    id: &str,
+    clause: &[SExpr],
+    rule_args: &[SExpr],
+    sort_env: &AletheSortEnv,
+) -> Result<(), AletheError> {
     if clause.is_empty() || clause.len() != rule_args.len() {
         return Err(AletheError {
             message: format!(
@@ -1762,9 +2031,9 @@ fn verify_la_generic(id: &str, clause: &[SExpr], rule_args: &[SExpr]) -> Result<
                     })?;
             }
             NegRelKind::Lt => {
-                // Over integer variables (all ZIL SMT VCs use `Int`), an integral strict
-                // inequality `P < 0` is mathematically equivalent to `P + 1 <= 0`.
-                if poly.is_integer() {
+                // Integer tightening `P < 0 <=> P + 1 <= 0` is ONLY sound when EVERY variable
+                // and coefficient in `P` is provably `Int` (NEVER tighten `Real` variables!).
+                if sort_env.poly_all_int(&poly) {
                     poly.constant =
                         poly.constant
                             .add(Rat::from_int(1))
@@ -1905,10 +2174,10 @@ fn rat_to_sexpr(r: Rat) -> SExpr {
 /// - Canonical arithmetic comparisons (`<=`, `>=`, `<`, `>` reduced to `(>= poly 0)` / `(not (>= poly 0))`)
 /// - Sequence concatenation associativity & empty-sequence identity (`seq.++`)
 /// - Sound propositional identities (`not`, `and`, `or`, `=>`, `=`, `ite`)
-fn normalize_alethe_term(e: &SExpr) -> SExpr {
+fn normalize_alethe_term(e: &SExpr, sort_env: &AletheSortEnv) -> SExpr {
     let mut cur = e.clone();
     for _ in 0..8 {
-        let next = normalize_alethe_once(&cur);
+        let next = normalize_alethe_once(&cur, sort_env);
         if next == cur {
             break;
         }
@@ -1917,16 +2186,19 @@ fn normalize_alethe_term(e: &SExpr) -> SExpr {
     cur
 }
 
-fn normalize_alethe_once(e: &SExpr) -> SExpr {
+fn normalize_alethe_once(e: &SExpr, sort_env: &AletheSortEnv) -> SExpr {
     let SExpr::List(items) = e else {
         return e.clone();
     };
     if items.is_empty() {
         return e.clone();
     }
-    let norm_args: Vec<SExpr> = items[1..].iter().map(normalize_alethe_once).collect();
+    let norm_args: Vec<SExpr> = items[1..]
+        .iter()
+        .map(|a| normalize_alethe_once(a, sort_env))
+        .collect();
     let Some(head_str) = items[0].as_atom() else {
-        let mut rebuilt = vec![normalize_alethe_once(&items[0])];
+        let mut rebuilt = vec![normalize_alethe_once(&items[0], sort_env)];
         rebuilt.extend(norm_args);
         return SExpr::List(rebuilt);
     };
@@ -1951,12 +2223,9 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
             if let (Some(pl), Some(pr)) =
                 (parse_lin_poly(&norm_args[0]), parse_lin_poly(&norm_args[1]))
             {
-                // Reduce all 4 integer inequalities to canonical `(>= diff 0)` using exact
-                // integer tightening (`a < b <=> b - a - 1 >= 0`):
-                //   a <= b  <=>  b - a >= 0
-                //   a >= b  <=>  a - b >= 0
-                //   a <  b  <=>  b - a - 1 >= 0
-                //   a >  b  <=>  a - b - 1 >= 0
+                // Reduce linear inequalities to canonical `(>= diff 0)` using exact
+                // integer tightening (`a < b <=> b - a - 1 >= 0`) ONLY when ALL symbols in
+                // `diff` are provably `Int` (NEVER tighten `Real` variables!).
                 let (first, second, strict_int) = match op {
                     SmtOp::Le => (pr, pl, false),
                     SmtOp::Ge => (pl, pr, false),
@@ -1966,7 +2235,7 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 };
                 let mut diff = first;
                 if diff.add_scaled(&second, Rat::from_int(-1)).is_some() {
-                    if strict_int && diff.is_integer() {
+                    if strict_int && sort_env.poly_all_int(&diff) {
                         if diff
                             .add_scaled(&LinPoly::from_const(Rat::from_int(-1)), Rat::from_int(1))
                             .is_none()
@@ -2036,9 +2305,9 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
             } else if let Some((SmtOp::Ge, [lhs, rhs])) = sexpr_head_op(inner)
                 && parse_int_const(rhs) == Some(0)
                 && let Some(p) = parse_lin_poly(lhs)
-                && p.is_integer()
+                && sort_env.poly_all_int(&p)
             {
-                // Exact integer involution: `not (P >= 0)  <=>  (-P - 1) >= 0`
+                // Exact integer involution: `not (P >= 0)  <=>  (-P - 1) >= 0` (Int-only!).
                 let mut neg_p = LinPoly::from_const(Rat::from_int(-1));
                 if neg_p.add_scaled(&p, Rat::from_int(-1)).is_some() {
                     if neg_p.coeffs.is_empty() {
@@ -2078,10 +2347,10 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 return a.clone();
             }
             if a.as_atom() == Some("false") {
-                return normalize_alethe_once(&mk_not(b.clone()));
+                return normalize_alethe_once(&mk_not(b.clone()), sort_env);
             }
             if b.as_atom() == Some("false") {
-                return normalize_alethe_once(&mk_not(a.clone()));
+                return normalize_alethe_once(&mk_not(a.clone()), sort_env);
             }
             if let (Some(va), Some(vb)) = (eval_ground_sexpr(a), eval_ground_sexpr(b)) {
                 return SExpr::Atom(if va == vb { "true" } else { "false" }.to_owned());
@@ -2137,11 +2406,10 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 if l > 0 || ra < pa.len() || rb < pb.len() {
                     let na = rebuild_seq_concat(&pa[l..ra]);
                     let nb = rebuild_seq_concat(&pb[l..rb]);
-                    return normalize_alethe_once(&SExpr::List(vec![
-                        SExpr::Atom("=".to_owned()),
-                        na,
-                        nb,
-                    ]));
+                    return normalize_alethe_once(
+                        &SExpr::List(vec![SExpr::Atom("=".to_owned()), na, nb]),
+                        sort_env,
+                    );
                 }
             }
             let (lo, hi) = if a <= b {
@@ -2168,6 +2436,27 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
             }
             flat.sort();
             flat.dedup();
+            // Exact total-order antisymmetry: `(>= p 0) ∧ (>= (-p) 0)  <=>  (monic(p) = 0)`.
+            if flat.len() == 2
+                && let Some((SmtOp::Ge, [lhs0, rhs0])) = sexpr_head_op(&flat[0])
+                && let Some((SmtOp::Ge, [lhs1, rhs1])) = sexpr_head_op(&flat[1])
+                && parse_int_const(rhs0) == Some(0)
+                && parse_int_const(rhs1) == Some(0)
+                && let (Some(p0), Some(p1)) = (parse_lin_poly(lhs0), parse_lin_poly(lhs1))
+            {
+                let mut sum = p0.clone();
+                if sum.add_scaled(&p1, Rat::from_int(1)).is_some()
+                    && sum.coeffs.is_empty()
+                    && sum.constant.is_zero()
+                    && let Some(monic) = p0.make_monic()
+                {
+                    return SExpr::List(vec![
+                        SExpr::Atom("=".to_owned()),
+                        poly_to_canonical_sexpr(&monic),
+                        SExpr::Atom("0".to_owned()),
+                    ]);
+                }
+            }
             if flat.is_empty() {
                 SExpr::Atom("true".to_owned())
             } else if flat.len() == 1 {
@@ -2211,7 +2500,7 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 mk_not(norm_args[0].clone()),
                 norm_args[1].clone(),
             ]);
-            normalize_alethe_once(&rewritten)
+            normalize_alethe_once(&rewritten, sort_env)
         }
         SmtOp::Ite if norm_args.len() == 3 => {
             let (c, t, f) = (&norm_args[0], &norm_args[1], &norm_args[2]);
@@ -2224,7 +2513,7 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
             } else if t.as_atom() == Some("true") && f.as_atom() == Some("false") {
                 c.clone()
             } else if t.as_atom() == Some("false") && f.as_atom() == Some("true") {
-                normalize_alethe_once(&mk_not(c.clone()))
+                normalize_alethe_once(&mk_not(c.clone()), sort_env)
             } else {
                 SExpr::List(vec![
                     SExpr::Atom("ite".to_owned()),
@@ -2274,11 +2563,10 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 SExpr::Atom("0".to_owned()),
                 len_a,
             ]);
-            normalize_alethe_once(&SExpr::List(vec![
-                SExpr::Atom("=".to_owned()),
-                a.clone(),
-                sub,
-            ]))
+            normalize_alethe_once(
+                &SExpr::List(vec![SExpr::Atom("=".to_owned()), a.clone(), sub]),
+                sort_env,
+            )
         }
         SmtOp::SeqLen if norm_args.len() == 1 => {
             let inner = &norm_args[0];
@@ -2290,12 +2578,12 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                 // Exact homomorphism: `len(a ++ b ++ ...) = len(a) + len(b) + ...`
                 let mut sum_list = vec![SExpr::Atom("+".to_owned())];
                 for p in parts {
-                    sum_list.push(normalize_alethe_once(&SExpr::List(vec![
-                        SExpr::Atom("seq.len".to_owned()),
-                        p.clone(),
-                    ])));
+                    sum_list.push(normalize_alethe_once(
+                        &SExpr::List(vec![SExpr::Atom("seq.len".to_owned()), p.clone()]),
+                        sort_env,
+                    ));
                 }
-                normalize_alethe_once(&SExpr::List(sum_list))
+                normalize_alethe_once(&SExpr::List(sum_list), sort_env)
             } else {
                 SExpr::List(vec![SExpr::Atom("seq.len".to_owned()), inner.clone()])
             }
@@ -2312,10 +2600,10 @@ fn normalize_alethe_once(e: &SExpr) -> SExpr {
                     // Check if `len` equals `sum_{i=0..k} seq.len(s_parts[i])` for some prefix `k`!
                     let mut prefix_poly = LinPoly::zero();
                     for (idx, part) in s_parts.iter().enumerate() {
-                        let part_len = normalize_alethe_once(&SExpr::List(vec![
-                            SExpr::Atom("seq.len".to_owned()),
-                            part.clone(),
-                        ]));
+                        let part_len = normalize_alethe_once(
+                            &SExpr::List(vec![SExpr::Atom("seq.len".to_owned()), part.clone()]),
+                            sort_env,
+                        );
                         let Some(pp) = parse_lin_poly(&part_len) else {
                             break;
                         };
@@ -2869,5 +3157,153 @@ unsat
 (step t2 (cl) :rule resolution :premises (t1 a0))
 "#;
         assert!(verify_alethe_proof(flipped_rat_lt, &["true".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn f6_hardened_alethe_rejects_real_tightening_named_leak_and_unused_goal() {
+        // 1. Real sort tightening MUST be rejected (x = -0.5 satisfies both `x < 0` and `!(x <= -1)`),
+        //    whereas Int sort tightening MUST succeed!
+        let int_tight_proof = r#"
+(assume a0 (< x 0))
+(assume a1 (not (<= x (- 1))))
+(step t1 (cl (not (< x 0)) (<= x (- 1))) :rule la_generic :args (1 1))
+(step t2 (cl) :rule resolution :premises (t1 a0 a1))
+"#;
+        let asserts = vec!["(< x 0)".to_owned(), "(not (<= x (- 1)))".to_owned()];
+        assert!(
+            verify_alethe_proof_checked(
+                int_tight_proof,
+                &asserts,
+                &["(declare-const x Int)".to_owned()],
+                "QF_LIA",
+                Some("(not (<= x (- 1)))"),
+                false,
+            )
+            .is_ok(),
+            "Int variable tightening must succeed"
+        );
+        assert!(
+            verify_alethe_proof_checked(
+                int_tight_proof,
+                &asserts,
+                &["(declare-const x Real)".to_owned()],
+                "QF_LRA",
+                Some("(not (<= x (- 1)))"),
+                false,
+            )
+            .is_err(),
+            "Real variable tightening in la_generic MUST be rejected!"
+        );
+        // Also reject integer tightening in `all_simplify` when variable is `Real`!
+        let real_simp_tight = r#"
+(assume a0 (< x 0))
+(assume a1 (not (<= x (- 1))))
+(step t1 (cl (= (< x 0) (<= x (- 1)))) :rule all_simplify)
+(step t2 (cl (not (< x 0)) (<= x (- 1))) :rule equiv1 :premises (t1))
+(step t3 (cl) :rule resolution :premises (t2 a0 a1))
+"#;
+        assert!(
+            verify_alethe_proof_checked(
+                real_simp_tight,
+                &asserts,
+                &["(declare-const x Real)".to_owned()],
+                "ALL",
+                Some("(not (<= x (- 1)))"),
+                false,
+            )
+            .is_err(),
+            "Real variable tightening in all_simplify MUST be rejected!"
+        );
+
+        // 2. Scoped `:named` aliases inside `anchor` MUST NOT leak into or overwrite outer scope!
+        let leaked_named_proof = r#"
+(assume a0 (= x 1))
+(assume a1 (not (= x 1)))
+(anchor :step t_sub)
+(assume h0 (! (= x 1) :named @inner_only))
+(step t_sub.1 (cl (= x 1)) :rule refl)
+(step t_sub (cl (not (= x 1)) (= x 1)) :rule subproof :discharge (h0))
+(step t_bad (cl (= @inner_only (= x 1))) :rule refl)
+(step t_end (cl) :rule resolution :premises (a0 a1))
+"#;
+        assert!(
+            verify_alethe_proof_checked(
+                leaked_named_proof,
+                &["(= x 1)".to_owned(), "(not (= x 1))".to_owned()],
+                &["(declare-const x Int)".to_owned()],
+                "QF_LIA",
+                Some("(not (= x 1))"),
+                false,
+            )
+            .is_err(),
+            "inner `:named @inner_only` MUST NOT leak past `subproof` exit!"
+        );
+
+        // Conflicting redefinition of an outer `:named` alias inside `anchor` MUST be rejected!
+        let overwrite_named_proof = r#"
+(assume a0 (! (= x 1) :named @outer))
+(assume a1 (not (= x 1)))
+(anchor :step t_sub)
+(assume h0 (! (= x 2) :named @outer))
+(step t_sub.1 (cl (= x 2)) :rule refl)
+(step t_sub (cl (not (= x 2)) (= x 2)) :rule subproof :discharge (h0))
+(step t_end (cl) :rule resolution :premises (a0 a1))
+"#;
+        assert!(
+            verify_alethe_proof_checked(
+                overwrite_named_proof,
+                &["(= x 1)".to_owned(), "(not (= x 1))".to_owned()],
+                &["(declare-const x Int)".to_owned()],
+                "QF_LIA",
+                Some("(not (= x 1))"),
+                false,
+            )
+            .is_err(),
+            "conflicting `:named` alias redefinition MUST be rejected!"
+        );
+
+        // 3. Negated goal dependency check: deriving `(cl)` purely from contradictory hypotheses
+        //    WITHOUT using `(not conclusion)` MUST be rejected when `allow_vacuous == false`,
+        //    and accepted ONLY when `allow_vacuous == true`!
+        let vacuous_proof = r#"
+(assume a0 (= x 1))
+(assume a1 (not (= x 1)))
+(step t1 (cl) :rule resolution :premises (a0 a1))
+"#;
+        let vac_asserts = vec![
+            "(= x 1)".to_owned(),
+            "(not (= x 1))".to_owned(),
+            "(not (= y 99))".to_owned(),
+        ];
+        assert!(
+            verify_alethe_proof_checked(
+                vacuous_proof,
+                &vac_asserts,
+                &[
+                    "(declare-const x Int)".to_owned(),
+                    "(declare-const y Int)".to_owned()
+                ],
+                "QF_LIA",
+                Some("(not (= y 99))"),
+                false,
+            )
+            .is_err(),
+            "proof ignoring negated conclusion MUST be rejected when allow_vacuous == false!"
+        );
+        assert!(
+            verify_alethe_proof_checked(
+                vacuous_proof,
+                &vac_asserts,
+                &[
+                    "(declare-const x Int)".to_owned(),
+                    "(declare-const y Int)".to_owned()
+                ],
+                "QF_LIA",
+                Some("(not (= y 99))"),
+                true,
+            )
+            .is_ok(),
+            "explicitly allow_vacuous == true permits hypothesis-only refutation"
+        );
     }
 }
