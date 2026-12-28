@@ -305,3 +305,252 @@ struct Broken {
         parsed.diagnostics
     );
 }
+
+#[test]
+fn wave_f_a_arbitrary_precision_integers_never_truncate_to_i64() {
+    use zil_base::Span;
+    use zil_syntax::ast::{FormalItem, FormalItemKind, FormalOrigin};
+    use zil_syntax::formal::{FormalInt, FormalUnOp};
+
+    let mk_spec = |payload: &str| FormalItem {
+        kind: FormalItemKind::Spec,
+        raw: payload.to_owned(),
+        span: Span::new(FileId(0), 0, payload.len()),
+        public: false,
+        origin: FormalOrigin::Inline,
+    };
+
+    let payload = r#"big {
+        ensures a == 18446744073709551615
+        ensures b == -9223372036854775808
+        ensures c == 340282366920938463463374607431768211455
+        ensures d == 0xFFFF_FFFF_FFFF_FFFF
+        ensures e == 0b1010_0101
+        ensures f == 0o777
+    }"#;
+    let FormalDecl::Spec(sp) = parse_formal_item(&mk_spec(payload)).expect("parse big ints") else {
+        panic!("expected Spec");
+    };
+    assert_eq!(sp.clauses.len(), 6);
+
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[0] {
+        assert_eq!(
+            rhs.as_ref(),
+            &FormalExpr::Int(FormalInt::from_u64(u64::MAX))
+        );
+    } else {
+        panic!("expected binary eq");
+    }
+
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[1] {
+        match rhs.as_ref() {
+            FormalExpr::Unary {
+                op: FormalUnOp::Neg,
+                expr,
+            } => {
+                assert_eq!(
+                    expr.as_ref(),
+                    &FormalExpr::Int(FormalInt::from_u64(9223372036854775808))
+                );
+            }
+            FormalExpr::Int(v) => assert_eq!(v, &FormalInt::from_i64(i64::MIN)),
+            other => panic!("unexpected i64::MIN AST: {other:?}"),
+        }
+    } else {
+        panic!("expected binary eq");
+    }
+
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[2] {
+        assert_eq!(rhs.as_ref(), &FormalExpr::Int(FormalInt::from(u128::MAX)));
+    } else {
+        panic!("expected binary eq");
+    }
+
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[3] {
+        assert_eq!(
+            rhs.as_ref(),
+            &FormalExpr::Int(FormalInt::from_u64(u64::MAX))
+        );
+    }
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[4] {
+        assert_eq!(
+            rhs.as_ref(),
+            &FormalExpr::Int(FormalInt::from_i64(0b10100101))
+        );
+    }
+    if let FormalClause::Ensures(FormalExpr::Binary { rhs, .. }) = &sp.clauses[5] {
+        assert_eq!(rhs.as_ref(), &FormalExpr::Int(FormalInt::from_i64(0o777)));
+    }
+
+    for bad in [
+        "f { ensures x == 0x }",
+        "f { ensures x == 0b102 }",
+        "f { ensures x == 0o88 }",
+        "f { ensures x == 123abc }",
+    ] {
+        assert!(
+            parse_formal_item(&mk_spec(bad)).is_err(),
+            "malformed literal MUST be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn wave_f_a_strict_lexer_parser_wrapping_bitwise_cast_stable_and_provenance() {
+    use zil_base::Span;
+    use zil_syntax::ast::{FormalItem, FormalItemKind, FormalOrigin, FormalStmt, FormalStmtKind};
+    use zil_syntax::formal::{
+        FormalBinOp, FormalInt, meta_item_to_formal_item_with_meta, parse_formal_meta_item_spanned,
+        parse_formal_stmt_spanned,
+    };
+
+    let mk_spec = |payload: &str| FormalItem {
+        kind: FormalItemKind::Spec,
+        raw: payload.to_owned(),
+        span: Span::new(FileId(0), 0, payload.len()),
+        public: false,
+        origin: FormalOrigin::Inline,
+    };
+
+    // Strict lexer & parser rejection checks:
+    assert!(parse_formal_item(&mk_spec("f { ensures x == $y }")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { ensures x == `y }")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { ensures x == 1 } trailing")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { ensures forall x: , x == x }")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { ensures forall x: +++, x == x }")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { x == 1 }")).is_err());
+    assert!(parse_formal_item(&mk_spec("f { bogus_clause x == 1 }")).is_err());
+
+    let bad_stmt_full = "#assert x == 1 trailing_garbage";
+    let bad_stmt = FormalStmt {
+        kind: FormalStmtKind::Assert,
+        raw: "x == 1 trailing_garbage".to_owned(),
+        span: Span::new(FileId(0), 0, bad_stmt_full.len()),
+    };
+    assert!(parse_formal_stmt(&bad_stmt).is_err());
+    assert!(parse_formal_stmt_spanned(FileId(0), bad_stmt_full, &bad_stmt).is_err());
+
+    // `#inv` still allows bare invariant propositions.
+    let inv_payload = "Counter { self.value >= 0 }";
+    let inv_item = FormalItem {
+        kind: FormalItemKind::Inv,
+        raw: inv_payload.to_owned(),
+        span: Span::new(FileId(0), 0, inv_payload.len()),
+        public: false,
+        origin: FormalOrigin::Inline,
+    };
+    assert!(parse_formal_item(&inv_item).is_ok());
+
+    // Wrapping, bitwise, cast, postfix borrow `^` vs binary `BitXor`:
+    let ops_payload = r#"ops {
+        ensures (a +% b) -% (c *% d) == -%e
+        ensures ((x & y) | (z ^ w)) == ~u
+        ensures (v << 2) == (v >> 1)
+        ensures (x :> u32) == 7
+        ensures req.query^ == 0
+    }"#;
+    let FormalDecl::Spec(sp) = parse_formal_item(&mk_spec(ops_payload)).expect("parse ops") else {
+        panic!("expected Spec");
+    };
+    assert_eq!(sp.clauses.len(), 5);
+    if let FormalClause::Ensures(FormalExpr::Binary { lhs, .. }) = &sp.clauses[3] {
+        assert_eq!(
+            lhs.as_ref(),
+            &FormalExpr::Cast {
+                expr: Box::new(FormalExpr::Ident("x".to_owned())),
+                ty: "u32".to_owned(),
+            }
+        );
+    } else {
+        panic!("expected Cast eq");
+    }
+
+    let xor_stmt = FormalStmt {
+        kind: FormalStmtKind::Assert,
+        raw: "a ^ b == c".to_owned(),
+        span: Span::new(FileId(0), 0, 10),
+    };
+    assert_eq!(
+        parse_formal_stmt(&xor_stmt).expect("parse a ^ b == c"),
+        FormalStmtNode::Assert(FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::BitXor,
+                lhs: Box::new(FormalExpr::Ident("a".to_owned())),
+                rhs: Box::new(FormalExpr::Ident("b".to_owned())),
+            }),
+            rhs: Box::new(FormalExpr::Ident("c".to_owned())),
+        })
+    );
+
+    // Full `stable` expression preservation:
+    let stable_payload = "f { stable xs[0]\n stable xs.len()\n stable missing[0]\n ensures true }";
+    let FormalDecl::Spec(st_sp) = parse_formal_item(&mk_spec(stable_payload)).expect("stable")
+    else {
+        panic!("expected Spec");
+    };
+    assert_eq!(
+        st_sp.clauses[0],
+        FormalClause::Stable(FormalExpr::Index {
+            base: Box::new(FormalExpr::Ident("xs".to_owned())),
+            index: Box::new(FormalExpr::Int(FormalInt::from_i64(0))),
+        })
+    );
+
+    // `pub #spec` visibility and `.zilp` sidecar provenance:
+    let zil_src = r#"
+pub fn probe(x: i32) -> i32 { return x + 1; }
+pub #spec probe { no_trap }
+#spec probe { requires x < 10; ensures result > x }
+"#;
+    let parsed = zil_syntax::parse(&src(zil_src));
+    assert!(parsed.is_ok(), "{:#?}", parsed.diagnostics);
+    let metas: Vec<_> = parsed
+        .module
+        .items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ItemKind::Meta(m) => Some((it.public, m)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(metas.len(), 2);
+    assert!(metas[0].0);
+    assert!(!metas[1].0);
+    let fi0 =
+        meta_item_to_formal_item_with_meta(metas[0].1, metas[0].0, FormalOrigin::Inline, zil_src)
+            .expect("fi0");
+    let FormalDecl::Spec(sp0) = parse_formal_item(&fi0).expect("parse sp0") else {
+        panic!("expected Spec");
+    };
+    assert!(sp0.is_public);
+    assert_eq!(sp0.origin, FormalOrigin::Inline);
+    assert!(
+        parse_formal_meta_item_spanned(FileId(99), zil_src, metas[0].1)
+            .expect("formal meta item")
+            .is_ok()
+    );
+
+    let sidecar_unit = SourceUnit::new(
+        FileId(100),
+        ModuleId(100),
+        "probe.zilp",
+        "#spec probe { requires x < 2147483647; ensures result == result }\n",
+    );
+    let items = parse_zilp_source(&sidecar_unit).expect("parse sidecar");
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].public);
+    assert_eq!(
+        items[0].origin,
+        FormalOrigin::Sidecar("probe.zilp".to_owned())
+    );
+    let FormalDecl::Spec(side_sp) = parse_formal_item(&items[0]).expect("parse sidecar spec")
+    else {
+        panic!("expected Spec");
+    };
+    assert!(!side_sp.is_public);
+    assert_eq!(
+        side_sp.origin,
+        FormalOrigin::Sidecar("probe.zilp".to_owned())
+    );
+}

@@ -111,9 +111,9 @@ pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout}
 pub use zil_db::CancellationToken;
 #[cfg(feature = "formal")]
 pub use zil_prove::{
-    FailureKind, ObligationStatus, ProofOrigin, ProofReuseStats, ProveMetrics, ProveModuleInput,
-    ProveOptions, ProveVerdict, ProvedModule, SessionProofCache, SmtSolver, StabilityAssumption,
-    TrustLedger, VerificationLevel,
+    FailureKind, ObligationStatus, ProofOrigin, ProofPolicy, ProofReuseStats, ProveMetrics,
+    ProveModuleInput, ProveOptions, ProveVerdict, ProvedModule, SessionProofCache, SmtSolver,
+    StabilityAssumption, TrustLedger, VerificationLevel,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

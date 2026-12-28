@@ -24,17 +24,33 @@
 //! 5. **Exact truncating division/remainder**: delegates to `smt_trunc_div`/`smt_trunc_rem`
 //!    matching `zil-interp/src/arith.rs`.
 
-use crate::smt::{smt_trunc_div, smt_trunc_rem};
+use crate::smt::{smt_trunc_div, smt_trunc_rem, smt_wrap_int_for_width};
 use crate::verify::{SymEnv, peel_adt_id};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
-    Callee, FieldIdx, Function, InstructionKind, IntTy, Local, Module as IrModule, OpaqueTy,
-    Terminator, TyId, TyKind,
+    Callee, FieldIdx, FloatTy, Function, InstructionKind, IntTy, Local, Module as IrModule,
+    OpaqueTy, Terminator, TyId, TyKind,
 };
-use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalQuant, FormalUnOp};
+use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalQuant, FormalUnOp};
+
+/// Exact IEEE-754 floating-point width carried by [`LogicTy::Float`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatWidth {
+    F32,
+    F64,
+}
+
+impl FloatWidth {
+    pub const fn smt_sort(self) -> &'static str {
+        match self {
+            FloatWidth::F32 => "(_ FloatingPoint 8 24)",
+            FloatWidth::F64 => "(_ FloatingPoint 11 53)",
+        }
+    }
+}
 
 /// Exact integer width carried by [`LogicTy::Int`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntWidth {
     U8,
     I8,
@@ -50,28 +66,71 @@ pub enum IntWidth {
 }
 
 impl IntWidth {
-    pub fn range_guard_for_width(self, smt_var: &str, pointer_width: u32) -> Option<String> {
+    pub const fn is_machine(self) -> bool {
+        !matches!(self, IntWidth::MathInt)
+    }
+
+    pub const fn is_signed(self) -> bool {
+        matches!(
+            self,
+            IntWidth::I8
+                | IntWidth::I16
+                | IntWidth::I32
+                | IntWidth::I64
+                | IntWidth::Isize
+                | IntWidth::MathInt
+        )
+    }
+
+    pub fn bit_width(self, pointer_width: u32) -> Option<u32> {
         let pw = crate::reuse::normalize_pointer_width(pointer_width);
-        let (lo, hi): (String, String) = match self {
-            IntWidth::U8 => ("0".to_owned(), "255".to_owned()),
-            IntWidth::I8 => ("(- 128)".to_owned(), "127".to_owned()),
-            IntWidth::U16 => ("0".to_owned(), "65535".to_owned()),
-            IntWidth::I16 => ("(- 32768)".to_owned(), "32767".to_owned()),
-            IntWidth::U32 => ("0".to_owned(), "4294967295".to_owned()),
-            IntWidth::I32 => ("(- 2147483648)".to_owned(), "2147483647".to_owned()),
-            IntWidth::U64 => ("0".to_owned(), "18446744073709551615".to_owned()),
-            IntWidth::I64 => (
-                "(- 9223372036854775808)".to_owned(),
-                "9223372036854775807".to_owned(),
-            ),
-            IntWidth::Usize => ("0".to_owned(), ((1u128 << pw) - 1).to_string()),
-            IntWidth::Isize => {
-                let half = 1u128 << (pw - 1);
-                (format!("(- {half})"), (half - 1).to_string())
-            }
-            IntWidth::MathInt => return None,
-        };
-        Some(format!("(and (<= {lo} {smt_var}) (<= {smt_var} {hi}))"))
+        match self {
+            IntWidth::U8 | IntWidth::I8 => Some(8),
+            IntWidth::U16 | IntWidth::I16 => Some(16),
+            IntWidth::U32 | IntWidth::I32 => Some(32),
+            IntWidth::U64 | IntWidth::I64 => Some(64),
+            IntWidth::Usize | IntWidth::Isize => Some(pw),
+            IntWidth::MathInt => None,
+        }
+    }
+
+    pub const fn to_ir_int_ty(self) -> Option<IntTy> {
+        match self {
+            IntWidth::U8 => Some(IntTy::U8),
+            IntWidth::I8 => Some(IntTy::I8),
+            IntWidth::U16 => Some(IntTy::U16),
+            IntWidth::I16 => Some(IntTy::I16),
+            IntWidth::U32 => Some(IntTy::U32),
+            IntWidth::I32 => Some(IntTy::I32),
+            IntWidth::U64 => Some(IntTy::U64),
+            IntWidth::I64 => Some(IntTy::I64),
+            IntWidth::Usize => Some(IntTy::Usize),
+            IntWidth::Isize => Some(IntTy::Isize),
+            IntWidth::MathInt => None,
+        }
+    }
+
+    /// Exact inclusive `[min, max]` bounds for machine integer widths as [`FormalInt`].
+    pub fn bounds(self, pointer_width: u32) -> Option<(FormalInt, FormalInt)> {
+        let bits = self.bit_width(pointer_width)?;
+        if self.is_signed() {
+            let half = FormalInt::pow2(bits - 1);
+            Some((half.negate(), half.sub(&FormalInt::one())))
+        } else {
+            Some((
+                FormalInt::zero(),
+                FormalInt::pow2(bits).sub(&FormalInt::one()),
+            ))
+        }
+    }
+
+    pub fn range_guard_for_width(self, smt_var: &str, pointer_width: u32) -> Option<String> {
+        let (lo, hi) = self.bounds(pointer_width)?;
+        Some(format!(
+            "(and (<= {} {smt_var}) (<= {smt_var} {}))",
+            lo.to_smt_str(),
+            hi.to_smt_str()
+        ))
     }
 
     pub fn range_guard(self, smt_var: &str) -> Option<String> {
@@ -84,12 +143,17 @@ impl IntWidth {
 pub enum LogicTy {
     Bool,
     Int(IntWidth),
+    Float(FloatWidth),
     Seq(Box<LogicTy>),
+    Array {
+        elem: Box<LogicTy>,
+        len: u64,
+    },
     Str,
     Adt(String),
     Unit,
-    /// Only produced for genuinely untyped standalone free variables (never for program locals,
-    /// literals, or typed quantifier binders).
+    /// Only produced for genuinely untyped standalone free variables or unsupported IR types;
+    /// NEVER silently accepted as compatible with `Bool`/`Int`/`Seq`/`Eq` in typed contexts!
     Unknown,
 }
 
@@ -97,7 +161,8 @@ impl LogicTy {
     pub fn smt_sort(&self) -> &'static str {
         match self {
             LogicTy::Bool => "Bool",
-            LogicTy::Seq(_) => "(Seq Int)",
+            LogicTy::Float(fw) => fw.smt_sort(),
+            LogicTy::Seq(_) | LogicTy::Array { .. } => "(Seq Int)",
             LogicTy::Str => "String",
             LogicTy::Int(_) | LogicTy::Adt(_) | LogicTy::Unit | LogicTy::Unknown => "Int",
         }
@@ -114,26 +179,36 @@ impl LogicTy {
         self.range_guard_for_width(smt_var, 64)
     }
 
-    fn is_bool_compat(&self) -> bool {
-        matches!(self, LogicTy::Bool | LogicTy::Unknown)
+    fn is_bool_compat(&self, allow_unknown: bool) -> bool {
+        matches!(self, LogicTy::Bool) || (allow_unknown && matches!(self, LogicTy::Unknown))
     }
 
-    fn is_int_compat(&self) -> bool {
-        matches!(self, LogicTy::Int(_) | LogicTy::Unknown)
+    fn is_int_compat(&self, allow_unknown: bool) -> bool {
+        matches!(self, LogicTy::Int(_)) || (allow_unknown && matches!(self, LogicTy::Unknown))
     }
 
-    fn is_seq_compat(&self) -> bool {
-        matches!(self, LogicTy::Seq(_) | LogicTy::Unknown)
+    fn is_numeric_compat(&self, allow_unknown: bool) -> bool {
+        matches!(self, LogicTy::Int(_) | LogicTy::Float(_))
+            || (allow_unknown && matches!(self, LogicTy::Unknown))
     }
 
-    fn is_eq_compat(&self, other: &LogicTy) -> bool {
-        if matches!(self, LogicTy::Unknown) || matches!(other, LogicTy::Unknown) {
+    fn is_seq_compat(&self, allow_unknown: bool) -> bool {
+        matches!(self, LogicTy::Seq(_) | LogicTy::Array { .. })
+            || (allow_unknown && matches!(self, LogicTy::Unknown))
+    }
+
+    fn is_eq_compat(&self, other: &LogicTy, allow_unknown: bool) -> bool {
+        if allow_unknown && (matches!(self, LogicTy::Unknown) || matches!(other, LogicTy::Unknown))
+        {
             return true;
         }
         match (self, other) {
             (LogicTy::Bool, LogicTy::Bool) => true,
             (LogicTy::Int(_), LogicTy::Int(_)) => true,
-            (LogicTy::Seq(_), LogicTy::Seq(_)) => true,
+            (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
+            (LogicTy::Seq(_) | LogicTy::Array { .. }, LogicTy::Seq(_) | LogicTy::Array { .. }) => {
+                true
+            }
             (LogicTy::Str, LogicTy::Str) => true,
             (LogicTy::Unit, LogicTy::Unit) => true,
             (LogicTy::Adt(a), LogicTy::Adt(b)) => a == b,
@@ -144,8 +219,8 @@ impl LogicTy {
     }
 }
 
-/// Distinguishes user name/type errors (which MUST fail verification as `Failed`) from
-/// genuinely unsupported surface constructs (which report `Unsupported`).
+/// Distinguishes user name/type errors (which MUST fail verification as `Failed`/`SpecError`)
+/// from genuinely unsupported surface constructs (which report `Unsupported`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExprError {
     NameOrType(String),
@@ -167,11 +242,11 @@ impl ExprError {
 }
 
 /// Name-resolved, type-checked, capture-free Typed Logic IR lowered from `FormalExpr`
-/// before SMT-LIB emission.
+/// before SMT-LIB emission and pre-simplification `D(e)` computation.
 #[derive(Clone, Debug)]
 pub enum LogicExpr {
     Bool(bool),
-    Int(i64),
+    Int(FormalInt),
     Str(String),
     EmptySeq,
     ListLit(Vec<LogicExpr>),
@@ -185,6 +260,17 @@ pub enum LogicExpr {
         smt: String,
         ty: LogicTy,
     },
+    /// Preserves explicit entry-state boundary for `D(old(e))` computation.
+    Old(Box<LogicExpr>),
+    /// Checked numeric cast (`e:>T`) whose domain obligation `D(e)` enforces range/finiteness.
+    Cast {
+        expr: Box<LogicExpr>,
+        target_ty: LogicTy,
+    },
+    /// IEEE float finiteness predicate (`fp.isNormal ∨ fp.isSubnormal ∨ fp.isZero`, i.e. `¬isNaN ∧ ¬isInfinite`).
+    FloatIsFinite(Box<LogicExpr>),
+    /// IEEE float integrality predicate (`x == roundToIntegral(RTZ, x)`).
+    FloatIsIntegral(Box<LogicExpr>),
     Unary {
         op: FormalUnOp,
         expr: Box<LogicExpr>,
@@ -216,25 +302,76 @@ pub enum LogicExpr {
         start: Box<LogicExpr>,
         end: Option<Box<LogicExpr>>,
     },
+    Call {
+        callee: String,
+        args: Vec<LogicExpr>,
+        ty: LogicTy,
+    },
+}
+
+fn emit_smt_bitwise_binop(
+    op: FormalBinOp,
+    l: &str,
+    r: &str,
+    width: IntWidth,
+    pointer_width: u32,
+) -> String {
+    let bits = width.bit_width(pointer_width).unwrap_or(64);
+    let bv_l = format!("((_ int2bv {bits}) {l})");
+    let bv_r = format!("((_ int2bv {bits}) {r})");
+    let bv_op = match op {
+        FormalBinOp::BitAnd => "bvand",
+        FormalBinOp::BitOr => "bvor",
+        FormalBinOp::BitXor => "bvxor",
+        FormalBinOp::Shl => "bvshl",
+        FormalBinOp::Shr => {
+            if width.is_signed() {
+                "bvashr"
+            } else {
+                "bvlshr"
+            }
+        }
+        _ => unreachable!(),
+    };
+    let raw_nat = format!("(bv2nat ({bv_op} {bv_l} {bv_r}))");
+    if width.is_signed()
+        && let Some(ity) = width.to_ir_int_ty()
+    {
+        smt_wrap_int_for_width(&raw_nat, ity, pointer_width)
+    } else {
+        raw_nat
+    }
 }
 
 impl LogicExpr {
     pub fn ty(&self) -> LogicTy {
         match self {
-            LogicExpr::Bool(_) | LogicExpr::Quant { .. } | LogicExpr::SeqPrefixOf(_, _) => {
-                LogicTy::Bool
-            }
+            LogicExpr::Bool(_)
+            | LogicExpr::Quant { .. }
+            | LogicExpr::SeqPrefixOf(_, _)
+            | LogicExpr::FloatIsFinite(_)
+            | LogicExpr::FloatIsIntegral(_) => LogicTy::Bool,
             LogicExpr::Int(_) | LogicExpr::SeqLen(_) => LogicTy::Int(IntWidth::MathInt),
             LogicExpr::Str(_) => LogicTy::Str,
-            LogicExpr::EmptySeq | LogicExpr::ListLit(_) | LogicExpr::SeqSlice { .. } => {
+            LogicExpr::Old(inner) => inner.ty(),
+            LogicExpr::Cast { target_ty, .. } => target_ty.clone(),
+            LogicExpr::EmptySeq | LogicExpr::ListLit(_) => {
                 LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))
             }
-            LogicExpr::SeqIndex(_, _) => LogicTy::Int(IntWidth::MathInt),
+            LogicExpr::SeqSlice { base, .. } => match base.ty() {
+                LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => LogicTy::Seq(elem),
+                _ => LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt))),
+            },
+            LogicExpr::SeqIndex(base, _) => match base.ty() {
+                LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => *elem,
+                _ => LogicTy::Int(IntWidth::MathInt),
+            },
             LogicExpr::BoundVar { ty, .. }
             | LogicExpr::Term { ty, .. }
             | LogicExpr::Unary { ty, .. }
             | LogicExpr::Binary { ty, .. }
-            | LogicExpr::If { ty, .. } => ty.clone(),
+            | LogicExpr::If { ty, .. }
+            | LogicExpr::Call { ty, .. } => ty.clone(),
         }
     }
 
@@ -247,13 +384,7 @@ impl LogicExpr {
     pub fn emit_smt_for_width(&self, pointer_width: u32) -> String {
         match self {
             LogicExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-            LogicExpr::Int(v) => {
-                if *v < 0 {
-                    format!("(- {})", v.unsigned_abs())
-                } else {
-                    v.to_string()
-                }
-            }
+            LogicExpr::Int(v) => v.to_smt_str(),
             LogicExpr::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
             LogicExpr::EmptySeq => "(as seq.empty (Seq Int))".to_owned(),
             LogicExpr::ListLit(xs) => {
@@ -270,22 +401,140 @@ impl LogicExpr {
                 }
             }
             LogicExpr::BoundVar { sym, .. } | LogicExpr::Term { smt: sym, .. } => sym.clone(),
-            LogicExpr::Unary { op, expr, .. } => {
+            LogicExpr::Old(inner) => inner.emit_smt_for_width(pointer_width),
+            LogicExpr::Cast { expr, target_ty } => {
+                let inner = expr.emit_smt_for_width(pointer_width);
+                match (expr.ty(), target_ty) {
+                    (LogicTy::Float(_), LogicTy::Int(_)) => {
+                        format!("(to_int (fp.to_real {inner}))")
+                    }
+                    (LogicTy::Int(_), LogicTy::Float(FloatWidth::F32)) => {
+                        format!("((_ to_fp 8 24) RNE (to_real {inner}))")
+                    }
+                    (LogicTy::Int(_), LogicTy::Float(FloatWidth::F64)) => {
+                        format!("((_ to_fp 11 53) RNE (to_real {inner}))")
+                    }
+                    (LogicTy::Float(_), LogicTy::Float(FloatWidth::F32)) => {
+                        format!("((_ to_fp 8 24) RNE {inner})")
+                    }
+                    (LogicTy::Float(_), LogicTy::Float(FloatWidth::F64)) => {
+                        format!("((_ to_fp 11 53) RNE {inner})")
+                    }
+                    _ => inner,
+                }
+            }
+            LogicExpr::FloatIsFinite(e) => {
+                let inner = e.emit_smt_for_width(pointer_width);
+                format!("(and (not (fp.isNaN {inner})) (not (fp.isInfinite {inner})))")
+            }
+            LogicExpr::FloatIsIntegral(e) => {
+                let inner = e.emit_smt_for_width(pointer_width);
+                format!("(fp.eq {inner} (fp.roundToIntegral RTZ {inner}))")
+            }
+            LogicExpr::Unary { op, expr, ty } => {
                 let inner = expr.emit_smt_for_width(pointer_width);
                 match op {
                     FormalUnOp::Not => format!("(not {inner})"),
-                    FormalUnOp::Neg => format!("(- {inner})"),
+                    FormalUnOp::Neg => {
+                        if matches!(ty, LogicTy::Float(_)) {
+                            format!("(fp.neg {inner})")
+                        } else {
+                            format!("(- {inner})")
+                        }
+                    }
+                    FormalUnOp::WrappingNeg => {
+                        let neg = format!("(- {inner})");
+                        if let LogicTy::Int(w) = ty
+                            && let Some(ity) = w.to_ir_int_ty()
+                        {
+                            smt_wrap_int_for_width(&neg, ity, pointer_width)
+                        } else {
+                            neg
+                        }
+                    }
+                    FormalUnOp::BitNot => {
+                        if let LogicTy::Int(w) = ty {
+                            let bits = w.bit_width(pointer_width).unwrap_or(64);
+                            let raw_nat = format!("(bv2nat (bvnot ((_ int2bv {bits}) {inner})))");
+                            if w.is_signed()
+                                && let Some(ity) = w.to_ir_int_ty()
+                            {
+                                smt_wrap_int_for_width(&raw_nat, ity, pointer_width)
+                            } else {
+                                raw_nat
+                            }
+                        } else {
+                            format!("(- (- {inner}) 1)")
+                        }
+                    }
                 }
             }
-            LogicExpr::Binary { op, lhs, rhs, .. } => {
+            LogicExpr::Binary { op, lhs, rhs, ty } => {
                 let l = lhs.emit_smt_for_width(pointer_width);
                 let r = rhs.emit_smt_for_width(pointer_width);
+                if matches!(lhs.ty(), LogicTy::Float(_)) || matches!(rhs.ty(), LogicTy::Float(_)) {
+                    return match op {
+                        FormalBinOp::Add => format!("(fp.add RNE {l} {r})"),
+                        FormalBinOp::Sub => format!("(fp.sub RNE {l} {r})"),
+                        FormalBinOp::Mul => format!("(fp.mul RNE {l} {r})"),
+                        FormalBinOp::Div => format!("(fp.div RNE {l} {r})"),
+                        FormalBinOp::Mod => format!("(fp.rem {l} {r})"),
+                        FormalBinOp::Eq => format!("(fp.eq {l} {r})"),
+                        FormalBinOp::Ne => format!("(not (fp.eq {l} {r}))"),
+                        FormalBinOp::Lt => format!("(fp.lt {l} {r})"),
+                        FormalBinOp::Le => format!("(fp.leq {l} {r})"),
+                        FormalBinOp::Gt => format!("(fp.gt {l} {r})"),
+                        FormalBinOp::Ge => format!("(fp.geq {l} {r})"),
+                        _ => format!("(= {l} {r})"),
+                    };
+                }
                 match op {
                     FormalBinOp::Add => format!("(+ {l} {r})"),
                     FormalBinOp::Sub => format!("(- {l} {r})"),
                     FormalBinOp::Mul => format!("(* {l} {r})"),
                     FormalBinOp::Div => smt_trunc_div(&l, &r),
                     FormalBinOp::Mod => smt_trunc_rem(&l, &r),
+                    FormalBinOp::WrappingAdd => {
+                        let raw = format!("(+ {l} {r})");
+                        if let LogicTy::Int(w) = ty
+                            && let Some(ity) = w.to_ir_int_ty()
+                        {
+                            smt_wrap_int_for_width(&raw, ity, pointer_width)
+                        } else {
+                            raw
+                        }
+                    }
+                    FormalBinOp::WrappingSub => {
+                        let raw = format!("(- {l} {r})");
+                        if let LogicTy::Int(w) = ty
+                            && let Some(ity) = w.to_ir_int_ty()
+                        {
+                            smt_wrap_int_for_width(&raw, ity, pointer_width)
+                        } else {
+                            raw
+                        }
+                    }
+                    FormalBinOp::WrappingMul => {
+                        let raw = format!("(* {l} {r})");
+                        if let LogicTy::Int(w) = ty
+                            && let Some(ity) = w.to_ir_int_ty()
+                        {
+                            smt_wrap_int_for_width(&raw, ity, pointer_width)
+                        } else {
+                            raw
+                        }
+                    }
+                    FormalBinOp::BitAnd
+                    | FormalBinOp::BitOr
+                    | FormalBinOp::BitXor
+                    | FormalBinOp::Shl
+                    | FormalBinOp::Shr => {
+                        let width = match ty {
+                            LogicTy::Int(w) if w.is_machine() => *w,
+                            _ => IntWidth::U64,
+                        };
+                        emit_smt_bitwise_binop(*op, &l, &r, width, pointer_width)
+                    }
                     FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
                     FormalBinOp::Eq | FormalBinOp::Iff => format!("(= {l} {r})"),
                     FormalBinOp::Ne => format!("(not (= {l} {r}))"),
@@ -331,7 +580,10 @@ impl LogicExpr {
                     format!("({q} (({var_sym} {sort})) {b})")
                 }
             }
-            LogicExpr::SeqLen(e) => format!("(seq.len {})", e.emit_smt_for_width(pointer_width)),
+            LogicExpr::SeqLen(e) => match e.ty() {
+                LogicTy::Array { len, .. } => len.to_string(),
+                _ => format!("(seq.len {})", e.emit_smt_for_width(pointer_width)),
+            },
             LogicExpr::SeqPrefixOf(a, b) => {
                 format!(
                     "(seq.prefixof {} {})",
@@ -351,9 +603,24 @@ impl LogicExpr {
                 let s = start.emit_smt_for_width(pointer_width);
                 let len = match end {
                     Some(e) => format!("(- {} {s})", e.emit_smt_for_width(pointer_width)),
-                    None => format!("(- (seq.len {b}) {s})"),
+                    None => match base.ty() {
+                        LogicTy::Array { len, .. } => format!("(- {len} {s})"),
+                        _ => format!("(- (seq.len {b}) {s})"),
+                    },
                 };
                 format!("(seq.extract {b} {s} {len})")
+            }
+            LogicExpr::Call { callee, args, .. } => {
+                let uf = isolated_uf_sym(callee, args.len());
+                if args.is_empty() {
+                    uf
+                } else {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| a.emit_smt_for_width(pointer_width))
+                        .collect();
+                    format!("({uf} {})", rendered.join(" "))
+                }
             }
         }
     }
@@ -383,6 +650,8 @@ pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, Str
         "usize" => return Ok(LogicTy::Int(IntWidth::Usize)),
         "isize" => return Ok(LogicTy::Int(IntWidth::Isize)),
         "int" | "Int" => return Ok(LogicTy::Int(IntWidth::MathInt)),
+        "f32" => return Ok(LogicTy::Float(FloatWidth::F32)),
+        "f64" => return Ok(LogicTy::Float(FloatWidth::F64)),
         "String" | "str" => return Ok(LogicTy::Str),
         "()" | "unit" => return Ok(LogicTy::Unit),
         _ => {}
@@ -396,6 +665,17 @@ pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, Str
         return Ok(LogicTy::Seq(Box::new(inner_ty)));
     }
     if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Some((elem_s, len_s)) = inner.rsplit_once(';') {
+            let elem_ty = resolve_formal_ty(elem_s, ir)?;
+            let len = len_s
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid array length `{len_s}` in formal type `{ty}`"))?;
+            return Ok(LogicTy::Array {
+                elem: Box::new(elem_ty),
+                len,
+            });
+        }
         let inner_ty = resolve_formal_ty(inner, ir)?;
         return Ok(LogicTy::Seq(Box::new(inner_ty)));
     }
@@ -436,6 +716,19 @@ pub(crate) fn logic_ty_from_ir(ir: &IrModule, mut ty: TyId) -> LogicTy {
                     IntTy::Isize => IntWidth::Isize,
                 };
                 return LogicTy::Int(w);
+            }
+            Some(TyKind::Float(fty)) => {
+                let fw = match fty {
+                    FloatTy::F32 => FloatWidth::F32,
+                    FloatTy::F64 => FloatWidth::F64,
+                };
+                return LogicTy::Float(fw);
+            }
+            Some(TyKind::Array { element, length }) => {
+                return LogicTy::Array {
+                    elem: Box::new(logic_ty_from_ir(ir, *element)),
+                    len: u64::from(*length),
+                };
             }
             Some(TyKind::Opaque(OpaqueTy::Vec { element }) | TyKind::Slice(element)) => {
                 return LogicTy::Seq(Box::new(logic_ty_from_ir(ir, *element)));
@@ -633,6 +926,7 @@ pub(crate) fn collect_all_contribution_targets(
             collect_all_contribution_targets(rhs, func, ir, out);
         }
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)
         | FormalExpr::Deref(expr)
@@ -687,6 +981,7 @@ pub(crate) fn expr_has_contribution(expr: &FormalExpr) -> bool {
             index: rhs,
         } => expr_has_contribution(lhs) || expr_has_contribution(rhs),
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)
         | FormalExpr::Deref(expr)
@@ -718,6 +1013,87 @@ pub(crate) fn expr_has_contribution(expr: &FormalExpr) -> bool {
         | FormalExpr::Str(_)
         | FormalExpr::Ident(_)
         | FormalExpr::EmptySeq => false,
+    }
+}
+
+/// Extracts an exact compile-time integer constant from a literal or negated literal.
+fn extract_const_int(expr: &LogicExpr) -> Option<FormalInt> {
+    match expr {
+        LogicExpr::Int(v) => Some(v.clone()),
+        LogicExpr::Unary {
+            op: FormalUnOp::Neg,
+            expr: inner,
+            ..
+        } => extract_const_int(inner).map(|v| v.negate()),
+        _ => None,
+    }
+}
+
+/// Strictly resolves the concrete machine integer width for wrapping/bitwise binary
+/// operators per Appendix §3.2:
+/// - Both operands concrete machine int -> widths must match.
+/// - One concrete machine int + one integer literal -> literal must fit in target width.
+/// - Pure mathematical `ℤ` (`MathInt`) -> NEVER guesses width (fail-closed `NameOrType`).
+fn resolve_machine_binop_width(
+    op: FormalBinOp,
+    lhs: &LogicExpr,
+    rhs: &LogicExpr,
+    pointer_width: u32,
+) -> Result<IntWidth, ExprError> {
+    let lt = lhs.ty();
+    let rt = rhs.ty();
+    match (&lt, &rt) {
+        (LogicTy::Int(lw), LogicTy::Int(rw)) if lw.is_machine() && rw.is_machine() => {
+            if lw == rw {
+                Ok(*lw)
+            } else {
+                Err(ExprError::NameOrType(format!(
+                    "type mismatch in machine operator `{op:?}`: `{lw:?}` vs `{rw:?}`"
+                )))
+            }
+        }
+        (LogicTy::Int(lw), LogicTy::Int(IntWidth::MathInt)) if lw.is_machine() => {
+            if let Some(lit) = extract_const_int(rhs)
+                && let Some((lo, hi)) = lw.bounds(pointer_width)
+            {
+                if lit.in_range(&lo, &hi) {
+                    Ok(*lw)
+                } else {
+                    Err(ExprError::NameOrType(format!(
+                        "integer literal `{lit}` is out of range for `{lw:?}` in `{op:?}`"
+                    )))
+                }
+            } else {
+                Err(ExprError::NameOrType(format!(
+                    "operator `{op:?}` requires a concrete machine integer operand (cast pure `int` explicitly)"
+                )))
+            }
+        }
+        (LogicTy::Int(IntWidth::MathInt), LogicTy::Int(rw)) if rw.is_machine() => {
+            if let Some(lit) = extract_const_int(lhs)
+                && let Some((lo, hi)) = rw.bounds(pointer_width)
+            {
+                if lit.in_range(&lo, &hi) {
+                    Ok(*rw)
+                } else {
+                    Err(ExprError::NameOrType(format!(
+                        "integer literal `{lit}` is out of range for `{rw:?}` in `{op:?}`"
+                    )))
+                }
+            } else {
+                Err(ExprError::NameOrType(format!(
+                    "operator `{op:?}` requires a concrete machine integer operand (cast pure `int` explicitly)"
+                )))
+            }
+        }
+        (LogicTy::Int(IntWidth::MathInt), LogicTy::Int(IntWidth::MathInt)) => {
+            Err(ExprError::NameOrType(format!(
+                "machine operator `{op:?}` cannot infer bit-width from pure mathematical `int`; use a concrete machine integer or explicit cast"
+            )))
+        }
+        _ => Err(ExprError::NameOrType(format!(
+            "type mismatch in machine operator `{op:?}`: `{lt:?}` vs `{rt:?}`"
+        ))),
     }
 }
 
@@ -757,6 +1133,10 @@ pub(crate) struct FormalEvalCtx<'a> {
 }
 
 impl<'a> FormalEvalCtx<'a> {
+    fn allow_unknown_ty(&self) -> bool {
+        self.allow_standalone_idents || self.allow_uninterpreted_calls
+    }
+
     /// Allocates a globally collision-free quantifier binder symbol (`qv0`, `qv1`, ...)
     /// guaranteed disjoint from every declared constant, `cur`/`entry` environment symbol,
     /// and `extra` binding value.
@@ -802,6 +1182,12 @@ impl<'a> FormalEvalCtx<'a> {
         })
     }
 
+    /// Lowers `expr` into the unsimplified Typed Logic IR ([`LogicExpr`]) so callers can
+    /// compute pre-simplification `domain_of_definition` before emitting SMT-LIB.
+    pub fn lower_to_logic(&mut self, expr: &FormalExpr) -> Result<LogicExpr, ExprError> {
+        self.lower_inner(expr, false)
+    }
+
     /// Lowers `expr` into the Typed Logic IR ([`LogicExpr`]) and emits capture-free SMT-LIB.
     pub fn lower_and_emit(&mut self, expr: &FormalExpr) -> Result<String, ExprError> {
         let logic = self.lower_inner(expr, false)?;
@@ -814,9 +1200,10 @@ impl<'a> FormalEvalCtx<'a> {
 
     fn lower_inner(&mut self, expr: &FormalExpr, use_entry: bool) -> Result<LogicExpr, ExprError> {
         let env = if use_entry { self.entry } else { self.cur };
+        let allow_unk = self.allow_unknown_ty();
         match expr {
             FormalExpr::Bool(b) => Ok(LogicExpr::Bool(*b)),
-            FormalExpr::Int(v) => Ok(LogicExpr::Int(*v)),
+            FormalExpr::Int(v) => Ok(LogicExpr::Int(v.clone())),
             FormalExpr::Str(s) => Ok(LogicExpr::Str(s.clone())),
             FormalExpr::EmptySeq => Ok(LogicExpr::EmptySeq),
             FormalExpr::ListLit(xs) => {
@@ -835,24 +1222,40 @@ impl<'a> FormalEvalCtx<'a> {
                         ty: ty.clone(),
                     });
                 }
-                // 2. Explicit extra bindings (protocol params, ghost vars, `after` args/ret,
-                //    `result` in postconditions, `cancelled`/`inactive`/`rejected`, `let` bindings).
+                // 2. Explicit extra bindings outside `old(...)` (protocol params, ghost vars,
+                //    `after` args/ret, postcondition `result`, `cancelled`/`inactive`/`rejected`,
+                //    `#spec` `let` bindings).
                 if !use_entry && let Some(v) = self.extra.get(name) {
                     let ty = self.infer_extra_ty(name, v, env);
                     return Ok(LogicExpr::Term { smt: v.clone(), ty });
                 }
                 // 3. Real Body-IR local / parameter of `func`!
+                //    Inside `old(...)`, ONLY entry parameters (`loc.index() < param_count`)
+                //    are in scope — never body locals and never implicit return `result`!
                 if let Some(&loc) = env.name_to_local.get(name) {
-                    let root = env.ref_alias.get(&loc).map(|(r, _)| *r).unwrap_or(loc);
-                    let ty = self.local_logic_ty(root);
-                    if let Some(v) = env.local_expr.get(&loc) {
-                        return Ok(LogicExpr::Term { smt: v.clone(), ty });
-                    }
-                    if let Some(v) = env.local_expr.get(&root) {
-                        return Ok(LogicExpr::Term { smt: v.clone(), ty });
+                    let is_entry_param = self
+                        .func
+                        .is_none_or(|f| loc.index() < f.body.param_count as usize);
+                    if !use_entry || is_entry_param {
+                        let root = env.ref_alias.get(&loc).map(|(r, _)| *r).unwrap_or(loc);
+                        let ty = self.local_logic_ty(root);
+                        if let Some(v) = env.local_expr.get(&loc) {
+                            return Ok(LogicExpr::Term { smt: v.clone(), ty });
+                        }
+                        if let Some(v) = env.local_expr.get(&root) {
+                            return Ok(LogicExpr::Term { smt: v.clone(), ty });
+                        }
                     }
                 }
-                // 4. Fallback to `extra` inside `old(...)` for entry-bound snapshots/params.
+                // 4. Inside `old(...)`: `result` MUST NEVER fall back to postcondition return value
+                //    `self.extra["result"]` (Appendix §3.3).
+                if use_entry && name == "result" {
+                    let scope = self.func.map(|f| f.name.as_str()).unwrap_or("spec");
+                    return Err(ExprError::NameOrType(format!(
+                        "`old(result)` is invalid in `{scope}`: implicit return value `result` does not exist at function entry (and no entry parameter is named `result`)"
+                    )));
+                }
+                // 4b. Non-return `extra` bindings inside `old(...)` (e.g. protocol params / ghost lets).
                 if let Some(v) = self.extra.get(name) {
                     let ty = self.infer_extra_ty(name, v, env);
                     return Ok(LogicExpr::Term { smt: v.clone(), ty });
@@ -893,7 +1296,10 @@ impl<'a> FormalEvalCtx<'a> {
                 )))
             }
             FormalExpr::Deref(inner) => self.lower_inner(inner, use_entry),
-            FormalExpr::Old(inner) => self.lower_inner(inner, true),
+            FormalExpr::Old(inner) => {
+                let lowered = self.lower_inner(inner, true)?;
+                Ok(LogicExpr::Old(Box::new(lowered)))
+            }
             FormalExpr::Final(inner) => {
                 let lowered = self.lower_inner(inner, use_entry)?;
                 let ty = lowered.ty();
@@ -992,20 +1398,61 @@ impl<'a> FormalEvalCtx<'a> {
                         "field projection `.{name}` on quantifier-bound expression `{b}` is not yet supported"
                     )));
                 }
+                let field_ty = if let LogicTy::Adt(adt_name) = base_logic.ty()
+                    && let Some(ir) = self.ir
+                {
+                    if let Some(f) = (0..ir.tys.adt_count())
+                        .map(|idx| ir.tys.adt(zil_ir::body::AdtId(idx as u32)))
+                        .find(|a| a.name == adt_name)
+                        .and_then(|a| a.variants.first())
+                        .and_then(|v| v.fields.iter().find(|f| f.name == *name))
+                    {
+                        logic_ty_from_ir(ir, f.ty)
+                    } else {
+                        return Err(ExprError::NameOrType(format!(
+                            "unknown field `{name}` on `{adt_name}` in formal expression"
+                        )));
+                    }
+                } else if self.allow_standalone_idents {
+                    LogicTy::Unknown
+                } else {
+                    LogicTy::Int(IntWidth::MathInt)
+                };
                 let sym = Self::injective_field_proj_sym(&b, name);
                 self.declared
                     .entry(sym.clone())
-                    .or_insert_with(|| "Int".to_owned());
+                    .or_insert_with(|| field_ty.smt_sort().to_owned());
                 Ok(LogicExpr::Term {
                     smt: sym,
-                    ty: LogicTy::Unknown,
+                    ty: field_ty,
+                })
+            }
+            FormalExpr::Cast { expr, ty } => {
+                let inner = self.lower_inner(expr, use_entry)?;
+                let target_ty = resolve_formal_ty(ty, self.ir).map_err(ExprError::NameOrType)?;
+                let src_ty = inner.ty();
+                let valid = matches!(
+                    (&src_ty, &target_ty),
+                    (LogicTy::Int(_), LogicTy::Int(_))
+                        | (LogicTy::Float(_), LogicTy::Int(_))
+                        | (LogicTy::Int(_), LogicTy::Float(_))
+                        | (LogicTy::Float(_), LogicTy::Float(_))
+                ) || (allow_unk && matches!(src_ty, LogicTy::Unknown));
+                if !valid {
+                    return Err(ExprError::NameOrType(format!(
+                        "invalid numeric cast from `{src_ty:?}` to `{target_ty:?}`"
+                    )));
+                }
+                Ok(LogicExpr::Cast {
+                    expr: Box::new(inner),
+                    target_ty,
                 })
             }
             FormalExpr::Unary { op, expr } => {
                 let inner = self.lower_inner(expr, use_entry)?;
                 let ty = match op {
                     FormalUnOp::Not => {
-                        if !inner.ty().is_bool_compat() {
+                        if !inner.ty().is_bool_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch: logical `!` requires `bool`, got `{:?}`",
                                 inner.ty()
@@ -1014,14 +1461,25 @@ impl<'a> FormalEvalCtx<'a> {
                         LogicTy::Bool
                     }
                     FormalUnOp::Neg => {
-                        if !inner.ty().is_int_compat() {
+                        if !inner.ty().is_numeric_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
-                                "type mismatch: unary `-` requires integer, got `{:?}`",
+                                "type mismatch: unary `-` requires numeric type, got `{:?}`",
                                 inner.ty()
                             )));
                         }
-                        LogicTy::Int(IntWidth::MathInt)
+                        match inner.ty() {
+                            LogicTy::Float(fw) => LogicTy::Float(fw),
+                            _ => LogicTy::Int(IntWidth::MathInt),
+                        }
                     }
+                    FormalUnOp::WrappingNeg | FormalUnOp::BitNot => match inner.ty() {
+                        LogicTy::Int(w) if w.is_machine() => LogicTy::Int(w),
+                        other => {
+                            return Err(ExprError::NameOrType(format!(
+                                "unary machine operator `{op:?}` requires a concrete machine integer type, got `{other:?}`"
+                            )));
+                        }
+                    },
                 };
                 Ok(LogicExpr::Unary {
                     op: *op,
@@ -1040,15 +1498,54 @@ impl<'a> FormalEvalCtx<'a> {
                     | FormalBinOp::Mul
                     | FormalBinOp::Div
                     | FormalBinOp::Mod => {
-                        if !lt.is_int_compat() || !rt.is_int_compat() {
+                        if let (LogicTy::Float(fa), LogicTy::Float(fb)) = (&lt, &rt) {
+                            if fa != fb {
+                                return Err(ExprError::NameOrType(format!(
+                                    "type mismatch in float arithmetic `{op:?}`: `{fa:?}` vs `{fb:?}`"
+                                )));
+                            }
+                            LogicTy::Float(*fa)
+                        } else if lt.is_int_compat(allow_unk) && rt.is_int_compat(allow_unk) {
+                            LogicTy::Int(IntWidth::MathInt)
+                        } else {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch in arithmetic `{op:?}`: `{lt:?}` vs `{rt:?}`"
                             )));
                         }
-                        LogicTy::Int(IntWidth::MathInt)
+                    }
+                    FormalBinOp::WrappingAdd
+                    | FormalBinOp::WrappingSub
+                    | FormalBinOp::WrappingMul
+                    | FormalBinOp::BitAnd
+                    | FormalBinOp::BitOr
+                    | FormalBinOp::BitXor => {
+                        let w = resolve_machine_binop_width(*op, &l, &r, self.cur.pointer_width)?;
+                        LogicTy::Int(w)
+                    }
+                    FormalBinOp::Shl | FormalBinOp::Shr => {
+                        let w = match &lt {
+                            LogicTy::Int(w) if w.is_machine() => *w,
+                            other => {
+                                return Err(ExprError::NameOrType(format!(
+                                    "shift `{op:?}` LHS requires a concrete machine integer type, got `{other:?}`"
+                                )));
+                            }
+                        };
+                        if !rt.is_int_compat(allow_unk) {
+                            return Err(ExprError::NameOrType(format!(
+                                "shift `{op:?}` RHS requires an integer, got `{rt:?}`"
+                            )));
+                        }
+                        LogicTy::Int(w)
                     }
                     FormalBinOp::Lt | FormalBinOp::Le | FormalBinOp::Gt | FormalBinOp::Ge => {
-                        if !lt.is_int_compat() || !rt.is_int_compat() {
+                        if let (LogicTy::Float(fa), LogicTy::Float(fb)) = (&lt, &rt) {
+                            if fa != fb {
+                                return Err(ExprError::NameOrType(format!(
+                                    "type mismatch in float comparison `{op:?}`: `{fa:?}` vs `{fb:?}`"
+                                )));
+                            }
+                        } else if !lt.is_int_compat(allow_unk) || !rt.is_int_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch in comparison `{op:?}`: `{lt:?}` vs `{rt:?}`"
                             )));
@@ -1059,7 +1556,7 @@ impl<'a> FormalEvalCtx<'a> {
                     | FormalBinOp::Or
                     | FormalBinOp::Implies
                     | FormalBinOp::Iff => {
-                        if !lt.is_bool_compat() || !rt.is_bool_compat() {
+                        if !lt.is_bool_compat(allow_unk) || !rt.is_bool_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch in boolean `{op:?}`: `{lt:?}` vs `{rt:?}`"
                             )));
@@ -1067,7 +1564,7 @@ impl<'a> FormalEvalCtx<'a> {
                         LogicTy::Bool
                     }
                     FormalBinOp::Concat => {
-                        if !lt.is_seq_compat() || !rt.is_seq_compat() {
+                        if !lt.is_seq_compat(allow_unk) || !rt.is_seq_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch in `++`: `{lt:?}` vs `{rt:?}`"
                             )));
@@ -1075,7 +1572,7 @@ impl<'a> FormalEvalCtx<'a> {
                         LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))
                     }
                     FormalBinOp::Eq | FormalBinOp::Ne => {
-                        if !lt.is_eq_compat(&rt) {
+                        if !lt.is_eq_compat(&rt, allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch in equality `{op:?}`: `{lt:?}` vs `{rt:?}`"
                             )));
@@ -1096,7 +1593,7 @@ impl<'a> FormalEvalCtx<'a> {
                 else_br,
             } => {
                 let c = self.lower_inner(cond, use_entry)?;
-                if !c.ty().is_bool_compat() {
+                if !c.ty().is_bool_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: `if` condition must be `bool`, got `{:?}`",
                         c.ty()
@@ -1104,7 +1601,7 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 let t = self.lower_inner(then_br, use_entry)?;
                 let e = self.lower_inner(else_br, use_entry)?;
-                if !t.ty().is_eq_compat(&e.ty()) {
+                if !t.ty().is_eq_compat(&e.ty(), allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch between `if` branches: `{:?}` vs `{:?}`",
                         t.ty(),
@@ -1126,13 +1623,13 @@ impl<'a> FormalEvalCtx<'a> {
             FormalExpr::Index { base, index } => {
                 let b = self.lower_inner(base, use_entry)?;
                 let i = self.lower_inner(index, use_entry)?;
-                if !b.ty().is_seq_compat() {
+                if !b.ty().is_seq_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
-                        "type mismatch: index base must be `Seq`, got `{:?}`",
+                        "type mismatch: index base must be `Seq`/`Array`, got `{:?}`",
                         b.ty()
                     )));
                 }
-                if !i.ty().is_int_compat() {
+                if !i.ty().is_int_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: index must be integer, got `{:?}`",
                         i.ty()
@@ -1142,12 +1639,36 @@ impl<'a> FormalEvalCtx<'a> {
             }
             FormalExpr::Slice { base, start, end } => {
                 let b = self.lower_inner(base, use_entry)?;
+                if !b.ty().is_seq_compat(allow_unk) {
+                    return Err(ExprError::NameOrType(format!(
+                        "type mismatch: slice base must be `Seq`/`Array`, got `{:?}`",
+                        b.ty()
+                    )));
+                }
                 let s = match start {
-                    Some(x) => self.lower_inner(x, use_entry)?,
-                    None => LogicExpr::Int(0),
+                    Some(x) => {
+                        let lowered = self.lower_inner(x, use_entry)?;
+                        if !lowered.ty().is_int_compat(allow_unk) {
+                            return Err(ExprError::NameOrType(format!(
+                                "type mismatch: slice start must be integer, got `{:?}`",
+                                lowered.ty()
+                            )));
+                        }
+                        lowered
+                    }
+                    None => LogicExpr::Int(FormalInt::zero()),
                 };
                 let e = match end {
-                    Some(x) => Some(Box::new(self.lower_inner(x, use_entry)?)),
+                    Some(x) => {
+                        let lowered = self.lower_inner(x, use_entry)?;
+                        if !lowered.ty().is_int_compat(allow_unk) {
+                            return Err(ExprError::NameOrType(format!(
+                                "type mismatch: slice end must be integer, got `{:?}`",
+                                lowered.ty()
+                            )));
+                        }
+                        Some(Box::new(lowered))
+                    }
                     None => None,
                 };
                 Ok(LogicExpr::SeqSlice {
@@ -1170,10 +1691,14 @@ impl<'a> FormalEvalCtx<'a> {
                 match method.as_str() {
                     "seq" | "view" if args.is_empty() => {
                         let r = self.lower_inner(receiver, use_entry)?;
+                        let elem_ty = match r.ty() {
+                            LogicTy::Seq(el) | LogicTy::Array { elem: el, .. } => *el,
+                            _ => LogicTy::Int(IntWidth::MathInt),
+                        };
                         let smt = r.emit_smt_for_width(self.cur.pointer_width);
                         Ok(LogicExpr::Term {
                             smt,
-                            ty: LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt))),
+                            ty: LogicTy::Seq(Box::new(elem_ty)),
                         })
                     }
                     "len" if args.is_empty() => {
@@ -1223,8 +1748,9 @@ impl<'a> FormalEvalCtx<'a> {
                         self.declared
                             .entry(uf.clone())
                             .or_insert_with(|| "Int".to_owned());
-                        return Ok(LogicExpr::Term {
-                            smt: uf,
+                        return Ok(LogicExpr::Call {
+                            callee: callee.clone(),
+                            args: Vec::new(),
                             ty: LogicTy::Unknown,
                         });
                     }
@@ -1233,16 +1759,13 @@ impl<'a> FormalEvalCtx<'a> {
                     )));
                 }
                 if self.allow_standalone_idents || self.allow_uninterpreted_calls {
-                    let uf = isolated_uf_sym(callee, args.len());
-                    let mut rendered = Vec::with_capacity(args.len());
+                    let mut lowered_args = Vec::with_capacity(args.len());
                     for a in args {
-                        rendered.push(
-                            self.lower_inner(a, use_entry)?
-                                .emit_smt_for_width(self.cur.pointer_width),
-                        );
+                        lowered_args.push(self.lower_inner(a, use_entry)?);
                     }
-                    return Ok(LogicExpr::Term {
-                        smt: format!("({uf} {})", rendered.join(" ")),
+                    return Ok(LogicExpr::Call {
+                        callee: callee.clone(),
+                        args: lowered_args,
                         ty: LogicTy::Unknown,
                     });
                 }
@@ -1274,7 +1797,7 @@ impl<'a> FormalEvalCtx<'a> {
                     }
                 }
                 let body_logic = body_res?;
-                if !body_logic.ty().is_bool_compat() {
+                if !body_logic.ty().is_bool_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: quantifier body must be `bool`, got `{:?}`",
                         body_logic.ty()
@@ -1671,7 +2194,7 @@ mod tests {
             body: Box::new(FormalExpr::Binary {
                 op,
                 lhs: Box::new(FormalExpr::Ident("x".to_owned())),
-                rhs: Box::new(FormalExpr::Int(rhs)),
+                rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(rhs))),
             }),
         };
 
@@ -1844,6 +2367,215 @@ mod tests {
                 Err(ExprError::NameOrType(_))
             ),
             "unresolved `missing == missing` MUST be rejected with NameOrType!"
+        );
+    }
+
+    #[test]
+    fn v3_old_result_binding_requires_entry_parameter() {
+        use zil_base::{FileId, Span};
+        use zil_ir::body::{
+            Block, Body, FnRole, FnSig, LocalDecl, Operand, ParamEnv, Place, ResumeMode, TyTable,
+        };
+
+        let sp = Span::new(FileId(0), 0, 0);
+        let mut tys = TyTable::new();
+        let ty_i32 = tys.intern(TyKind::Int(IntTy::I32));
+        let ir = IrModule {
+            tys,
+            functions: Vec::new(),
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+
+        let mk_fn = |param_name: &str| Function {
+            name: "f".to_owned(),
+            sig: FnSig {
+                params: vec![ty_i32],
+                result: ty_i32,
+                type_params: 0,
+                region_params: 0,
+                role: FnRole::Normal,
+                resume_mode: ResumeMode::Local,
+                state_contracts: Vec::new(),
+            },
+            body: Body {
+                param_count: 1,
+                locals: vec![LocalDecl {
+                    ty: ty_i32,
+                    name: Some(param_name.to_owned()),
+                }],
+                captures: Vec::new(),
+                closure: None,
+                result: ty_i32,
+                param_env: ParamEnv::default(),
+                drop_flags: Vec::new(),
+                blocks: vec![Block {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return {
+                        value: Operand::Copy(Place::local(Local(0))),
+                    },
+                    terminator_span: sp,
+                }],
+            },
+        };
+
+        let old_res = FormalExpr::Old(Box::new(FormalExpr::Ident("result".to_owned())));
+
+        // Case 1: Function param is `x` (NO entry param named `result`): `old(result)` MUST fail!
+        let f_no_res = mk_fn("x");
+        let env_no_res = SymEnv::from_function_with_width(&f_no_res, &ir, 64);
+        let mut extra = BTreeMap::new();
+        extra.insert("result".to_owned(), "ret_sym".to_owned());
+        let mut decls = env_no_res.declared.clone();
+        decls.insert("ret_sym".to_owned(), "Int".to_owned());
+        let mut ctx = FormalEvalCtx {
+            cur: &env_no_res,
+            entry: &env_no_res,
+            func: Some(&f_no_res),
+            ir: Some(&ir),
+            extra: &extra,
+            contrib_deltas: None,
+            declared: &mut decls,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let err = ctx
+            .lower_to_logic(&old_res)
+            .expect_err("old(result) MUST fail when no entry parameter is named `result`");
+        assert!(
+            matches!(err, ExprError::NameOrType(ref m) if m.contains("old(result)")),
+            "expected old(result) NameOrType error, got: {err:?}"
+        );
+
+        // Case 2: Function HAS an entry param named `result`: `old(result)` resolves to entry param!
+        let f_with_res = mk_fn("result");
+        let env_with_res = SymEnv::from_function_with_width(&f_with_res, &ir, 64);
+        let mut decls2 = env_with_res.declared.clone();
+        decls2.insert("ret_sym".to_owned(), "Int".to_owned());
+        let mut ctx2 = FormalEvalCtx {
+            cur: &env_with_res,
+            entry: &env_with_res,
+            func: Some(&f_with_res),
+            ir: Some(&ir),
+            extra: &extra,
+            contrib_deltas: None,
+            declared: &mut decls2,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let lowered = ctx2
+            .lower_to_logic(&old_res)
+            .expect("old(result) MUST bind to entry param named `result`");
+        let smt = lowered.emit_smt();
+        assert_ne!(
+            smt, "ret_sym",
+            "old(result) must resolve to entry param, not return value!"
+        );
+    }
+
+    #[test]
+    fn v3_wrapping_and_bitwise_require_concrete_machine_type() {
+        // Pure MathInt `1 +% 2` MUST be rejected (cannot guess machine width).
+        let math_wrap = FormalExpr::Binary {
+            op: FormalBinOp::WrappingAdd,
+            lhs: Box::new(FormalExpr::Int(FormalInt::from_i64(1))),
+            rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(2))),
+        };
+        assert!(
+            eval_standalone_formal_expr(&math_wrap).is_err(),
+            "wrapping add on pure MathInt literals MUST fail!"
+        );
+
+        // Concrete machine var `forall x: u8, (x +% 1) >= 0` MUST succeed!
+        let typed_wrap = FormalExpr::Quant {
+            kind: FormalQuant::Forall,
+            var: "x".to_owned(),
+            ty: "u8".to_owned(),
+            body: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::Ge,
+                lhs: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::WrappingAdd,
+                    lhs: Box::new(FormalExpr::Ident("x".to_owned())),
+                    rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(1))),
+                }),
+                rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(0))),
+            }),
+        };
+        assert!(
+            eval_standalone_formal_expr(&typed_wrap).is_ok(),
+            "wrapping add on concrete u8 + representable literal MUST succeed"
+        );
+
+        // Out-of-range literal `forall x: u8, (x +% 256) >= 0` MUST fail!
+        let oob_wrap = FormalExpr::Quant {
+            kind: FormalQuant::Forall,
+            var: "x".to_owned(),
+            ty: "u8".to_owned(),
+            body: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::Ge,
+                lhs: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::WrappingAdd,
+                    lhs: Box::new(FormalExpr::Ident("x".to_owned())),
+                    rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(256))),
+                }),
+                rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(0))),
+            }),
+        };
+        assert!(
+            eval_standalone_formal_expr(&oob_wrap).is_err(),
+            "wrapping add with out-of-range literal 256 for u8 MUST fail!"
+        );
+    }
+
+    #[test]
+    fn v3_float_and_array_logic_ty_never_map_to_unknown() {
+        use zil_ir::body::{FloatTy, TyTable};
+
+        let mut tys = TyTable::new();
+        let f32_id = tys.intern(TyKind::Float(FloatTy::F32));
+        let f64_id = tys.intern(TyKind::Float(FloatTy::F64));
+        let u8_id = tys.intern(TyKind::Int(IntTy::U8));
+        let arr_id = tys.intern(TyKind::Array {
+            element: u8_id,
+            length: 16,
+        });
+        let ir = IrModule {
+            tys,
+            functions: Vec::new(),
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+        assert_eq!(
+            logic_ty_from_ir(&ir, f32_id),
+            LogicTy::Float(FloatWidth::F32)
+        );
+        assert_eq!(
+            logic_ty_from_ir(&ir, f64_id),
+            LogicTy::Float(FloatWidth::F64)
+        );
+        assert_eq!(
+            logic_ty_from_ir(&ir, arr_id),
+            LogicTy::Array {
+                elem: Box::new(LogicTy::Int(IntWidth::U8)),
+                len: 16,
+            }
+        );
+        assert_eq!(
+            resolve_formal_ty("f64", None),
+            Ok(LogicTy::Float(FloatWidth::F64))
+        );
+        assert_eq!(
+            resolve_formal_ty("[u8; 4]", None),
+            Ok(LogicTy::Array {
+                elem: Box::new(LogicTy::Int(IntWidth::U8)),
+                len: 4,
+            })
         );
     }
 

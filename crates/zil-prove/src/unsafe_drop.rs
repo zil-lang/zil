@@ -812,7 +812,7 @@ fn audit_extern_ffi_assumptions(
     for sp in &spec.specs {
         let target = sp.target.join(".");
         let short = sp.target.last().cloned().unwrap_or_default();
-        if !spec.extern_fns.contains(&target) && !spec.extern_fns.contains(&short) {
+        if !spec.extern_fns.contains(&target) {
             continue;
         }
         if out.contains_key(&short) {

@@ -574,12 +574,17 @@ pub fn prove_verified_with_cache(
         cache,
     );
     let status = match proved.verdict() {
-        zil_prove::ProveVerdict::Proved | zil_prove::ProveVerdict::BoundedPass => {
-            ResultCategory::Success
-        }
-        zil_prove::ProveVerdict::Incomplete | zil_prove::ProveVerdict::Failed => {
-            ResultCategory::SafeReject
-        }
+        zil_prove::ProveVerdict::Proved
+        | zil_prove::ProveVerdict::ProvedWithAssumptions
+        | zil_prove::ProveVerdict::BoundedPass => ResultCategory::Success,
+        zil_prove::ProveVerdict::NoGoals
+        | zil_prove::ProveVerdict::Incomplete
+        | zil_prove::ProveVerdict::Refuted
+        | zil_prove::ProveVerdict::CandidateCounterexample
+        | zil_prove::ProveVerdict::SpecError
+        | zil_prove::ProveVerdict::Cancelled
+        | zil_prove::ProveVerdict::Stale
+        | zil_prove::ProveVerdict::Failed => ResultCategory::SafeReject,
     };
     let counts = telemetry.elapsed();
 

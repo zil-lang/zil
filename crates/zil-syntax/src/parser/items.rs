@@ -114,7 +114,7 @@ impl Parser<'_> {
                         "compile-time declaration does not accept item attributes",
                     );
                 }
-                let meta = p.meta_item()?;
+                let mut meta = p.meta_item()?;
                 let pub_allowed = matches!(&meta, MetaItem::Spec { .. })
                     || matches!(&meta, MetaItem::Formal(f) if f.kind != FormalItemKind::Proof);
                 if public && !pub_allowed {
@@ -122,6 +122,9 @@ impl Parser<'_> {
                         "E-PARSE-META-MODIFIER",
                         "only `#spec` may be declared `pub`; `#proof` and compile-time `#if`/`#for` declarations cannot be `pub`",
                     );
+                }
+                if let MetaItem::Formal(f) = &mut meta {
+                    f.public = public;
                 }
                 ItemKind::Meta(meta)
             } else if !attributes.is_empty() {
@@ -687,7 +690,7 @@ impl Parser<'_> {
                         span: method_span,
                     });
                 } else if p.formal_item_kind_ahead().is_some() {
-                    let meta = p.meta_item()?;
+                    let mut meta = p.meta_item()?;
                     let pub_allowed = matches!(&meta, MetaItem::Spec { .. })
                         || matches!(
                             &meta,
@@ -706,6 +709,9 @@ impl Parser<'_> {
                             "E-PARSE-META-MODIFIER",
                             "`pub` is only valid on `#spec` declarations, not on `#proof` or other `#` items",
                         );
+                    }
+                    if let MetaItem::Formal(f) = &mut meta {
+                        f.public = public;
                     }
                     p.has_formal_or_ghost = true;
                     methods.push(Item {
@@ -1291,6 +1297,8 @@ impl Parser<'_> {
                 Ok(MetaItem::Formal(FormalItem {
                     kind: FormalItemKind::Spec,
                     raw,
+                    public: false,
+                    origin: FormalOrigin::Inline,
                     span: Span::new(hash_span.file, hash_span.start, end_span.end),
                 }))
             }
@@ -1325,6 +1333,8 @@ impl Parser<'_> {
                 Ok(MetaItem::Formal(FormalItem {
                     kind: FormalItemKind::Proof,
                     raw,
+                    public: false,
+                    origin: FormalOrigin::Inline,
                     span: Span::new(hash_span.file, hash_span.start, end_span.end),
                 }))
             }
@@ -1344,6 +1354,8 @@ impl Parser<'_> {
             Ok(MetaItem::Formal(FormalItem {
                 kind,
                 raw,
+                public: false,
+                origin: FormalOrigin::Inline,
                 span: Span::new(hash_span.file, hash_span.start, end_span.end),
             }))
         } else {

@@ -49,7 +49,7 @@ use crate::reuse::{
 };
 use crate::smt::{SatStatus, SmtSolver, SmtVc, VcResult, check_vc_with_cache};
 use crate::spec_ir::{
-    AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, SpecModule,
+    AstControlStep, AstNeighborHint, FnDeferInfo, FnFormalStmtRecord, SpecModule, spec_clause_key,
 };
 use crate::verify::{SymEnv, VerifyOptions, peel_adt_id, resolve_ir_function, split_path_segments};
 pub(crate) use cfg_points::{
@@ -196,13 +196,16 @@ struct ProtocolBinding {
     guard_cb_params: BTreeSet<Local>,
 }
 
-/// Aggregated obligations for ONE Body-IR `Function` (`FuncId`), verified together in
-/// ONE unified symbolic pass (R1/R2/R4).
+/// Isolated obligations for ONE `#spec` block (or inline-only / bounded-only work item)
+/// on a Body-IR `Function` (`FuncId`), verified in its own independent symbolic pass (v3).
 #[derive(Default)]
 struct FnWorkItem {
+    block_id: Option<usize>,
+    is_multi_block: bool,
     requires: Vec<FormalExpr>,
     ensures: Vec<(String, FormalExpr)>, // (obligation_name, expr)
     ensures_cancel: Vec<(String, FormalExpr)>,
+    stable_exprs: Vec<FormalExpr>,
     explicit_stables: Vec<String>,
     spec_let_exprs: BTreeMap<String, FormalExpr>,
     model_bindings: Vec<SpecModelBinding>,
@@ -1387,9 +1390,10 @@ pub fn verify_module_unified_spec_with_cache(
     let (host_written_named, host_written_typed) = collect_host_written_scopes(ir);
     let may_suspend_fns = compute_may_suspend_fns(ir);
 
-    // 3. Aggregate ALL obligations onto exact resolved `FuncId`s!
-    let mut fn_work: BTreeMap<usize, FnWorkItem> = BTreeMap::new();
+    // 3. Build ISOLATED per-block `FnWorkItem`s (NEVER merging `requires` across `#spec` blocks!).
+    let mut work_items: Vec<(usize, FnWorkItem)> = Vec::new();
     let mut audited_no_trap_fns: BTreeSet<usize> = BTreeSet::new();
+    let mut defer_by_fn: BTreeMap<usize, FnDeferInfo> = BTreeMap::new();
 
     // Attach `defer` metadata from AST to each resolved IR function.
     for (fn_name, dinfo) in &spec.fn_defer_info {
@@ -1398,15 +1402,43 @@ pub fn verify_module_unified_spec_with_cache(
             .map(ToOwned::to_owned)
             .collect();
         if let Ok((fi, _)) = resolve_ir_function(ir, &segs) {
-            fn_work.entry(fi).or_default().defer_info = dinfo.clone();
+            defer_by_fn.insert(fi, dinfo.clone());
         }
     }
 
-    // 3a. Aggregate `#spec` declarations.
+    // Pre-count how many `#spec` blocks target each `sp.target` so multi-block slices stay isolated.
+    let mut target_block_counts: BTreeMap<&[String], usize> = BTreeMap::new();
+    for sp in &spec.specs {
+        *target_block_counts.entry(sp.target.as_slice()).or_insert(0) += 1;
+    }
+
+    // 3a. Create ONE isolated `FnWorkItem` per `#spec` declaration block!
     for sp in &spec.specs {
         let target = sp.target.join(".");
-        let short = sp.target.last().cloned().unwrap_or_else(|| target.clone());
-        if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
+        // Match exact qualified target name ONLY (never let entry-module `extern fn foo()`
+        // shadow `#spec other.foo`).
+        if spec.extern_fns.contains(&target) {
+            continue;
+        }
+        let has_commitment = sp.clauses.iter().any(|cl| {
+            matches!(
+                cl,
+                FormalClause::NoTrap
+                    | FormalClause::NoAlloc
+                    | FormalClause::NoOom
+                    | FormalClause::Ensures(_)
+                    | FormalClause::EnsuresCancel(_)
+                    | FormalClause::Satisfies { .. }
+                    | FormalClause::After(_)
+                    | FormalClause::Decreases(_)
+                    | FormalClause::Terminates
+                    | FormalClause::Modifies(_)
+                    | FormalClause::Invariant(_)
+                    | FormalClause::ProofBlock(_)
+            )
+        });
+        if !has_commitment {
+            // Already recorded as `FailureKind::SpecOrInputError` by `preregister_spec_obligations`.
             continue;
         }
         let (fi, func) = match crate::verify::resolve_ir_function_in_module(
@@ -1419,12 +1451,13 @@ pub fn verify_module_unified_spec_with_cache(
             Ok(resolved) => resolved,
             Err(reason) => {
                 let ob = format!("spec_target::{target}");
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "spec-verify",
                     ObligationStatus::Failed,
                     reason.clone(),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.failures.push(FailureRecord {
                     obligation: ob.clone(),
@@ -1441,8 +1474,18 @@ pub fn verify_module_unified_spec_with_cache(
         };
         let profile = &profiles[fi];
         let fn_entry_env = SymEnv::from_function_with_width(func, ir, pw);
-        let work = fn_work.entry(fi).or_default();
-        work.uses_unsafe_or_ffi = profile.uses_unsafe_or_ffi;
+        let is_multi_block = target_block_counts
+            .get(sp.target.as_slice())
+            .copied()
+            .unwrap_or(1)
+            > 1;
+        let mut work = FnWorkItem {
+            block_id: Some(sp.block_id),
+            is_multi_block,
+            defer_info: defer_by_fn.get(&fi).cloned().unwrap_or_default(),
+            uses_unsafe_or_ffi: profile.uses_unsafe_or_ffi,
+            ..FnWorkItem::default()
+        };
 
         let mut has_no_alloc = false;
         let mut has_no_oom = false;
@@ -1456,14 +1499,14 @@ pub fn verify_module_unified_spec_with_cache(
                 FormalClause::Requires(e) => work.requires.push(e.clone()),
                 FormalClause::Ensures(e) => {
                     work.ensures.push((
-                        format!("spec_clause::{target}::ensures_{ensures_idx}"),
+                        spec_clause_key(spec, sp, &format!("ensures_{ensures_idx}")),
                         e.clone(),
                     ));
                     ensures_idx += 1;
                 }
                 FormalClause::EnsuresCancel(e) => {
                     work.ensures_cancel.push((
-                        format!("spec_clause::{target}::ensures_cancel_{cancel_idx}"),
+                        spec_clause_key(spec, sp, &format!("ensures_cancel_{cancel_idx}")),
                         e.clone(),
                     ));
                     cancel_idx += 1;
@@ -1472,6 +1515,7 @@ pub fn verify_module_unified_spec_with_cache(
                 FormalClause::NoOom => has_no_oom = true,
                 FormalClause::NoTrap => has_no_trap = true,
                 FormalClause::Stable(e) => {
+                    work.stable_exprs.push(e.clone());
                     if let Some(p) = formal_expr_path_string(e) {
                         explicit_stables.push(p);
                     }
@@ -1516,9 +1560,9 @@ pub fn verify_module_unified_spec_with_cache(
 
         // Effect contracts (`no_alloc`, `no_oom`).
         if has_no_alloc {
-            let ob = format!("spec_clause::{target}::no_alloc");
+            let ob = spec_clause_key(spec, sp, "no_alloc");
             if profile.no_alloc {
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "effect-contract",
                     ObligationStatus::ProvedKernel,
@@ -1527,6 +1571,7 @@ pub fn verify_module_unified_spec_with_cache(
                         func.name
                     ),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.kernel_checked_lemmas.push(ProofRecord {
                     obligation: ob,
@@ -1541,12 +1586,13 @@ pub fn verify_module_unified_spec_with_cache(
                     "`{}` violates `#spec` `no_alloc`: Body IR allocates",
                     func.name
                 );
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "effect-contract",
                     ObligationStatus::Failed,
                     reason.clone(),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.failures.push(FailureRecord {
                     obligation: ob.clone(),
@@ -1561,9 +1607,9 @@ pub fn verify_module_unified_spec_with_cache(
             }
         }
         if has_no_oom {
-            let ob = format!("spec_clause::{target}::no_oom");
+            let ob = spec_clause_key(spec, sp, "no_oom");
             if profile.no_oom {
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "effect-contract",
                     ObligationStatus::ProvedKernel,
@@ -1572,6 +1618,7 @@ pub fn verify_module_unified_spec_with_cache(
                         func.name
                     ),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.kernel_checked_lemmas.push(ProofRecord {
                     obligation: ob,
@@ -1586,12 +1633,13 @@ pub fn verify_module_unified_spec_with_cache(
                     "`{}` violates `#spec` `no_oom`: Body IR contains OOM-trapping allocation",
                     func.name
                 );
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "effect-contract",
                     ObligationStatus::Failed,
                     reason.clone(),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.failures.push(FailureRecord {
                     obligation: ob.clone(),
@@ -1608,8 +1656,7 @@ pub fn verify_module_unified_spec_with_cache(
         if has_no_trap {
             audited_no_trap_fns.insert(fi);
             work.check_no_trap = true;
-            work.no_trap_obs
-                .push(format!("spec_clause::{target}::no_trap"));
+            work.no_trap_obs.push(spec_clause_key(spec, sp, "no_trap"));
         }
 
         // Scoped 2-Step Domain Stability (with real IR Region + type-qualified cross-fn alias check!).
@@ -1625,12 +1672,13 @@ pub fn verify_module_unified_spec_with_cache(
                 &host_written_typed,
             ) {
                 let ob = format!("stability::{}", func.name);
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "domain-stability",
                     ObligationStatus::Failed,
                     err.reason.clone(),
                     None,
+                    Some(sp.block_id),
                 );
                 ledger.failures.push(FailureRecord {
                     obligation: ob.clone(),
@@ -1655,7 +1703,7 @@ pub fn verify_module_unified_spec_with_cache(
             else {
                 continue;
             };
-            let sat_ob = format!("spec_clause::{target}::satisfies_{cb_name}_{proto_name}");
+            let sat_ob = spec_clause_key(spec, sp, &format!("satisfies_{cb_name}_{proto_name}"));
             let Some(proto) = spec.protocols.iter().find(|p| p.name == *proto_name) else {
                 let reason =
                     format!("protocol `{proto_name}` referenced by `#spec {target}` not found");
@@ -1864,6 +1912,7 @@ pub fn verify_module_unified_spec_with_cache(
                 guard_cb_params,
             });
         }
+        work_items.push((fi, work));
     }
 
     // 3b. L2 Bounded mode: audit non-std checked-arith functions even without explicit `#spec`.
@@ -1873,13 +1922,32 @@ pub fn verify_module_unified_spec_with_cache(
                 && !profiles[fi].arith_trap_sites.is_empty()
                 && !func.name.starts_with("std.")
             {
-                fn_work.entry(fi).or_default().check_no_trap = true;
+                let matching: Vec<usize> = work_items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, (wfi, _))| (*wfi == fi).then_some(idx))
+                    .collect();
+                if matching.len() == 1 {
+                    work_items[matching[0]].1.check_no_trap = true;
+                } else {
+                    work_items.push((
+                        fi,
+                        FnWorkItem {
+                            defer_info: defer_by_fn.get(&fi).cloned().unwrap_or_default(),
+                            check_no_trap: true,
+                            uses_unsafe_or_ffi: profiles[fi].uses_unsafe_or_ffi,
+                            ..FnWorkItem::default()
+                        },
+                    ));
+                }
             }
         }
     }
 
     // 3c. Aggregate ALL inline formal statements (`#assert`, `#invariant`, `#proof`, `#ghost assert`)
     //     onto their EXACT Body-IR functions (routing closure statements to lowered closure Body IR!).
+    let mut inline_by_fn: BTreeMap<usize, Vec<(String, FnFormalStmtRecord, &'static str)>> =
+        BTreeMap::new();
     for (fn_name, recs) in &spec.fn_stmt_records {
         let segs: Vec<String> = split_path_segments(fn_name)
             .into_iter()
@@ -2049,16 +2117,50 @@ pub fn verify_module_unified_spec_with_cache(
                 );
                 continue;
             };
-            fn_work
+            inline_by_fn
                 .entry(tfi)
                 .or_default()
-                .inline_records
                 .push((ob, routed_rec, phase_tag));
         }
     }
 
-    // 4. Execute THE ONE unified `UnifiedExecutor` ONCE per function with obligations!
-    for (fi, work) in &fn_work {
+    // Attach inline statements to a single `#spec` work item ONLY when the function has
+    // exactly one `#spec` block; otherwise keep inline statements in their own isolated work
+    // item so inline `#assert`s NEVER borrow preconditions from private `.zilp` `#spec` blocks.
+    for (tfi, recs) in inline_by_fn {
+        let matching_indices: Vec<usize> = work_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (fi, w))| (*fi == tfi && w.block_id.is_some()).then_some(idx))
+            .collect();
+        if matching_indices.len() == 1 {
+            work_items[matching_indices[0]]
+                .1
+                .inline_records
+                .extend(recs);
+        } else {
+            work_items.push((
+                tfi,
+                FnWorkItem {
+                    defer_info: defer_by_fn.get(&tfi).cloned().unwrap_or_default(),
+                    inline_records: recs,
+                    uses_unsafe_or_ffi: profiles[tfi].uses_unsafe_or_ffi,
+                    ..FnWorkItem::default()
+                },
+            ));
+        }
+    }
+
+    // 4. Execute THE ONE unified `UnifiedExecutor` independently PER ISOLATED WORK ITEM!
+    for (fi, work) in &work_items {
+        if opts
+            .cancellation
+            .as_ref()
+            .is_some_and(zil_base::CancellationToken::is_cancelled)
+        {
+            ledger.cancelled = true;
+            break;
+        }
         let func = &ir.functions[*fi];
         let rpo = compute_rpo(func);
         let natural_loops = compute_natural_loops(func);
@@ -2192,7 +2294,9 @@ pub fn verify_module_unified_spec_with_cache(
         }
 
         // Compute exact per-owner dependency slice BEFORE running any SMT checks for `func`.
-        let owner_slice = compute_fn_dependency_slice(
+        // When multiple `#spec` blocks target `func`, isolate `owner_def` and `dependency_slice_fp`
+        // per `block_id` so distinct blocks NEVER poison each other's proof reuse cache!
+        let mut owner_slice = compute_fn_dependency_slice(
             func,
             ir,
             spec,
@@ -2200,10 +2304,82 @@ pub fn verify_module_unified_spec_with_cache(
             lemma_summaries,
             pw,
         );
+        if work.is_multi_block
+            && let Some(bid) = work.block_id
+        {
+            owner_slice.owner_def = format!("{}::b{bid}", owner_slice.owner_def);
+            let tag = format!("block_id={bid}");
+            let mut h = Vec::with_capacity(64);
+            h.extend_from_slice(&owner_slice.dependency_slice_fp.0);
+            h.extend_from_slice(tag.as_bytes());
+            owner_slice.dependency_slice_fp = zil_base::Fingerprint::of(&h);
+        }
 
-        // Build THE ONE shared entry `SymbolicState` (R1 / R4):
-        // initializes `SymEnv`, ALL `#spec` `requires` (shared by ordinary + inline + protocol + no_trap!),
-        // and ALL active protocol ghost states!
+        // Helper closure to fail EVERY obligation belonging to this isolated block and record
+        // corresponding `ObservedProofGoal` entries with `owner_slice` for incremental reuse!
+        let fail_all_block_obligations = |ledger: &mut TrustLedger,
+                                          observed_goals: &mut Vec<ObservedProofGoal>,
+                                          status: ObligationStatus,
+                                          phase: &str,
+                                          kind: FailureKind,
+                                          msg: &str| {
+            let mut push_obs = |ob: &str, block_id: Option<usize>| {
+                ledger.record_obligation_with_block(
+                    ob.to_owned(),
+                    phase,
+                    status,
+                    msg.to_owned(),
+                    None,
+                    block_id,
+                );
+                ledger.failures.push(FailureRecord {
+                    obligation: ob.to_owned(),
+                    owner: Some(func.name.clone()),
+                    clause: Some(ob.to_owned()),
+                    path_id: Some("entry".to_owned()),
+                    phase: phase.to_owned(),
+                    kind,
+                    reason: msg.to_owned(),
+                    counterexample: None,
+                });
+                observed_goals.push(ObservedProofGoal {
+                    owner_def: owner_slice.owner_def.clone(),
+                    goal_key: ProofGoalKey {
+                        owner_def: owner_slice.owner_def.clone(),
+                        program_point: "entry".to_owned(),
+                        obligation_kind: ob.to_owned(),
+                        path_id: "entry".to_owned(),
+                        exit_phase: phase.to_owned(),
+                    },
+                    contract_fp: owner_slice.contract_fp,
+                    result_fp: goal_result_fp(status, false, 0),
+                    dependency_slice_fp: owner_slice.dependency_slice_fp,
+                    deps: owner_slice.deps.clone(),
+                    status,
+                    origin: ProofOrigin::Fresh,
+                });
+            };
+            if !work.uses_unsafe_or_ffi {
+                for (ob, _) in &work.ensures {
+                    push_obs(ob, work.block_id);
+                }
+            }
+            for (ob, _) in &work.ensures_cancel {
+                push_obs(ob, work.block_id);
+            }
+            for ob in &work.no_trap_obs {
+                push_obs(ob, work.block_id);
+            }
+            for pb in &work.protocols {
+                push_obs(&pb.sat_obligation, work.block_id);
+            }
+            for ob in &expected_inline_obs {
+                push_obs(ob, None);
+            }
+        };
+
+        // Build THE ONE isolated entry `SymbolicState` for this block:
+        // initializes `SymEnv`, ONLY this block's `#spec` `requires`, and this block's protocol ghosts!
         let entry_env = SymEnv::from_function_with_width(func, ir, pw);
         let mut param_names = BTreeMap::new();
         for (i, ld) in func
@@ -2245,16 +2421,16 @@ pub fn verify_module_unified_spec_with_cache(
             seq_len_eqs: Vec::new(),
         };
 
-        // Encode EVERY `#spec` `requires` ONCE into the shared entry state `init_st.facts`!
-        // Skip FFI/unsafe-only wrappers whose contracts (e.g. `requires has_nul(buf)`) are owned
-        // by `unsafe_drop.rs` when there are no protocols or inline assertions on the function.
+        // Encode EVERY `#spec` `requires` left-to-right, proving pre-simplification `D(P_k)`
+        // under `type_domain ∧ P_1 ∧ ... ∧ P_{k-1}` BEFORE assuming `P_k` (Appendix §3.3)!
         let mut req_encode_err: Option<ExprError> = None;
+        let mut req_domain_err: Option<String> = None;
         let encode_reqs = !work.uses_unsafe_or_ffi
             || !work.protocols.is_empty()
             || !expected_inline_obs.is_empty();
         let empty_extra = BTreeMap::new();
         if encode_reqs {
-            for req in &work.requires {
+            for (req_idx, req) in work.requires.iter().enumerate() {
                 let cur_snap = init_st.env.clone();
                 let mut ctx = FormalEvalCtx {
                     cur: &cur_snap,
@@ -2269,8 +2445,71 @@ pub fn verify_module_unified_spec_with_cache(
                     allow_standalone_idents: false,
                     allow_uninterpreted_calls: false,
                 };
-                match ctx.lower_and_emit(req) {
-                    Ok(r_smt) => init_st.facts.push(r_smt),
+                match ctx.lower_to_logic(req) {
+                    Ok(logic_req) => {
+                        let dom = crate::domain::domain_of_definition(
+                            &logic_req,
+                            &crate::domain::DomainEnv::default(),
+                        );
+                        if !crate::domain::is_trivially_true(&dom) {
+                            let dom_smt = dom.emit_smt_for_width(pw);
+                            let mut hyps = init_st.env.type_domain_hyps();
+                            hyps.extend(init_st.facts.iter().cloned());
+                            let decls = init_st.env.declarations();
+                            let uses_quant = dom_smt.contains("(forall ")
+                                || dom_smt.contains("(exists ")
+                                || hyps
+                                    .iter()
+                                    .any(|h| h.contains("(forall ") || h.contains("(exists "));
+                            let uses_seq = dom_smt.contains("seq.")
+                                || hyps.iter().any(|h| h.contains("seq."))
+                                || decls.iter().any(|d| d.contains("(Seq Int)"));
+                            let dom_logic = if uses_quant {
+                                "ALL"
+                            } else if uses_seq {
+                                "QF_SLIA"
+                            } else {
+                                "QF_LIA"
+                            };
+                            let dom_vc = SmtVc {
+                                name: format!(
+                                    "{}::requires_{req_idx}_domain",
+                                    owner_slice.owner_def
+                                ),
+                                logic: dom_logic.to_owned(),
+                                declarations: decls,
+                                hypotheses: hyps,
+                                conclusion: dom_smt,
+                                allow_vacuous: false,
+                            };
+                            let dom_goal = ProofGoalKey {
+                                owner_def: owner_slice.owner_def.clone(),
+                                program_point: format!("requires_{req_idx}"),
+                                obligation_kind: "requires_domain".to_owned(),
+                                path_id: "entry".to_owned(),
+                                exit_phase: "entry".to_owned(),
+                            };
+                            let (dom_res, _) = check_vc_with_cache(
+                                &dom_vc,
+                                &dom_goal,
+                                owner_slice.dependency_slice_fp,
+                                pw,
+                                opts.solver,
+                                opts.strict,
+                                cache,
+                                Some(reuse_stats),
+                            );
+                            if !dom_res.is_proved(opts.strict) {
+                                req_domain_err = Some(format!(
+                                    "domain of definition `D(requires)` not proved for `requires` #{req_idx} in `{}`",
+                                    func.name
+                                ));
+                                break;
+                            }
+                        }
+                        let r_smt = logic_req.emit_smt_for_width(pw);
+                        init_st.facts.push(r_smt);
+                    }
                     Err(err) => {
                         req_encode_err = Some(err);
                         break;
@@ -2292,58 +2531,150 @@ pub fn verify_module_unified_spec_with_cache(
                 ),
             };
             let msg = format!("{label} in `{}`: {}", func.name, err.message());
-            if !work.uses_unsafe_or_ffi {
-                for (ob, _) in &work.ensures {
-                    ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
-                    ledger.failures.push(FailureRecord {
-                        obligation: ob.clone(),
-                        owner: Some(func.name.clone()),
-                        clause: Some(ob.clone()),
-                        path_id: Some("entry".to_owned()),
-                        phase: phase.to_owned(),
-                        kind: FailureKind::SpecOrInputError,
-                        reason: msg.clone(),
-                        counterexample: None,
-                    });
-                }
-            }
-            for pb in &work.protocols {
-                ledger.record_obligation(
-                    pb.sat_obligation.clone(),
-                    phase,
-                    status,
-                    msg.clone(),
-                    None,
-                );
-                ledger.failures.push(FailureRecord {
-                    obligation: pb.sat_obligation.clone(),
-                    owner: Some(func.name.clone()),
-                    clause: Some(pb.sat_obligation.clone()),
-                    path_id: Some("entry".to_owned()),
-                    phase: phase.to_owned(),
-                    kind: FailureKind::SpecOrInputError,
-                    reason: msg.clone(),
-                    counterexample: None,
-                });
-            }
-            for ob in &expected_inline_obs {
-                ledger.record_obligation(ob.clone(), phase, status, msg.clone(), None);
-                ledger.failures.push(FailureRecord {
-                    obligation: ob.clone(),
-                    owner: Some(func.name.clone()),
-                    clause: Some(ob.clone()),
-                    path_id: Some("entry".to_owned()),
-                    phase: phase.to_owned(),
-                    kind: FailureKind::SpecOrInputError,
-                    reason: msg.clone(),
-                    counterexample: None,
-                });
-            }
+            fail_all_block_obligations(
+                ledger,
+                observed_goals,
+                status,
+                phase,
+                FailureKind::SpecOrInputError,
+                &msg,
+            );
+            continue;
+        }
+        if let Some(msg) = req_domain_err {
+            fail_all_block_obligations(
+                ledger,
+                observed_goals,
+                ObligationStatus::Failed,
+                "domain-check",
+                FailureKind::SpecOrInputError,
+                &msg,
+            );
             continue;
         }
 
+        // Bind & type-check EVERY full `stable O` expression at entry state and verify `D(O)`!
+        // Accepts valid ADT type-level scopes `TypeName.field` where `TypeName` is a declared
+        // ADT in `ir.tys` with field `field`; rejects unresolved or ill-typed `stable missing[0]`
+        // or `stable other.items` fail-closed!
+        if !work.stable_exprs.is_empty() && !work.uses_unsafe_or_ffi {
+            let mut stable_err: Option<String> = None;
+            for (sidx, sexpr) in work.stable_exprs.iter().enumerate() {
+                if let FormalExpr::Field { base, name: fname } = sexpr
+                    && let FormalExpr::Ident(ty_name) = base.as_ref()
+                {
+                    let is_real_adt_field = (0..ir.tys.adt_count()).any(|i| {
+                        let adt = ir.tys.adt(zil_ir::body::AdtId(i as u32));
+                        let short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                        (adt.name == *ty_name || short == ty_name)
+                            && adt
+                                .variants
+                                .iter()
+                                .any(|v| v.fields.iter().any(|f| f.name == *fname))
+                    });
+                    if is_real_adt_field {
+                        continue;
+                    }
+                }
+                let cur_snap = init_st.env.clone();
+                let mut ctx = FormalEvalCtx {
+                    cur: &cur_snap,
+                    entry: &entry_env,
+                    func: Some(func),
+                    ir: Some(ir),
+                    extra: &empty_extra,
+                    contrib_deltas: None,
+                    declared: &mut init_st.env.declared,
+                    bound_vars: BTreeMap::new(),
+                    qvar_counter: 0,
+                    allow_standalone_idents: false,
+                    allow_uninterpreted_calls: false,
+                };
+                match ctx.lower_to_logic(sexpr) {
+                    Ok(logic_stable) => {
+                        let dom = crate::domain::domain_of_definition(
+                            &logic_stable,
+                            &crate::domain::DomainEnv::default(),
+                        );
+                        if !crate::domain::is_trivially_true(&dom) {
+                            let dom_smt = dom.emit_smt_for_width(pw);
+                            let mut hyps = init_st.env.type_domain_hyps();
+                            hyps.extend(init_st.facts.iter().cloned());
+                            let decls = init_st.env.declarations();
+                            let uses_quant = dom_smt.contains("(forall ")
+                                || dom_smt.contains("(exists ")
+                                || hyps
+                                    .iter()
+                                    .any(|h| h.contains("(forall ") || h.contains("(exists "));
+                            let uses_seq = dom_smt.contains("seq.")
+                                || hyps.iter().any(|h| h.contains("seq."))
+                                || decls.iter().any(|d| d.contains("(Seq Int)"));
+                            let dom_logic = if uses_quant {
+                                "ALL"
+                            } else if uses_seq {
+                                "QF_SLIA"
+                            } else {
+                                "QF_LIA"
+                            };
+                            let dom_vc = SmtVc {
+                                name: format!("{}::stable_{sidx}_domain", owner_slice.owner_def),
+                                logic: dom_logic.to_owned(),
+                                declarations: decls,
+                                hypotheses: hyps,
+                                conclusion: dom_smt,
+                                allow_vacuous: false,
+                            };
+                            let dom_goal = ProofGoalKey {
+                                owner_def: owner_slice.owner_def.clone(),
+                                program_point: format!("stable_{sidx}"),
+                                obligation_kind: "stable_domain".to_owned(),
+                                path_id: "entry".to_owned(),
+                                exit_phase: "entry".to_owned(),
+                            };
+                            let (dom_res, _) = check_vc_with_cache(
+                                &dom_vc,
+                                &dom_goal,
+                                owner_slice.dependency_slice_fp,
+                                pw,
+                                opts.solver,
+                                opts.strict,
+                                cache,
+                                Some(reuse_stats),
+                            );
+                            if !dom_res.is_proved(opts.strict) {
+                                stable_err = Some(format!(
+                                    "domain of definition `D(stable)` not proved for `stable` #{sidx} in `{}`",
+                                    func.name
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        stable_err = Some(format!(
+                            "invalid `stable` expression #{sidx} in `{}`: {}",
+                            func.name,
+                            err.message()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = stable_err {
+                fail_all_block_obligations(
+                    ledger,
+                    observed_goals,
+                    ObligationStatus::Failed,
+                    "typed-logic-ir",
+                    FailureKind::SpecOrInputError,
+                    &msg,
+                );
+                continue;
+            }
+        }
+
         // Anti-vacuity gate at function entry: if explicit `requires` is unsatisfiable
-        // (`UNSAT(type_domain ∧ requires)`), fail-closed across ALL obligations of this function!
+        // (`UNSAT(type_domain ∧ requires)`), fail-closed across ALL obligations of this block!
         if !work.requires.is_empty() && !work.uses_unsafe_or_ffi {
             let mut req_hyps = init_st.env.type_domain_hyps();
             req_hyps.extend(init_st.facts.iter().cloned());
@@ -2361,7 +2692,7 @@ pub fn verify_module_unified_spec_with_cache(
                 "QF_LIA"
             };
             let req_vc = SmtVc {
-                name: format!("{}::requires_sat", func.name),
+                name: format!("{}::requires_sat", owner_slice.owner_def),
                 logic: req_logic.to_owned(),
                 declarations: req_decls,
                 hypotheses: req_hyps,
@@ -2390,63 +2721,14 @@ pub fn verify_module_unified_spec_with_cache(
                     "vacuous `#spec` preconditions (`requires`) on `{}` are unsatisfiable (UNSAT)",
                     func.name
                 );
-                for (ob, _) in &work.ensures {
-                    ledger.record_obligation(
-                        ob.clone(),
-                        opts.level.as_str(),
-                        ObligationStatus::Failed,
-                        reason.clone(),
-                        None,
-                    );
-                    ledger.failures.push(FailureRecord {
-                        obligation: ob.clone(),
-                        owner: Some(func.name.clone()),
-                        clause: Some(ob.clone()),
-                        path_id: Some("entry".to_owned()),
-                        phase: opts.level.as_str().to_owned(),
-                        kind: FailureKind::VacuousPremise,
-                        reason: reason.clone(),
-                        counterexample: None,
-                    });
-                }
-                for pb in &work.protocols {
-                    ledger.record_obligation(
-                        pb.sat_obligation.clone(),
-                        "async-protocol",
-                        ObligationStatus::Failed,
-                        reason.clone(),
-                        None,
-                    );
-                    ledger.failures.push(FailureRecord {
-                        obligation: pb.sat_obligation.clone(),
-                        owner: Some(func.name.clone()),
-                        clause: Some(pb.sat_obligation.clone()),
-                        path_id: Some("entry".to_owned()),
-                        phase: "async-protocol".to_owned(),
-                        kind: FailureKind::VacuousPremise,
-                        reason: reason.clone(),
-                        counterexample: None,
-                    });
-                }
-                for ob in &expected_inline_obs {
-                    ledger.record_obligation(
-                        ob.clone(),
-                        "inline-stmt",
-                        ObligationStatus::Failed,
-                        reason.clone(),
-                        None,
-                    );
-                    ledger.failures.push(FailureRecord {
-                        obligation: ob.clone(),
-                        owner: Some(func.name.clone()),
-                        clause: Some(ob.clone()),
-                        path_id: Some("entry".to_owned()),
-                        phase: "inline-stmt".to_owned(),
-                        kind: FailureKind::VacuousPremise,
-                        reason: reason.clone(),
-                        counterexample: None,
-                    });
-                }
+                fail_all_block_obligations(
+                    ledger,
+                    observed_goals,
+                    ObligationStatus::Failed,
+                    opts.level.as_str(),
+                    FailureKind::VacuousPremise,
+                    &reason,
+                );
                 continue;
             }
         }
@@ -2535,6 +2817,14 @@ pub fn verify_module_unified_spec_with_cache(
         }
 
         for item in &emitted_vcs {
+            if opts
+                .cancellation
+                .as_ref()
+                .is_some_and(zil_base::CancellationToken::is_cancelled)
+            {
+                ledger.cancelled = true;
+                break;
+            }
             let (res, origin) = check_vc_with_cache(
                 &item.vc,
                 &item.goal_key,
@@ -2910,7 +3200,7 @@ pub fn verify_module_unified_spec_with_cache(
                     ),
                 );
             } else {
-                ledger.record_obligation(
+                ledger.record_obligation_with_block(
                     ob.clone(),
                     "no-trap-arith",
                     ObligationStatus::Failed,
@@ -2919,7 +3209,27 @@ pub fn verify_module_unified_spec_with_cache(
                         func.name
                     ),
                     None,
+                    work.block_id,
                 );
+            }
+        }
+
+        // Attribute explicit `stable` assumptions to every obligation of this block.
+        if !work.explicit_stables.is_empty() {
+            for scope in &work.explicit_stables {
+                let tag = format!("stability_assumption::{}::{scope}", func.name);
+                for (ob, _) in &work.ensures {
+                    ledger.mark_obligation_assumption(ob, tag.clone());
+                }
+                for (ob, _) in &work.ensures_cancel {
+                    ledger.mark_obligation_assumption(ob, tag.clone());
+                }
+                for ob in &work.no_trap_obs {
+                    ledger.mark_obligation_assumption(ob, tag.clone());
+                }
+                for pb in &work.protocols {
+                    ledger.mark_obligation_assumption(&pb.sat_obligation, tag.clone());
+                }
             }
         }
     }

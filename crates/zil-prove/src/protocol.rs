@@ -1245,7 +1245,7 @@ fn infer_ident_sort_from_expr(
             if matches!(expr.as_ref(), FormalExpr::Ident(s) if s == ident) {
                 return Some(match op {
                     FormalUnOp::Not => "Bool",
-                    FormalUnOp::Neg => "Int",
+                    FormalUnOp::Neg | FormalUnOp::WrappingNeg | FormalUnOp::BitNot => "Int",
                 });
             }
             infer_ident_sort_from_expr(expr, ident, known_sorts)
@@ -1267,6 +1267,14 @@ fn infer_ident_sort_from_expr(
                     | FormalBinOp::Mul
                     | FormalBinOp::Div
                     | FormalBinOp::Mod
+                    | FormalBinOp::WrappingAdd
+                    | FormalBinOp::WrappingSub
+                    | FormalBinOp::WrappingMul
+                    | FormalBinOp::BitAnd
+                    | FormalBinOp::BitOr
+                    | FormalBinOp::BitXor
+                    | FormalBinOp::Shl
+                    | FormalBinOp::Shr
                     | FormalBinOp::Lt
                     | FormalBinOp::Le
                     | FormalBinOp::Gt

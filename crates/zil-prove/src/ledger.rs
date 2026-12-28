@@ -11,7 +11,60 @@
 //!   (`ProvedKernel`, `ProvedAlethe`, `ProvedLeanExternal`) satisfy `--strict`.
 
 use crate::reuse::{ProofOrigin, ProofReuseStats};
+use std::collections::BTreeSet;
 use zil_base::json_string;
+
+/// Verification policy controlling engine selection and trust requirements (v3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProofPolicy {
+    /// Automatic dispatch: cheap structural/kernel checks, then SMT, then Lean when available.
+    Auto,
+    /// L2 bounded symbolic execution for rapid bug finding (never claims unbounded proof).
+    Bounded,
+    /// L3 unbounded SMT verification.
+    Smt,
+    /// L4 external Lean 4 verification.
+    Lean,
+    /// Strict hybrid: every obligation must be independently checked (`ProvedKernel`, `ProvedAlethe`, or `ProvedLeanExternal`).
+    StrictHybrid,
+    /// Strict Lean: every obligation must be discharged by external Lean 4 (`ProvedLeanExternal`).
+    StrictLean,
+}
+
+impl ProofPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bounded => "bounded",
+            Self::Smt => "smt",
+            Self::Lean => "lean",
+            Self::StrictHybrid => "strict-hybrid",
+            Self::StrictLean => "strict-lean",
+        }
+    }
+
+    pub const fn verification_level(self) -> VerificationLevel {
+        match self {
+            Self::Bounded => VerificationLevel::Bounded,
+            Self::Auto | Self::Smt | Self::StrictHybrid => VerificationLevel::Smt,
+            Self::Lean | Self::StrictLean => VerificationLevel::Lean,
+        }
+    }
+
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::StrictHybrid | Self::StrictLean)
+    }
+
+    pub const fn from_level_and_strict(level: VerificationLevel, strict: bool) -> Self {
+        match (level, strict) {
+            (VerificationLevel::Bounded, _) => Self::Bounded,
+            (VerificationLevel::Lean, true) => Self::StrictLean,
+            (VerificationLevel::Lean, false) => Self::Lean,
+            (_, true) => Self::StrictHybrid,
+            (_, false) => Self::Smt,
+        }
+    }
+}
 
 /// Four progressive verification levels (L1..L4) plus explicit L5 backend boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,18 +163,36 @@ impl ObligationStatus {
     }
 }
 
-/// Overall module verification verdict (never conflates `Incomplete` or `BoundedPass` with `Proved`).
+/// Overall module verification verdict (never conflates `Incomplete`, `NoGoals`,
+/// `ProvedWithAssumptions`, or `BoundedPass` with `Proved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProveVerdict {
-    /// Every registered obligation is completely discharged at the requested level & strictness,
-    /// with zero truncations, zero unknowns, zero unsupported clauses, and zero unverified unsafe blocks.
+    /// Every registered obligation (at least one) is completely discharged at the requested
+    /// level & policy, with zero truncations, zero unknowns, zero unsupported clauses,
+    /// zero unverified unsafe blocks, and zero unclosed assumptions/axioms.
     Proved,
+    /// Every registered obligation is discharged, but the proof closure relies on one or more
+    /// `#axiom`, `TrustedAxiom`, `ffi_assumption`, or unclosed `stability_assumption` entries.
+    ProvedWithAssumptions,
+    /// Zero obligations were selected or registered for verification (never conflated with `Proved`).
+    NoGoals,
     /// L2 bounded run found zero refutations within its bound (explicitly NOT an unbounded proof).
     BoundedPass,
     /// No direct counterexample, but one or more obligations were truncated, unknown, unsupported,
-    /// unproved (e.g. unannotated `unsafe`/FFI), or relied on unchecked SMT in `--strict` mode.
+    /// unproved (e.g. unannotated `unsafe`/FFI), or relied on unchecked SMT in strict policy.
     Incomplete,
-    /// At least one obligation was refuted or violated a kernel/fidelity invariant.
+    /// At least one obligation was genuinely refuted by a counterexample, kernel violation,
+    /// contract violation, or vacuous premise.
+    Refuted,
+    /// A bounded or over-approximated candidate counterexample was found (not yet confirmed concrete).
+    CandidateCounterexample,
+    /// Specification syntax, binding, typing, domain-of-definition, or bare-`requires` error.
+    SpecError,
+    /// Verification was cancelled via `CancellationToken` before completing.
+    Cancelled,
+    /// Cached/reused verification result is stale relative to current source inputs.
+    Stale,
+    /// At least one obligation failed (refutation, spec error, proof-check rejection, or solver error).
     Failed,
 }
 
@@ -129,10 +200,24 @@ impl ProveVerdict {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proved => "Proved",
+            Self::ProvedWithAssumptions => "ProvedWithAssumptions",
+            Self::NoGoals => "NoGoals",
             Self::BoundedPass => "BoundedPass",
             Self::Incomplete => "Incomplete",
+            Self::Refuted => "Refuted",
+            Self::CandidateCounterexample => "CandidateCounterexample",
+            Self::SpecError => "SpecError",
+            Self::Cancelled => "Cancelled",
+            Self::Stale => "Stale",
             Self::Failed => "Failed",
         }
+    }
+
+    pub const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::Refuted | Self::CandidateCounterexample | Self::SpecError
+        )
     }
 }
 
@@ -143,6 +228,10 @@ pub struct ObligationEntry {
     pub status: ObligationStatus,
     pub detail: String,
     pub counterexample: Option<String>,
+    /// Explicit assumptions (`#axiom`, `ffi_assumption`, `stability_assumption`, etc.) relied on by this obligation.
+    pub used_assumptions: BTreeSet<String>,
+    /// Owning `#spec` block identifier when originating from a `#spec` declaration.
+    pub block_id: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +368,10 @@ pub struct TrustLedger {
     pub failures: Vec<FailureRecord>,
     /// Proof reuse counters (fresh solves, replayed Alethe/SMT/Lean evidence, rejections, revocations).
     pub reuse_stats: ProofReuseStats,
+    /// Set to `true` when verification was cancelled via `CancellationToken`.
+    pub cancelled: bool,
+    /// Set to `true` when the ledger represents a stale snapshot.
+    pub stale: bool,
 }
 
 /// Honest proof scorecard separating real generated text lines, proof step counts,
@@ -324,6 +417,17 @@ impl TrustLedger {
         phase: impl Into<String>,
         detail: impl Into<String>,
     ) {
+        self.preregister_obligation_with_block(name, phase, detail, None);
+    }
+
+    /// Pre-registers a parsed formal obligation with its owning `#spec` `block_id`.
+    pub fn preregister_obligation_with_block(
+        &mut self,
+        name: impl Into<String>,
+        phase: impl Into<String>,
+        detail: impl Into<String>,
+        block_id: Option<usize>,
+    ) {
         let name = name.into();
         if self.obligations.iter().any(|o| o.name == name) {
             return;
@@ -334,6 +438,8 @@ impl TrustLedger {
             status: ObligationStatus::Unproved,
             detail: detail.into(),
             counterexample: None,
+            used_assumptions: BTreeSet::new(),
+            block_id,
         });
     }
 
@@ -348,6 +454,19 @@ impl TrustLedger {
         detail: impl Into<String>,
         counterexample: Option<String>,
     ) {
+        self.record_obligation_with_block(name, phase, status, detail, counterexample, None);
+    }
+
+    /// Records or updates an obligation outcome with optional `#spec` `block_id`.
+    pub fn record_obligation_with_block(
+        &mut self,
+        name: impl Into<String>,
+        phase: impl Into<String>,
+        status: ObligationStatus,
+        detail: impl Into<String>,
+        counterexample: Option<String>,
+        block_id: Option<usize>,
+    ) {
         let name = name.into();
         let phase = phase.into();
         let detail = detail.into();
@@ -361,6 +480,9 @@ impl TrustLedger {
             if counterexample.is_some() {
                 existing.counterexample = counterexample;
             }
+            if block_id.is_some() {
+                existing.block_id = block_id;
+            }
             return;
         }
         self.obligations.push(ObligationEntry {
@@ -369,10 +491,20 @@ impl TrustLedger {
             status,
             detail,
             counterexample,
+            used_assumptions: BTreeSet::new(),
+            block_id,
         });
     }
 
-    /// Marks any pre-registered obligations matching `predicate` as resolved with `status`
+    /// Attaches an assumption identifier (e.g. `#axiom`, `ffi_assumption::...`,
+    /// `stability_assumption::...`) to a registered obligation.
+    pub fn mark_obligation_assumption(&mut self, name: &str, assumption: impl Into<String>) {
+        if let Some(existing) = self.obligations.iter_mut().find(|o| o.name == name) {
+            existing.used_assumptions.insert(assumption.into());
+        }
+    }
+
+    /// Marks any pre-registered obligations matching `name` as resolved with `status`
     /// (ONLY transitioning obligations currently in `Unproved` state).
     pub fn resolve_preregistered(
         &mut self,
@@ -389,6 +521,18 @@ impl TrustLedger {
             existing.status = status;
             existing.detail = detail;
         }
+    }
+
+    /// Returns `true` if any obligation or ledger entry relies on `#axiom`, `TrustedAxiom`,
+    /// `ffi_assumption`, or an unclosed `stability_assumption`.
+    pub fn has_assumptions(&self) -> bool {
+        !self.axioms.is_empty()
+            || !self.stability_assumptions.is_empty()
+            || self.obligations.iter().any(|o| {
+                o.status == ObligationStatus::TrustedAxiom
+                    || !o.used_assumptions.is_empty()
+                    || o.name.starts_with("ffi_assumption::")
+            })
     }
 
     pub fn count_by_status(&self, status: ObligationStatus) -> usize {
@@ -427,7 +571,18 @@ impl TrustLedger {
     }
 
     /// Computes the fail-closed overall verdict for the requested verification level and strictness.
+    ///
+    /// - Returns `Cancelled` / `Stale` if flagged.
+    /// - Returns `NoGoals` (NEVER `Proved`) when 0 obligations were registered/verified.
+    /// - Returns `ProvedWithAssumptions` (NEVER `Proved`) when any `#axiom`, `TrustedAxiom`,
+    ///   `ffi_assumption`, or unclosed `stability_assumption` is present.
     pub fn verdict(&self, level: VerificationLevel, strict: bool) -> ProveVerdict {
+        if self.cancelled {
+            return ProveVerdict::Cancelled;
+        }
+        if self.stale {
+            return ProveVerdict::Stale;
+        }
         if !self.failures.is_empty()
             || self
                 .obligations
@@ -452,15 +607,103 @@ impl TrustLedger {
                 _ => {}
             }
         }
+        if self.obligations.is_empty() && self.unsafe_obligations.is_empty() {
+            return ProveVerdict::NoGoals;
+        }
         if level == VerificationLevel::Bounded {
             return ProveVerdict::BoundedPass;
+        }
+        if self.has_assumptions() {
+            return ProveVerdict::ProvedWithAssumptions;
+        }
+        ProveVerdict::Proved
+    }
+
+    /// Computes the fine-grained v3 verdict under a [`ProofPolicy`], distinguishing
+    /// `SpecError`, `Refuted`, `CandidateCounterexample`, `Failed`, `NoGoals`,
+    /// `ProvedWithAssumptions`, `StrictLean`, `Cancelled`, and `Stale`.
+    pub fn verdict_for_policy(&self, policy: ProofPolicy) -> ProveVerdict {
+        if self.cancelled {
+            return ProveVerdict::Cancelled;
+        }
+        if self.stale {
+            return ProveVerdict::Stale;
+        }
+        if !self.failures.is_empty()
+            || self
+                .obligations
+                .iter()
+                .any(|o| o.status == ObligationStatus::Failed)
+        {
+            if self
+                .failures
+                .iter()
+                .any(|f| f.kind == FailureKind::SpecOrInputError)
+            {
+                return ProveVerdict::SpecError;
+            }
+            if self
+                .failures
+                .iter()
+                .any(|f| f.kind.is_genuine_property_rejection())
+            {
+                if policy == ProofPolicy::Bounded
+                    && self
+                        .failures
+                        .iter()
+                        .all(|f| f.kind == FailureKind::Counterexample)
+                    && self
+                        .failures
+                        .iter()
+                        .any(|f| f.phase.contains("candidate") || f.reason.contains("candidate"))
+                {
+                    return ProveVerdict::CandidateCounterexample;
+                }
+                return ProveVerdict::Refuted;
+            }
+            return ProveVerdict::Failed;
+        }
+        if self.unsafe_obligations.iter().any(|u| !u.proved) {
+            return ProveVerdict::Incomplete;
+        }
+        let level = policy.verification_level();
+        let strict = policy.is_strict();
+        for o in &self.obligations {
+            match o.status {
+                ObligationStatus::Truncated
+                | ObligationStatus::Unknown
+                | ObligationStatus::Unsupported
+                | ObligationStatus::Unproved => return ProveVerdict::Incomplete,
+                ObligationStatus::ProvedSmtTrusted if strict => return ProveVerdict::Incomplete,
+                ObligationStatus::BoundedOnly if strict || level >= VerificationLevel::Smt => {
+                    return ProveVerdict::Incomplete;
+                }
+                ObligationStatus::ProvedKernel
+                | ObligationStatus::ProvedAlethe
+                | ObligationStatus::ProvedSmtTrusted
+                    if policy == ProofPolicy::StrictLean =>
+                {
+                    return ProveVerdict::Incomplete;
+                }
+                _ => {}
+            }
+        }
+        if self.obligations.is_empty() && self.unsafe_obligations.is_empty() {
+            return ProveVerdict::NoGoals;
+        }
+        if policy == ProofPolicy::Bounded {
+            return ProveVerdict::BoundedPass;
+        }
+        if self.has_assumptions() {
+            return ProveVerdict::ProvedWithAssumptions;
         }
         ProveVerdict::Proved
     }
 
     /// Fail-closed check: returns `true` ONLY when `verdict == Proved` (zero failures,
     /// zero truncations, zero unknowns, zero unsupported clauses, zero unverified unsafe blocks,
-    /// and in `--strict` mode zero unchecked SMT or bounded-only obligations).
+    /// zero assumptions, at least one obligation, and in `--strict` mode zero unchecked SMT or
+    /// bounded-only obligations).
     pub fn is_clean_for(&self, level: VerificationLevel, strict: bool) -> bool {
         self.verdict(level, strict) == ProveVerdict::Proved
     }
@@ -517,6 +760,8 @@ impl TrustLedger {
             && self.unsafe_obligations == other.unsafe_obligations
             && self.compiler_backend_trust == other.compiler_backend_trust
             && self.failures == other.failures
+            && self.cancelled == other.cancelled
+            && self.stale == other.stale
     }
 
     pub fn to_json(
@@ -569,13 +814,21 @@ impl TrustLedger {
                     Some(c) => json_string(c),
                     None => "null".to_owned(),
                 };
+                let assumptions: Vec<String> =
+                    o.used_assumptions.iter().map(|a| json_string(a)).collect();
+                let bid = match o.block_id {
+                    Some(b) => b.to_string(),
+                    None => "null".to_owned(),
+                };
                 format!(
-                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{}}}",
+                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{},\"used_assumptions\":[{}],\"block_id\":{}}}",
                     json_string(&o.name),
                     json_string(&o.phase),
                     json_string(o.status.as_str()),
                     json_string(&o.detail),
-                    ce
+                    ce,
+                    assumptions.join(","),
+                    bid
                 )
             })
             .collect();

@@ -16,9 +16,9 @@ use zil_syntax::ast::{
     self, FormalItem, FormalItemKind, FunctionBody, ItemKind, MetaStatement, Module, StmtKind,
 };
 use zil_syntax::formal::{
-    AxiomDecl, FormalDecl, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl, LemmaDecl,
-    ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, meta_item_to_formal_item, parse_formal_item,
-    parse_formal_stmt,
+    AxiomDecl, FormalDecl, FormalOrigin, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl,
+    LemmaDecl, ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, meta_item_to_formal_item_with_meta,
+    parse_formal_item, parse_formal_stmt,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,7 +282,11 @@ impl SpecModule {
         self.declared_items.extend(other.declared_items);
         self.extern_fns.extend(other.extern_fns);
         self.extern_fn_params.extend(other.extern_fn_params);
-        self.specs.extend(other.specs);
+        let base_block_id = self.specs.len();
+        for (offset, mut sp) in other.specs.into_iter().enumerate() {
+            sp.block_id = base_block_id + offset;
+            self.specs.push(sp);
+        }
         self.invs.extend(other.invs);
         self.models.extend(other.models);
         self.lemmas.extend(other.lemmas);
@@ -984,8 +988,12 @@ pub fn lower_spec_module_with_source(
                             }
                         }
                         ItemKind::Meta(meta) => {
-                            if let Some(fi) = meta_item_to_formal_item(meta, raw_source)
-                                && let Err(e) = push_formal_item(&mut sm, &fi, Some(&a.name))
+                            if let Some(fi) = meta_item_to_formal_item_with_meta(
+                                meta,
+                                m.public,
+                                FormalOrigin::Inline,
+                                raw_source,
+                            ) && let Err(e) = push_formal_item(&mut sm, &fi, Some(&a.name))
                             {
                                 errs.push(e);
                             }
@@ -1007,7 +1015,12 @@ pub fn lower_spec_module_with_source(
                 };
                 for m in &t.members {
                     if let ItemKind::Meta(meta) = &m.kind
-                        && let Some(fi) = meta_item_to_formal_item(meta, raw_source)
+                        && let Some(fi) = meta_item_to_formal_item_with_meta(
+                            meta,
+                            m.public,
+                            FormalOrigin::Inline,
+                            raw_source,
+                        )
                     {
                         match parse_formal_item(&fi) {
                             Ok(FormalDecl::Model(md)) => {
@@ -1078,7 +1091,12 @@ pub fn lower_spec_module_with_source(
                             }
                         }
                         ItemKind::Meta(meta) => {
-                            if let Some(fi) = meta_item_to_formal_item(meta, raw_source) {
+                            if let Some(fi) = meta_item_to_formal_item_with_meta(
+                                meta,
+                                m.public,
+                                FormalOrigin::Inline,
+                                raw_source,
+                            ) {
                                 match parse_formal_item(&fi) {
                                     Ok(FormalDecl::Model(md)) => {
                                         sm.spec_loc += non_empty_lines(&fi.raw);
@@ -1123,8 +1141,12 @@ pub fn lower_spec_module_with_source(
                 extract_ghost_params(&function.name, function, &mut sm.ghost_params);
             }
             ItemKind::Meta(meta) => {
-                if let Some(fi) = meta_item_to_formal_item(meta, raw_source)
-                    && let Err(e) = push_formal_item(&mut sm, &fi, None)
+                if let Some(fi) = meta_item_to_formal_item_with_meta(
+                    meta,
+                    item.public,
+                    FormalOrigin::Inline,
+                    raw_source,
+                ) && let Err(e) = push_formal_item(&mut sm, &fi, None)
                 {
                     errs.push(e);
                 }
@@ -1206,6 +1228,12 @@ pub fn lower_spec_module_with_source(
                 span: Some(e.span),
             }),
         }
+    }
+
+    // Assign deterministic sequential `block_id`s to every `#spec` block in this module
+    // (renumbered again in `merge_from` across multi-module programs).
+    for (idx, sp) in sm.specs.iter_mut().enumerate() {
+        sp.block_id = idx;
     }
 
     if errs.is_empty() { Ok(sm) } else { Err(errs) }
@@ -1393,14 +1421,41 @@ pub fn check_spec_fidelity_with_source(
     Ok(())
 }
 
+/// Builds a collision-free obligation key for a clause belonging to `#spec` block `sp`.
+///
+/// When multiple `#spec` blocks target the same function (e.g. a `pub #spec probe` plus a
+/// private `.zilp` `#spec probe`), includes `::b{block_id}::` so the two blocks' clauses
+/// NEVER collide in `TrustLedger`.
+pub fn spec_clause_key(spec: &SpecModule, sp: &SpecDecl, suffix: &str) -> String {
+    let target = sp.target.join(".");
+    let multi_block = spec
+        .specs
+        .iter()
+        .filter(|other| other.target == sp.target)
+        .count()
+        > 1;
+    if multi_block {
+        format!("spec_clause::{target}::b{}::{suffix}", sp.block_id)
+    } else {
+        format!("spec_clause::{target}::{suffix}")
+    }
+}
+
 /// Pre-registers EVERY formal verification obligation parsed into `SpecIR` as
 /// `ObligationStatus::Unproved` in `TrustLedger` BEFORE any verifier pass runs.
 ///
-/// Soundness guarantee: no parsed `#spec` clause (`no_trap`, `no_alloc`, `no_oom`,
-/// `ensures`, `ensures_cancel`, `satisfies`, `after`, `decreases`), `#lemma`, `#protocol`,
-/// `#law`, `#inv`, or function-body formal statement (`#assert`, `#proof`, `#invariant`,
-/// `#decreases`, `#ghost { assert ... }`) can EVER be silently dropped to yield `Proved`.
+/// Soundness guarantees:
+/// - No parsed `#spec` clause (`no_trap`, `no_alloc`, `no_oom`, `ensures`, `ensures_cancel`,
+///   `satisfies`, `after`, `decreases`, `terminates`, `modifies`), `#lemma`, `#law`,
+///   `#protocol`, `#inv`, standalone `#proof`, trait/impl contract, or function-body formal
+///   statement (`#assert`, `#proof`, `#invariant`, `#decreases`, `#ghost { assert ... }`) can
+///   EVER be silently dropped to yield `Proved`.
+/// - Multiple `#spec` blocks on the same target are keyed distinctly by `block_id`.
+/// - Bare `requires` / environment-only `#spec` blocks with no commitment fail closed with
+///   `FailureKind::SpecOrInputError`.
+/// - Extern FFI detection matches exact qualified target names only (no short-name shadowing).
 pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledger::TrustLedger) {
+    use crate::ledger::{FailureKind, FailureRecord, ObligationStatus};
     use zil_syntax::formal::{FormalClause, GhostStmt};
 
     fn ghost_has_assert(stmts: &[GhostStmt]) -> bool {
@@ -1422,6 +1477,13 @@ pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledge
             format!("pre-registered `#lemma {}`", l.name),
         );
     }
+    for law in &spec.laws {
+        ledger.preregister_obligation(
+            format!("lemma::law::{}", law.name),
+            "trait-law",
+            format!("pre-registered `#law {}`", law.name),
+        );
+    }
     for p in &spec.protocols {
         ledger.preregister_obligation(
             format!("protocol::{}", p.name),
@@ -1437,57 +1499,147 @@ pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledge
             format!("pre-registered `#inv {target}`"),
         );
     }
+    for (idx, pf) in spec.proofs.iter().enumerate() {
+        let target = pf.target.join(".");
+        ledger.preregister_obligation(
+            format!("proof::{target}::{idx}"),
+            "proof-kernel",
+            format!("pre-registered standalone `#proof {target}` #{idx}"),
+        );
+    }
+    for ib in &spec.impl_bindings {
+        if spec
+            .trait_contracts
+            .iter()
+            .any(|t| t.trait_name == ib.trait_name)
+        {
+            ledger.preregister_obligation(
+                format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
+                "trait-contract",
+                format!(
+                    "pre-registered trait contract `impl {} for {}`",
+                    ib.trait_name, ib.target_type
+                ),
+            );
+        }
+    }
     for sp in &spec.specs {
         let target = sp.target.join(".");
-        let short = sp.target.last().cloned().unwrap_or_else(|| target.clone());
-        if spec.extern_fns.contains(&target) || spec.extern_fns.contains(&short) {
-            ledger.preregister_obligation(
+        // Match exact qualified target name ONLY (never let an entry-module `extern fn foo()`
+        // shadow `#spec other.foo`).
+        if spec.extern_fns.contains(&target) {
+            ledger.preregister_obligation_with_block(
                 format!("ffi_assumption::{target}"),
                 "unsafe-ffi",
                 format!("pre-registered extern FFI `#spec {target}`"),
+                Some(sp.block_id),
             );
+            continue;
+        }
+        let has_commitment = sp.clauses.iter().any(|cl| {
+            matches!(
+                cl,
+                FormalClause::NoTrap
+                    | FormalClause::NoAlloc
+                    | FormalClause::NoOom
+                    | FormalClause::Ensures(_)
+                    | FormalClause::EnsuresCancel(_)
+                    | FormalClause::Satisfies { .. }
+                    | FormalClause::After(_)
+                    | FormalClause::Decreases(_)
+                    | FormalClause::Terminates
+                    | FormalClause::Modifies(_)
+                    | FormalClause::Invariant(_)
+                    | FormalClause::ProofBlock(_)
+            )
+        });
+        if !has_commitment {
+            let ob = spec_clause_key(spec, sp, "missing_commitment");
+            let reason = format!(
+                "`#spec {target}` (block #{}) contains only preconditions/environment clauses (`requires`/`stable`/`ghost`) with no commitment (`ensures`, `no_trap`, `no_alloc`, `no_oom`, `protocol`, `after`, `decreases`, `terminates`, `modifies`, `invariant`, or `#proof`)",
+                sp.block_id
+            );
+            ledger.record_obligation_with_block(
+                ob.clone(),
+                "spec-lower",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+                Some(sp.block_id),
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                owner: Some(target),
+                clause: Some(ob),
+                path_id: None,
+                phase: "spec-lower".to_owned(),
+                kind: FailureKind::SpecOrInputError,
+                reason,
+                counterexample: None,
+            });
             continue;
         }
         let mut ens_idx = 0usize;
         let mut cancel_idx = 0usize;
         let mut after_idx = 0usize;
         let mut dec_idx = 0usize;
+        let mut mod_idx = 0usize;
         for cl in &sp.clauses {
             match cl {
                 FormalClause::NoTrap => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::no_trap"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, "no_trap"),
                         "no-trap-arith",
-                        format!("pre-registered `no_trap` on `{target}`"),
+                        format!(
+                            "pre-registered `no_trap` on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                 }
                 FormalClause::NoAlloc => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::no_alloc"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, "no_alloc"),
                         "effect-contract",
-                        format!("pre-registered `no_alloc` on `{target}`"),
+                        format!(
+                            "pre-registered `no_alloc` on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                 }
                 FormalClause::NoOom => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::no_oom"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, "no_oom"),
                         "effect-contract",
-                        format!("pre-registered `no_oom` on `{target}`"),
+                        format!(
+                            "pre-registered `no_oom` on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                 }
                 FormalClause::Ensures(_) => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::ensures_{ens_idx}"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("ensures_{ens_idx}")),
                         "spec-verify",
-                        format!("pre-registered `ensures` #{ens_idx} on `{target}`"),
+                        format!(
+                            "pre-registered `ensures` #{ens_idx} on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                     ens_idx += 1;
                 }
                 FormalClause::EnsuresCancel(_) => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::ensures_cancel_{cancel_idx}"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("ensures_cancel_{cancel_idx}")),
                         "async-protocol",
-                        format!("pre-registered `ensures_cancel` #{cancel_idx} on `{target}`"),
+                        format!(
+                            "pre-registered `ensures_cancel` #{cancel_idx} on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                     cancel_idx += 1;
                 }
@@ -1496,27 +1648,62 @@ pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledge
                     protocol,
                     ..
                 } => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::satisfies_{cb}_{protocol}"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("satisfies_{cb}_{protocol}")),
                         "async-protocol",
-                        format!("pre-registered `{cb} satisfies {protocol}` on `{target}`"),
+                        format!(
+                            "pre-registered `{cb} satisfies {protocol}` on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                 }
                 FormalClause::After(_) => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::after_{after_idx}"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("after_{after_idx}")),
                         "async-protocol",
-                        format!("pre-registered `after` observer #{after_idx} on `{target}`"),
+                        format!(
+                            "pre-registered `after` observer #{after_idx} on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                     after_idx += 1;
                 }
                 FormalClause::Decreases(_) => {
-                    ledger.preregister_obligation(
-                        format!("spec_clause::{target}::decreases_{dec_idx}"),
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("decreases_{dec_idx}")),
                         "termination",
-                        format!("pre-registered `decreases` #{dec_idx} on `{target}`"),
+                        format!(
+                            "pre-registered `decreases` #{dec_idx} on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
                     );
                     dec_idx += 1;
+                }
+                FormalClause::Terminates => {
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, "terminates"),
+                        "termination",
+                        format!(
+                            "pre-registered `terminates` on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
+                    );
+                }
+                FormalClause::Modifies(_) => {
+                    ledger.preregister_obligation_with_block(
+                        spec_clause_key(spec, sp, &format!("modifies_{mod_idx}")),
+                        "frame-contract",
+                        format!(
+                            "pre-registered `modifies` #{mod_idx} on `{target}` (block #{})",
+                            sp.block_id
+                        ),
+                        Some(sp.block_id),
+                    );
+                    mod_idx += 1;
                 }
                 FormalClause::Requires(_)
                 | FormalClause::Invariant(_)

@@ -255,13 +255,7 @@ fn render_lean_bool_expr(e: &FormalExpr) -> String {
 pub fn render_lean_expr(e: &FormalExpr) -> String {
     match e {
         FormalExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        FormalExpr::Int(v) => {
-            if *v < 0 {
-                format!("({v} : Int)")
-            } else {
-                v.to_string()
-            }
-        }
+        FormalExpr::Int(v) => v.to_lean_str(),
         FormalExpr::Str(s) => escape_lean_string(s),
         FormalExpr::Ident(id) => id.clone(),
         FormalExpr::EmptySeq => "[]".to_owned(),
@@ -279,8 +273,12 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
                         format!("(!({inner}))")
                     }
                 }
-                FormalUnOp::Neg => format!("(-({inner}))"),
+                FormalUnOp::Neg | FormalUnOp::WrappingNeg => format!("(-({inner}))"),
+                FormalUnOp::BitNot => format!("(~~~({inner}))"),
             }
+        }
+        FormalExpr::Cast { expr, ty } => {
+            format!("(({}) : {ty})", render_lean_expr(expr))
         }
         FormalExpr::Binary { op, lhs, rhs } => {
             let l = render_lean_expr(lhs);
@@ -292,9 +290,14 @@ pub fn render_lean_expr(e: &FormalExpr) -> String {
                 FormalBinOp::Mod => format!("(Int.tmod {l} {r})"),
                 _ => {
                     let sym = match op {
-                        FormalBinOp::Add => "+",
-                        FormalBinOp::Sub => "-",
-                        FormalBinOp::Mul => "*",
+                        FormalBinOp::Add | FormalBinOp::WrappingAdd => "+",
+                        FormalBinOp::Sub | FormalBinOp::WrappingSub => "-",
+                        FormalBinOp::Mul | FormalBinOp::WrappingMul => "*",
+                        FormalBinOp::BitAnd => "&&&",
+                        FormalBinOp::BitOr => "|||",
+                        FormalBinOp::BitXor => "^^^",
+                        FormalBinOp::Shl => "<<<",
+                        FormalBinOp::Shr => ">>>",
                         FormalBinOp::Concat => "++",
                         FormalBinOp::Eq => "=",
                         FormalBinOp::Ne => "≠",

@@ -152,6 +152,7 @@ pub struct VerifyOptions {
     pub solver: SmtSolver,
     pub strict: bool,
     pub pointer_width: u32,
+    pub cancellation: Option<zil_base::CancellationToken>,
 }
 
 impl Default for VerifyOptions {
@@ -162,6 +163,7 @@ impl Default for VerifyOptions {
             solver: SmtSolver::Z3,
             strict: false,
             pointer_width: 64,
+            cancellation: None,
         }
     }
 }

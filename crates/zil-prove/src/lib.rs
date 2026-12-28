@@ -14,6 +14,7 @@
 
 pub mod alethe;
 pub mod classify;
+pub mod domain;
 pub mod expr;
 pub mod kernel;
 pub mod lean_comparator;
@@ -34,6 +35,7 @@ use zil_check::VerifiedModule;
 use zil_syntax::ast::{FormalItem, Module};
 
 pub use classify::{ArithTrapSite, FnSemanticProfile, classify_module};
+pub use domain::{DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations};
 pub use kernel::{
     KernelViolation, StateVersionTracker, check_k3_strict_positivity, check_proof_kernel,
     check_proof_kernel_with_cache,
@@ -44,9 +46,9 @@ pub use lean_comparator::{
     run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache, verify_lean_receipt,
 };
 pub use ledger::{
-    AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationStatus, ProofRecord,
-    ProveMetrics, ProveVerdict, StabilityAssumption, TrustLedger, UnsafeObligationRecord,
-    VerificationLevel,
+    AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationStatus, ProofPolicy,
+    ProofRecord, ProveMetrics, ProveVerdict, StabilityAssumption, TrustLedger,
+    UnsafeObligationRecord, VerificationLevel,
 };
 pub use protocol::{
     DomainReadFootprint, ProtocolCheckOptions, check_domain_stability,
@@ -70,7 +72,7 @@ pub use smt::{
 };
 pub use spec_ir::{
     SpecError, SpecModule, check_spec_fidelity, check_spec_fidelity_with_source, lower_spec_module,
-    lower_spec_module_with_source, preregister_spec_obligations,
+    lower_spec_module_with_source, preregister_spec_obligations, spec_clause_key,
 };
 pub use verify::{
     BorrowId, DomainHeap, GhostAllocId, LogicPlacePath, ProphecyStore, VerifyOptions,
@@ -85,6 +87,31 @@ pub struct ProveOptions {
     pub export_lean_dir: Option<PathBuf>,
     pub require_empty_catalog_done: bool,
     pub pointer_width: u32,
+    /// Optional v3 verification policy. When `Some`, overrides `level` and `strict`.
+    pub policy: Option<ProofPolicy>,
+    /// Optional cooperative cancellation token checked at pipeline & VC boundaries.
+    pub cancellation: Option<zil_base::CancellationToken>,
+}
+
+impl ProveOptions {
+    pub fn effective_policy(&self) -> ProofPolicy {
+        self.policy
+            .unwrap_or_else(|| ProofPolicy::from_level_and_strict(self.level, self.strict))
+    }
+
+    pub fn effective_level(&self) -> VerificationLevel {
+        match self.policy {
+            Some(p) => p.verification_level(),
+            None => self.level,
+        }
+    }
+
+    pub fn effective_strict(&self) -> bool {
+        match self.policy {
+            Some(p) => p.is_strict(),
+            None => self.strict,
+        }
+    }
 }
 
 impl Default for ProveOptions {
@@ -97,6 +124,8 @@ impl Default for ProveOptions {
             export_lean_dir: None,
             require_empty_catalog_done: true,
             pointer_width: 64,
+            policy: None,
+            cancellation: None,
         }
     }
 }
@@ -109,6 +138,7 @@ pub struct ProvedModule {
     pub module_name: String,
     pub level: VerificationLevel,
     pub strict: bool,
+    pub policy: ProofPolicy,
     pub profiles: Vec<FnSemanticProfile>,
     pub exported_lean: Vec<ExportedLeanTheorem>,
     pub trust_ledger: TrustLedger,
@@ -120,6 +150,12 @@ pub struct ProvedModule {
 impl ProvedModule {
     pub fn verdict(&self) -> ProveVerdict {
         self.trust_ledger.verdict(self.level, self.strict)
+    }
+
+    /// Fine-grained v3 verdict under `self.policy` (distinguishes `SpecError`, `Refuted`,
+    /// `CandidateCounterexample`, `StrictLean`, `NoGoals`, `ProvedWithAssumptions`, etc.).
+    pub fn policy_verdict(&self) -> ProveVerdict {
+        self.trust_ledger.verdict_for_policy(self.policy)
     }
 
     pub fn is_proved(&self) -> bool {
@@ -313,217 +349,249 @@ pub fn prove_program_with_cache(
         });
     }
 
+    let eff_policy = opts.effective_policy();
+    let eff_level = opts.effective_level();
+    let eff_strict = opts.effective_strict();
+    let is_cancelled = || {
+        opts.cancellation
+            .as_ref()
+            .is_some_and(zil_base::CancellationToken::is_cancelled)
+    };
+
     // 1b. Pre-register EVERY parsed formal obligation from SpecIR as `Unproved` BEFORE any
     //     verifier runs so NO formal clause or inline statement can ever be silently dropped!
     preregister_spec_obligations(&spec, &mut ledger);
 
-    // 2. Minimal First-Class Proof Kernel (K1–K8) with incremental lemma/law reuse.
-    let (_kernel_violations, lemma_summaries) = check_proof_kernel_with_cache(
-        &spec,
-        Some(verified),
-        opts.solver,
-        opts.strict,
-        pw,
-        &mut ledger,
-        cache,
-        &mut reuse_stats,
-        &mut observed_goals,
-    );
-
     let mut auto_proof_lines = 0usize;
+    let mut profiles = Vec::new();
+    let mut exported_lean = Vec::new();
 
-    // 3. THE ONE Unified Body-IR Symbolic Execution Engine (R1–R10):
-    //    verifies ordinary `#spec` contracts, effect (`no_alloc`/`no_oom`), `no_trap` arithmetic,
-    //    inline `#assert`/`#invariant`/`#proof`/`#ghost assert`, `#protocol` ghost state machines,
-    //    `ensures_cancel` contributions, and type-qualified domain stability over ONE shared
-    //    `SymbolicState`, ONE CFG executor, ONE Hoare loop inductor, and ONE typed expression encoder.
-    let vopts = VerifyOptions {
-        level: opts.level,
-        bounded_steps: opts.bounded_steps,
-        solver: opts.solver,
-        strict: opts.strict,
-        pointer_width: pw,
-    };
-    let profiles = sym_exec::verify_module_unified_spec_with_cache(
-        verified,
-        &spec,
-        &vopts,
-        &lemma_summaries,
-        &mut ledger,
-        &mut auto_proof_lines,
-        cache,
-        &mut reuse_stats,
-        &mut observed_goals,
-    );
+    if is_cancelled() {
+        ledger.cancelled = true;
+    } else {
+        // 2. Minimal First-Class Proof Kernel (K1–K8) with incremental lemma/law reuse.
+        let (_kernel_violations, lemma_summaries) = check_proof_kernel_with_cache(
+            &spec,
+            Some(verified),
+            opts.solver,
+            eff_strict,
+            pw,
+            &mut ledger,
+            cache,
+            &mut reuse_stats,
+            &mut observed_goals,
+        );
 
-    // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / call-site FFI verification (per-module AST lookup).
-    unsafe_drop::verify_unsafe_and_drop_modules_with_cache(
-        verified,
-        &ast_modules,
-        &spec,
-        opts.solver,
-        opts.strict,
-        pw,
-        &lemma_summaries,
-        &mut ledger,
-        cache,
-        &mut reuse_stats,
-        &mut observed_goals,
-    );
+        if is_cancelled() {
+            ledger.cancelled = true;
+        } else {
+            // 3. THE ONE Unified Body-IR Symbolic Execution Engine (R1–R10):
+            //    verifies ordinary `#spec` contracts, effect (`no_alloc`/`no_oom`), `no_trap` arithmetic,
+            //    inline `#assert`/`#invariant`/`#proof`/`#ghost assert`, `#protocol` ghost state machines,
+            //    `ensures_cancel` contributions, and type-qualified domain stability over ONE shared
+            //    `SymbolicState`, ONE CFG executor, ONE Hoare loop inductor, and ONE typed expression encoder.
+            let vopts = VerifyOptions {
+                level: eff_level,
+                bounded_steps: opts.bounded_steps,
+                solver: opts.solver,
+                strict: eff_strict,
+                pointer_width: pw,
+                cancellation: opts.cancellation.clone(),
+            };
+            profiles = sym_exec::verify_module_unified_spec_with_cache(
+                verified,
+                &spec,
+                &vopts,
+                &lemma_summaries,
+                &mut ledger,
+                &mut auto_proof_lines,
+                cache,
+                &mut reuse_stats,
+                &mut observed_goals,
+            );
+
+            if is_cancelled() {
+                ledger.cancelled = true;
+            } else {
+                // 5. Path-sensitive `unsafe` + `ghost linear` + `Drop` / call-site FFI verification (per-module AST lookup).
+                unsafe_drop::verify_unsafe_and_drop_modules_with_cache(
+                    verified,
+                    &ast_modules,
+                    &spec,
+                    opts.solver,
+                    eff_strict,
+                    pw,
+                    &lemma_summaries,
+                    &mut ledger,
+                    cache,
+                    &mut reuse_stats,
+                    &mut observed_goals,
+                );
+            }
+        }
+    }
 
     // 6. Level-4 Lean 4 export (if requested via `--export-lean DIR` or `--mode lean`)
     //    and real external `lean` execution in `--mode lean` (fail-closed if `lean` is absent
     //    OR if 0 Lean theorems were exported for a module with formal specs!).
-    let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
-        if opts.level == VerificationLevel::Lean {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static LEAN_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-            let seq = LEAN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            Some(std::env::temp_dir().join(format!(
-                "zil_lean_l4_{module_name}_{}_{seq}",
-                std::process::id()
-            )))
-        } else {
-            None
-        }
-    });
-    let exported_lean = if let Some(dir) = &lean_out_dir {
-        match export_lean_module(&spec, dir) {
-            Ok(list) => list,
-            Err(e) => {
-                ledger.record_obligation(
-                    format!("lean_export::{module_name}"),
-                    "lean-export",
-                    ObligationStatus::Failed,
-                    e.clone(),
-                    None,
-                );
-                let ob = format!("lean_export::{module_name}");
-                ledger.failures.push(FailureRecord {
-                    obligation: ob.clone(),
-                    owner: Some(module_name.to_owned()),
-                    clause: Some(ob),
-                    path_id: None,
-                    phase: "lean-export".to_owned(),
-                    kind: FailureKind::SpecOrInputError,
-                    reason: e,
-                    counterexample: None,
-                });
-                Vec::new()
+    if !ledger.cancelled {
+        let lean_out_dir = opts.export_lean_dir.clone().or_else(|| {
+            if eff_level == VerificationLevel::Lean {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LEAN_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+                let seq = LEAN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                Some(std::env::temp_dir().join(format!(
+                    "zil_lean_l4_{module_name}_{}_{seq}",
+                    std::process::id()
+                )))
+            } else {
+                None
             }
-        }
-    } else {
-        Vec::new()
-    };
-
-    if opts.level == VerificationLevel::Lean {
-        if exported_lean.is_empty() {
-            ledger.record_obligation(
-                format!("lean_coverage::{module_name}"),
-                "lean4-comparator",
-                ObligationStatus::Unsupported,
-                format!(
-                    "L4 Lean external verification requested for `{module_name}`, but 0 Lean theorems were exported/verified (function `#spec` obligations are not yet exported to Lean 4)"
-                ),
-                None,
-            );
-        }
-        let lean_ver = live_lean_version();
-        for thm in &exported_lean {
-            let lean_slice = compute_lean_dependency_slice(thm, &spec, lean_ver, pw);
-            let lean_goal = ProofGoalKey {
-                owner_def: lean_slice.owner_def.clone(),
-                program_point: "lean_export".to_owned(),
-                obligation_kind: "lean_theorem".to_owned(),
-                path_id: thm.name.clone(),
-                exit_phase: "lean4-comparator".to_owned(),
-            };
-            match run_lean_verifier_with_cache(thm, cache, Some(&mut reuse_stats)) {
-                Ok((_, rec)) => {
-                    let origin = rec.origin;
-                    let steps = rec.steps;
+        });
+        exported_lean = if let Some(dir) = &lean_out_dir {
+            match export_lean_module(&spec, dir) {
+                Ok(list) => list,
+                Err(e) => {
                     ledger.record_obligation(
-                        rec.obligation.clone(),
-                        "lean4-comparator",
-                        ObligationStatus::ProvedLeanExternal,
-                        format!(
-                            "verified by real `lean` execution on {}",
-                            thm.file_path.display()
-                        ),
-                        None,
-                    );
-                    ledger.lean_checked_theorems.push(rec);
-                    observed_goals.push(ObservedProofGoal {
-                        owner_def: lean_slice.owner_def,
-                        goal_key: lean_goal,
-                        contract_fp: lean_slice.contract_fp,
-                        result_fp: goal_result_fp(
-                            ObligationStatus::ProvedLeanExternal,
-                            true,
-                            steps,
-                        ),
-                        dependency_slice_fp: lean_slice.dependency_slice_fp,
-                        deps: lean_slice.deps,
-                        status: ObligationStatus::ProvedLeanExternal,
-                        origin,
-                    });
-                }
-                Err(ComparatorError::LeanBinaryNotFound { detail }) => {
-                    ledger.record_obligation(
-                        format!("lean::{}", thm.name),
-                        "lean4-comparator",
-                        ObligationStatus::Unsupported,
-                        format!(
-                            "L4 Lean external verification incomplete: {detail} (exported {})",
-                            thm.file_path.display()
-                        ),
-                        None,
-                    );
-                    observed_goals.push(ObservedProofGoal {
-                        owner_def: lean_slice.owner_def,
-                        goal_key: lean_goal,
-                        contract_fp: lean_slice.contract_fp,
-                        result_fp: goal_result_fp(ObligationStatus::Unsupported, false, 0),
-                        dependency_slice_fp: lean_slice.dependency_slice_fp,
-                        deps: lean_slice.deps,
-                        status: ObligationStatus::Unsupported,
-                        origin: ProofOrigin::Uncovered,
-                    });
-                }
-                Err(err) => {
-                    let kind = match &err {
-                        ComparatorError::LeanBinaryNotFound { .. } => FailureKind::ToolUnavailable,
-                        ComparatorError::NonZeroExit { .. } => FailureKind::SolverError,
-                        _ => FailureKind::ProofCheckRejected,
-                    };
-                    ledger.record_obligation(
-                        format!("lean::{}", thm.name),
-                        "lean4-comparator",
+                        format!("lean_export::{module_name}"),
+                        "lean-export",
                         ObligationStatus::Failed,
-                        err.to_string(),
+                        e.clone(),
                         None,
                     );
-                    let ob = format!("lean::{}", thm.name);
+                    let ob = format!("lean_export::{module_name}");
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
-                        owner: Some(thm.name.clone()),
+                        owner: Some(module_name.to_owned()),
                         clause: Some(ob),
                         path_id: None,
-                        phase: "lean4-comparator".to_owned(),
-                        kind,
-                        reason: err.to_string(),
+                        phase: "lean-export".to_owned(),
+                        kind: FailureKind::SpecOrInputError,
+                        reason: e,
                         counterexample: None,
                     });
-                    observed_goals.push(ObservedProofGoal {
-                        owner_def: lean_slice.owner_def,
-                        goal_key: lean_goal,
-                        contract_fp: lean_slice.contract_fp,
-                        result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
-                        dependency_slice_fp: lean_slice.dependency_slice_fp,
-                        deps: lean_slice.deps,
-                        status: ObligationStatus::Failed,
-                        origin: ProofOrigin::Fresh,
-                    });
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        if eff_level == VerificationLevel::Lean {
+            if exported_lean.is_empty() {
+                ledger.record_obligation(
+                    format!("lean_coverage::{module_name}"),
+                    "lean4-comparator",
+                    ObligationStatus::Unsupported,
+                    format!(
+                        "L4 Lean external verification requested for `{module_name}`, but 0 Lean theorems were exported/verified (function `#spec` obligations are not yet exported to Lean 4)"
+                    ),
+                    None,
+                );
+            }
+            let lean_ver = live_lean_version();
+            for thm in &exported_lean {
+                if is_cancelled() {
+                    ledger.cancelled = true;
+                    break;
+                }
+                let lean_slice = compute_lean_dependency_slice(thm, &spec, lean_ver, pw);
+                let lean_goal = ProofGoalKey {
+                    owner_def: lean_slice.owner_def.clone(),
+                    program_point: "lean_export".to_owned(),
+                    obligation_kind: "lean_theorem".to_owned(),
+                    path_id: thm.name.clone(),
+                    exit_phase: "lean4-comparator".to_owned(),
+                };
+                match run_lean_verifier_with_cache(thm, cache, Some(&mut reuse_stats)) {
+                    Ok((_, rec)) => {
+                        let origin = rec.origin;
+                        let steps = rec.steps;
+                        ledger.record_obligation(
+                            rec.obligation.clone(),
+                            "lean4-comparator",
+                            ObligationStatus::ProvedLeanExternal,
+                            format!(
+                                "verified by real `lean` execution on {}",
+                                thm.file_path.display()
+                            ),
+                            None,
+                        );
+                        ledger.lean_checked_theorems.push(rec);
+                        observed_goals.push(ObservedProofGoal {
+                            owner_def: lean_slice.owner_def,
+                            goal_key: lean_goal,
+                            contract_fp: lean_slice.contract_fp,
+                            result_fp: goal_result_fp(
+                                ObligationStatus::ProvedLeanExternal,
+                                true,
+                                steps,
+                            ),
+                            dependency_slice_fp: lean_slice.dependency_slice_fp,
+                            deps: lean_slice.deps,
+                            status: ObligationStatus::ProvedLeanExternal,
+                            origin,
+                        });
+                    }
+                    Err(ComparatorError::LeanBinaryNotFound { detail }) => {
+                        ledger.record_obligation(
+                            format!("lean::{}", thm.name),
+                            "lean4-comparator",
+                            ObligationStatus::Unsupported,
+                            format!(
+                                "L4 Lean external verification incomplete: {detail} (exported {})",
+                                thm.file_path.display()
+                            ),
+                            None,
+                        );
+                        observed_goals.push(ObservedProofGoal {
+                            owner_def: lean_slice.owner_def,
+                            goal_key: lean_goal,
+                            contract_fp: lean_slice.contract_fp,
+                            result_fp: goal_result_fp(ObligationStatus::Unsupported, false, 0),
+                            dependency_slice_fp: lean_slice.dependency_slice_fp,
+                            deps: lean_slice.deps,
+                            status: ObligationStatus::Unsupported,
+                            origin: ProofOrigin::Uncovered,
+                        });
+                    }
+                    Err(err) => {
+                        let kind = match &err {
+                            ComparatorError::LeanBinaryNotFound { .. } => {
+                                FailureKind::ToolUnavailable
+                            }
+                            ComparatorError::NonZeroExit { .. } => FailureKind::SolverError,
+                            _ => FailureKind::ProofCheckRejected,
+                        };
+                        ledger.record_obligation(
+                            format!("lean::{}", thm.name),
+                            "lean4-comparator",
+                            ObligationStatus::Failed,
+                            err.to_string(),
+                            None,
+                        );
+                        let ob = format!("lean::{}", thm.name);
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob.clone(),
+                            owner: Some(thm.name.clone()),
+                            clause: Some(ob),
+                            path_id: None,
+                            phase: "lean4-comparator".to_owned(),
+                            kind,
+                            reason: err.to_string(),
+                            counterexample: None,
+                        });
+                        observed_goals.push(ObservedProofGoal {
+                            owner_def: lean_slice.owner_def,
+                            goal_key: lean_goal,
+                            contract_fp: lean_slice.contract_fp,
+                            result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                            dependency_slice_fp: lean_slice.dependency_slice_fp,
+                            deps: lean_slice.deps,
+                            status: ObligationStatus::Failed,
+                            origin: ProofOrigin::Fresh,
+                        });
+                    }
                 }
             }
         }
@@ -566,7 +634,9 @@ pub fn prove_program_with_cache(
         }
     }
 
-    if let Some(c) = cache {
+    if let Some(c) = cache
+        && !ledger.cancelled
+    {
         if let Some(prev_proved) = c.get_module_goals(module_name) {
             reuse_stats.revoked_obligations += count_revoked_goals(&prev_proved, &observed_goals);
         }
@@ -593,7 +663,7 @@ pub fn prove_program_with_cache(
         .sum();
     let alethe_proof_steps: usize = ledger.smt_checked_proofs.iter().map(|r| r.steps).sum();
     let kernel_proof_steps: usize = ledger.kernel_checked_lemmas.iter().map(|r| r.steps).sum();
-    let unproved_obligations = ledger.incomplete_or_failed_count(opts.strict);
+    let unproved_obligations = ledger.incomplete_or_failed_count(eff_strict);
     let metrics = ProveMetrics {
         program_loc,
         spec_loc: spec.spec_loc,
@@ -614,8 +684,9 @@ pub fn prove_program_with_cache(
 
     ProvedModule {
         module_name: module_name.to_owned(),
-        level: opts.level,
-        strict: opts.strict,
+        level: eff_level,
+        strict: eff_strict,
+        policy: eff_policy,
         profiles,
         exported_lean,
         trust_ledger: ledger,

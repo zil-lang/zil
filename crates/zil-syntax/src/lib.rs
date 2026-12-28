@@ -6,6 +6,7 @@ pub mod ast;
 pub mod attributes;
 pub mod fix;
 pub mod formal;
+pub mod formal_int;
 pub mod format;
 pub mod lexer;
 pub mod name_spans;

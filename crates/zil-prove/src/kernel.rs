@@ -548,6 +548,8 @@ pub fn check_proof_kernel_with_cache(
                 law.proof.clone()
             },
             body_expr: None,
+            is_public: law.is_public,
+            origin: law.origin.clone(),
             span: law.span,
         };
         let contract_fp = fp_law_contract(law);
@@ -617,17 +619,18 @@ pub fn check_proof_kernel_with_cache(
                         satisfies_strict: false,
                     },
                 );
+                let law_ob = format!("lemma::{}", synthetic.name);
                 ledger.record_obligation(
-                    synthetic.name.clone(),
+                    law_ob.clone(),
                     "trait-law",
                     ObligationStatus::Failed,
                     v.to_string(),
                     None,
                 );
                 ledger.failures.push(FailureRecord {
-                    obligation: synthetic.name.clone(),
+                    obligation: law_ob.clone(),
                     owner: Some(owner_slice.owner_def.clone()),
-                    clause: Some(synthetic.name),
+                    clause: Some(law_ob),
                     path_id: Some(goal_key.path_id.clone()),
                     phase: "trait-law".to_owned(),
                     kind: v.failure_kind(),
@@ -651,12 +654,17 @@ pub fn check_proof_kernel_with_cache(
 
     // K1: Audit lemma references (`apply` / `rw`) inside function `#spec` `#proof` blocks and
     // standalone `#proof <target>` decls so deleting or revoking a consumed `#lemma` fails closed!
-    let mut check_attached_proof_lemmas = |target_name: &str, steps: &[ProofStep]| {
+    let mut check_attached_proof_lemmas = |ledger: &mut TrustLedger,
+                                           target_name: &str,
+                                           steps: &[ProofStep]|
+     -> bool {
+        let mut ok = true;
         let mut referenced_lemmas = BTreeSet::new();
         let mut _expr_refs = BTreeSet::new();
         collect_proof_step_refs(steps, &mut referenced_lemmas, &mut _expr_refs);
         for dep in referenced_lemmas {
             if !proved_theorems.contains_key(&dep) {
+                ok = false;
                 let v = KernelViolation::K1UnconstructedProof {
                     name: target_name.to_owned(),
                     reason: format!(
@@ -684,22 +692,42 @@ pub fn check_proof_kernel_with_cache(
                 violations.push(v);
             }
         }
+        ok
     };
     for sp in &spec.specs {
         let target_name = sp.target.join(".");
         for cl in &sp.clauses {
             if let FormalClause::ProofBlock(steps) = cl {
-                check_attached_proof_lemmas(&target_name, steps);
+                check_attached_proof_lemmas(ledger, &target_name, steps);
             }
         }
     }
-    for pf in &spec.proofs {
+    for (idx, pf) in spec.proofs.iter().enumerate() {
         let target_name = pf.target.join(".");
-        check_attached_proof_lemmas(&target_name, &pf.steps);
+        let mut pf_ok = check_attached_proof_lemmas(ledger, &target_name, &pf.steps);
         for cl in &pf.clauses {
             if let FormalClause::ProofBlock(steps) = cl {
-                check_attached_proof_lemmas(&target_name, steps);
+                pf_ok &= check_attached_proof_lemmas(ledger, &target_name, steps);
             }
+        }
+        let pf_ob = format!("proof::{target_name}::{idx}");
+        if pf_ok {
+            ledger.resolve_preregistered(
+                &pf_ob,
+                "proof-kernel",
+                ObligationStatus::ProvedKernel,
+                format!("standalone `#proof {target_name}` #{idx} audited by K1 proof kernel"),
+            );
+        } else {
+            ledger.record_obligation(
+                pf_ob,
+                "proof-kernel",
+                ObligationStatus::Failed,
+                format!(
+                    "standalone `#proof {target_name}` #{idx} failed K1 lemma dependency check"
+                ),
+                None,
+            );
         }
     }
 
@@ -710,8 +738,11 @@ pub fn check_proof_kernel_with_cache(
             .iter()
             .find(|t| t.trait_name == ib.trait_name)
         {
+            let ob = format!("trait_impl::{}::{}", ib.trait_name, ib.target_type);
+            let mut missing_any = false;
             for req_model in &tc.models {
                 if req_model.body.is_none() && !ib.models.iter().any(|m| m.name == req_model.name) {
+                    missing_any = true;
                     let v = KernelViolation::K1UnconstructedProof {
                         name: format!("impl {} for {}", ib.trait_name, ib.target_type),
                         reason: format!(
@@ -719,7 +750,6 @@ pub fn check_proof_kernel_with_cache(
                             req_model.name, tc.trait_name
                         ),
                     };
-                    let ob = format!("trait_impl::{}::{}", ib.trait_name, ib.target_type);
                     ledger.record_obligation(
                         ob.clone(),
                         "trait-contract",
@@ -730,7 +760,7 @@ pub fn check_proof_kernel_with_cache(
                     ledger.failures.push(FailureRecord {
                         obligation: ob.clone(),
                         owner: Some(format!("{}::{}", ib.trait_name, ib.target_type)),
-                        clause: Some(ob),
+                        clause: Some(ob.clone()),
                         path_id: None,
                         phase: "trait-contract".to_owned(),
                         kind: v.failure_kind(),
@@ -739,6 +769,17 @@ pub fn check_proof_kernel_with_cache(
                     });
                     violations.push(v);
                 }
+            }
+            if !missing_any {
+                ledger.resolve_preregistered(
+                    &ob,
+                    "trait-contract",
+                    ObligationStatus::ProvedKernel,
+                    format!(
+                        "all required `#model` definitions for `impl {} for {}` are present",
+                        ib.trait_name, ib.target_type
+                    ),
+                );
             }
         }
     }
@@ -1665,6 +1706,7 @@ fn expr_has_lambda(e: &FormalExpr) -> bool {
     match e {
         FormalExpr::Lambda { .. } => true,
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Field { base: expr, .. }
         | FormalExpr::Deref(expr)
         | FormalExpr::Old(expr)
@@ -1807,6 +1849,7 @@ fn collect_all_vars(e: &FormalExpr, out: &mut BTreeSet<String>) {
             out.insert(id.clone());
         }
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Deref(expr)
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)
@@ -1876,6 +1919,7 @@ fn collect_free_vars(e: &FormalExpr, bound: &BTreeSet<String>, out: &mut BTreeSe
             }
         }
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Deref(expr)
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)

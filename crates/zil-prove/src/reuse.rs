@@ -1288,6 +1288,8 @@ pub fn compute_law_dependency_slice(
             law.proof.clone()
         },
         body_expr: None,
+        is_public: law.is_public,
+        origin: law.origin.clone(),
         span: law.span,
     };
     let mut slice =
@@ -3916,7 +3918,7 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
         }
         FormalExpr::Int(v) => {
             fp_write_u32(b, 1);
-            b.update(&v.to_le_bytes());
+            fp_write_str(b, &v.to_string());
         }
         FormalExpr::Str(s) => {
             fp_write_u32(b, 2);
@@ -3938,6 +3940,8 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
                 match op {
                     FormalUnOp::Not => 0,
                     FormalUnOp::Neg => 1,
+                    FormalUnOp::WrappingNeg => 2,
+                    FormalUnOp::BitNot => 3,
                 },
             );
             encode_formal_expr(b, expr);
@@ -3963,10 +3967,23 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
                     FormalBinOp::Or => 13,
                     FormalBinOp::Implies => 14,
                     FormalBinOp::Iff => 15,
+                    FormalBinOp::WrappingAdd => 16,
+                    FormalBinOp::WrappingSub => 17,
+                    FormalBinOp::WrappingMul => 18,
+                    FormalBinOp::BitAnd => 19,
+                    FormalBinOp::BitOr => 20,
+                    FormalBinOp::BitXor => 21,
+                    FormalBinOp::Shl => 22,
+                    FormalBinOp::Shr => 23,
                 },
             );
             encode_formal_expr(b, lhs);
             encode_formal_expr(b, rhs);
+        }
+        FormalExpr::Cast { expr, ty } => {
+            fp_write_u32(b, 20);
+            encode_formal_expr(b, expr);
+            fp_write_str(b, ty);
         }
         FormalExpr::If {
             cond,
@@ -4232,6 +4249,11 @@ fn encode_formal_clause(b: &mut FingerprintBuilder, cl: &FormalClause) {
             fp_write_u32(b, 14);
             fp_write_proof_steps(b, steps);
         }
+        FormalClause::Terminates => fp_write_u32(b, 15),
+        FormalClause::Modifies(e) => {
+            fp_write_u32(b, 16);
+            encode_formal_expr(b, e);
+        }
     }
 }
 
@@ -4334,6 +4356,7 @@ fn collect_expr_names(e: &FormalExpr, out: &mut BTreeSet<String>) {
             }
         }
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Field { base: expr, .. }
         | FormalExpr::Deref(expr)
         | FormalExpr::Old(expr)
@@ -4447,6 +4470,7 @@ fn collect_clause_names(
         | FormalClause::Invariant(e)
         | FormalClause::Decreases(e)
         | FormalClause::Stable(e)
+        | FormalClause::Modifies(e)
         | FormalClause::GhostLet { value: e, .. }
         | FormalClause::GhostVar { value: e, .. } => collect_expr_names(e, expr_refs),
         FormalClause::After(a) => {
@@ -4463,6 +4487,7 @@ fn collect_clause_names(
         FormalClause::NoTrap
         | FormalClause::NoAlloc
         | FormalClause::NoOom
+        | FormalClause::Terminates
         | FormalClause::Reason(_) => {}
     }
 }

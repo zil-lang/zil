@@ -556,6 +556,49 @@ impl<'a> UnifiedExecutor<'a> {
         ctx.lower_and_emit(expr)
     }
 
+    /// Lowers `expr` to `LogicExpr`, computes its pre-simplification Domain of Definition `D(e)`
+    /// (Appendix §3.3), and emits SMT for `e` conjoined with `D(e)` whenever `D(e)` is non-trivial.
+    pub(super) fn eval_in_state_with_domain(
+        &self,
+        expr: &FormalExpr,
+        st: &mut SymbolicState,
+        extra: &BTreeMap<String, String>,
+        contrib_deltas: Option<&BTreeMap<(Local, FieldIdx), String>>,
+    ) -> Result<String, ExprError> {
+        let mut full_extra = extra.clone();
+        for mb in &self.work.model_bindings {
+            let total_sym = mb.transform.slice_sym(&mb.src_key, "0", "total");
+            st.env
+                .declared
+                .entry(total_sym.clone())
+                .or_insert_with(|| "(Seq Int)".to_owned());
+            full_extra.entry(mb.var_name.clone()).or_insert(total_sym);
+        }
+        let cur_snapshot = st.env.clone();
+        let mut ctx = FormalEvalCtx {
+            cur: &cur_snapshot,
+            entry: &self.entry_env,
+            func: Some(self.func),
+            ir: Some(self.ir),
+            extra: &full_extra,
+            contrib_deltas,
+            declared: &mut st.env.declared,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let logic = ctx.lower_to_logic(expr)?;
+        let dom = crate::domain::domain_of_definition(&logic, &crate::domain::DomainEnv::default());
+        let val_smt = logic.emit_smt_for_width(self.opts.pointer_width);
+        if crate::domain::is_trivially_true(&dom) {
+            Ok(val_smt)
+        } else {
+            let dom_smt = dom.emit_smt_for_width(self.opts.pointer_width);
+            Ok(format!("(and {dom_smt} {val_smt})"))
+        }
+    }
+
     /// Builds the unified `extra` map for protocol `proto_idx` at live state `st`!
     pub(super) fn build_proto_extra(
         &self,
@@ -627,7 +670,7 @@ impl<'a> UnifiedExecutor<'a> {
         let empty = BTreeMap::new();
         for chk in checks {
             self.visited_inline_obs.insert(chk.obligation.clone());
-            match self.eval_in_state(&chk.expr, st, &empty, None) {
+            match self.eval_in_state_with_domain(&chk.expr, st, &empty, None) {
                 Ok(concl) => {
                     self.push_vc(
                         &chk.obligation,
@@ -1096,7 +1139,7 @@ impl<'a> UnifiedExecutor<'a> {
             };
             for (ob, ce) in &self.work.ensures_cancel {
                 let deltas_opt = expr_has_contribution(ce).then_some(&contrib_deltas);
-                match self.eval_in_state(ce, &mut exit_st, &base_extra, deltas_opt) {
+                match self.eval_in_state_with_domain(ce, &mut exit_st, &base_extra, deltas_opt) {
                     Ok(concl) => {
                         self.push_vc(
                             ob,
@@ -1123,7 +1166,7 @@ impl<'a> UnifiedExecutor<'a> {
             let mut extra = BTreeMap::new();
             extra.insert("result".to_owned(), ret_smt.to_owned());
             for (ob, ens) in &self.work.ensures {
-                match self.eval_in_state(ens, st, &extra, None) {
+                match self.eval_in_state_with_domain(ens, st, &extra, None) {
                     Ok(concl) => {
                         self.push_vc(
                             ob,

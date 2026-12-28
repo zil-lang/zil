@@ -772,6 +772,7 @@ pub(super) fn formal_expr_mentions_ident(e: &FormalExpr, target: &str) -> bool {
     match e {
         FormalExpr::Ident(s) => s == target,
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Old(expr)
         | FormalExpr::Deref(expr)
         | FormalExpr::Final(expr)
