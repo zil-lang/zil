@@ -215,6 +215,9 @@ pub struct Client {
     pub completion: Option<navigation::completion::Provider>,
     pub scheduler: Scheduler,
     pub caps: PublishDiagnosticsClientCapabilities,
+    pub inlay_hints: zil_driver::semantic_query::InlayHintOptions,
+    pub signature_label_offsets: bool,
+    pub flat_document_symbols: bool,
 }
 
 impl Client {
@@ -247,7 +250,43 @@ impl Client {
         Ok(())
     }
 
+    pub fn apply_inlay_hint_config(&mut self, settings: Option<&serde_json::Value>) {
+        let Some(root) = settings else {
+            return;
+        };
+        let lookup_bool = |nested: &str, flat: &str| -> Option<bool> {
+            root.pointer(&format!("/zil/inlayHints/{nested}"))
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| {
+                    root.pointer(&format!("/inlayHints/{nested}"))
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .or_else(|| root.get(flat).and_then(serde_json::Value::as_bool))
+        };
+        if let Some(types) = lookup_bool("types", "zil.inlayHints.types") {
+            self.inlay_hints.types = types;
+        }
+        if let Some(params) = lookup_bool("parameters", "zil.inlayHints.parameters") {
+            self.inlay_hints.parameters = params;
+        }
+        let max_hints = root
+            .pointer("/zil/inlayHints/maxHints")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                root.pointer("/inlayHints/maxHints")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .or_else(|| {
+                root.get("zil.inlayHints.maxHints")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        if let Some(cap) = max_hints {
+            self.inlay_hints.max_hints = (cap as usize).min(1024);
+        }
+    }
+
     pub fn configure(&mut self, options: Option<&serde_json::Value>) -> Result<(), String> {
+        self.apply_inlay_hint_config(options);
         if let Some(entries) = options.and_then(|v| v.pointer("/zil/entries")) {
             let uris: Vec<Uri> =
                 serde_json::from_value(entries.clone()).map_err(|e| e.to_string())?;

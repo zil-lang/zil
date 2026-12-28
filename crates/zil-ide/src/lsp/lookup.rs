@@ -1,13 +1,15 @@
 use super::protocol::navigation::{
-    Answer, Hit, Kind, ProjectedCodeAction, ProjectedTextEdit, Query, QueryError, completion,
-    selection,
+    Answer, Hit, Kind, ProjectedCodeAction, ProjectedDocumentSymbol, ProjectedInlayHint,
+    ProjectedSignatureHelp, ProjectedSignatureInfo, ProjectedSignatureParam, ProjectedTextEdit,
+    ProjectedWorkspaceSymbol, Query, QueryError, completion, selection,
 };
 use super::scheduler::ActiveJobKind;
 use lsp_server::ErrorCode;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zil_base::{FileId, Fingerprint, Span};
+use zil_driver::semantic_query::{DocumentSymbolInfo, SemanticToken, SymbolId};
 use zil_driver::{
     ActiveVerifyPhase, CompileOptions, DiagnosticOutcome, DiagnosticReport, GenericInstantiation,
     InputView, MemoizedInputView, OverlayInputView, QuickFixApplicability, RenameRejectReason,
@@ -71,7 +73,9 @@ enum RootOutcome {
 
 fn required_roots(q: &Query) -> Option<&BTreeSet<String>> {
     match q.kind {
-        Kind::References { .. } | Kind::Rename { .. } => q.entries.as_deref(),
+        Kind::References { .. } | Kind::Rename { .. } | Kind::WorkspaceSymbol { .. } => {
+            q.entries.as_deref()
+        }
         _ => q
             .entries
             .as_deref()
@@ -84,6 +88,106 @@ fn is_refactor_query(kind: &Kind) -> bool {
         kind,
         Kind::References { .. } | Kind::Rename { .. } | Kind::CodeAction { .. }
     )
+}
+
+fn is_workspace_symbol_query(kind: &Kind) -> bool {
+    matches!(kind, Kind::WorkspaceSymbol { .. })
+}
+
+fn project_doc_symbol(
+    doc: &Document,
+    info: &DocumentSymbolInfo,
+) -> Option<ProjectedDocumentSymbol> {
+    let range = selection(doc, info.full_span.start..info.full_span.end)?;
+    let sel_start = info
+        .selection_span
+        .start
+        .clamp(info.full_span.start, info.full_span.end);
+    let sel_end = info.selection_span.end.clamp(sel_start, info.full_span.end);
+    let selection_range = selection(doc, sel_start..sel_end)
+        .filter(|sr| sr.start >= range.start && sr.end <= range.end)
+        .unwrap_or(range);
+    let children = info
+        .children
+        .iter()
+        .filter_map(|child| project_doc_symbol(doc, child))
+        .collect();
+    Some(ProjectedDocumentSymbol {
+        name: info.name.clone(),
+        detail: info.detail.clone(),
+        kind: info.kind,
+        range,
+        selection_range,
+        children,
+    })
+}
+
+fn encode_semantic_tokens_utf16(doc: &Document, tokens: &[SemanticToken]) -> Vec<u32> {
+    let text = doc.text();
+    let mut data = Vec::with_capacity(tokens.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+    let mut prev_end: Option<(u32, u32)> = None;
+
+    let mut emit_segment = |start_byte: usize, end_byte: usize, token_type: u32, modifiers: u32| {
+        if start_byte >= end_byte {
+            return;
+        }
+        let (Some(start_pos), Some(end_pos)) = (doc.position(start_byte), doc.position(end_byte))
+        else {
+            return;
+        };
+        if start_pos.line != end_pos.line || end_pos.character <= start_pos.character {
+            return;
+        }
+        if let Some((last_line, last_char)) = prev_end
+            && (start_pos.line < last_line
+                || (start_pos.line == last_line && start_pos.character < last_char))
+        {
+            return;
+        }
+        let delta_line = start_pos.line - prev_line;
+        let delta_start = if delta_line == 0 {
+            start_pos.character - prev_start
+        } else {
+            start_pos.character
+        };
+        let length = end_pos.character - start_pos.character;
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(length);
+        data.push(token_type);
+        data.push(modifiers);
+        prev_line = start_pos.line;
+        prev_start = start_pos.character;
+        prev_end = Some((end_pos.line, end_pos.character));
+    };
+
+    for tok in tokens {
+        let start = tok.span.start;
+        let end = tok.span.end;
+        if start >= end || end > text.len() {
+            continue;
+        }
+        let tt = tok.token_type as u32;
+        let mods = tok.modifiers;
+        let (Some(sp), Some(ep)) = (doc.position(start), doc.position(end)) else {
+            continue;
+        };
+        if sp.line == ep.line {
+            emit_segment(start, end, tt, mods);
+        } else if let Some(slice) = text.get(start..end) {
+            let mut offset = start;
+            for line_part in slice.split('\n') {
+                let trimmed = line_part.trim_end_matches('\r');
+                if !trimmed.is_empty() {
+                    emit_segment(offset, offset + trimmed.len(), tt, mods);
+                }
+                offset += line_part.len() + 1;
+            }
+        }
+    }
+    data
 }
 
 fn cached_document<'a>(
@@ -110,7 +214,8 @@ fn lookup_in_snapshot(
         Kind::Completion(_)
         | Kind::References { .. }
         | Kind::Rename { .. }
-        | Kind::CodeAction { .. } => return Ok(None),
+        | Kind::CodeAction { .. }
+        | Kind::WorkspaceSymbol { .. } => return Ok(None),
         Kind::Definition => {
             let Some(d) = snapshot.definition_at(file, q.offset) else {
                 return Ok(None);
@@ -199,6 +304,94 @@ fn lookup_in_snapshot(
                     placeholder: prep.placeholder,
                 },
                 declaration: decl,
+                ty: None,
+                instance: None,
+            }));
+        }
+        Kind::SignatureHelp => {
+            let Some(sh) = snapshot.signature_help_at(file, q.offset) else {
+                return Ok(None);
+            };
+            let decl = sh.signatures.first().and_then(|s| s.declaration.clone());
+            let projected = ProjectedSignatureHelp {
+                signatures: sh
+                    .signatures
+                    .into_iter()
+                    .map(|sig| ProjectedSignatureInfo {
+                        label: sig.label,
+                        parameters: sig
+                            .parameters
+                            .into_iter()
+                            .map(|p| ProjectedSignatureParam {
+                                label: p.label,
+                                utf16_start: p.utf16_start,
+                                utf16_end: p.utf16_end,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                active_signature: sh.active_signature,
+                active_parameter: sh.active_parameter,
+            };
+            (Hit::SignatureHelp(projected), decl, None, None)
+        }
+        Kind::InlayHint {
+            end_offset,
+            options,
+        } => {
+            let hints = snapshot
+                .inlay_hints_in_range(file, q.offset, *end_offset, *options, Some(&q.cancel))
+                .map_err(|_| QueryError::from(ErrorCode::RequestCanceled))?;
+            let Some(doc) = cached_document(docs, q, snapshot, file) else {
+                return Ok(None);
+            };
+            let projected: Vec<ProjectedInlayHint> = hints
+                .into_iter()
+                .filter_map(|h| {
+                    let pos = doc.position(h.offset)?;
+                    Some(ProjectedInlayHint {
+                        position: lsp_types::Position::new(pos.line, pos.character),
+                        label: h.label,
+                        kind: h.kind,
+                        padding_left: h.padding_left,
+                        padding_right: h.padding_right,
+                    })
+                })
+                .collect();
+            return Ok(Some(Candidate {
+                hit: Hit::InlayHints(projected),
+                declaration: None,
+                ty: None,
+                instance: None,
+            }));
+        }
+        Kind::DocumentSymbol => {
+            let Some(doc) = cached_document(docs, q, snapshot, file) else {
+                return Ok(None);
+            };
+            let syms = snapshot.document_symbols(file);
+            let projected: Vec<ProjectedDocumentSymbol> = syms
+                .iter()
+                .filter_map(|s| project_doc_symbol(doc, s))
+                .collect();
+            return Ok(Some(Candidate {
+                hit: Hit::DocumentSymbols(projected),
+                declaration: None,
+                ty: None,
+                instance: None,
+            }));
+        }
+        Kind::SemanticTokens { range } => {
+            let tokens = snapshot
+                .semantic_tokens_for_file(file, *range, Some(&q.cancel))
+                .map_err(|_| QueryError::from(ErrorCode::RequestCanceled))?;
+            let Some(doc) = cached_document(docs, q, snapshot, file) else {
+                return Ok(None);
+            };
+            let data = encode_semantic_tokens_utf16(doc, &tokens);
+            return Ok(Some(Candidate {
+                hit: Hit::SemanticTokens(data),
+                declaration: None,
                 ty: None,
                 instance: None,
             }));
@@ -727,7 +920,8 @@ fn evaluate_refactor_roots(
                 }
                 let mut projected_plans = Vec::new();
                 for plan in plans {
-                    if plan.applicability != QuickFixApplicability::MachineApplicable
+                    if matches!(plan.applicability, QuickFixApplicability::ExplainOnly)
+                        || plan.edits.is_empty()
                         || !crate::protocol::navigation::code_action_kind_allowed(
                             plan.kind,
                             only.as_deref(),
@@ -739,7 +933,8 @@ fn evaluate_refactor_roots(
                     projected_plans.push(ProjectedCodeAction {
                         title: plan.title,
                         kind: plan.kind,
-                        is_preferred: plan.is_preferred,
+                        is_preferred: plan.is_preferred
+                            && plan.applicability == QuickFixApplicability::MachineApplicable,
                         edits,
                     });
                 }
@@ -754,6 +949,93 @@ fn evaluate_refactor_roots(
         }
         _ => Ok(None),
     }
+}
+
+const MAX_WORKSPACE_SYMBOLS: usize = 100;
+
+fn evaluate_workspace_symbol_roots(
+    snap_pairs: &[(String, Arc<SemanticQuerySnapshot>)],
+    docs: &mut DocCache,
+    q: &Query,
+) -> Answer {
+    let Kind::WorkspaceSymbol { query } = &q.kind else {
+        return Ok(None);
+    };
+    let trimmed = query.trim();
+    type DedupKey = (SymbolId, PathBuf, usize, usize);
+    let mut seen: HashSet<DedupKey> = HashSet::new();
+    let mut collected: Vec<(u8, bool, String, String, u32, u32, ProjectedWorkspaceSymbol)> =
+        Vec::new();
+
+    for (_, snap) in snap_pairs {
+        if q.cancel.is_cancelled() || q.config.cancellation.is_cancelled() {
+            return Err(ErrorCode::RequestCanceled.into());
+        }
+        let matches = snap
+            .workspace_symbols(query, MAX_WORKSPACE_SYMBOLS, Some(&q.cancel))
+            .map_err(|_| QueryError::from(ErrorCode::RequestCanceled))?;
+        for m in matches {
+            let Some(src) = snap.source(m.location.file) else {
+                continue;
+            };
+            let sel = m.location.selection_span;
+            let key = (
+                m.symbol.clone(),
+                normalize_input_path(&src.path),
+                sel.start,
+                sel.end,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(doc) = cached_document(docs, q, snap, m.location.file) else {
+                continue;
+            };
+            let Some(range) = selection(doc, sel.start..sel.end) else {
+                continue;
+            };
+            let case_mismatch = if trimmed.is_empty() {
+                false
+            } else if m.rank == 0 {
+                m.name != trimmed
+            } else if m.rank == 1 {
+                !m.name.starts_with(trimmed)
+            } else if m.rank == 2 {
+                !m.name.contains(trimmed)
+            } else {
+                true
+            };
+            let name_lower = m.name.to_ascii_lowercase();
+            let path = src.display_path.clone();
+            collected.push((
+                m.rank,
+                case_mismatch,
+                name_lower,
+                path.clone(),
+                range.start.line,
+                range.start.character,
+                ProjectedWorkspaceSymbol {
+                    name: m.name,
+                    kind: m.kind,
+                    path,
+                    range,
+                    container: m.container,
+                },
+            ));
+        }
+    }
+
+    collected
+        .sort_by(|a, b| (a.0, a.1, &a.2, &a.3, a.4, a.5).cmp(&(b.0, b.1, &b.2, &b.3, b.4, b.5)));
+    if collected.len() > MAX_WORKSPACE_SYMBOLS {
+        collected.truncate(MAX_WORKSPACE_SYMBOLS);
+    }
+    Ok(Some(Hit::WorkspaceSymbols(
+        collected
+            .into_iter()
+            .map(|(_, _, _, _, _, _, s)| s)
+            .collect(),
+    )))
 }
 
 // Compare only paths observed by both entries. File IDs are local to one snapshot.
@@ -1162,6 +1444,8 @@ impl SharedSnapshots {
 
         let result = if is_refactor_query(&q.kind) {
             evaluate_refactor_roots(&snap_pairs, view, docs, q)
+        } else if is_workspace_symbol_query(&q.kind) {
+            evaluate_workspace_symbol_roots(&snap_pairs, docs, q)
         } else {
             let mut answer = None;
             (|| -> Answer {
@@ -1258,6 +1542,8 @@ impl Lookups {
             .chain(roots.is_none().then_some(&q.path));
         let mut answer = None;
         let refactor = is_refactor_query(&q.kind);
+        let workspace_sym = is_workspace_symbol_query(&q.kind);
+        let aggregate = refactor || workspace_sym;
         let mut collected_snaps: Vec<(String, Arc<SemanticQuerySnapshot>)> = Vec::new();
         let base_view = self.view.get_or_insert_with(|| q.input.view()).clone();
         let memo_view = MemoizedInputView::new(&base_view);
@@ -1385,7 +1671,7 @@ impl Lookups {
                 }
                 snapshot
             };
-            if refactor {
+            if aggregate {
                 collected_snaps.push((path.clone(), snapshot));
             } else {
                 match evaluate_root(&snapshot, &mut self.documents, q)? {
@@ -1399,13 +1685,17 @@ impl Lookups {
                 }
             }
         }
-        if refactor {
+        if aggregate {
             if !snapshots_mutually_consistent(&collected_snaps) {
                 self.shared
                     .evict_matching(self.revision, &q.config, &collected_snaps);
                 return Err(ErrorCode::ContentModified.into());
             }
-            evaluate_refactor_roots(&collected_snaps, &memo_view, &mut self.documents, q)
+            if workspace_sym {
+                evaluate_workspace_symbol_roots(&collected_snaps, &mut self.documents, q)
+            } else {
+                evaluate_refactor_roots(&collected_snaps, &memo_view, &mut self.documents, q)
+            }
         } else {
             Ok(answer.map(|a| a.hit))
         }

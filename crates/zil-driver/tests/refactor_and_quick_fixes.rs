@@ -1352,3 +1352,429 @@ fn formal_binding_distinguishes_call_target_from_same_name_param_across_inline_d
         "rename must not spawn external SMT/Lean solvers"
     );
 }
+
+#[test]
+fn semantic_quick_fixes_and_assist_skeletons_respect_applicability_and_safety_bans() {
+    let opts = CompileOptions::default();
+
+    // 1. Missing shared borrow `read(v)` -> verified MachineApplicable `^`, compiles clean after apply.
+    {
+        let src = "\
+fn read(x: i32^) -> i32 { return x.*; }
+fn main() -> i32 {
+    let v: i32 = 42;
+    return read(v);
+}
+";
+        let (root, view) = make_overlay(&[("main.zil", src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        assert_eq!(diag.outcome, DiagnosticOutcome::SemanticReject);
+        let arg_off = find_offset(src, "read(v)") + 5;
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            arg_off,
+            arg_off + 1,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected code actions");
+        };
+        let fix = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::MachineApplicable)
+            .unwrap_or_else(|| panic!("expected MachineApplicable borrow fix, got {actions:?}"));
+        assert!(fix.is_preferred);
+        let patched = apply_verified_edits_to_text(src, &fix.edits).expect("apply edit");
+        assert!(patched.contains("read(v^)"), "patched:\n{patched}");
+        let (r2, v2) = make_overlay(&[("main.zil", &patched)]);
+        let recheck = session.diagnose(&r2.join("main.zil"), &v2, &opts);
+        assert_eq!(recheck.outcome, DiagnosticOutcome::Success);
+    }
+
+    // 2. Missing exclusive borrow on `var v` -> NeedsConfirmation; on immutable `let v` -> rejected.
+    {
+        let mut_src = "\
+fn bump(x: i32~) -> () { x.* = 1; }
+fn main() -> i32 {
+    var v: i32 = 1;
+    bump(v);
+    return v;
+}
+";
+        let (root, view) = make_overlay(&[("main.zil", mut_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(mut_src, "bump(v)") + 5;
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 1,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let fix = actions
+            .iter()
+            .find(|a| a.title.contains("~"))
+            .unwrap_or_else(|| panic!("expected NeedsConfirmation ~ fix, got {actions:?}"));
+        assert_eq!(fix.applicability, QuickFixApplicability::NeedsConfirmation);
+        assert!(!fix.is_preferred);
+
+        let immut_src = "\
+fn bump(x: i32~) -> () { x.* = 1; }
+fn main() -> i32 {
+    let v: i32 = 1;
+    bump(v);
+    return v;
+}
+";
+        let (root2, view2) = make_overlay(&[("main.zil", immut_src)]);
+        let entry2 = root2.join("main.zil");
+        let diag2 = session.diagnose(&entry2, &view2, &opts);
+        let off2 = find_offset(immut_src, "bump(v)") + 5;
+        let RefactorOutcome::Ready {
+            result: actions2, ..
+        } = session.code_actions_at(
+            &entry2,
+            &view2,
+            &entry2,
+            off2,
+            off2 + 1,
+            diag2.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        assert!(
+            actions2
+                .iter()
+                .all(|a| !a.title.contains("~") && !a.title.contains("var")),
+            "must never auto-widen immutable `let` to `var` or emit invalid `~`: {actions2:?}"
+        );
+    }
+
+    // 3. Missing deref `.*` & assign-through-borrow `p.* = 7;` -> verified MachineApplicable.
+    {
+        let assign_src = "\
+fn set_val(p: i32~) -> () {
+    p = 7;
+}
+fn main() -> i32 { return 0; }
+";
+        let (root, view) = make_overlay(&[("main.zil", assign_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(assign_src, "7");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 1,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let fix = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::MachineApplicable)
+            .unwrap_or_else(|| panic!("expected MachineApplicable `.*` fix, got {actions:?}"));
+        let patched = apply_verified_edits_to_text(assign_src, &fix.edits).expect("apply");
+        assert!(patched.contains("p.* = 7;"), "patched:\n{patched}");
+    }
+
+    // 4. Missing struct fields -> AssistSkeleton (no fabricated values).
+    {
+        let src = "\
+struct Point { x: i32, y: i32, z: i32 }
+fn main() -> i32 {
+    let p = Point { x: 1 };
+    return p.x;
+}
+";
+        let (root, view) = make_overlay(&[("main.zil", src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(src, "Point { x: 1 }");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 5,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let skel = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::AssistSkeleton)
+            .unwrap_or_else(|| panic!("expected struct field AssistSkeleton, got {actions:?}"));
+        assert!(!skel.is_preferred);
+        let patched = apply_verified_edits_to_text(src, &skel.edits).expect("apply");
+        assert!(
+            patched.contains("y: /* TODO */") && patched.contains("z: /* TODO */"),
+            "patched:\n{patched}"
+        );
+    }
+
+    // 5. Missing match arms -> AssistSkeleton listing explicit variants, NEVER `_ =>`.
+    {
+        let src = "\
+enum Color { Red, Green, Blue }
+fn code(c: Color) -> i32 {
+    return c match {
+        Color.Red => 1,
+    };
+}
+fn main() -> i32 { return code(Color.Red); }
+";
+        let (root, view) = make_overlay(&[("main.zil", src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(src, "c match");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 7,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let skel = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::AssistSkeleton)
+            .unwrap_or_else(|| panic!("expected match arms AssistSkeleton, got {actions:?}"));
+        let patched = apply_verified_edits_to_text(src, &skel.edits).expect("apply");
+        assert!(
+            patched.contains("Color.Green => /* TODO */")
+                && patched.contains("Color.Blue => /* TODO */")
+                && !patched.contains("_ =>"),
+            "patched:\n{patched}"
+        );
+    }
+
+    // 6. Missing `impl Trait` methods -> AssistSkeleton copying exact trait signatures.
+    {
+        let src = "\
+trait Codec {
+    fn encode(self^) -> i32;
+    fn decode(self^) -> i32;
+}
+struct Packet { v: i32 }
+impl Codec for Packet {}
+fn main() -> i32 { return 0; }
+";
+        let (root, view) = make_overlay(&[("main.zil", src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(src, "impl Codec");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 10,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let skel = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::AssistSkeleton)
+            .unwrap_or_else(|| panic!("expected trait methods AssistSkeleton, got {actions:?}"));
+        let patched = apply_verified_edits_to_text(src, &skel.edits).expect("apply");
+        assert!(
+            patched.contains("fn encode(self^) -> i32")
+                && patched.contains("fn decode(self^) -> i32")
+                && patched.contains("/* TODO */"),
+            "patched:\n{patched}"
+        );
+    }
+
+    // 7. Option / ErrorUnion: `!` promoted to MachineApplicable when compatible; match skeleton otherwise.
+    {
+        let compat_src = "\
+enum Fail { Bad }
+fn work() -> i32 ! Fail { return 1; }
+fn run_ok() -> i32 ! Fail {
+    let v: i32 = work();
+    return v;
+}
+fn main() -> i32 { return 0; }
+";
+        let (root, view) = make_overlay(&[("main.zil", compat_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(compat_src, "work();");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 6,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let prop = actions
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::MachineApplicable)
+            .unwrap_or_else(|| panic!("expected MachineApplicable `!` fix, got {actions:?}"));
+        let patched = apply_verified_edits_to_text(compat_src, &prop.edits).expect("apply");
+        assert!(patched.contains("work()!;"), "patched:\n{patched}");
+
+        let plain_src = "\
+fn maybe() -> Option<i32> { return Some(1); }
+fn main() -> i32 {
+    let v: i32 = maybe();
+    return v;
+}
+";
+        let (root2, view2) = make_overlay(&[("main.zil", plain_src)]);
+        let entry2 = root2.join("main.zil");
+        let diag2 = session.diagnose(&entry2, &view2, &opts);
+        let off2 = find_offset(plain_src, "maybe();");
+        let RefactorOutcome::Ready {
+            result: actions2, ..
+        } = session.code_actions_at(
+            &entry2,
+            &view2,
+            &entry2,
+            off2,
+            off2 + 7,
+            diag2.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        assert!(
+            actions2
+                .iter()
+                .all(|a| a.applicability != QuickFixApplicability::MachineApplicable),
+            "must not auto-apply `!` in non-Option fn: {actions2:?}"
+        );
+        let skel = actions2
+            .iter()
+            .find(|a| a.applicability == QuickFixApplicability::AssistSkeleton)
+            .unwrap_or_else(|| panic!("expected Option match AssistSkeleton, got {actions2:?}"));
+        let patched2 = apply_verified_edits_to_text(plain_src, &skel.edits).expect("apply");
+        assert!(patched2.contains("match { Some(v) => v, None => /* TODO */ }"));
+    }
+
+    // 8. Safety ban: `with trust` call MUST NEVER generate a fix inserting `trust`.
+    {
+        let trust_src = "\
+fn danger() -> i32 with trust { return 1; }
+fn main() -> i32 { return danger(); }
+";
+        let (root, view) = make_overlay(&[("main.zil", trust_src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        let off = find_offset(trust_src, "danger();");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 8,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.edits.iter().all(|e| !e.new_text.contains("trust"))),
+            "must never generate `trust`-introducing fix: {actions:?}"
+        );
+    }
+
+    // 9. Explicit local type annotation assist for unannotated `let total = 1 + 2;`.
+    {
+        let src = "\
+fn main() -> i32 {
+    let total = 1 + 2;
+    return total;
+}
+";
+        let (root, view) = make_overlay(&[("main.zil", src)]);
+        let entry = root.join("main.zil");
+        let mut session = CompilationSession::new();
+        let diag = session.diagnose(&entry, &view, &opts);
+        assert_eq!(diag.outcome, DiagnosticOutcome::Success);
+        let off = find_offset(src, "total");
+        let RefactorOutcome::Ready {
+            result: actions, ..
+        } = session.code_actions_at(
+            &entry,
+            &view,
+            &entry,
+            off,
+            off + 5,
+            diag.diagnostics(),
+            &opts,
+        )
+        else {
+            panic!("expected actions");
+        };
+        let ann = actions
+            .iter()
+            .find(|a| a.title.contains(": i32"))
+            .unwrap_or_else(|| panic!("expected explicit `: i32` assist, got {actions:?}"));
+        assert_eq!(ann.applicability, QuickFixApplicability::NeedsConfirmation);
+        let patched = apply_verified_edits_to_text(src, &ann.edits).expect("apply");
+        assert!(
+            patched.contains("let total: i32 = 1 + 2;"),
+            "patched:\n{patched}"
+        );
+    }
+}

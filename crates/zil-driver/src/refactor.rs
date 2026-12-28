@@ -165,14 +165,30 @@ pub struct RenamePlan {
     pub edits: Vec<VerifiedTextEdit>,
 }
 
-/// Whether a suggested quick fix may be applied automatically or only shown as guidance.
+/// Applicability tier for quick fixes and assisted code generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickFixApplicability {
     /// Verified on an isolated temporary snapshot to resolve the target issue without
     /// introducing new errors or widening safety/mutability/domain/trust permissions.
     MachineApplicable,
-    /// Manual guidance only (never auto-applied).
-    AdvisoryOnly,
+    /// Candidate edit whose semantics are likely intended but require user confirmation.
+    NeedsConfirmation,
+    /// Assisted code skeleton (e.g. missing struct fields, match arms, trait methods)
+    /// containing explicit placeholders without fabricated values or catch-alls.
+    AssistSkeleton,
+    /// Manual guidance only (never auto-applied; carries no text edits).
+    ExplainOnly,
+}
+
+impl QuickFixApplicability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineApplicable => "machine_applicable",
+            Self::NeedsConfirmation => "needs_confirmation",
+            Self::AssistSkeleton => "assist_skeleton",
+            Self::ExplainOnly => "explain_only",
+        }
+    }
 }
 
 /// One deterministic quick fix returned by [`CompilationSession::code_actions_at`].
@@ -1238,22 +1254,24 @@ fn verify_quick_fix_with_input(
             .map(|src| normalize_input_path(&src.path));
         let d_span = d.span.map(|s| (s.start, s.end));
 
-        if d_path.as_ref() == Some(&target_norm_path) {
-            if let (Some((ts, te)), Some((ds, de))) = (target_shifted_span, d_span)
-                && ds <= te
-                && ts <= de
-            {
-                return false;
-            }
-            if d.code == target_diag.code && d.message == target_diag.message {
-                return false;
-            }
+        let overlaps_target = d_path.as_ref() == Some(&target_norm_path)
+            && matches!(
+                (target_shifted_span, d_span),
+                (Some((ts, te)), Some((ds, de))) if ds <= te && ts <= de
+            );
+        if d_path.as_ref() == Some(&target_norm_path)
+            && d.code == target_diag.code
+            && d.message == target_diag.message
+        {
+            return false;
         }
 
         let found_pre = pre_errors.iter_mut().find(|pre| {
             !pre.matched
                 && pre.path == d_path
                 && pre.code == d.code.as_str()
+                && (!overlaps_target
+                    || (pre.code != target_diag.code.as_str() && pre.message == d.message.as_str()))
                 && match (pre.shifted_span, d_span) {
                     (Some(ps), Some(ds)) => ps == ds,
                     (None, None) => pre.message == d.message.as_str(),
@@ -1691,9 +1709,597 @@ pub fn code_actions_for_snapshot(
                 }
             }
         }
+
+        // 4. Verified compiler-supplied structured suggestions (`^`, `~`, `.*`, `!`).
+        if let Some(details) = diag.details.as_deref() {
+            for sug in &details.suggestions {
+                if options.cancellation.is_cancelled() {
+                    break;
+                }
+                if sug.edits.is_empty() {
+                    continue;
+                }
+                let mut verified_edits = Vec::with_capacity(sug.edits.len());
+                let mut all_valid = true;
+                for e in &sug.edits {
+                    if e.span.file != file
+                        || e.span.start > e.span.end
+                        || e.span.end > src.text.len()
+                        || !src.text.is_char_boundary(e.span.start)
+                        || !src.text.is_char_boundary(e.span.end)
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                    let actual = &src.text[e.span.start..e.span.end];
+                    if let Some(exp) = &e.expected_text
+                        && exp != actual
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                    verified_edits.push(VerifiedTextEdit {
+                        path: src.path.clone(),
+                        file,
+                        span: e.span,
+                        expected_text: actual.to_owned(),
+                        new_text: e.replacement.clone(),
+                    });
+                }
+                if !all_valid
+                    || !edits_respect_safety_policy(&src.text, &verified_edits)
+                    || !verify_quick_fix_with_input(
+                        snapshot,
+                        entry,
+                        input,
+                        options,
+                        file,
+                        &baseline_file_diags,
+                        diag,
+                        &verified_edits,
+                    )
+                {
+                    continue;
+                }
+                let is_mut_borrow = sug.id == "insert-mut-borrow";
+                let applicability = if is_mut_borrow {
+                    QuickFixApplicability::NeedsConfirmation
+                } else {
+                    QuickFixApplicability::MachineApplicable
+                };
+                let title = sug.message.clone();
+                if seen_titles.insert(title.clone()) {
+                    actions.push(CodeActionPlan {
+                        title,
+                        kind: "quickfix",
+                        diagnostic_code: diag.code.clone(),
+                        is_preferred: applicability == QuickFixApplicability::MachineApplicable,
+                        applicability,
+                        edits: verified_edits,
+                    });
+                }
+            }
+
+            // 5. Missing struct literal fields (`AssistSkeleton` — never fabricates values).
+            if diag.code == "E-RECORD-MISSING-FIELD"
+                && !details.missing_items.is_empty()
+                && !diag.message.contains("pattern")
+                && let Some(edit) = build_missing_struct_fields_skeleton(
+                    &src.path,
+                    file,
+                    &src.text,
+                    dspan,
+                    &details.missing_items,
+                )
+                && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
+            {
+                let title = format!(
+                    "Fill missing struct fields: {}",
+                    details.missing_items.join(", ")
+                );
+                if seen_titles.insert(title.clone()) {
+                    actions.push(CodeActionPlan {
+                        title,
+                        kind: "quickfix",
+                        diagnostic_code: diag.code.clone(),
+                        is_preferred: false,
+                        applicability: QuickFixApplicability::AssistSkeleton,
+                        edits: vec![edit],
+                    });
+                }
+            }
+
+            // 6. Missing `match` arms (`AssistSkeleton` — explicit concrete patterns, never `_ =>`).
+            if diag.code == "E-MATCH-NONEXHAUSTIVE"
+                && !details.missing_items.is_empty()
+                && !details.missing_items.iter().all(|m| m == "_")
+                && let Some(edit) = build_missing_match_arms_skeleton(
+                    &src.path,
+                    file,
+                    &src.text,
+                    dspan,
+                    &details.missing_items,
+                )
+                && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
+            {
+                let concrete: Vec<&str> = details
+                    .missing_items
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| *m != "_")
+                    .collect();
+                let title = format!("Add missing match arms: {}", concrete.join(", "));
+                if seen_titles.insert(title.clone()) {
+                    actions.push(CodeActionPlan {
+                        title,
+                        kind: "quickfix",
+                        diagnostic_code: diag.code.clone(),
+                        is_preferred: false,
+                        applicability: QuickFixApplicability::AssistSkeleton,
+                        edits: vec![edit],
+                    });
+                }
+            }
+
+            // 7. Missing `impl Trait` methods (`AssistSkeleton` using trait method signatures).
+            if details.reason.as_deref() == Some("missing_trait_methods")
+                && !details.missing_items.is_empty()
+                && let Some(edit) = build_missing_trait_methods_skeleton(
+                    snapshot,
+                    &src.path,
+                    file,
+                    &src.text,
+                    dspan,
+                    diag,
+                    &details.missing_items,
+                )
+                && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
+            {
+                let title = format!(
+                    "Implement missing trait methods: {}",
+                    details.missing_items.join(", ")
+                );
+                if seen_titles.insert(title.clone()) {
+                    actions.push(CodeActionPlan {
+                        title,
+                        kind: "quickfix",
+                        diagnostic_code: diag.code.clone(),
+                        is_preferred: false,
+                        applicability: QuickFixApplicability::AssistSkeleton,
+                        edits: vec![edit],
+                    });
+                }
+            }
+
+            // 8. `Option<T>` / `T!E` handling skeleton when `!` propagation is not applicable.
+            if matches!(
+                details.reason.as_deref(),
+                Some("option_not_unwrapped" | "error_union_not_handled")
+            ) && dspan.start < dspan.end
+                && dspan.end <= src.text.len()
+                && src.text.is_char_boundary(dspan.start)
+                && src.text.is_char_boundary(dspan.end)
+            {
+                let expr_text = &src.text[dspan.start..dspan.end];
+                if !expr_text.contains('\n') && !expr_text.trim().is_empty() {
+                    let is_opt = details.reason.as_deref() == Some("option_not_unwrapped");
+                    let replacement = if is_opt {
+                        format!("({expr_text}) match {{ Some(v) => v, None => /* TODO */ }}")
+                    } else {
+                        format!("({expr_text}) match {{ .ok(v) => v, .err(e) => /* TODO */ }}")
+                    };
+                    let edit = VerifiedTextEdit {
+                        path: src.path.clone(),
+                        file,
+                        span: dspan,
+                        expected_text: expr_text.to_owned(),
+                        new_text: replacement,
+                    };
+                    if edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit)) {
+                        let title = if is_opt {
+                            "Handle `Option` explicitly with `match`".to_owned()
+                        } else {
+                            "Handle error union explicitly with `match`".to_owned()
+                        };
+                        if seen_titles.insert(title.clone()) {
+                            actions.push(CodeActionPlan {
+                                title,
+                                kind: "quickfix",
+                                diagnostic_code: diag.code.clone(),
+                                is_preferred: false,
+                                applicability: QuickFixApplicability::AssistSkeleton,
+                                edits: vec![edit],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Explicit local type annotation assist for unannotated `let`/`var` bindings
+    //    whose concrete type was uniquely inferred by the compiler.
+    if !options.cancellation.is_cancelled()
+        && let Some((title, edit)) =
+            build_inferred_local_type_annotation_assist(snapshot, &src.path, file, &src.text, range)
+        && edits_respect_safety_policy(&src.text, std::slice::from_ref(&edit))
+        && seen_titles.insert(title.clone())
+    {
+        // Verify that adding the explicit type annotation preserves compilation status.
+        if let Ok(patched_text) =
+            apply_verified_edits_to_text(&src.text, std::slice::from_ref(&edit))
+        {
+            let norm_path = normalize_input_path(&src.path);
+            let mut patched = BTreeMap::new();
+            patched.insert(
+                norm_path,
+                InputSource::from_string(patched_text, SourceOrigin::Overlay, None),
+            );
+            let patched_view = PatchedInputView {
+                base: input,
+                revision: input.revision().saturating_add(1),
+                patched,
+            };
+            let mut tmp_session = CompilationSession::new();
+            let tmp_report = tmp_session.diagnose(entry, &patched_view, options);
+            let baseline_err_count = snapshot
+                .diagnostics
+                .iter()
+                .filter(|d| d.category != ResultCategory::Success)
+                .count();
+            let new_err_count = tmp_report
+                .diagnostics()
+                .iter()
+                .filter(|d| d.category != ResultCategory::Success)
+                .count();
+            if matches!(
+                tmp_report.outcome,
+                DiagnosticOutcome::Success | DiagnosticOutcome::SemanticReject
+            ) && new_err_count <= baseline_err_count
+            {
+                actions.push(CodeActionPlan {
+                    title,
+                    kind: "refactor.rewrite",
+                    diagnostic_code: String::new(),
+                    is_preferred: false,
+                    applicability: QuickFixApplicability::NeedsConfirmation,
+                    edits: vec![edit],
+                });
+            }
+        }
     }
 
     actions
+}
+
+/// Hard safety gate applied to EVERY generated quick fix and assist edit.
+/// Forbids introducing `trust`, widening domain/effect contracts, inserting `_ =>`
+/// catch-all arms, or silently changing `let` to `var`.
+fn edits_respect_safety_policy(old_text: &str, edits: &[VerifiedTextEdit]) -> bool {
+    if edits.is_empty() {
+        return false;
+    }
+    for edit in edits {
+        if edit.span.start > edit.span.end
+            || edit.span.end > old_text.len()
+            || !old_text.is_char_boundary(edit.span.start)
+            || !old_text.is_char_boundary(edit.span.end)
+        {
+            return false;
+        }
+        if old_text[edit.span.start..edit.span.end] != edit.expected_text {
+            return false;
+        }
+        if edit.new_text.contains("_ =>")
+            || edit.new_text.contains("with @")
+            || edit.new_text.contains("with trust")
+        {
+            return false;
+        }
+        if edit.expected_text.trim() == "let" && edit.new_text.trim() == "var" {
+            return false;
+        }
+    }
+    let Ok(new_text) = apply_verified_edits_to_text(old_text, edits) else {
+        return false;
+    };
+    count_trust_keyword(&new_text) <= count_trust_keyword(old_text)
+}
+
+fn find_matching_closing_brace(
+    text: &str,
+    start_search: usize,
+    limit_end: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let end = limit_end.min(bytes.len());
+    let mut i = start_search.min(end);
+    let mut open_pos = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < end {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < end && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < end {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if depth == 0 {
+                open_pos = Some(i);
+            }
+            depth += 1;
+        } else if b == b'}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                return open_pos.map(|o| (o, i));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn line_indent_at(text: &str, byte_offset: usize) -> &str {
+    let before = &text[..byte_offset.min(text.len())];
+    let line_start = before.rfind('\n').map_or(0, |n| n + 1);
+    let line = &text[line_start..byte_offset.min(text.len())];
+    let ws_len = line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &line[..ws_len]
+}
+
+fn build_missing_struct_fields_skeleton(
+    path: &Path,
+    file: FileId,
+    text: &str,
+    dspan: Span,
+    missing: &[String],
+) -> Option<VerifiedTextEdit> {
+    let (open_brace, close_brace) = find_matching_closing_brace(text, dspan.start, dspan.end)?;
+    let inside = &text[open_brace + 1..close_brace];
+    let trimmed = inside.trim_end();
+    let is_multiline = inside.contains('\n');
+    let needs_comma = !trimmed.is_empty() && !trimmed.ends_with(',');
+    let new_text = if is_multiline {
+        let base_indent = line_indent_at(text, close_brace);
+        let field_indent = format!("{base_indent}    ");
+        let mut out = String::new();
+        if needs_comma {
+            out.push(',');
+        }
+        if !inside.ends_with('\n') && !trimmed.is_empty() {
+            out.push('\n');
+        }
+        for name in missing {
+            out.push_str(&format!("{field_indent}{name}: /* TODO */,\n"));
+        }
+        out.push_str(base_indent);
+        out
+    } else {
+        let mut out = String::new();
+        if needs_comma {
+            out.push_str(", ");
+        } else if !trimmed.is_empty() && !inside.ends_with(' ') {
+            out.push(' ');
+        }
+        let entries: Vec<String> = missing
+            .iter()
+            .map(|name| format!("{name}: /* TODO */"))
+            .collect();
+        out.push_str(&entries.join(", "));
+        if trimmed.is_empty() {
+            out = format!(" {out} ");
+        } else {
+            out.push(' ');
+        }
+        out
+    };
+    let insert_at = open_brace + 1 + trimmed.len();
+    let replace_end = close_brace;
+    let expected = text.get(insert_at..replace_end)?.to_owned();
+    Some(VerifiedTextEdit {
+        path: path.to_path_buf(),
+        file,
+        span: Span::new(file, insert_at, replace_end),
+        expected_text: expected,
+        new_text,
+    })
+}
+
+fn build_missing_match_arms_skeleton(
+    path: &Path,
+    file: FileId,
+    text: &str,
+    dspan: Span,
+    missing: &[String],
+) -> Option<VerifiedTextEdit> {
+    let concrete: Vec<&str> = missing
+        .iter()
+        .map(String::as_str)
+        .filter(|m| *m != "_")
+        .collect();
+    if concrete.is_empty() {
+        return None;
+    }
+    let (open_brace, close_brace) = find_matching_closing_brace(text, dspan.start, dspan.end)?;
+    let inside = &text[open_brace + 1..close_brace];
+    let trimmed = inside.trim_end();
+    let base_indent = line_indent_at(text, close_brace);
+    let arm_indent = format!("{base_indent}    ");
+    let needs_comma = !trimmed.is_empty() && !trimmed.ends_with(',');
+    let insert_at = open_brace + 1 + trimmed.len();
+    let expected = text.get(insert_at..close_brace)?.to_owned();
+    let mut new_text = String::new();
+    if needs_comma {
+        new_text.push(',');
+    }
+    new_text.push('\n');
+    for pat in concrete {
+        new_text.push_str(&format!("{arm_indent}{pat} => /* TODO */,\n"));
+    }
+    new_text.push_str(base_indent);
+    Some(VerifiedTextEdit {
+        path: path.to_path_buf(),
+        file,
+        span: Span::new(file, insert_at, close_brace),
+        expected_text: expected,
+        new_text,
+    })
+}
+
+fn build_missing_trait_methods_skeleton(
+    snapshot: &SemanticQuerySnapshot,
+    path: &Path,
+    file: FileId,
+    text: &str,
+    dspan: Span,
+    diag: &Diagnostic,
+    missing: &[String],
+) -> Option<VerifiedTextEdit> {
+    let (open_brace, close_brace) = find_matching_closing_brace(text, dspan.start, dspan.end)?;
+    let inside = &text[open_brace + 1..close_brace];
+    let trimmed = inside.trim_end();
+    let base_indent = line_indent_at(text, close_brace);
+    let method_indent = format!("{base_indent}    ");
+    let body_indent = format!("{method_indent}    ");
+
+    // Extract exact method signatures from `RequiredBy` related spans when available.
+    let mut headers: Vec<String> = Vec::new();
+    for rel in &diag.related {
+        if rel.role != zil_base::DiagnosticRole::RequiredBy {
+            continue;
+        }
+        if let Some(sp) = rel.span
+            && let Some(rsrc) = snapshot.source(sp.file)
+            && let Some(raw) = slice_span_text(&rsrc.text, sp)
+        {
+            let sig = raw.split([';', '{']).next().unwrap_or(raw).trim();
+            if sig.starts_with("fn ") || sig.starts_with("pub fn ") {
+                let normalized = sig.strip_prefix("pub ").unwrap_or(sig);
+                if !normalized.contains("with trust") {
+                    headers.push(normalized.to_owned());
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        for name in missing {
+            headers.push(format!("fn {name}(self^)"));
+        }
+    }
+
+    let insert_at = open_brace + 1 + trimmed.len();
+    let expected = text.get(insert_at..close_brace)?.to_owned();
+    let mut new_text = String::new();
+    if !trimmed.is_empty() {
+        new_text.push('\n');
+    }
+    new_text.push('\n');
+    for header in headers {
+        new_text.push_str(&format!(
+            "{method_indent}{header} {{\n{body_indent}/* TODO */\n{method_indent}}}\n"
+        ));
+    }
+    new_text.push_str(base_indent);
+    Some(VerifiedTextEdit {
+        path: path.to_path_buf(),
+        file,
+        span: Span::new(file, insert_at, close_brace),
+        expected_text: expected,
+        new_text,
+    })
+}
+
+fn build_inferred_local_type_annotation_assist(
+    snapshot: &SemanticQuerySnapshot,
+    path: &Path,
+    file: FileId,
+    text: &str,
+    range: Span,
+) -> Option<(String, VerifiedTextEdit)> {
+    let locals = snapshot.index().local_symbols_at(file, range.start);
+    let target = locals.into_iter().find(|loc| {
+        loc.location.file == file
+            && loc.location.selection_span.start <= range.end
+            && range.start <= loc.location.selection_span.end
+    })?;
+    let ty_str = target.ty.as_str();
+    if ty_str.is_empty()
+        || ty_str.contains('?')
+        || ty_str.contains("<error>")
+        || ty_str.contains("closure")
+        || ty_str.contains("impl ")
+    {
+        return None;
+    }
+    let name_span = target.location.selection_span;
+    if name_span.end > text.len()
+        || !text.is_char_boundary(name_span.start)
+        || !text.is_char_boundary(name_span.end)
+    {
+        return None;
+    }
+    let before = text[..name_span.start].trim_end();
+    if !(before.ends_with("let") || before.ends_with("var")) {
+        return None;
+    }
+    let after = &text[name_span.end..];
+    if after.trim_start().starts_with(':') {
+        return None;
+    }
+    let title = format!("Add explicit type annotation `: {ty_str}`");
+    let edit = VerifiedTextEdit {
+        path: path.to_path_buf(),
+        file,
+        span: Span::new(file, name_span.end, name_span.end),
+        expected_text: String::new(),
+        new_text: format!(": {ty_str}"),
+    };
+    Some((title, edit))
 }
 
 impl CompilationSession {
