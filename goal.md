@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化借用/移动诊断（C4）、多文件联合诊断（E4–E6.1）、跨文件跳转/悬停/补全（E7–E8）、Windows 定位（`94fc82d`）、双平台显式 LSP CI 与产品门（E9 `3db1ad4`）及 Node 22/24 TAP 兼容（`8b7f0b8`） | 推进 **E10** LSP 非阻塞响应与增量提速、**E11** 引用/重命名/快速修复、**G10.11** 终签及 **G1.8** 查缺补漏 | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化借用/移动诊断（C4）、多文件联合诊断（E4–E6.1）、跨文件跳转/悬停/补全（E7–E8）、Windows 定位（`94fc82d`）、双平台显式 LSP CI 与产品门（E9 `3db1ad4`）、Node 22/24 TAP 兼容（`8b7f0b8`）与 E10 非阻塞交互提速（`daa032c`） | 推进 **G10.16** 终审收口、**G10.11** 终签及 **G1.8** 查缺补漏 | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.16** | LSP 与错误诊断专项终态交付（引用/安全重命名/快速修复/结构化诊断/显式证明接入/真实编辑器联验） | [zil-lang/zil#301](https://github.com/zil-lang/zil/pull/301) | 🔄 统一候选已提交（`4ffc42f37`），双平台门禁、真实 Neovim 联验与 Release 交互/CLI 性能核验通过，待 Boss 终审批准合入 | Boss 终审批准合入，结束 LSP 与错误诊断专项 |
+| **G10.16** | LSP 与错误诊断专项终态交付（引用/安全重命名/快速修复/结构化诊断/显式证明接入/真实编辑器联验） | [zil-lang/zil#301](https://github.com/zil-lang/zil/pull/301) | 🔄 终审 5 项返工（P0-1/2/3、P1-1/2）已收口于 `9cf0baca5`（Tree `b40f4ab4`），Release 真实 LSP 产品门、Neovim 端到端联验与双平台 CI 全部通过，待 Boss 终审批准合入 | Boss 终审批准合入，结束 LSP 与错误诊断专项 |
 
 ---
 
@@ -61,7 +61,6 @@
 | 多文件未保存联合诊断、文件监听与多入口生命周期（E4–E6.1） | G10 | [#287](https://github.com/zil-lang/zil/pull/287) | `46be14e` |
 | 统一工程 `InputView` 快照、一致读复核与路径漂移重试（C3 / `G10.14`） | G10 | [#286](https://github.com/zil-lang/zil/pull/286) | `171c212` |
 | 形式化单记录失败归属、条款定位、真实计量与观测图增量同步返工（F1 / `G10.11`） | G6 / G10 | [#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | `9853852` |
-| 统一 `ResourceLimit` 分类与编译任务及时取消（C1、C2 / `G10.13`） | G10 | [#289](https://github.com/zil-lang/zil/pull/289) | `0670bb3` |
 
 ---
 
