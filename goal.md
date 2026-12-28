@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签；后续二层形式化架构重构与编辑器证明接入单列推进 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.17** | 开发体验与智能编程支持（E12–E16：诊断准确性重构、终端渲染器、LLM `compact-json`、分层快速修复/辅助骨架与 5 项高频 LSP 能力） | `feat/developer-experience` / [#303](https://github.com/zil-lang/zil/pull/303) | 🔄 已提交正式 PR（`76de221`，5 个逻辑提交），等待 Boss 独立验收批准后合入 | Boss 独立复验诊断准确性、渲染/JSON 契约、LSP 能力、隔离与性能门禁并批准合入 |
+| **G10.17** | 开发体验与智能编程支持（E12–E16：诊断准确性重构、终端渲染器、LLM `compact-json`、分层快速修复/辅助骨架与 5 项高频 LSP 能力） | `feat/developer-experience` / [#303](https://github.com/zil-lang/zil/pull/303) | 🔄 已完成终验返工并推送至正式 PR（`9654d12`，8 个逻辑提交），等待 Boss 独立复验批准后合入 | Boss 独立复验诊断准确性、渲染/JSON 契约、LSP 能力、隔离与性能门禁并批准合入 |
 
 ---
 
