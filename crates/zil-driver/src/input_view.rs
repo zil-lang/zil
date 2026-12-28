@@ -395,6 +395,8 @@ pub(crate) enum InputConsistencyError {
     Drift(PathBuf),
     /// A transient I/O error occurred while re-validating an observed file.
     Io(PathBuf, String),
+    /// Re-validating an observed file exceeded a configured resource limit.
+    ResourceLimit(PathBuf, String),
 }
 
 impl InputConsistencyError {
@@ -417,6 +419,7 @@ impl InputConsistencyError {
                 format!("failed to read {}: {msg}", path.display()),
                 None,
             ),
+            Self::ResourceLimit(path, msg) => InputError::ResourceLimit(msg).into_diagnostic(&path),
         }
     }
 }
@@ -433,8 +436,8 @@ struct RecordedInputState {
 ///
 /// Guarantees that:
 /// 1. Repeated `canonicalize`, `file_state`, `is_dir`, and `read_file` queries
-///    for the same path within a single diagnosis request observe identical
-///    results (even across parallel read workers).
+///    for the same path within a single request observe identical results (even
+///    across parallel read workers or multi-root queries).
 /// 2. [`Self::verify_consistent`] re-validates ONLY the paths actually observed
 ///    during this request (`O(|observed|)`, zero full-repo scans) before any
 ///    diagnostics, semantic snapshots, observed-dependency graphs, or disk
@@ -442,6 +445,44 @@ struct RecordedInputState {
 pub(crate) struct RecordedInputView<'a> {
     inner: &'a dyn InputView,
     state: Mutex<RecordedInputState>,
+}
+
+/// Public request-scoped memoizing [`InputView`] adapter that deduplicates
+/// `canonicalize`, `file_state`, `is_dir`, and `read_file` observations across
+/// shared dependencies in multi-root queries or coalesced in-flight freshness
+/// checks.
+pub struct MemoizedInputView<'a> {
+    recorded: RecordedInputView<'a>,
+}
+
+impl<'a> MemoizedInputView<'a> {
+    pub fn new(inner: &'a dyn InputView) -> Self {
+        Self {
+            recorded: RecordedInputView::new(inner),
+        }
+    }
+}
+
+impl InputView for MemoizedInputView<'_> {
+    fn revision(&self) -> u64 {
+        self.recorded.revision()
+    }
+
+    fn canonicalize(&self, path: &Path) -> PathBuf {
+        self.recorded.canonicalize(path)
+    }
+
+    fn file_state(&self, path: &Path) -> InputFileState {
+        self.recorded.file_state(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.recorded.is_dir(path)
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<InputSource, InputError> {
+        self.recorded.read_file(path, max_bytes)
+    }
 }
 
 impl<'a> RecordedInputView<'a> {
@@ -483,7 +524,7 @@ impl<'a> RecordedInputView<'a> {
 
 /// Immutable snapshot of every `InputView` observation made during a request.
 /// Reused both for pre-commit drift checking (C3.1/C3.3) and O(|observed|)
-/// semantic-query cache hit validation (E7).
+/// semantic-query cache hit validation (E7/E10).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordedObservations {
     canon: BTreeMap<PathBuf, PathBuf>,
@@ -502,8 +543,9 @@ impl RecordedObservations {
     }
 
     /// Re-validates every previously observed path against `input` while checking
-    /// `cancel` before and after each read. Returns `Ok(false)` when cancelled,
-    /// `Ok(true)` when all observed inputs still match.
+    /// `cancel` before and after each read. Confirmed drift on any observed input
+    /// always takes precedence over transient `Io`/`ResourceLimit` failures on
+    /// other files. Returns `Ok(false)` when cancelled, `Ok(true)` when consistent.
     pub(crate) fn verify_against_with_cancel(
         &self,
         input: &dyn InputView,
@@ -555,6 +597,7 @@ impl RecordedObservations {
             }
         }
 
+        let mut first_unavailable: Option<InputConsistencyError> = None;
         for (path, (max_bytes, expected_res)) in &self.files {
             if is_cancelled() {
                 return Ok(false);
@@ -574,7 +617,16 @@ impl RecordedObservations {
                                 && fresh.fingerprint == src.fingerprint
                                 && fresh.version == src.version => {}
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
@@ -598,7 +650,16 @@ impl RecordedObservations {
                     }
                     match read_res {
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -607,16 +668,25 @@ impl RecordedObservations {
             }
         }
 
-        Ok(!is_cancelled())
+        if is_cancelled() {
+            return Ok(false);
+        }
+        if let Some(err) = first_unavailable {
+            return Err(err);
+        }
+        Ok(true)
     }
 
-    /// Cache-reuse variant of [`Self::verify_against_with_cancel`] (E7.6):
+    /// Cache-reuse variant of [`Self::verify_against_with_cancel`] (E7.6/E10):
     /// verifies that every observed canonical path, file state, directory state,
-    /// source origin, and content fingerprint still matches `input`. When ALL
-    /// semantic inputs match and ONLY editor buffer version numbers changed,
-    /// returns `Ok(CacheReuseCheck::ContentMatchVersions(updated))` so the caller
-    /// can update snapshot metadata while reusing the immutable `SemanticIndex`
-    /// with zero re-parse or re-typecheck.
+    /// source origin, and content fingerprint still matches `input`.
+    ///
+    /// - Confirmed `Drift` on ANY observed input always takes precedence over
+    ///   transient `Io`/`ResourceLimit` errors on other inputs (never short-circuits
+    ///   on the first unreadable/oversized file).
+    /// - Never trusts OS metadata (`len`/`mtime`/`ctime`/`ino`) alone to skip
+    ///   content verification, because shared memory mappings (`MAP_SHARED` `mmap`)
+    ///   can mutate file bytes without changing stat metadata.
     pub(crate) fn verify_for_cache_reuse_with_cancel(
         &self,
         input: &dyn InputView,
@@ -669,6 +739,8 @@ impl RecordedObservations {
         }
 
         let mut updated_versions: BTreeMap<PathBuf, Option<i32>> = BTreeMap::new();
+        let mut first_unavailable: Option<InputConsistencyError> = None;
+
         for (path, (max_bytes, expected_res)) in &self.files {
             if is_cancelled() {
                 return Ok(CacheReuseCheck::Cancelled);
@@ -692,7 +764,16 @@ impl RecordedObservations {
                             }
                         }
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
                     }
@@ -714,7 +795,16 @@ impl RecordedObservations {
                     }
                     match read_res {
                         Err(InputError::Io(msg)) => {
-                            return Err(InputConsistencyError::Io(path.clone(), msg));
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::Io(path.clone(), msg));
+                            }
+                        }
+                        Err(InputError::ResourceLimit(msg)) => {
+                            if first_unavailable.is_none() {
+                                first_unavailable =
+                                    Some(InputConsistencyError::ResourceLimit(path.clone(), msg));
+                            }
                         }
                         Err(fresh_err) if fresh_err == *expected_err => {}
                         _ => return Err(InputConsistencyError::Drift(path.clone())),
@@ -725,6 +815,9 @@ impl RecordedObservations {
 
         if is_cancelled() {
             return Ok(CacheReuseCheck::Cancelled);
+        }
+        if let Some(err) = first_unavailable {
+            return Err(err);
         }
         if updated_versions.is_empty() {
             Ok(CacheReuseCheck::Exact)
@@ -741,6 +834,61 @@ impl RecordedObservations {
             }
         }
         next
+    }
+
+    /// Returns every observed path whose canonical alias, existence, directory status,
+    /// or non-overlay file content drifted against `input`, paired with whether the path
+    /// currently exists (`true`) or is missing (`false`).
+    pub(crate) fn drifted_disk_paths(&self, input: &dyn InputView) -> Vec<(PathBuf, bool)> {
+        let mut drifted: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for (path, expected) in &self.canon {
+            let current = input.canonicalize(path);
+            if current != *expected {
+                drifted.insert(path.clone(), input.file_state(&current).exists());
+            }
+        }
+        for (path, expected_state) in &self.file_states {
+            let current = input.file_state(path);
+            if current != *expected_state {
+                drifted.insert(path.clone(), current.exists());
+            }
+        }
+        for (path, expected_is_dir) in &self.dir_states {
+            if input.is_dir(path) != *expected_is_dir {
+                drifted.insert(path.clone(), input.file_state(path).exists());
+            }
+        }
+        for (path, (max_bytes, expected_res)) in &self.files {
+            match expected_res {
+                Ok(src) => {
+                    if src.origin == SourceOrigin::EmbeddedStd {
+                        continue;
+                    }
+                    match input.read_file(path, *max_bytes) {
+                        Ok(fresh)
+                            if fresh.origin == src.origin
+                                && fresh.fingerprint == src.fingerprint => {}
+                        _ => {
+                            drifted.insert(path.clone(), input.file_state(path).exists());
+                        }
+                    }
+                }
+                Err(InputError::NotFound) => {
+                    let current = input.file_state(path);
+                    if current != InputFileState::Missing {
+                        drifted.insert(path.clone(), current.exists());
+                    }
+                }
+                Err(InputError::Io(_)) => {}
+                Err(expected_err) => match input.read_file(path, *max_bytes) {
+                    Err(fresh_err) if fresh_err == *expected_err => {}
+                    _ => {
+                        drifted.insert(path.clone(), input.file_state(path).exists());
+                    }
+                },
+            }
+        }
+        drifted.into_iter().collect()
     }
 }
 

@@ -73,9 +73,9 @@ PRODUCT_SUITES: tuple[SuiteSpec, ...] = (
         name="navigation-project",
         script="crates/zil-ide/tests/navigation-project.mjs",
         kind="tap",
-        min_executed=6,
-        min_passed_linux_nonroot=6,
-        min_passed_other=4,
+        min_executed=10,
+        min_passed_linux_nonroot=10,
+        min_passed_other=8,
         allow_skip_on_non_linux=True,
     ),
     SuiteSpec(

@@ -21,10 +21,10 @@ mod verified_program;
 pub use body_pipeline::{BodyCompileError, build_body_source_native, verify_body_program};
 pub use input_view::{
     DiagnosticCoverage, DiagnosticOutcome, DiagnosticReport, FsInputView, InputError,
-    InputFileState, InputSource, InputView, OverlayEntry, OverlayInputView, SourceIdentity,
-    SourceOrigin, normalize_input_path,
+    InputFileState, InputSource, InputView, MemoizedInputView, OverlayEntry, OverlayInputView,
+    SourceIdentity, SourceOrigin, normalize_input_path,
 };
-use input_view::{InputConsistencyError, RecordedInputView};
+use input_view::{InputConsistencyError, RecordedInputView, RecordedObservations};
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
 pub use prove::{
@@ -35,9 +35,55 @@ pub use semantic_query::{
     CompletionCandidate, CompletionOptions, CompletionOutcome, CompletionResult, CompletionTrigger,
     CompletionUnavailableReason, CompletionVisibility, DefinitionResult, GenericInstantiation,
     HoverResult, SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot,
-    SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SymbolId, SymbolKind,
-    SymbolLocation, SymbolRecord, TypeQueryResult,
+    SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SnapshotFreshness, SymbolId,
+    SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
+
+/// Real-time execution phase of an active [`CompilationSession::diagnose`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActiveVerifyPhase {
+    Idle = 0,
+    Frontend = 1,
+    PostTypeck = 2,
+    Layer1Verify = 3,
+}
+
+impl ActiveVerifyPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "none",
+            Self::Frontend => "frontend",
+            Self::PostTypeck => "post_typeck",
+            Self::Layer1Verify => "layer1_verify",
+        }
+    }
+}
+
+/// Lock-free atomic phase tracker shared between a background `diagnose` worker
+/// and foreground LSP telemetry.
+#[derive(Clone, Debug, Default)]
+pub struct VerifyPhaseTracker(Arc<std::sync::atomic::AtomicU8>);
+
+impl VerifyPhaseTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, phase: ActiveVerifyPhase) {
+        self.0
+            .store(phase as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn current(&self) -> ActiveVerifyPhase {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => ActiveVerifyPhase::Frontend,
+            2 => ActiveVerifyPhase::PostTypeck,
+            3 => ActiveVerifyPhase::Layer1Verify,
+            _ => ActiveVerifyPhase::Idle,
+        }
+    }
+}
 pub use verified_program::{
     ContextKey, DeploymentResult, FrontendResult, SourceModuleSnapshot, SourceSnapshot,
     VerifiedProgram,
@@ -1250,6 +1296,55 @@ impl CompilationSession {
         options: &CompileOptions,
         observer: &mut dyn FnMut(&QueryEvent),
     ) -> DiagnosticReport {
+        self.diagnose_inner(entry, input, options, observer, None, None)
+    }
+
+    /// Variant of [`Self::diagnose`] that also forwards [`QueryEvent`] observations
+    /// and invokes `on_snapshot` as soon as a same-revision immutable
+    /// [`SemanticQuerySnapshot`] is ready (prior to Layer-1 safety solving and
+    /// verification), allowing interactive IDE queries to answer without blocking
+    /// on `Verify` or cloning the session.
+    pub fn diagnose_with_snapshot_hook(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        on_snapshot: &mut dyn FnMut(Arc<SemanticQuerySnapshot>),
+    ) -> DiagnosticReport {
+        self.diagnose_inner(entry, input, options, observer, Some(on_snapshot), None)
+    }
+
+    /// Variant of [`Self::diagnose_with_snapshot_hook`] that also reports real-time
+    /// execution phases into `phase` for accurate foreground telemetry.
+    pub fn diagnose_with_snapshot_and_phase_hook(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        on_snapshot: &mut dyn FnMut(Arc<SemanticQuerySnapshot>),
+        phase: VerifyPhaseTracker,
+    ) -> DiagnosticReport {
+        self.diagnose_inner(
+            entry,
+            input,
+            options,
+            observer,
+            Some(on_snapshot),
+            Some(phase),
+        )
+    }
+
+    fn diagnose_inner<'f>(
+        &mut self,
+        entry: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        observer: &mut dyn FnMut(&QueryEvent),
+        mut on_snapshot: Option<&mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+        phase_tracker: Option<VerifyPhaseTracker>,
+    ) -> DiagnosticReport {
         const MAX_DRIFT_RETRIES: usize = 2;
 
         let telemetry = zil_base::telemetry::InvocationScope::begin();
@@ -1262,7 +1357,7 @@ impl CompilationSession {
         };
 
         let make_non_committable = |canon_entry: PathBuf,
-                                    meta: DiagnosisMeta,
+                                    meta: DiagnosisMeta<'_, '_>,
                                     diag: Diagnostic,
                                     counts: zil_base::telemetry::InvocationCounts|
          -> DiagnosticReport {
@@ -1318,10 +1413,27 @@ impl CompilationSession {
             }
         };
 
+        struct PhaseResetGuard(Option<VerifyPhaseTracker>);
+        impl Drop for PhaseResetGuard {
+            fn drop(&mut self) {
+                if let Some(tracker) = &self.0 {
+                    tracker.set(ActiveVerifyPhase::Idle);
+                }
+            }
+        }
+        let _phase_guard = PhaseResetGuard(phase_tracker.clone());
+
         for attempt in 0..=MAX_DRIFT_RETRIES {
             let recorded = RecordedInputView::new(input);
             let canon_entry = recorded.canonicalize(entry);
-            let mut meta = DiagnosisMeta::default();
+            let mut meta = DiagnosisMeta {
+                entry: canon_entry.clone(),
+                revision,
+                on_snapshot: on_snapshot.as_deref_mut(),
+                phase_tracker: phase_tracker.clone(),
+                ..DiagnosisMeta::default()
+            };
+            meta.set_phase(ActiveVerifyPhase::Frontend);
 
             if diag_opts.cancellation.is_cancelled() {
                 let diag = Diagnostic::new(
@@ -1449,7 +1561,10 @@ impl CompilationSession {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            let check_consistent = || recorded.verify_consistent();
+            let check_consistent = || {
+                recorded.verify_consistent()?;
+                Ok(Arc::new(recorded.observations()))
+            };
             let mut report = match self.prepare_verified_with_input(
                 &entry_unit,
                 Some(&entry_dir),
@@ -1584,8 +1699,7 @@ impl CompilationSession {
             self.session_frontend_totals.add_assign(meta.frontend_stats);
             if coverage != DiagnosticCoverage::NonCommittable
                 && let Some(captured_index) = meta.captured_semantic_index.take()
-            {
-                self.seed_semantic_query_from_diagnose(
+                && let Some(seeded_snap) = self.seed_semantic_query_from_diagnose(
                     &canon_entry,
                     revision,
                     snapshot_fingerprint,
@@ -1596,7 +1710,11 @@ impl CompilationSession {
                     outcome,
                     &report.diagnostics,
                     captured_index,
-                );
+                )
+                && meta.early_published_fp != Some(snapshot_fingerprint)
+                && let Some(hook) = meta.on_snapshot.as_deref_mut()
+            {
+                hook(seeded_snap);
             }
             return DiagnosticReport {
                 entry: canon_entry,
@@ -1610,7 +1728,7 @@ impl CompilationSession {
             };
         }
 
-        unreachable!("diagnose_with_observer loop always returns on final attempt")
+        unreachable!("diagnose_inner loop always returns on final attempt")
     }
 
     /// Runs the shared Layer-1 compilation pipeline (`Syntax -> CT -> Typeck ->
@@ -1647,8 +1765,10 @@ impl CompilationSession {
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
-        meta: Option<&mut DiagnosisMeta>,
-        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
+        meta: Option<&mut DiagnosisMeta<'_, '_>>,
+        consistency_check: Option<
+            &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+        >,
     ) -> FrontendResult {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
         let mut res = self.prepare_verified_inner(
@@ -1680,8 +1800,10 @@ impl CompilationSession {
         retain_sources: bool,
         observer: &mut dyn FnMut(&QueryEvent),
         input: &dyn InputView,
-        mut meta: Option<&mut DiagnosisMeta>,
-        consistency_check: Option<&dyn Fn() -> Result<(), InputConsistencyError>>,
+        mut meta: Option<&mut DiagnosisMeta<'_, '_>>,
+        consistency_check: Option<
+            &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+        >,
     ) -> FrontendResult {
         let start = Instant::now();
         let mut report = CompileReport::new(source);
@@ -2395,23 +2517,44 @@ impl CompilationSession {
                         Arc::clone(&s.cert),
                         s.observed_baseline.clone(),
                         s.semantic_index.clone(),
+                        s.scope_key == inc_scope_key,
                     )
                 });
             let from_disk = mem_candidate.is_none();
             let candidate = mem_candidate.or_else(|| {
                 options.semantic_cache.as_deref().and_then(|dir| {
-                    semantic_cache::read_disk_semantic_candidate(dir, program_sem_key)
-                        .map(|(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None))
+                    semantic_cache::read_disk_semantic_candidate(dir, program_sem_key).map(
+                        |(m, sm, c)| (Arc::new(m), Arc::new(sm), Arc::new(c), None, None, false),
+                    )
                 })
             });
             let analysis_steps = options.limits.max_analysis_steps as u64;
-            if let Some((cand_mod, cand_smap, cand_cert, cand_obs, cand_sem_idx)) = candidate {
+            if let Some((
+                cand_mod,
+                cand_smap,
+                cand_cert,
+                cand_obs,
+                cand_sem_idx,
+                cand_scope_matches,
+            )) = candidate
+            {
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Verify, start);
                 }
                 let fidelity_ok =
                     check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
                 if fidelity_ok {
+                    if let Some(m) = meta.as_deref_mut()
+                        && let Err(abort) = maybe_publish_fast_path_a_early_cold(
+                            m,
+                            cand_scope_matches,
+                            &cand_sem_idx,
+                            &options.cancellation,
+                            consistency_check,
+                        )
+                    {
+                        return stop_early_publish_abort(report, Phase::Verify, start, abort);
+                    }
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
                     }
@@ -2663,7 +2806,7 @@ impl CompilationSession {
                     Vec::new()
                 };
             let mut used_incremental = false;
-            let mut captured_idx = None;
+            let mut captured_idx: Option<Arc<zil_typeck::semantic_index::SemanticIndex>> = None;
             let mut lowered = if let Some((
                 ref base_recs,
                 ref base_mod,
@@ -2684,13 +2827,8 @@ impl CompilationSession {
                     });
                     // E7.9: bind `prev_index` strictly to the exact verified compilation
                     // baseline selected above (never an unrelated fast/partial query index).
-                    let capture =
-                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                            modules: &sem_inputs,
-                            prev_index: base_sem_index.as_deref(),
-                            out: &mut captured_idx,
-                        });
-                    match zil_typeck::lower_program_with_semantic_capture(
+                    let mut exact_incremental_error = false;
+                    let inc_res = lower_program_for_session(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
@@ -2701,9 +2839,15 @@ impl CompilationSession {
                             reusable_modules: &reusable,
                         }),
                         obs_ctx,
-                        Some(&options.cancellation),
-                        capture,
-                    ) {
+                        &options.cancellation,
+                        &sem_inputs,
+                        base_sem_index.as_deref(),
+                        &mut captured_idx,
+                        Some(&mut exact_incremental_error),
+                        &mut meta,
+                        consistency_check,
+                    );
+                    match inc_res {
                         Ok(l) => {
                             used_incremental = l.reused_fns > 0;
                             l
@@ -2716,11 +2860,26 @@ impl CompilationSession {
                                     | ResultCategory::ResourceLimit
                                     | ResultCategory::InfraError
                             ) {
-                                report.phase = Phase::Types;
-                                report.status = cat;
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
+                                return stop_types_error_cold(
+                                    report,
+                                    cat,
+                                    diags,
+                                    start,
+                                    &mut meta,
+                                    &mut captured_idx,
+                                    false,
+                                );
+                            }
+                            if exact_incremental_error {
+                                return stop_types_error_cold(
+                                    report,
+                                    cat,
+                                    diags,
+                                    start,
+                                    &mut meta,
+                                    &mut captured_idx,
+                                    true,
+                                );
                             }
                             // Fail-closed: run a fresh lowering for exact diagnostics.
                             // Only treat this as an incremental candidate rejection (and purge
@@ -2734,21 +2893,19 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            let fresh_capture = (!sem_inputs.is_empty()).then(|| {
-                                zil_typeck::SemanticCaptureInput {
-                                    modules: &sem_inputs,
-                                    prev_index: None,
-                                    out: &mut captured_idx,
-                                }
-                            });
-                            match zil_typeck::lower_program_with_semantic_capture(
+                            match lower_program_for_session(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
                                 None,
                                 fresh_obs_ctx,
-                                Some(&options.cancellation),
-                                fresh_capture,
+                                &options.cancellation,
+                                &sem_inputs,
+                                None,
+                                &mut captured_idx,
+                                None,
+                                &mut meta,
+                                consistency_check,
                             ) {
                                 Ok(l) => {
                                     report.candidate_rejections += 1;
@@ -2764,11 +2921,16 @@ impl CompilationSession {
                                     l
                                 }
                                 Err(diags) => {
-                                    report.phase = Phase::Types;
-                                    report.status = highest_category(&diags);
-                                    report.diagnostics = diags;
-                                    report.seconds = start.elapsed().as_secs_f64();
-                                    return FrontendResult::Stopped(report);
+                                    let fcat = highest_category(&diags);
+                                    return stop_types_error_cold(
+                                        report,
+                                        fcat,
+                                        diags,
+                                        start,
+                                        &mut meta,
+                                        &mut captured_idx,
+                                        true,
+                                    );
                                 }
                             }
                         }
@@ -2781,28 +2943,32 @@ impl CompilationSession {
                         prev: None,
                         suspend_summaries: curr_suspend_summaries.as_ref(),
                     });
-                    let capture =
-                        (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                            modules: &sem_inputs,
-                            prev_index: None,
-                            out: &mut captured_idx,
-                        });
-                    match zil_typeck::lower_program_with_semantic_capture(
+                    match lower_program_for_session(
                         &mod_inputs,
                         typeck_limits,
                         Some(&mut ct),
                         None,
                         fresh_obs_ctx,
-                        Some(&options.cancellation),
-                        capture,
+                        &options.cancellation,
+                        &sem_inputs,
+                        None,
+                        &mut captured_idx,
+                        None,
+                        &mut meta,
+                        consistency_check,
                     ) {
                         Ok(l) => l,
                         Err(diags) => {
-                            report.phase = Phase::Types;
-                            report.status = highest_category(&diags);
-                            report.diagnostics = diags;
-                            report.seconds = start.elapsed().as_secs_f64();
-                            return FrontendResult::Stopped(report);
+                            let fcat = highest_category(&diags);
+                            return stop_types_error_cold(
+                                report,
+                                fcat,
+                                diags,
+                                start,
+                                &mut meta,
+                                &mut captured_idx,
+                                true,
+                            );
                         }
                     }
                 }
@@ -2814,27 +2980,32 @@ impl CompilationSession {
                     prev: None,
                     suspend_summaries: curr_suspend_summaries.as_ref(),
                 });
-                let capture = (!sem_inputs.is_empty()).then(|| zil_typeck::SemanticCaptureInput {
-                    modules: &sem_inputs,
-                    prev_index: None,
-                    out: &mut captured_idx,
-                });
-                match zil_typeck::lower_program_with_semantic_capture(
+                match lower_program_for_session(
                     &mod_inputs,
                     typeck_limits,
                     Some(&mut ct),
                     None,
                     fresh_obs_ctx,
-                    Some(&options.cancellation),
-                    capture,
+                    &options.cancellation,
+                    &sem_inputs,
+                    None,
+                    &mut captured_idx,
+                    None,
+                    &mut meta,
+                    consistency_check,
                 ) {
                     Ok(l) => l,
                     Err(diags) => {
-                        report.phase = Phase::Types;
-                        report.status = highest_category(&diags);
-                        report.diagnostics = diags;
-                        report.seconds = start.elapsed().as_secs_f64();
-                        return FrontendResult::Stopped(report);
+                        let fcat = highest_category(&diags);
+                        return stop_types_error_cold(
+                            report,
+                            fcat,
+                            diags,
+                            start,
+                            &mut meta,
+                            &mut captured_idx,
+                            true,
+                        );
                     }
                 }
             };
@@ -2844,7 +3015,7 @@ impl CompilationSession {
                     m.frontend_stats.index_builds += 1;
                     m.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
                     m.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
-                    m.captured_semantic_index = Some(Arc::new(idx));
+                    m.captured_semantic_index = Some(idx);
                 }
             }
 
@@ -2944,6 +3115,16 @@ impl CompilationSession {
                     report.seconds = start.elapsed().as_secs_f64();
                     return FrontendResult::Stopped(report);
                 }
+            }
+
+            if let Some(m) = meta.as_deref_mut()
+                && let Err(abort) = maybe_publish_post_typeck_early_cold(
+                    m,
+                    &options.cancellation,
+                    consistency_check,
+                )
+            {
+                return stop_early_publish_abort(report, Phase::Types, start, abort);
             }
 
             // Fast-Path C: reuse pre-remapped candidate certificates from `lowered.reused_certs`
@@ -3153,6 +3334,9 @@ impl CompilationSession {
             if options.cancellation.is_cancelled() {
                 return stop_cancelled(report, Phase::Verify, start);
             }
+            if let Some(m) = meta.as_deref_mut() {
+                m.set_phase(ActiveVerifyPhase::Layer1Verify);
+            }
             report.verification_attempts += 1;
             let verified = match check_module_shared_with_cancel(
                 Arc::clone(&lowered_mod),
@@ -3291,6 +3475,9 @@ impl CompilationSession {
                                 cert = fresh_cert;
                                 if options.cancellation.is_cancelled() {
                                     return stop_cancelled(report, Phase::Verify, start);
+                                }
+                                if let Some(m) = meta.as_deref_mut() {
+                                    m.set_phase(ActiveVerifyPhase::Layer1Verify);
                                 }
                                 report.verification_attempts += 1;
                                 match check_module_shared_with_cancel(
@@ -3904,6 +4091,8 @@ pub(crate) fn classify_check_error(error: &zil_check::CheckError) -> (ResultCate
     }
 }
 
+#[cold]
+#[inline(never)]
 fn stop_cancelled(mut report: CompileReport, phase: Phase, start: Instant) -> FrontendResult {
     report.phase = phase;
     report.status = ResultCategory::Cancelled;
@@ -3918,6 +4107,8 @@ fn stop_cancelled(mut report: CompileReport, phase: Phase, start: Instant) -> Fr
     FrontendResult::Stopped(report)
 }
 
+#[cold]
+#[inline(never)]
 fn stop_input_consistency(
     mut report: CompileReport,
     phase: Phase,
@@ -4019,11 +4210,300 @@ pub(crate) fn resolve_import_target(
 }
 
 #[derive(Default)]
-struct DiagnosisMeta {
+struct DiagnosisMeta<'h, 'f> {
+    entry: PathBuf,
+    revision: u64,
     sources: BTreeMap<FileId, SourceIdentity>,
     probed_missing_paths: BTreeSet<PathBuf>,
     captured_semantic_index: Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
     frontend_stats: semantic_query::SessionFrontendStats,
+    early_published_fp: Option<Fingerprint>,
+    on_snapshot: Option<&'h mut (dyn FnMut(Arc<SemanticQuerySnapshot>) + 'f)>,
+    phase_tracker: Option<VerifyPhaseTracker>,
+}
+
+impl DiagnosisMeta<'_, '_> {
+    #[cold]
+    #[inline(never)]
+    fn set_phase(&self, phase: ActiveVerifyPhase) {
+        if let Some(tracker) = &self.phase_tracker {
+            tracker.set(phase);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_early_typed(
+        &mut self,
+        index: Arc<zil_typeck::semantic_index::SemanticIndex>,
+        observations: Arc<RecordedObservations>,
+    ) {
+        if !index.is_type_clean || self.on_snapshot.is_none() {
+            return;
+        }
+        let snap_fp = compute_diagnosis_snapshot_fp(
+            &self.entry,
+            self.revision,
+            &self.sources,
+            &self.probed_missing_paths,
+        );
+        let snap = semantic_query::build_semantic_query_snapshot(
+            self.entry.clone(),
+            self.revision,
+            snap_fp,
+            SemanticQueryStatus::TypedUnverified,
+            self.sources.clone(),
+            self.probed_missing_paths.clone(),
+            Vec::new(),
+            observations,
+            index,
+        );
+        self.early_published_fp = Some(snap_fp);
+        self.set_phase(ActiveVerifyPhase::PostTypeck);
+        if let Some(hook) = self.on_snapshot.as_deref_mut() {
+            hook(snap);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_partial_capture_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    captured: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+) {
+    if let Some(idx) = captured.take() {
+        meta.frontend_stats.tolerant_fn_infer_runs += idx.tolerant_inferred_fns;
+        meta.frontend_stats.index_builds += 1;
+        meta.frontend_stats.index_reused_fns += idx.reused_fn_fragments;
+        meta.frontend_stats.index_rebuilt_fns += idx.rebuilt_fn_fragments;
+        meta.captured_semantic_index = Some(idx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_early_publish_cold(
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    idx: Arc<zil_typeck::semantic_index::SemanticIndex>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let early_obs = if let Some(check_consistent) = consistency_check {
+        match check_consistent() {
+            Ok(obs) => obs,
+            Err(_) => return,
+        }
+    } else {
+        Arc::new(RecordedObservations::default())
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+    if let Some(m) = meta.as_deref_mut() {
+        m.publish_early_typed(idx, early_obs);
+    }
+}
+
+enum EarlyPublishAbort {
+    Cancelled,
+    InputConsistency(InputConsistencyError),
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_publish_fast_path_a_early_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    cand_scope_matches: bool,
+    cand_sem_idx: &Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<(), EarlyPublishAbort> {
+    if meta.on_snapshot.is_some()
+        && cand_scope_matches
+        && let Some(idx) = cand_sem_idx.as_ref()
+    {
+        if cancel.is_cancelled() {
+            return Err(EarlyPublishAbort::Cancelled);
+        }
+        let early_obs = if let Some(check_consistent) = consistency_check {
+            check_consistent().map_err(EarlyPublishAbort::InputConsistency)?
+        } else {
+            Arc::new(RecordedObservations::default())
+        };
+        if cancel.is_cancelled() {
+            return Err(EarlyPublishAbort::Cancelled);
+        }
+        meta.publish_early_typed(Arc::clone(idx), early_obs);
+    }
+    meta.set_phase(ActiveVerifyPhase::Layer1Verify);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_publish_post_typeck_early_cold(
+    meta: &mut DiagnosisMeta<'_, '_>,
+    cancel: &CancellationToken,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<(), EarlyPublishAbort> {
+    if meta.on_snapshot.is_none() || meta.early_published_fp.is_some() {
+        return Ok(());
+    }
+    let Some(idx) = meta.captured_semantic_index.clone() else {
+        return Ok(());
+    };
+    if cancel.is_cancelled() {
+        return Err(EarlyPublishAbort::Cancelled);
+    }
+    let early_obs = if let Some(check_consistent) = consistency_check {
+        check_consistent().map_err(EarlyPublishAbort::InputConsistency)?
+    } else {
+        Arc::new(RecordedObservations::default())
+    };
+    if cancel.is_cancelled() {
+        return Err(EarlyPublishAbort::Cancelled);
+    }
+    meta.publish_early_typed(idx, early_obs);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn stop_early_publish_abort(
+    report: CompileReport,
+    phase: Phase,
+    start: Instant,
+    abort: EarlyPublishAbort,
+) -> FrontendResult {
+    match abort {
+        EarlyPublishAbort::Cancelled => stop_cancelled(report, phase, start),
+        EarlyPublishAbort::InputConsistency(err) => {
+            stop_input_consistency(report, phase, start, err)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stop_types_error_cold(
+    mut report: CompileReport,
+    cat: ResultCategory,
+    diags: Vec<Diagnostic>,
+    start: Instant,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    captured: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    record_partial: bool,
+) -> FrontendResult {
+    if record_partial
+        && !matches!(
+            cat,
+            ResultCategory::Cancelled | ResultCategory::ResourceLimit | ResultCategory::InfraError
+        )
+        && let Some(m) = meta.as_deref_mut()
+    {
+        record_partial_capture_cold(m, captured);
+    }
+    report.phase = Phase::Types;
+    report.status = cat;
+    report.diagnostics = diags;
+    report.seconds = start.elapsed().as_secs_f64();
+    FrontendResult::Stopped(report)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lower_program_for_session<'a>(
+    mod_inputs: &[zil_typeck::ModuleInput<'a>],
+    typeck_limits: zil_typeck::Limits,
+    ct: Option<&mut dyn zil_typeck::ConstEvaluator>,
+    baseline: Option<zil_typeck::IncrementalBaseline<'_>>,
+    obs_ctx: Option<zil_typeck::ObservedContext<'_>>,
+    cancel: &CancellationToken,
+    sem_inputs: &[zil_typeck::semantic_index::SemanticModuleInput<'a>],
+    prev_index: Option<&zil_typeck::semantic_index::SemanticIndex>,
+    captured_idx: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    exact_incremental_error: Option<&mut bool>,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<zil_typeck::Lowered, Vec<Diagnostic>> {
+    if sem_inputs.is_empty() {
+        return zil_typeck::lower_program_with_semantic_capture(
+            mod_inputs,
+            typeck_limits,
+            ct,
+            baseline,
+            obs_ctx,
+            Some(cancel),
+            None,
+        );
+    }
+    lower_program_with_ide_capture_cold(
+        mod_inputs,
+        typeck_limits,
+        ct,
+        baseline,
+        obs_ctx,
+        cancel,
+        sem_inputs,
+        prev_index,
+        captured_idx,
+        exact_incremental_error,
+        meta,
+        consistency_check,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lower_program_with_ide_capture_cold<'a>(
+    mod_inputs: &[zil_typeck::ModuleInput<'a>],
+    typeck_limits: zil_typeck::Limits,
+    ct: Option<&mut dyn zil_typeck::ConstEvaluator>,
+    baseline: Option<zil_typeck::IncrementalBaseline<'_>>,
+    obs_ctx: Option<zil_typeck::ObservedContext<'_>>,
+    cancel: &CancellationToken,
+    sem_inputs: &[zil_typeck::semantic_index::SemanticModuleInput<'a>],
+    prev_index: Option<&zil_typeck::semantic_index::SemanticIndex>,
+    captured_idx: &mut Option<Arc<zil_typeck::semantic_index::SemanticIndex>>,
+    exact_incremental_error: Option<&mut bool>,
+    meta: &mut Option<&mut DiagnosisMeta<'_, '_>>,
+    consistency_check: Option<
+        &dyn Fn() -> Result<Arc<RecordedObservations>, InputConsistencyError>,
+    >,
+) -> Result<zil_typeck::Lowered, Vec<Diagnostic>> {
+    let has_hook = meta.as_deref().is_some_and(|m| m.on_snapshot.is_some());
+    let mut early_hook = |idx: Arc<zil_typeck::semantic_index::SemanticIndex>| {
+        try_early_publish_cold(meta, idx, cancel, consistency_check);
+    };
+    let capture = Some(zil_typeck::SemanticCaptureInput {
+        modules: sem_inputs,
+        prev_index,
+        out: captured_idx,
+        exact_incremental_error,
+        on_early_index: has_hook.then_some(&mut early_hook as &mut dyn FnMut(_)),
+    });
+    zil_typeck::lower_program_with_semantic_capture(
+        mod_inputs,
+        typeck_limits,
+        ct,
+        baseline,
+        obs_ctx,
+        Some(cancel),
+        capture,
+    )
 }
 
 fn classify_diagnostic_coverage(

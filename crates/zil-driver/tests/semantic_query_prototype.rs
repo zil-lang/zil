@@ -1188,6 +1188,7 @@ fn identical_text_version_bump_partial_fragment_reuse_and_parse_sharing() {
             ],
         );
         let _ = p_session.diagnose(&root, &view, &opts);
+        let diag_fe = p_session.last_frontend_stats();
         let SemanticQueryOutcome::Ready { snapshot, reused } = p_session.semantic_query_snapshot(
             &root,
             &view,
@@ -1198,13 +1199,18 @@ fn identical_text_version_bump_partial_fragment_reuse_and_parse_sharing() {
         let fe = p_session.last_frontend_stats();
         if idx == 1 {
             assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
-            assert!(!reused);
-            assert_eq!(
-                fe.tolerant_fn_infer_runs, 1,
-                "partial error must only infer the 1 changed function"
+            assert!(
+                reused,
+                "partial error step must reuse diagnose-seeded PartialWithErrors snapshot"
             );
-            assert_eq!(fe.index_reused_fns, 3);
-            assert_eq!(fe.index_rebuilt_fns, 1);
+            assert_eq!(
+                diag_fe.tolerant_fn_infer_runs, 1,
+                "diagnose partial error must only tolerant-infer the 1 changed function"
+            );
+            assert_eq!(diag_fe.index_reused_fns, 3);
+            assert_eq!(diag_fe.index_rebuilt_fns, 1);
+            assert_eq!(fe.tolerant_fn_infer_runs, 0);
+            assert_eq!(fe.index_builds, 0);
         } else {
             assert_eq!(snapshot.status, SemanticQueryStatus::TypedUnverified);
             assert!(
@@ -1781,4 +1787,410 @@ pub fn main() -> i32 {
             ));
         }
     }
+}
+
+#[test]
+fn length_changing_edit_before_with_contract_preserves_fragment_reuse_and_partial_seeding() {
+    let root = PathBuf::from("/virtual/e10_with_contract/main.zil");
+    let make_src = |lit: &str| {
+        format!(
+            r#"
+pub fn helper_a() -> i32 {{ 10 }}
+pub fn edited() -> i64 {{
+    let badge_w: i64 = {lit};
+    return badge_w;
+}}
+pub fn trailing_sync() -> bool with sync {{ true }}
+pub fn main() -> i32 {{
+    let _ = edited();
+    if trailing_sync() {{ return helper_a(); }}
+    return 0;
+}}
+"#
+        )
+    };
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+
+    // 1. Warm clean build (3-byte literal `156`).
+    let v1 = OverlayInputView::memory_only(
+        1,
+        [(root.clone(), OverlayEntry::text(make_src("156"), Some(1)))],
+    );
+    let r1 = session.diagnose(&root, &v1, &opts);
+    assert_eq!(r1.outcome, DiagnosticOutcome::Success);
+
+    // 2. Length-changing type error (`true` = 4 bytes) BEFORE `with sync` function:
+    //    `compute_program_sigs_fp` must ignore `Contract` spans, diagnose must skip full
+    //    fallback and seed `PartialWithErrors` reusing 3/4 fragments, and subsequent
+    //    hover query must hit the seeded cache with zero rebuilds.
+    let err_src = make_src("true");
+    let v2 = OverlayInputView::memory_only(
+        2,
+        [(root.clone(), OverlayEntry::text(err_src.as_str(), Some(2)))],
+    );
+    let r2 = session.diagnose(&root, &v2, &opts);
+    assert_eq!(r2.outcome, DiagnosticOutcome::SemanticReject);
+    assert_eq!(r2.report.full_fallback_rebuilds, 0);
+    let diag_fe = session.last_frontend_stats();
+    assert_eq!(diag_fe.index_builds, 1);
+    assert_eq!(
+        diag_fe.index_reused_fns, 3,
+        "length-changing edit before `with sync` must still reuse all 3 unchanged fragments"
+    );
+    assert_eq!(diag_fe.index_rebuilt_fns, 1);
+    assert_eq!(diag_fe.tolerant_fn_infer_runs, 1);
+
+    let SemanticQueryOutcome::Ready { snapshot, reused } =
+        session.semantic_query_snapshot(&root, &v2, &SemanticQueryOptions::fast(opts.clone()))
+    else {
+        panic!("expected Ready partial snapshot");
+    };
+    assert_eq!(snapshot.status, SemanticQueryStatus::PartialWithErrors);
+    assert!(
+        reused,
+        "post-error query must reuse diagnose-seeded snapshot"
+    );
+    let query_fe = session.last_frontend_stats();
+    assert_eq!(query_fe.index_builds, 0);
+    assert_eq!(query_fe.tolerant_fn_infer_runs, 0);
+    let badge_pos = err_src.find("return badge_w;").unwrap() + "return ".len() + 2;
+    let hover = snapshot
+        .hover_at(zil_base::FileId(0), badge_pos)
+        .expect("hover on badge_w after local type error");
+    assert!(
+        hover.ty.contains("i64"),
+        "unexpected hover ty: {}",
+        hover.ty
+    );
+}
+
+#[test]
+fn diagnose_with_snapshot_hook_publishes_typed_unverified_before_verify_and_isolates_ordinary_compile()
+ {
+    let dir = std::env::temp_dir().join(format!("zil-e10-hook-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.canonicalize().unwrap().join("main.zil");
+    let src = "pub fn helper(v: i64) -> i64 { return v + 1; }\npub fn main() -> i32 { let x = helper(41); return i32(x); }\n";
+    std::fs::write(&root, src).unwrap();
+
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+
+    // 1. Ordinary CLI compile_path must never build any semantic index.
+    let mut cli_session = CompilationSession::new();
+    let cli_rep = cli_session.compile_path(&root, &opts);
+    assert_eq!(cli_rep.status, zil_base::ResultCategory::Success);
+    assert_eq!(cli_rep.verification_runs, 1);
+    assert_eq!(
+        cli_session.semantic_query_totals(),
+        zil_driver::SemanticQueryStats::default()
+    );
+    assert_eq!(cli_session.session_frontend_totals().index_builds, 0);
+
+    // 2. Cold and Fast-Path A `diagnose_with_snapshot_hook` must both fire
+    //    `TypedUnverified` BEFORE `Phase::Analyze` (Solve/Verify) completes.
+    let mut session = CompilationSession::new();
+    for rev in [1u64, 2u64] {
+        let v = OverlayInputView::memory_only(
+            rev,
+            [(root.clone(), OverlayEntry::text(src, Some(rev as i32)))],
+        );
+        let mut published = Vec::new();
+        let mut events_at_publish = Vec::new();
+        let seen_phases = std::cell::RefCell::new(Vec::new());
+        let rep = session.diagnose_with_snapshot_hook(
+            &root,
+            &v,
+            &opts,
+            &mut |ev| {
+                seen_phases.borrow_mut().push(ev.phase);
+            },
+            &mut |snap| {
+                events_at_publish.push(seen_phases.borrow().clone());
+                published.push(snap);
+            },
+        );
+        assert_eq!(rep.outcome, DiagnosticOutcome::Success);
+        assert_eq!(rep.report.verification_runs, 1);
+        assert_eq!(
+            published.len(),
+            1,
+            "rev {rev} clean diagnose should publish early snapshot exactly once"
+        );
+        assert_eq!(
+            published[0].status,
+            SemanticQueryStatus::TypedUnverified,
+            "early snapshot must be strictly TypedUnverified, never Verified"
+        );
+        assert_eq!(published[0].revision, rev);
+        assert!(
+            !events_at_publish[0].contains(&zil_base::Phase::Analyze),
+            "rev {rev} early snapshot must publish BEFORE Phase::Analyze completes; saw {:?}",
+            events_at_publish[0]
+        );
+    }
+
+    // 3. Cancelled and ResourceLimit runs must NOT publish any snapshot.
+    let v1 = OverlayInputView::memory_only(1, [(root.clone(), OverlayEntry::text(src, Some(1)))]);
+    let mut cancel_opts = opts.clone();
+    cancel_opts.cancellation = CancellationToken::new();
+    cancel_opts.cancellation.cancel();
+    let mut cancelled_publishes = 0usize;
+    let r_cancel =
+        session.diagnose_with_snapshot_hook(&root, &v1, &cancel_opts, &mut |_| {}, &mut |_| {
+            cancelled_publishes += 1
+        });
+    assert_eq!(r_cancel.outcome, DiagnosticOutcome::Cancelled);
+    assert_eq!(cancelled_publishes, 0);
+
+    let mut limit_opts = opts.clone();
+    limit_opts.limits.max_functions = 1;
+    let mut limit_publishes = 0usize;
+    let r_limit =
+        session.diagnose_with_snapshot_hook(&root, &v1, &limit_opts, &mut |_| {}, &mut |_| {
+            limit_publishes += 1
+        });
+    assert_eq!(r_limit.outcome, DiagnosticOutcome::ResourceLimit);
+    assert_eq!(limit_publishes, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_metadata_and_mmap_writes_never_serve_stale_semantic_snapshot() {
+    use zil_driver::{
+        MemoizedInputView, OverlayEntry, OverlayInputView, SemanticQueryOptions,
+        SemanticQueryOutcome, SnapshotFreshness,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zil-e10-mmap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let dir = dir.canonicalize().expect("canonicalize temp dir");
+    let root = dir.join("main.zil");
+    let dep = dir.join("dep.zil");
+    let main_src = "import dep;\npub fn main() -> i32 { let _v = dep.read(); return 0; }\n";
+    let dep_v1 = "// a\npub fn read() -> i32 { 1 }\n// b\n";
+    let dep_v2 = "// a\n// b\npub fn read() -> u32 { 1 }\n";
+    assert_eq!(dep_v1.len(), dep_v2.len());
+    std::fs::write(&root, main_src).expect("write main.zil");
+    std::fs::write(&dep, dep_v1).expect("write dep.zil");
+
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions {
+        stop_after: zil_driver::Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let q_opts = SemanticQueryOptions::fast(opts.clone());
+    let base_view = OverlayInputView::with_disk_fallback(
+        1,
+        [(root.clone(), OverlayEntry::text(main_src, Some(1)))],
+    );
+    let rep = session.diagnose(&root, &base_view, &opts);
+    assert_eq!(rep.outcome, DiagnosticOutcome::Success);
+
+    let call_off = main_src.find("read").expect("read call") + 1;
+
+    // 1. Equal-length in-place rewrite: use the EXACT same `base_view` before and after.
+    let SemanticQueryOutcome::Ready {
+        snapshot: snap1, ..
+    } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+    else {
+        panic!("expected initial Ready snapshot");
+    };
+    let root_id = snap1.file_id_for_path(&root).expect("root FileId");
+    let h1 = snap1.hover_at(root_id, call_off).expect("initial hover");
+    assert!(h1.ty.contains("i32"), "unexpected initial hover: {:?}", h1);
+
+    // Control before mutation: must report Fresh with zero drifted disk paths.
+    let memo_before_write = MemoizedInputView::new(&base_view);
+    assert_eq!(
+        snap1.check_freshness(&memo_before_write, None),
+        SnapshotFreshness::Fresh,
+        "unchanged project must report SnapshotFreshness::Fresh"
+    );
+    assert!(
+        snap1.drifted_disk_paths(&memo_before_write).is_empty(),
+        "unchanged project must have no drifted disk paths"
+    );
+
+    std::fs::write(&dep, dep_v2).expect("same-length rewrite dep.zil");
+    let memo_after_write = MemoizedInputView::new(&base_view);
+    assert_eq!(
+        snap1.check_freshness(&memo_after_write, None),
+        SnapshotFreshness::Drifted,
+        "equal-length disk rewrite must report SnapshotFreshness::Drifted"
+    );
+    let drifted_write = snap1.drifted_disk_paths(&memo_after_write);
+    assert_eq!(
+        drifted_write,
+        vec![(dep.clone(), true)],
+        "drifted_disk_paths must identify only dep.zil after rewrite"
+    );
+    let SemanticQueryOutcome::Ready {
+        snapshot: snap2,
+        reused: reused2,
+    } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+    else {
+        panic!("expected refreshed Ready snapshot after equal-length rewrite");
+    };
+    assert!(
+        !reused2,
+        "same-length disk edit must not reuse stale snapshot"
+    );
+    let root_id2 = snap2.file_id_for_path(&root).expect("root FileId");
+    let h2 = snap2.hover_at(root_id2, call_off).expect("rewritten hover");
+    assert!(
+        h2.ty.contains("u32"),
+        "unexpected rewritten hover: {:?}",
+        h2
+    );
+
+    // 2. On Unix with python3, hold a MAP_SHARED mmap open ACROSS snapshot warm-up (waiting
+    //    past any racy-timestamp guard), verify Fresh before mutation, then write dep_v2 through
+    //    that SAME mapping + msync + close (leaving all POSIX stat fields identical on Linux),
+    //    and verify check_freshness/drifted_disk_paths/semantic_query_snapshot all detect drift.
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+
+        let py_ok = Command::new("python3")
+            .arg("-c")
+            .arg("import mmap, sys")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if py_ok {
+            let script = r#"
+import mmap, sys
+path, v1, v2 = sys.argv[1], sys.argv[2].encode('utf-8'), sys.argv[3].encode('utf-8')
+with open(path, 'r+b') as f:
+    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE) as mm:
+        mm[:] = v1
+        print('ready', flush=True)
+        if sys.stdin.readline().strip() == 'save':
+            mm[:] = v2
+            mm.flush()
+"#;
+            let mut child = Command::new("python3")
+                .args(["-u", "-c", script, dep.to_str().unwrap(), dep_v1, dep_v2])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn python3 held-mmap helper");
+
+            let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+            let mut ready = String::new();
+            stdout.read_line(&mut ready).expect("read ready line");
+            assert_eq!(ready.trim(), "ready", "mmap helper did not report ready");
+
+            // Wait past any sub-100ms racy-mtime guard before warming the snapshot.
+            std::thread::sleep(std::time::Duration::from_millis(110));
+
+            let meta_stamp = |p: &std::path::Path| {
+                let m = std::fs::metadata(p).expect("stat dep.zil");
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.mode(),
+                    m.size(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            };
+            let stamp_before = meta_stamp(&dep);
+
+            let SemanticQueryOutcome::Ready {
+                snapshot: snap_v1, ..
+            } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+            else {
+                panic!("expected v1 Ready snapshot");
+            };
+            let rid1 = snap_v1.file_id_for_path(&root).expect("root FileId");
+            let hv1 = snap_v1.hover_at(rid1, call_off).expect("v1 hover");
+            assert!(hv1.ty.contains("i32"), "unexpected v1 hover: {:?}", hv1);
+            let def_v1 = snap_v1
+                .definition_at(rid1, call_off)
+                .expect("v1 definition");
+
+            // Control before mmap write: identical base_view must be Fresh with zero drifted paths.
+            let memo_before_mmap = MemoizedInputView::new(&base_view);
+            assert_eq!(
+                snap_v1.check_freshness(&memo_before_mmap, None),
+                SnapshotFreshness::Fresh,
+                "snapshot must be Fresh before held MAP_SHARED mmap write"
+            );
+            assert!(
+                snap_v1.drifted_disk_paths(&memo_before_mmap).is_empty(),
+                "no drifted disk paths expected before held MAP_SHARED mmap write"
+            );
+
+            // Mutate through the ALREADY-OPEN MAP_SHARED mapping, flush, and close.
+            {
+                let mut stdin = child.stdin.take().expect("child stdin");
+                stdin.write_all(b"save\n").expect("signal mmap save");
+            }
+            let status = child.wait().expect("wait python3 mmap helper");
+            assert!(status.success(), "python3 mmap helper must exit 0");
+            assert_eq!(
+                std::fs::read_to_string(&dep).expect("read mutated dep.zil"),
+                dep_v2
+            );
+
+            let stamp_after = meta_stamp(&dep);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                stamp_before, stamp_after,
+                "expected Linux held MAP_SHARED mmap write to leave all POSIX stat fields unchanged"
+            );
+            #[cfg(not(target_os = "linux"))]
+            let _ = (stamp_before, stamp_after);
+
+            let memo_after_mmap = MemoizedInputView::new(&base_view);
+            assert_eq!(
+                snap_v1.check_freshness(&memo_after_mmap, None),
+                SnapshotFreshness::Drifted,
+                "held MAP_SHARED mmap write must report SnapshotFreshness::Drifted even with unchanged stat"
+            );
+            assert_eq!(
+                snap_v1.drifted_disk_paths(&memo_after_mmap),
+                vec![(dep.clone(), true)],
+                "drifted_disk_paths must identify only dep.zil after held MAP_SHARED mmap write"
+            );
+            let SemanticQueryOutcome::Ready {
+                snapshot: snap_v2,
+                reused: reused_v2,
+            } = session.semantic_query_snapshot(&root, &base_view, &q_opts)
+            else {
+                panic!("expected refreshed Ready snapshot after held mmap write");
+            };
+            assert!(
+                !reused_v2,
+                "held MAP_SHARED mmap edit must not reuse stale snapshot"
+            );
+            let rid2 = snap_v2.file_id_for_path(&root).expect("root FileId");
+            let hv2 = snap_v2.hover_at(rid2, call_off).expect("v2 hover");
+            assert!(hv2.ty.contains("u32"), "unexpected v2 hover: {:?}", hv2);
+            let def_v2 = snap_v2
+                .definition_at(rid2, call_off)
+                .expect("v2 definition");
+            assert_ne!(
+                def_v1.target.selection_span.start, def_v2.target.selection_span.start,
+                "definition span must advance to new line after held MAP_SHARED mmap write"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

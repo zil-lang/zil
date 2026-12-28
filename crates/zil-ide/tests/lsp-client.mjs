@@ -50,6 +50,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
   const change = (file, version, edits) => send({method: 'textDocument/didChange',
     params: {textDocument: {uri: uri(file), version}, contentChanges: typeof edits === 'string' ? [{text: edits}] : edits}})
   const close = file => send({method: 'textDocument/didClose', params: {textDocument: {uri: uri(file)}}})
+  const save = file => send({method: 'textDocument/didSave', params: {textDocument: {uri: uri(file)}}})
   const watched = (file, type) => send({method: 'workspace/didChangeWatchedFiles', params: {changes: [{uri: uri(file), type}]}})
   try {
     for (const [file, text] of Object.entries(initialFiles)) writeFileSync(path(file), text, {flag: 'wx'})
@@ -93,7 +94,7 @@ export async function withServer(exe, initialFiles, run, entries = []) {
     assert.equal(init.result.capabilities.positionEncoding ?? 'utf-16', 'utf-16')
     assert.equal(init.result.capabilities.textDocumentSync.change, 2)
     send({method: 'initialized', params: {}})
-    const result = await run({open, change, close, watched, jobs, queries, published, logs, wait, barrier, uri, path,
+    const result = await run({open, change, close, save, watched, jobs, queries, published, logs, wait, barrier, uri, path,
       checkDisk, request, startRequest, capabilities: init.result.capabilities})
     assert.equal((await request('shutdown')).result, null)
     send({method: 'exit', params: null})

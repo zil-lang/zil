@@ -22,8 +22,16 @@ enum Work {
     Navigate(Arc<Query>),
 }
 
+struct FastWork {
+    query: Arc<Query>,
+    activity: lookup::QueryActivity,
+}
+
 enum Event {
     Navigation(Arc<Query>, Answer),
+    FastNavigation(Arc<Query>, Answer),
+    FastFallback(Arc<Query>),
+    SnapshotPublished,
     Input(Message),
     Done(Box<Reply>),
     End(io::Result<()>),
@@ -70,7 +78,7 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 "positionEncoding": "utf-16",
                 "definitionProvider": true,
                 "hoverProvider": true,
-                "textDocumentSync": {"openClose": true, "change": 2}
+                "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}}
             });
             if client.completion.is_some() {
                 caps["completionProvider"] = serde_json::json!({"triggerCharacters":["."]});
@@ -90,10 +98,121 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
     }
 }
 
+#[cfg(test)]
 fn serve(
     completion: Option<completion::Provider>,
     events: Receiver<Event>,
     jobs: SyncSender<Work>,
+    send: &mut SendMessage,
+) -> io::Result<ExitCode> {
+    serve_with_snapshots(
+        completion,
+        events,
+        None,
+        jobs,
+        Arc::new(lookup::SharedSnapshots::default()),
+        false,
+        send,
+    )
+}
+
+fn spawn_fast_query_worker(
+    snapshots: Arc<lookup::SharedSnapshots>,
+    event_tx: SyncSender<Event>,
+    trace: bool,
+) -> io::Result<(mpsc::Sender<FastWork>, thread::JoinHandle<()>)> {
+    let (fast_tx, fast_rx) = mpsc::channel::<FastWork>();
+    let handle = thread::Builder::new()
+        .name("zil-fast-query".into())
+        .stack_size(4 << 20)
+        .spawn(move || {
+            let mut docs = lookup::DocCache::new();
+            let mut last_rev: Option<u64> = None;
+            while let Ok(first) = fast_rx.recv() {
+                // Coalesce all already-queued fast queries so shared dependencies across
+                // roots and same-(revision, config) requests are verified at most once.
+                let mut batch = vec![first];
+                while let Ok(next) = fast_rx.try_recv() {
+                    batch.push(next);
+                }
+                let mut idx = 0;
+                while idx < batch.len() {
+                    let rev = batch[idx].query.input.revision();
+                    if last_rev != Some(rev) {
+                        docs.clear();
+                        last_rev = Some(rev);
+                    }
+                    let cfg = Arc::clone(&batch[idx].query.config);
+                    let raw_view = batch[idx].query.input.view();
+                    let shared_view = zil_driver::MemoizedInputView::new(&raw_view);
+                    while idx < batch.len()
+                        && batch[idx].query.input.revision() == rev
+                        && Arc::ptr_eq(&batch[idx].query.config, &cfg)
+                    {
+                        let work = &batch[idx];
+                        let ev = match snapshots.try_resolve_with_view(
+                            &work.query,
+                            &shared_view,
+                            &mut docs,
+                            trace,
+                            work.activity,
+                        ) {
+                            Some(answer) => Event::FastNavigation(Arc::clone(&work.query), answer),
+                            None => Event::FastFallback(Arc::clone(&work.query)),
+                        };
+                        if event_tx.send(ev).is_err() {
+                            return;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        })?;
+    Ok((fast_tx, handle))
+}
+
+fn serve_with_snapshots(
+    completion: Option<completion::Provider>,
+    events: Receiver<Event>,
+    event_tx: Option<SyncSender<Event>>,
+    jobs: SyncSender<Work>,
+    snapshots: Arc<lookup::SharedSnapshots>,
+    trace: bool,
+    send: &mut SendMessage,
+) -> io::Result<ExitCode> {
+    let mut fast_worker = match event_tx {
+        Some(tx) => Some(spawn_fast_query_worker(Arc::clone(&snapshots), tx, trace)?),
+        None => None,
+    };
+    let result = serve_event_loop(
+        completion,
+        &events,
+        fast_worker.as_ref().map(|(tx, _)| tx),
+        jobs,
+        snapshots,
+        trace,
+        send,
+    );
+    // Drop the fast-query sender and the event receiver BEFORE joining the worker so
+    // any in-flight `event_tx.send(...)` unblocks immediately and never deadlocks.
+    let fast_handle = fast_worker.take().map(|(tx, handle)| {
+        drop(tx);
+        handle
+    });
+    drop(events);
+    if let Some(handle) = fast_handle {
+        let _ = handle.join();
+    }
+    result
+}
+
+fn serve_event_loop(
+    completion: Option<completion::Provider>,
+    events: &Receiver<Event>,
+    fast_tx: Option<&mpsc::Sender<FastWork>>,
+    jobs: SyncSender<Work>,
+    snapshots: Arc<lookup::SharedSnapshots>,
+    trace: bool,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
     let mut client = Client {
@@ -102,11 +221,44 @@ fn serve(
     };
     let mut state = State::New;
     let mut pending = Pending::default();
+    let mut nav_active: Option<Arc<Query>> = None;
+    let mut fast_inflight: Vec<Arc<Query>> = Vec::new();
+    let mut fast_needs_driver: Vec<Arc<Query>> = Vec::new();
     loop {
+        if state == State::Running
+            && let Some(fast_tx) = fast_tx
+        {
+            for idx in 0..pending.len() {
+                let Some(q) = pending.get(idx).cloned() else {
+                    break;
+                };
+                if nav_active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &q))
+                    || fast_inflight.iter().any(|a| Arc::ptr_eq(a, &q))
+                    || fast_needs_driver.iter().any(|a| Arc::ptr_eq(a, &q))
+                {
+                    continue;
+                }
+                if snapshots.has_ready_roots(&q) {
+                    let activity = lookup::QueryActivity {
+                        job_kind: client.scheduler.active_kind(),
+                        verify_phase: client.scheduler.active_verify_phase(),
+                    };
+                    fast_inflight.push(Arc::clone(&q));
+                    if fast_tx.send(FastWork { query: q, activity }).is_err() {
+                        return Err(io::Error::other("fast query worker stopped"));
+                    }
+                }
+            }
+        }
+        let next_driver_query = (0..pending.len()).find_map(|idx| {
+            let q = pending.get(idx)?;
+            let in_fast = fast_inflight.iter().any(|a| Arc::ptr_eq(a, q));
+            (!in_fast).then(|| Arc::clone(q))
+        });
         // Prefer input already received to work becoming eligible at the same instant.
         let wait = if state != State::Running || client.scheduler.active.is_some() {
             None
-        } else if pending.front().is_some() {
+        } else if next_driver_query.is_some() {
             Some(std::time::Duration::ZERO)
         } else {
             client.scheduler.wait()
@@ -117,9 +269,12 @@ fn serve(
                 Err(RecvTimeoutError::Timeout) => {
                     let work = if let Some(job) = client.scheduler.dispatch() {
                         Work::Check(job)
-                    } else if let Some(q) = pending.front() {
-                        client.scheduler.active = Some(q.cancel.clone());
-                        Work::Navigate(q.clone())
+                    } else if let Some(q) = next_driver_query {
+                        client
+                            .scheduler
+                            .start_navigate(q.cancel.clone(), q.input.revision());
+                        nav_active = Some(q.clone());
+                        Work::Navigate(q)
                     } else {
                         continue;
                     };
@@ -137,6 +292,24 @@ fn serve(
                 .map_err(|_| io::Error::other("input stopped"))?
         };
         match event {
+            Event::SnapshotPublished => {
+                fast_needs_driver.clear();
+            }
+            Event::FastNavigation(query, answer) => {
+                fast_inflight.retain(|a| !Arc::ptr_eq(a, &query));
+                fast_needs_driver.retain(|a| !Arc::ptr_eq(a, &query));
+                if let Some(r) = pending.finish(&client, &query, answer) {
+                    send(r.into())?;
+                }
+            }
+            Event::FastFallback(query) => {
+                fast_inflight.retain(|a| !Arc::ptr_eq(a, &query));
+                let still_pending = (0..pending.len())
+                    .any(|idx| pending.get(idx).is_some_and(|p| Arc::ptr_eq(p, &query)));
+                if still_pending && !fast_needs_driver.iter().any(|a| Arc::ptr_eq(a, &query)) {
+                    fast_needs_driver.push(query);
+                }
+            }
             Event::Input(Message::Request(req))
                 if state == State::Running
                     && matches!(
@@ -153,8 +326,14 @@ fn serve(
             Event::Input(Message::Request(req)) => {
                 if req.method == "shutdown" {
                     pending.clear(ErrorCode::RequestCanceled, send)?;
+                    fast_needs_driver.clear();
                 }
-                send(request(&mut client, &mut state, req).into())?
+                let resp = request(&mut client, &mut state, req);
+                snapshots.advance(
+                    client.scheduler.workspace.revision(),
+                    client.scheduler.workspace.configuration(),
+                );
+                send(resp.into())?;
             }
             Event::Input(Message::Notification(note)) => match note.method.as_str() {
                 "exit" => {
@@ -178,18 +357,82 @@ fn serve(
                     if let Some(r) = pending.cancel(note) {
                         send(r.into())?;
                     }
+                    fast_needs_driver.retain(|q| !q.cancel.is_cancelled());
+                }
+                "textDocument/didSave" if state == State::Running => {
+                    let saved = match protocol::saved_path(&note) {
+                        Ok(p) => p,
+                        Err(message) => {
+                            protocol::log(send, &format!("ZIL ignored save: {message}"))?;
+                            continue;
+                        }
+                    };
+                    let rev = client.scheduler.workspace.revision();
+                    let cfg = client.scheduler.workspace.configuration();
+                    let raw_view = client.scheduler.workspace.project_snapshot().view();
+                    let view = zil_driver::MemoizedInputView::new(&raw_view);
+                    let mut drifted: std::collections::BTreeMap<String, zil_ide::DiskChange> =
+                        snapshots
+                            .drifted_disk_paths(rev, &cfg, &view)
+                            .into_iter()
+                            .collect();
+                    for (path, change) in client.scheduler.workspace.detect_disk_drift() {
+                        drifted.entry(path).or_insert(change);
+                    }
+                    let drifted_list: Vec<_> = drifted.into_iter().collect();
+                    let action = if !drifted_list.is_empty() {
+                        client.scheduler.watched_immediate(&drifted_list);
+                        client.publish(send)?;
+                        let after_rev = client.scheduler.workspace.revision();
+                        let after_cfg = client.scheduler.workspace.configuration();
+                        pending.clear(ErrorCode::ContentModified, send)?;
+                        fast_needs_driver.clear();
+                        snapshots.advance(after_rev, after_cfg);
+                        "reverify_disk_drift"
+                    } else if client.scheduler.active_verify_revision() == Some(rev) {
+                        client.scheduler.expedite_verify();
+                        "reused_inflight"
+                    } else if client.scheduler.has_pending_verify() {
+                        client.scheduler.expedite_verify();
+                        "expedited_verify"
+                    } else if client.scheduler.is_revision_verified(rev) {
+                        "reused_verified"
+                    } else {
+                        client.scheduler.reverify_now();
+                        "reverify_unverified"
+                    };
+                    if trace {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "didSave",
+                                "path": protocol::client_path(&saved),
+                                "revision": rev,
+                                "afterRevision": client.scheduler.workspace.revision(),
+                                "action": action,
+                                "driftedPaths": drifted_list.len(),
+                            })
+                        );
+                    }
                 }
                 _ if state == State::Running => {
-                    let before = client.scheduler.workspace.revision();
+                    let before_rev = client.scheduler.workspace.revision();
+                    let before_cfg = client.scheduler.workspace.configuration();
                     client.notify(note, send)?;
-                    if before != client.scheduler.workspace.revision() {
+                    let after_rev = client.scheduler.workspace.revision();
+                    let after_cfg = client.scheduler.workspace.configuration();
+                    if before_rev != after_rev || !Arc::ptr_eq(&before_cfg, &after_cfg) {
                         pending.clear(ErrorCode::ContentModified, send)?;
+                        fast_needs_driver.clear();
+                        snapshots.advance(after_rev, after_cfg);
                     }
                 }
                 _ => {}
             },
             Event::Navigation(query, answer) => {
-                client.scheduler.active = None;
+                client.scheduler.finish_navigate();
+                nav_active = None;
+                fast_needs_driver.retain(|a| !Arc::ptr_eq(a, &query));
                 if let Some(r) = pending.finish(&client, &query, answer) {
                     send(r.into())?;
                 }
@@ -208,6 +451,8 @@ fn serve(
 fn main() -> io::Result<ExitCode> {
     let (tx, events) = mpsc::sync_channel(32);
     let (jobs, work) = mpsc::sync_channel::<Work>(1);
+    let trace = std::env::var_os("ZIL_LSP_TRACE").is_some();
+    let snapshots = Arc::new(lookup::SharedSnapshots::default());
     let input = tx.clone();
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -226,33 +471,42 @@ fn main() -> io::Result<ExitCode> {
             return;
         }
     });
+    let worker_snapshots = Arc::clone(&snapshots);
+    let worker_tx = tx.clone();
     thread::Builder::new()
         .name("zil-compiler".into())
         .stack_size(8 << 20)
         .spawn(move || {
             let mut session = EditorSession::new();
-            let trace = std::env::var_os("ZIL_LSP_TRACE").is_some();
-            let mut lookups = lookup::Lookups::default();
+            let mut lookups = lookup::Lookups::with_shared(worker_snapshots);
             for job in work {
                 let event = match job {
-                    Work::Check(job) => {
-                        Event::Done(Box::new(job.run(&mut session, &mut lookups, trace)))
-                    }
+                    Work::Check(job) => Event::Done(Box::new(job.run_with_notify(
+                        &mut session,
+                        &mut lookups,
+                        trace,
+                        &mut || {
+                            let _ = worker_tx.try_send(Event::SnapshotPublished);
+                        },
+                    ))),
                     Work::Navigate(q) => {
                         let result = lookups.run(&mut session, &q, trace);
                         Event::Navigation(q, result)
                     }
                 };
-                if tx.send(event).is_err() {
+                if worker_tx.send(event).is_err() {
                     return;
                 }
             }
         })?;
     let mut stdout = io::stdout().lock();
-    serve(
+    serve_with_snapshots(
         Some(completion::compiler_batch),
         events,
+        Some(tx),
         jobs,
+        snapshots,
+        trace,
         &mut |message| message.write(&mut stdout),
     )
 }
