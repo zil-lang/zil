@@ -9,11 +9,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     ) -> Expr {
         let decl: ForeignDeclInfo = self.items.foreign(f).clone();
         if (!decl.trusted || decl.requires_trust) && self.in_unsafe == 0 {
-            self.error(
+            let mut d = diag::error(
                 diag::FFI_UNSAFE,
                 span,
                 "calling an `extern \"C\"` function requires a `trust { ... }` block",
+            )
+            .with_reason("ffi_requires_trust")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
+            .with_note("manual review required: wrap extern FFI call in `trust { ... }` after verifying ABI and memory safety");
+            d.relate(
+                zil_base::DiagnosticRole::Contract,
+                Some(decl.span),
+                None,
+                format!("extern function `{}` declared here", decl.name),
             );
+            self.diags.push(d);
         }
         if matches!(
             decl.callback_role,
@@ -33,7 +43,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return self.err_expr(span);
         }
         if arguments.len() != decl.params.len() {
-            self.error(
+            let mut d = diag::error(
                 diag::CALL_ARITY,
                 span,
                 format!(
@@ -42,13 +52,34 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     decl.params.len(),
                     arguments.len()
                 ),
+            )
+            .with_reason("call_arity")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(decl.span),
+                None,
+                format!(
+                    "extern function `{}` declared with {} parameter(s) here",
+                    decl.name,
+                    decl.params.len()
+                ),
             );
+            self.diags.push(d);
             return self.err_expr(span);
         }
         let mut args = Vec::new();
-        for (a, p) in arguments.iter().zip(&decl.params) {
+        for (idx, (a, p)) in arguments.iter().zip(&decl.params).enumerate() {
             let v = self.infer(&a.value);
-            args.push(self.coerce_value(v, *p, a.span));
+            args.push(self.coerce_value_with(
+                v,
+                *p,
+                a.span,
+                ExpectedOrigin::ForeignArg {
+                    callee: f,
+                    param_idx: idx as u32,
+                },
+            ));
         }
         Expr {
             kind: ExprKind::ForeignCall { callee: f, args },
@@ -1918,16 +1949,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let rec_n = usize::from(receiver.is_some());
         if param_tys.len() != arguments.len() + rec_n {
-            self.error(
+            let expected_n = param_tys.len().saturating_sub(rec_n);
+            let mut d = diag::error(
                 diag::CALL_ARITY,
                 span,
                 format!(
                     "`{}` takes {} arguments, {} given",
                     decl.name,
-                    param_tys.len().saturating_sub(rec_n),
+                    expected_n,
                     arguments.len()
                 ),
+            )
+            .with_reason("call_arity")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(decl_span),
+                None,
+                format!("function `{decl_name}` declared with {expected_n} parameter(s) here"),
             );
+            self.diags.push(d);
             return self.err_expr(span);
         }
         let scope_addrs: Vec<ScopeAddrSpec> = (0..region_count)
@@ -1952,7 +1993,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             };
             let expected = self.types.erase_regions(expected);
             let rec_span = rec.span;
-            let mut coerced_rec = self.coerce_arg(rec, expected, rec_span);
+            let mut coerced_rec = self.coerce_arg_with(
+                rec,
+                expected,
+                rec_span,
+                ExpectedOrigin::CallArg {
+                    callee: f,
+                    param_idx: 0,
+                    arg_pos: 0,
+                    is_receiver: true,
+                },
+            );
             if let ExprKind::Borrow {
                 mutable: true,
                 two_phase,
@@ -1964,7 +2015,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             args.push(coerced_rec);
         }
         let generics = self.items.func(f).generics.clone();
-        for (p, a) in param_iter.zip(arguments) {
+        for (arg_idx, (p, a)) in param_iter.zip(arguments).enumerate() {
             let expected = self.types.subst(*p, &type_args);
             let expected = if scope_addrs.is_empty() {
                 expected
@@ -2025,7 +2076,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 expected
             };
             let value = self.infer_expected(&a.value, infer_hint);
-            let value = self.coerce_arg(value, expected, a.span);
+            let value = self.coerce_arg_with(
+                value,
+                expected,
+                a.span,
+                ExpectedOrigin::CallArg {
+                    callee: f,
+                    param_idx: (arg_idx + rec_n) as u32,
+                    arg_pos: arg_idx as u32,
+                    is_receiver: false,
+                },
+            );
             args.push(value);
         }
         for (g, a) in generics.iter().zip(type_args.iter()) {

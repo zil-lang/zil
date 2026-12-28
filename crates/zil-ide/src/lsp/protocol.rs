@@ -154,6 +154,45 @@ fn details(
     (message, locations)
 }
 
+fn serialize_diagnostic_details(det: &zil_base::DiagnosticDetails) -> serde_json::Value {
+    let suggestions: Vec<_> = det
+        .suggestions
+        .iter()
+        .map(|s| {
+            let edits: Vec<_> = s
+                .edits
+                .iter()
+                .map(|e| {
+                    json!({
+                        "file": e.span.file.0,
+                        "bytes": [e.span.start, e.span.end],
+                        "replacement": e.replacement,
+                        "expected_text": e.expected_text,
+                    })
+                })
+                .collect();
+            json!({
+                "id": s.id,
+                "message": s.message,
+                "applicability": s.applicability.as_str(),
+                "edits": edits,
+            })
+        })
+        .collect();
+    json!({
+        "rule": det.rule,
+        "reason": det.reason,
+        "origin": det.origin.map(zil_base::DiagnosticOrigin::as_str),
+        "expected_type": det.expected_type,
+        "found_type": det.found_type,
+        "parameter_index": det.parameter_index,
+        "parameter_name": det.parameter_name,
+        "constraint_source": det.constraint_source,
+        "missing_items": det.missing_items,
+        "suggestions": suggestions,
+    })
+}
+
 fn diagnostic(
     d: &EditorDiagnostic,
     caps: &PublishDiagnosticsClientCapabilities,
@@ -168,22 +207,30 @@ fn diagnostic(
             None
         }
     });
-    let data =
-        (caps.data_support == Some(true)).then(|| {
-            let related: Vec<_> = raw.related.iter().zip(&d.related_paths).map(|(item, path)| {
-            json!({
-                "role": item.role.as_str(), "message": item.message, "path": path,
-                "bytes": item.span.map(|s| [s.start, s.end]),
-                "ir": item.ir.map(|ir| json!({
-                    "function": ir.function, "block": ir.block, "instruction": ir.instruction,
-                })),
+    let data = (caps.data_support == Some(true)).then(|| {
+        let related: Vec<_> = raw
+            .related
+            .iter()
+            .zip(&d.related_paths)
+            .map(|(item, path)| {
+                json!({
+                    "role": item.role.as_str(), "message": item.message, "path": path,
+                    "bytes": item.span.map(|s| [s.start, s.end]),
+                    "ir": item.ir.map(|ir| json!({
+                        "function": ir.function, "block": ir.block, "instruction": ir.instruction,
+                    })),
+                })
             })
-        }).collect();
-            json!({
-                "phase": raw.phase.as_str(), "category": raw.category.as_str(),
-                "message": raw.message, "notes": raw.notes, "related": related,
-            })
+            .collect();
+        let mut obj = json!({
+            "phase": raw.phase.as_str(), "category": raw.category.as_str(),
+            "message": raw.message, "notes": raw.notes, "related": related,
         });
+        if let Some(det) = raw.details.as_deref() {
+            obj["details"] = serialize_diagnostic_details(det);
+        }
+        obj
+    });
     Some(Diagnostic {
         range: span,
         severity: Some(if raw.is_warning() {
@@ -215,6 +262,9 @@ pub struct Client {
     pub completion: Option<navigation::completion::Provider>,
     pub scheduler: Scheduler,
     pub caps: PublishDiagnosticsClientCapabilities,
+    pub inlay_hints: zil_driver::semantic_query::InlayHintOptions,
+    pub signature_label_offsets: bool,
+    pub flat_document_symbols: bool,
 }
 
 impl Client {
@@ -247,7 +297,43 @@ impl Client {
         Ok(())
     }
 
+    pub fn apply_inlay_hint_config(&mut self, settings: Option<&serde_json::Value>) {
+        let Some(root) = settings else {
+            return;
+        };
+        let lookup_bool = |nested: &str, flat: &str| -> Option<bool> {
+            root.pointer(&format!("/zil/inlayHints/{nested}"))
+                .and_then(serde_json::Value::as_bool)
+                .or_else(|| {
+                    root.pointer(&format!("/inlayHints/{nested}"))
+                        .and_then(serde_json::Value::as_bool)
+                })
+                .or_else(|| root.get(flat).and_then(serde_json::Value::as_bool))
+        };
+        if let Some(types) = lookup_bool("types", "zil.inlayHints.types") {
+            self.inlay_hints.types = types;
+        }
+        if let Some(params) = lookup_bool("parameters", "zil.inlayHints.parameters") {
+            self.inlay_hints.parameters = params;
+        }
+        let max_hints = root
+            .pointer("/zil/inlayHints/maxHints")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                root.pointer("/inlayHints/maxHints")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .or_else(|| {
+                root.get("zil.inlayHints.maxHints")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        if let Some(cap) = max_hints {
+            self.inlay_hints.max_hints = (cap as usize).min(1024);
+        }
+    }
+
     pub fn configure(&mut self, options: Option<&serde_json::Value>) -> Result<(), String> {
+        self.apply_inlay_hint_config(options);
         if let Some(entries) = options.and_then(|v| v.pointer("/zil/entries")) {
             let uris: Vec<Uri> =
                 serde_json::from_value(entries.clone()).map_err(|e| e.to_string())?;
@@ -494,5 +580,65 @@ mod tests {
             diagnostic(&d, &caps, |_| None).unwrap().message,
             text.message
         );
+        assert!(data.get("details").is_none());
+    }
+
+    #[test]
+    fn structured_details_are_preserved_in_lsp_diagnostic_data() {
+        let raw = zil_base::Diagnostic::error(
+            Phase::Types,
+            "E-TYPE-MISMATCH",
+            Some(Span::new(FileId(0), 10, 11)),
+            "type mismatch: expected `i32^`, found `i32`",
+        )
+        .with_rule("type.borrow")
+        .with_reason("missing_shared_borrow")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+        .with_expected_found(Some("i32^".into()), Some("i32".into()))
+        .with_parameter(0, Some("x".into()))
+        .with_constraint_source("fn read(x: i32^)")
+        .with_missing_items(vec!["Color.Green".into()])
+        .with_suggestion(zil_base::DiagnosticSuggestion {
+            id: "insert-shared-borrow".into(),
+            message: "borrow `v` explicitly as `v^`".into(),
+            applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+            edits: vec![zil_base::DiagnosticEdit {
+                span: Span::new(FileId(0), 11, 11),
+                replacement: "^".into(),
+                expected_text: Some(String::new()),
+            }],
+        });
+        let pos = |line, character| Point { line, character };
+        let d = EditorDiagnostic {
+            raw,
+            range: Ok(pos(0, 10)..pos(0, 11)),
+            related: Vec::new(),
+            related_paths: Vec::new(),
+        };
+        let caps = PublishDiagnosticsClientCapabilities {
+            data_support: Some(true),
+            ..Default::default()
+        };
+        let out = diagnostic(&d, &caps, |_| None).unwrap();
+        let data = out.data.expect("expected diagnostic.data");
+        assert_eq!(data["phase"], "types");
+        assert_eq!(data["category"], "SafeReject");
+        let det = &data["details"];
+        assert_eq!(det["rule"], "type.borrow");
+        assert_eq!(det["reason"], "missing_shared_borrow");
+        assert_eq!(det["origin"], "root_cause");
+        assert_eq!(det["expected_type"], "i32^");
+        assert_eq!(det["found_type"], "i32");
+        assert_eq!(det["parameter_index"], 0);
+        assert_eq!(det["parameter_name"], "x");
+        assert_eq!(det["constraint_source"], "fn read(x: i32^)");
+        assert_eq!(det["missing_items"], json!(["Color.Green"]));
+        assert_eq!(det["suggestions"][0]["id"], "insert-shared-borrow");
+        assert_eq!(det["suggestions"][0]["applicability"], "needs_confirmation");
+        assert_eq!(det["suggestions"][0]["edits"][0]["bytes"], json!([11, 11]));
+        assert_eq!(det["suggestions"][0]["edits"][0]["replacement"], "^");
+
+        let no_data = diagnostic(&d, &Default::default(), |_| None).unwrap();
+        assert!(no_data.data.is_none());
     }
 }

@@ -283,7 +283,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             for (i, a) in arguments.iter().enumerate() {
                 let value = self.infer(&a.value);
                 let ft = self.field_ty(adt, v_idx, i as u32, &args);
-                let value = self.coerce_value(value, ft, a.span);
+                let value = self.coerce_value_with(
+                    value,
+                    ft,
+                    a.span,
+                    ExpectedOrigin::VariantArg {
+                        adt,
+                        variant: v_idx,
+                        field_idx: i as u32,
+                    },
+                );
                 fields.push(value);
             }
             let ty = self.adt_ty(adt, &args);
@@ -315,14 +324,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             if let Some(method) = self.items.adt(adt).method_named(mname).cloned() {
                 if !method.public && self.decl.module != self.items.adt(adt).module {
-                    self.error(
+                    let mut d = diag::error(
                         "E-VISIBILITY",
                         span,
                         format!(
                             "method `{mname}` on `{}` is private",
                             self.items.adt(adt).name
                         ),
+                    )
+                    .with_reason("private_member")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                    d.relate(
+                        zil_base::DiagnosticRole::DefinedHere,
+                        Some(self.items.func(method.fn_ref).ast.span),
+                        None,
+                        format!("private method `{mname}` declared here"),
                     );
+                    self.diags.push(d);
                     return self.err_expr(span);
                 }
                 let Some(mut full_args) = self.resolve_explicit_type_args(
@@ -365,14 +383,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     })
                 {
                     if !method.public && self.decl.module != method.module {
-                        self.error(
+                        let mut d = diag::error(
                             "E-VISIBILITY",
                             span,
                             format!(
                                 "method `{mname}` on `{}` is private",
                                 self.items.adt(adt).name
                             ),
+                        )
+                        .with_reason("private_member")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        d.relate(
+                            zil_base::DiagnosticRole::DefinedHere,
+                            Some(self.items.func(method.fn_ref).ast.span),
+                            None,
+                            format!("private method `{mname}` declared here"),
                         );
+                        self.diags.push(d);
                         return self.err_expr(span);
                     }
                     let method_n = self
@@ -399,24 +426,29 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                 }
                 if explicit.is_none()
-                    && let Some((tr_ref, tr_args, m_params, m_result, m_requires_trust)) =
+                    && let Some((tr_ref, method_idx, tr_args, m_params, m_result, m_requires_trust)) =
                         self.items.trait_impls.iter().find_map(|imp| {
                             let impl_args = self.items.match_impl(imp, host_ty, self.types)?;
                             let tr = self.items.trait_decl(imp.trait_ref);
-                            tr.methods.iter().find(|m| m.name == *mname).map(|m| {
-                                let resolved_targs: Vec<Ty> = imp
-                                    .trait_args
-                                    .iter()
-                                    .map(|t| self.types.subst(*t, &impl_args))
-                                    .collect();
-                                (
-                                    imp.trait_ref,
-                                    resolved_targs,
-                                    m.params.clone(),
-                                    m.result,
-                                    m.requires_trust,
-                                )
-                            })
+                            tr.methods
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.name == *mname)
+                                .map(|(mi, m)| {
+                                    let resolved_targs: Vec<Ty> = imp
+                                        .trait_args
+                                        .iter()
+                                        .map(|t| self.types.subst(*t, &impl_args))
+                                        .collect();
+                                    (
+                                        imp.trait_ref,
+                                        mi as u32,
+                                        resolved_targs,
+                                        m.params.clone(),
+                                        m.result,
+                                        m.requires_trust,
+                                    )
+                                })
                         })
                 {
                     if m_requires_trust && self.in_unsafe == 0 {
@@ -442,11 +474,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         return self.err_expr(span);
                     }
                     let mut args = Vec::with_capacity(arguments.len());
-                    for (a, pt) in arguments.iter().zip(&m_params) {
+                    for (idx, (a, pt)) in arguments.iter().zip(&m_params).enumerate() {
                         let expected = self.types.subst_with_self(*pt, &tr_args, host_ty);
                         let expected = self.items.normalize_ty(expected, self.types);
                         let v = self.infer(&a.value);
-                        args.push(self.coerce_arg(v, expected, a.span));
+                        args.push(self.coerce_arg_with(
+                            v,
+                            expected,
+                            a.span,
+                            ExpectedOrigin::TraitMethodArg {
+                                trait_ref: tr_ref,
+                                method_idx,
+                                param_idx: idx as u32,
+                            },
+                        ));
                     }
                     let ret = self.types.subst_with_self(m_result, &tr_args, host_ty);
                     let ret = self.items.normalize_ty(ret, self.types);
@@ -1020,11 +1061,31 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             {
                 return expr;
             }
-            self.error(
+            if let Some(private_item) = self.items.lookup_private_item(self.decl.module, &path) {
+                self.report_private_item_error(&path, private_item, span);
+                return self.err_expr(span);
+            }
+            let joined = path.join(".");
+            let mut d = diag::error(
                 diag::NAME_UNRESOLVED,
                 span,
-                format!("unknown function `{}`", path.join(".")),
-            );
+                format!("unknown function `{joined}`"),
+            )
+            .with_reason("unknown_function")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+            if let [name] = path.as_slice() {
+                let candidates: Vec<&str> = self.items.modules[self.decl.module.0 as usize]
+                    .names
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        matches!(v, ItemRef::Fn(_) | ItemRef::Foreign(_)).then_some(k.as_str())
+                    })
+                    .collect();
+                if let Some(suggestion) = Self::best_did_you_mean(name, candidates) {
+                    d = d.with_note(format!("did you mean function `{suggestion}`?"));
+                }
+            }
+            self.diags.push(d);
             return self.err_expr(span);
         }
 
@@ -1082,6 +1143,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "raw pointer arithmetic `.add()` requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify pointer bounds before wrapping in `trust { ... }`"),
                                 );
                             }
@@ -1145,6 +1208,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "casting a read-only raw pointer to writable requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify exclusive write provenance before wrapping in `trust { ... }`"),
                                 );
                             }
@@ -1199,6 +1264,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                         span,
                                         "raw pointer `.cast.<U>()` requires a `trust { ... }` block",
                                     )
+                                    .with_reason("trust_required")
+                                    .with_origin(zil_base::DiagnosticOrigin::RootCause)
                                     .with_note("manual review required: verify layout & alignment compatibility before wrapping in `trust { ... }`"),
                                 );
                             }
@@ -3961,9 +4028,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 return self.err_expr(span);
             }
             let mut args = Vec::new();
-            for (a, p) in arguments.iter().zip(&params) {
+            for (idx, (a, p)) in arguments.iter().zip(&params).enumerate() {
                 let v = self.infer_expected(&a.value, *p);
-                args.push(self.coerce_arg(v, *p, a.span));
+                args.push(self.coerce_arg_with(
+                    v,
+                    *p,
+                    a.span,
+                    ExpectedOrigin::IndirectCallArg {
+                        param_idx: idx as u32,
+                    },
+                ));
             }
             Expr {
                 kind: ExprKind::IndirectCall {

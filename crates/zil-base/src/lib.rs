@@ -249,6 +249,129 @@ impl DiagnosticRelatedLocation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticOrigin {
+    RootCause,
+    Derived,
+}
+
+impl DiagnosticOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RootCause => "root_cause",
+            Self::Derived => "derived",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionApplicability {
+    MachineApplicable,
+    NeedsConfirmation,
+    AssistSkeleton,
+    ExplainOnly,
+}
+
+impl SuggestionApplicability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineApplicable => "machine_applicable",
+            Self::NeedsConfirmation => "needs_confirmation",
+            Self::AssistSkeleton => "assist_skeleton",
+            Self::ExplainOnly => "explain_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticEdit {
+    pub span: Span,
+    pub replacement: String,
+    pub expected_text: Option<String>,
+}
+
+impl DiagnosticEdit {
+    fn to_json(&self) -> String {
+        let expected = self
+            .expected_text
+            .as_deref()
+            .map_or_else(|| "null".into(), json_string);
+        format!(
+            "{{\"span\":{},\"replacement\":{},\"expected_text\":{}}}",
+            span_json(Some(self.span)),
+            json_string(&self.replacement),
+            expected
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticSuggestion {
+    pub id: String,
+    pub message: String,
+    pub applicability: SuggestionApplicability,
+    pub edits: Vec<DiagnosticEdit>,
+}
+
+impl DiagnosticSuggestion {
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"id\":{},\"message\":{},\"applicability\":{},\"edits\":[{}]}}",
+            json_string(&self.id),
+            json_string(&self.message),
+            json_string(self.applicability.as_str()),
+            self.edits
+                .iter()
+                .map(DiagnosticEdit::to_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+/// Optional structured metadata carried on diagnostics without allocating on the success path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticDetails {
+    pub rule: Option<String>,
+    pub reason: Option<String>,
+    pub origin: Option<DiagnosticOrigin>,
+    pub expected_type: Option<String>,
+    pub found_type: Option<String>,
+    pub parameter_index: Option<u32>,
+    pub parameter_name: Option<String>,
+    pub constraint_source: Option<String>,
+    pub missing_items: Vec<String>,
+    pub suggestions: Vec<DiagnosticSuggestion>,
+}
+
+impl DiagnosticDetails {
+    pub fn to_json(&self) -> String {
+        let opt_str = |v: Option<&str>| v.map_or_else(|| "null".into(), json_string);
+        let opt_u32 = |v: Option<u32>| v.map_or_else(|| "null".into(), |n| n.to_string());
+        format!(
+            "{{\"rule\":{},\"reason\":{},\"origin\":{},\"expected_type\":{},\"found_type\":{},\"parameter_index\":{},\"parameter_name\":{},\"constraint_source\":{},\"missing_items\":[{}],\"suggestions\":[{}]}}",
+            opt_str(self.rule.as_deref()),
+            opt_str(self.reason.as_deref()),
+            opt_str(self.origin.map(DiagnosticOrigin::as_str)),
+            opt_str(self.expected_type.as_deref()),
+            opt_str(self.found_type.as_deref()),
+            opt_u32(self.parameter_index),
+            opt_str(self.parameter_name.as_deref()),
+            opt_str(self.constraint_source.as_deref()),
+            self.missing_items
+                .iter()
+                .map(|m| json_string(m))
+                .collect::<Vec<_>>()
+                .join(","),
+            self.suggestions
+                .iter()
+                .map(DiagnosticSuggestion::to_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub phase: Phase,
@@ -258,6 +381,7 @@ pub struct Diagnostic {
     pub span: Option<Span>,
     pub notes: Vec<String>,
     pub related: Vec<DiagnosticRelatedLocation>,
+    pub details: Option<Box<DiagnosticDetails>>,
 }
 impl Diagnostic {
     pub fn new(
@@ -275,6 +399,7 @@ impl Diagnostic {
             span,
             notes: Vec::new(),
             related: Vec::new(),
+            details: None,
         }
     }
     pub fn error(
@@ -314,8 +439,51 @@ impl Diagnostic {
             span,
         )
     }
+    pub fn details_mut(&mut self) -> &mut DiagnosticDetails {
+        self.details
+            .get_or_insert_with(|| Box::new(DiagnosticDetails::default()))
+    }
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+    pub fn with_rule(mut self, rule: impl Into<String>) -> Self {
+        self.details_mut().rule = Some(rule.into());
+        self
+    }
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.details_mut().reason = Some(reason.into());
+        self
+    }
+    pub fn with_origin(mut self, origin: DiagnosticOrigin) -> Self {
+        self.details_mut().origin = Some(origin);
+        self
+    }
+    pub fn with_expected_found(mut self, expected: Option<String>, found: Option<String>) -> Self {
+        let d = self.details_mut();
+        d.expected_type = expected;
+        d.found_type = found;
+        self
+    }
+    pub fn with_parameter(mut self, index: u32, name: Option<String>) -> Self {
+        let d = self.details_mut();
+        d.parameter_index = Some(index);
+        d.parameter_name = name;
+        self
+    }
+    pub fn with_constraint_source(mut self, source: impl Into<String>) -> Self {
+        self.details_mut().constraint_source = Some(source.into());
+        self
+    }
+    pub fn with_missing_items(mut self, items: Vec<String>) -> Self {
+        self.details_mut().missing_items = items;
+        self
+    }
+    pub fn push_suggestion(&mut self, suggestion: DiagnosticSuggestion) {
+        self.details_mut().suggestions.push(suggestion);
+    }
+    pub fn with_suggestion(mut self, suggestion: DiagnosticSuggestion) -> Self {
+        self.push_suggestion(suggestion);
         self
     }
     pub fn relate(
@@ -333,8 +501,13 @@ impl Diagnostic {
         });
     }
     pub fn to_json(&self) -> String {
+        let details_suffix = self
+            .details
+            .as_deref()
+            .map(|d| format!(",\"details\":{}", d.to_json()))
+            .unwrap_or_default();
         format!(
-            "{{\"phase\":{},\"category\":{},\"code\":{},\"message\":{},\"span\":{},\"notes\":[{}],\"related\":[{}]}}",
+            "{{\"phase\":{},\"category\":{},\"code\":{},\"message\":{},\"span\":{},\"notes\":[{}],\"related\":[{}]{}}}",
             json_string(self.phase.as_str()),
             json_string(self.category.as_str()),
             json_string(&self.code),
@@ -349,7 +522,8 @@ impl Diagnostic {
                 .iter()
                 .map(DiagnosticRelatedLocation::to_json)
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            details_suffix
         )
     }
 }

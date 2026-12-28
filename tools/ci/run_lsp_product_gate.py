@@ -111,6 +111,14 @@ PRODUCT_SUITES: tuple[SuiteSpec, ...] = (
         min_passed_other=5,
     ),
     SuiteSpec(
+        name="rich-features",
+        script="crates/zil-ide/tests/rich-features.mjs",
+        kind="tap",
+        min_executed=6,
+        min_passed_linux_nonroot=6,
+        min_passed_other=6,
+    ),
+    SuiteSpec(
         name="interrupt",
         script="crates/zil-ide/tests/interrupt.mjs",
         kind="interrupt_json",

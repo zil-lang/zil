@@ -184,12 +184,14 @@ class LspProductGateValidationTests(unittest.TestCase):
             self.assertEqual(receipt["suites"][1]["details"]["returncode"], 2)
             self.assertTrue(receipt["suites"][2]["ok"])
 
-    def test_refactor_suite_registered_without_prover_coupling(self):
+    def test_refactor_and_rich_features_suites_registered_without_prover_coupling(self):
         names = {s.name: s for s in gate.PRODUCT_SUITES}
-        self.assertEqual(len(gate.PRODUCT_SUITES), 9)
+        self.assertEqual(len(gate.PRODUCT_SUITES), 10)
         self.assertIn("refactor", names)
+        self.assertIn("rich-features", names)
         self.assertNotIn("formal-prove", names)
         self.assertFalse(names["refactor"].allow_skip_on_non_linux)
+        self.assertFalse(names["rich-features"].allow_skip_on_non_linux)
         tap_5 = (
             "TAP version 13\n"
             "# tests 5\n# suites 0\n# pass 5\n# fail 0\n"
@@ -203,6 +205,25 @@ class LspProductGateValidationTests(unittest.TestCase):
             names["refactor"], 0, tap_5, "", True
         )
         self.assertTrue(ok_linux, err_linux)
+
+        tap_6 = (
+            "TAP version 13\n"
+            "# tests 6\n# suites 0\n# pass 6\n# fail 0\n"
+            "# cancelled 0\n# skipped 0\n# todo 0\n"
+        )
+        ok_rf_win, _, err_rf_win = gate.validate_suite_output(
+            names["rich-features"], 0, tap_6, "", False
+        )
+        self.assertTrue(ok_rf_win, err_rf_win)
+        ok_rf_linux, _, err_rf_linux = gate.validate_suite_output(
+            names["rich-features"], 0, tap_6, "", True
+        )
+        self.assertTrue(ok_rf_linux, err_rf_linux)
+        ok_rf_short, _, err_rf_short = gate.validate_suite_output(
+            names["rich-features"], 0, tap_5, "", True
+        )
+        self.assertFalse(ok_rf_short)
+        self.assertTrue(any("at least 6" in e for e in err_rf_short))
 
 
 if __name__ == "__main__":

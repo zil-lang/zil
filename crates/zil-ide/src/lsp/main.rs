@@ -71,11 +71,23 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 client.scheduler.entries = None;
                 return fail(ErrorCode::InvalidParams, &e);
             }
-            client.caps = init
-                .capabilities
-                .text_document
-                .and_then(|c| c.publish_diagnostics)
+            let text_doc = init.capabilities.text_document;
+            client.caps = text_doc
+                .as_ref()
+                .and_then(|c| c.publish_diagnostics.clone())
                 .unwrap_or_default();
+            client.signature_label_offsets = text_doc
+                .as_ref()
+                .and_then(|c| c.signature_help.as_ref())
+                .and_then(|s| s.signature_information.as_ref())
+                .and_then(|si| si.parameter_information.as_ref())
+                .and_then(|pi| pi.label_offset_support)
+                == Some(true);
+            client.flat_document_symbols = text_doc
+                .as_ref()
+                .and_then(|c| c.document_symbol.as_ref())
+                .and_then(|ds| ds.hierarchical_document_symbol_support)
+                == Some(false);
             *state = State::Initializing;
             let mut caps = serde_json::json!({
                 "positionEncoding": "utf-16",
@@ -84,6 +96,18 @@ fn request(client: &mut Client, state: &mut State, req: Request) -> Response {
                 "referencesProvider": true,
                 "renameProvider": {"prepareProvider": true},
                 "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+                "inlayHintProvider": true,
+                "documentSymbolProvider": true,
+                "workspaceSymbolProvider": true,
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": zil_driver::semantic_query::SEMANTIC_TOKEN_TYPES,
+                        "tokenModifiers": zil_driver::semantic_query::SEMANTIC_TOKEN_MODIFIERS,
+                    },
+                    "full": true,
+                    "range": true,
+                },
                 "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}}
             });
             if client.completion.is_some() {
@@ -338,6 +362,12 @@ fn serve_event_loop(
                             | "textDocument/prepareRename"
                             | "textDocument/rename"
                             | "textDocument/codeAction"
+                            | "textDocument/signatureHelp"
+                            | "textDocument/inlayHint"
+                            | "textDocument/documentSymbol"
+                            | "workspace/symbol"
+                            | "textDocument/semanticTokens/full"
+                            | "textDocument/semanticTokens/range"
                     ) =>
             {
                 if let Err(response) = pending.start(&client, req) {
@@ -383,6 +413,9 @@ fn serve_event_loop(
                         send(r.into())?;
                     }
                     fast_needs_driver.retain(|q| !q.cancel.is_cancelled());
+                }
+                "workspace/didChangeConfiguration" if state == State::Running => {
+                    client.apply_inlay_hint_config(note.params.get("settings"));
                 }
                 "textDocument/didSave" if state == State::Running => {
                     let saved = match protocol::saved_path(&note) {

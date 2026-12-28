@@ -213,6 +213,191 @@ pub struct AdtMemberInfo {
     pub elem_adt_key: Option<String>,
 }
 
+/// One parameter entry inside a [`SignatureInfo`] returned by [`SemanticIndex::signature_help_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureParamInfo {
+    /// Formatted parameter label (e.g. `a: i32`, `var buf: [u8]~`).
+    pub label: String,
+    /// UTF-8 byte range inside [`SignatureInfo::label`].
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// UTF-16 code-unit range inside [`SignatureInfo::label`].
+    pub utf16_start: u32,
+    pub utf16_end: u32,
+}
+
+/// One callable signature candidate returned by [`SemanticIndex::signature_help_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureInfo {
+    /// Full formatted callable signature (e.g. `fn add(a: i32, b: i32) -> i32`).
+    pub label: String,
+    /// Explicit call-site parameters (excluding implicit `self` for method calls).
+    pub parameters: Vec<SignatureParamInfo>,
+    /// Declaration location of the resolved callable, when backed by source.
+    pub declaration: Option<SymbolLocation>,
+}
+
+/// Result of [`SemanticIndex::signature_help_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureHelpResult {
+    pub signatures: Vec<SignatureInfo>,
+    pub active_signature: u32,
+    pub active_parameter: u32,
+}
+
+/// Kind of inlay hint emitted by [`SemanticIndex::inlay_hints_in_range`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InlayHintKind {
+    Type,
+    Parameter,
+}
+
+/// Options controlling inlay hint collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlayHintOptions {
+    pub types: bool,
+    pub parameters: bool,
+    pub max_hints: usize,
+}
+
+impl Default for InlayHintOptions {
+    fn default() -> Self {
+        Self {
+            types: true,
+            parameters: true,
+            max_hints: 256,
+        }
+    }
+}
+
+/// One inlay hint anchored at a UTF-8 byte offset in a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlayHint {
+    pub file: FileId,
+    pub offset: usize,
+    pub kind: InlayHintKind,
+    pub label: String,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
+
+/// Hierarchical outline symbol kind for [`SemanticIndex::document_symbols`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DocumentSymbolKind {
+    Function,
+    Method,
+    Struct,
+    Field,
+    Enum,
+    EnumVariant,
+    Interface,
+    TypeAlias,
+    Const,
+    Impl,
+    Module,
+}
+
+/// One hierarchical document symbol node returned by [`SemanticIndex::document_symbols`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentSymbolInfo {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: DocumentSymbolKind,
+    pub full_span: Span,
+    pub selection_span: Span,
+    pub children: Vec<DocumentSymbolInfo>,
+}
+
+/// One workspace symbol search result returned by [`SemanticIndex::workspace_symbols`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSymbolMatch {
+    pub symbol: SymbolId,
+    pub name: String,
+    pub kind: SymbolKind,
+    pub location: SymbolLocation,
+    pub container: Option<String>,
+    /// Match rank: `0` exact (case-insensitive), `1` prefix, `2` substring, `3` qualified substring.
+    pub rank: u8,
+}
+
+/// Standard LSP + ZIL domain semantic token type legend.
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "struct",
+    "enum",
+    "enumMember",
+    "interface",
+    "typeParameter",
+    "function",
+    "method",
+    "parameter",
+    "variable",
+    "property",
+    "decorator",
+];
+
+/// Standard LSP + ZIL ownership/mutability semantic token modifier legend.
+pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] =
+    &["declaration", "readonly", "modification", "defaultLibrary"];
+
+/// Numeric index into [`SEMANTIC_TOKEN_TYPES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum SemanticTokenType {
+    Namespace = 0,
+    Type = 1,
+    Struct = 2,
+    Enum = 3,
+    EnumMember = 4,
+    Interface = 5,
+    TypeParameter = 6,
+    Function = 7,
+    Method = 8,
+    Parameter = 9,
+    Variable = 10,
+    Property = 11,
+    Decorator = 12,
+}
+
+/// Bitmask flags matching [`SEMANTIC_TOKEN_MODIFIERS`].
+pub mod semantic_token_modifier {
+    pub const DECLARATION: u32 = 1 << 0;
+    pub const READONLY: u32 = 1 << 1;
+    pub const MODIFICATION: u32 = 1 << 2;
+    pub const DEFAULT_LIBRARY: u32 = 1 << 3;
+}
+
+/// One sorted, non-overlapping semantic token span in a source file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticToken {
+    pub span: Span,
+    pub token_type: SemanticTokenType,
+    pub modifiers: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RecordedCallSite {
+    call_span: Span,
+    callee_span: Span,
+    target_symbol: Option<SymbolId>,
+    signature: SignatureInfo,
+}
+
+#[derive(Clone, Debug)]
+struct CallableSigData {
+    full_signature: SignatureInfo,
+    method_signature: Option<SignatureInfo>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExtraTokenEntry {
+    span: Span,
+    token_type: SemanticTokenType,
+    modifiers: u32,
+    priority: u8,
+}
+
 #[derive(Clone, Debug)]
 struct ReferenceEntry {
     origin_span: Span,
@@ -450,6 +635,9 @@ struct FnSemanticFragment {
     refs: Vec<ReferenceEntry>,
     types: Vec<TypedSpanEntry>,
     completion: FnCompletionData,
+    call_sites: Vec<RecordedCallSite>,
+    inlay_hints: Vec<InlayHint>,
+    extra_tokens: Vec<ExtraTokenEntry>,
 }
 
 impl FnSemanticFragment {
@@ -475,6 +663,9 @@ impl FnSemanticFragment {
             refs: Vec::new(),
             types: Vec::new(),
             completion: FnCompletionData::default(),
+            call_sites: Vec::new(),
+            inlay_hints: Vec::new(),
+            extra_tokens: Vec::new(),
         }
     }
 
@@ -485,6 +676,13 @@ impl FnSemanticFragment {
             .sort_by_key(|r| (r.origin_span.start, r.origin_span.end));
         self.types.sort_by_key(|t| (t.span.start, t.span.end));
         self.completion.finalize();
+        self.call_sites
+            .sort_by_key(|c| (c.call_span.start, c.call_span.end));
+        self.inlay_hints
+            .sort_by(|a, b| (a.offset, a.kind, &a.label).cmp(&(b.offset, b.kind, &b.label)));
+        self.inlay_hints.dedup();
+        self.extra_tokens
+            .sort_by_key(|t| (t.span.start, t.priority, t.span.end));
     }
 
     /// Returns a span-shifted copy when `fn_span` moved within a file (or across
@@ -530,6 +728,44 @@ impl FnSemanticFragment {
             })
             .collect();
         let completion = self.completion.shifted(old_file, new_file, delta);
+        let call_sites = self
+            .call_sites
+            .iter()
+            .map(|c| {
+                let mut out = c.clone();
+                out.call_span = map_sp(out.call_span);
+                out.callee_span = map_sp(out.callee_span);
+                if let Some(decl) = &mut out.signature.declaration
+                    && decl.file == old_file
+                {
+                    decl.file = new_file;
+                    decl.full_span = map_sp(decl.full_span);
+                    decl.selection_span = map_sp(decl.selection_span);
+                }
+                out
+            })
+            .collect();
+        let inlay_hints = self
+            .inlay_hints
+            .iter()
+            .map(|h| {
+                let mut out = h.clone();
+                if out.file == old_file {
+                    out.file = new_file;
+                    out.offset = out.offset.checked_add_signed(delta).unwrap_or(out.offset);
+                }
+                out
+            })
+            .collect();
+        let extra_tokens = self
+            .extra_tokens
+            .iter()
+            .map(|t| {
+                let mut out = *t;
+                out.span = map_sp(out.span);
+                out
+            })
+            .collect();
         Self {
             file_id: new_file,
             fn_span: new_fn_span,
@@ -544,6 +780,9 @@ impl FnSemanticFragment {
             refs,
             types,
             completion,
+            call_sites,
+            inlay_hints,
+            extra_tokens,
         }
     }
 }
@@ -560,16 +799,24 @@ pub(crate) fn shift_span(sp: Span, old_file: FileId, new_file: FileId, delta: is
 /// Read-only semantic query index built over a frozen set of parsed modules.
 ///
 /// Immutable, `Send + Sync`, and reusable across arbitrary numbers of
-/// `definition_at`, `type_at`, `hover_at`, and `complete_at` queries without recompilation.
+/// `definition_at`, `type_at`, `hover_at`, `complete_at`, `signature_help_at`,
+/// `inlay_hints_in_range`, `document_symbols`, `workspace_symbols`, and
+/// `semantic_tokens_for_file` queries without recompilation.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticIndex {
     top_symbols: BTreeMap<SymbolId, SymbolRecord>,
     top_decls_by_file: BTreeMap<FileId, Vec<(Span, SymbolId)>>,
     top_refs_by_file: BTreeMap<FileId, Vec<ReferenceEntry>>,
+    top_extra_tokens_by_file: BTreeMap<FileId, Vec<ExtraTokenEntry>>,
+    callable_signatures: BTreeMap<SymbolId, CallableSigData>,
+    document_symbols_by_file: BTreeMap<FileId, Vec<DocumentSymbolInfo>>,
     fn_fragments: BTreeMap<String, Arc<FnSemanticFragment>>,
     fn_fragments_by_file: BTreeMap<FileId, Vec<Arc<FnSemanticFragment>>>,
     /// Maps each `impl Trait for T` method `SymbolId` to its canonical `trait Trait` method `SymbolId`.
     trait_method_links: BTreeMap<SymbolId, SymbolId>,
+    /// Precomputed instantiated signatures for missing required methods in `impl Trait for T`
+    /// blocks, keyed by the `impl` block span (`impl_span -> (method_name -> Option<signature>)`).
+    trait_impl_missing_methods: BTreeMap<Span, BTreeMap<String, Option<String>>>,
     /// Maps each explicit `import a.b as m` `SymbolKind::Import` alias to its target `SymbolKind::Module`.
     import_alias_targets: BTreeMap<SymbolId, SymbolId>,
     completion_catalog: CompletionCatalog,
@@ -661,6 +908,28 @@ impl SemanticIndex {
     /// If `id` is an explicit `import ... as alias` symbol, returns the imported module `SymbolId`.
     pub fn import_alias_target(&self, id: &SymbolId) -> Option<&SymbolId> {
         self.import_alias_targets.get(id)
+    }
+
+    /// Returns the instantiated method headers (e.g. `fn encode(self^, value: i32) -> i32`)
+    /// for all `missing_names` on the `impl Trait for Target` block at `impl_span`.
+    ///
+    /// Returns `None` if the impl block or ANY requested missing method's real instantiated
+    /// semantic signature cannot be resolved cleanly (never falls back to guessing).
+    pub fn instantiated_missing_trait_methods(
+        &self,
+        impl_span: Span,
+        missing_names: &[String],
+    ) -> Option<Vec<String>> {
+        if missing_names.is_empty() {
+            return None;
+        }
+        let methods = self.trait_impl_missing_methods.get(&impl_span)?;
+        let mut out = Vec::with_capacity(missing_names.len());
+        for name in missing_names {
+            let sig = methods.get(name)?.as_ref()?;
+            out.push(sig.clone());
+        }
+        Some(out)
     }
 
     pub fn symbol_count(&self) -> usize {
@@ -1438,6 +1707,1280 @@ impl SemanticIndex {
 
         None
     }
+
+    /// Resolves active call signature help at `(file, byte_offset)`.
+    ///
+    /// Finds the innermost unclosed call enclosing `byte_offset` (supporting
+    /// direct calls, module-qualified calls, method calls, generic calls,
+    /// nested calls, and incomplete calls while typing).
+    pub fn signature_help_at(
+        &self,
+        file: FileId,
+        text: &str,
+        byte_offset: usize,
+    ) -> Option<SignatureHelpResult> {
+        if byte_offset > text.len() || !text.is_char_boundary(byte_offset) {
+            return None;
+        }
+        let frags = self.frags_at(file, byte_offset);
+        let scan_start = frags
+            .iter()
+            .filter_map(|f| {
+                let body = f.completion.body_span;
+                (body.file == file && body.start <= byte_offset).then_some(body.start)
+            })
+            .max()
+            .unwrap_or(0);
+        let frames = collect_open_call_parens(text, scan_start, byte_offset);
+        for frame in frames.into_iter().rev() {
+            if let Some(sig) =
+                self.resolve_call_signature_for_lparen(file, text, &frags, frame.lparen_offset)
+            {
+                let active_parameter = if sig.parameters.is_empty() {
+                    0
+                } else {
+                    frame.comma_count.min(sig.parameters.len() - 1) as u32
+                };
+                return Some(SignatureHelpResult {
+                    signatures: vec![sig],
+                    active_signature: 0,
+                    active_parameter,
+                });
+            }
+        }
+        None
+    }
+
+    fn resolve_call_signature_for_lparen(
+        &self,
+        file: FileId,
+        text: &str,
+        frags: &[&FnSemanticFragment],
+        lparen_offset: usize,
+    ) -> Option<SignatureInfo> {
+        // Reject function declaration parameter lists (`fn foo(a: i32, |)`).
+        for f in frags {
+            let body = f.completion.body_span;
+            if body.file == file
+                && body.start > f.fn_span.start
+                && lparen_offset >= f.fn_span.start
+                && lparen_offset < body.start
+            {
+                return None;
+            }
+        }
+
+        // 1. Prefer an exact THIR-recorded call site (carries instantiated generics,
+        //    trait/dyn dispatch, closure/fn-ptr types, and method receiver distinction).
+        let mut best_site: Option<(usize, &RecordedCallSite)> = None;
+        for f in frags {
+            for site in &f.call_sites {
+                if site.call_span.file != file
+                    || site.call_span.start > lparen_offset
+                    || lparen_offset >= site.call_span.end
+                    || site.callee_span.end > lparen_offset
+                {
+                    continue;
+                }
+                let between = text.get(site.callee_span.end..lparen_offset)?;
+                if !is_trivia_only_local(between) {
+                    continue;
+                }
+                let len = span_len(site.call_span);
+                if best_site.is_none_or(|(best_len, _)| len < best_len) {
+                    best_site = Some((len, site));
+                }
+            }
+        }
+        if let Some((_, site)) = best_site {
+            let mut sig = site.signature.clone();
+            if let Some(sym_id) = &site.target_symbol
+                && let Some(rec) = self.top_symbols.get(sym_id)
+            {
+                sig.declaration = Some(rec.location.clone());
+            }
+            return Some(sig);
+        }
+
+        // 2. Fallback for incomplete calls while typing (`foo(1, `, `p.scale(1, `, `model.add(`).
+        let callee_end = strip_callee_type_args_before_lparen(text, lparen_offset)?;
+        let callee_ident = extract_ident_ending_at(text, callee_end)?;
+        if is_non_callable_keyword(callee_ident.1) {
+            return None;
+        }
+        // Check if this is preceded by `fn` (declaration header in a recovered file).
+        if preceded_by_fn_keyword(text, callee_ident.0) {
+            return None;
+        }
+
+        // 2a. Check parser-anchored MemberAccessSite ending at `callee_ident` (handles `p.m(`, `model.f(`, `Box.<i32>.new(`).
+        for f in frags {
+            for site in &f.completion.member_sites {
+                if site.dot_span.file != file {
+                    continue;
+                }
+                let Some(mspan) = site.member_span else {
+                    continue;
+                };
+                if mspan.start == callee_ident.0
+                    && mspan.end == callee_end
+                    && let Some(sig) =
+                        self.resolve_member_target_signature(&site.target, callee_ident.1)
+                {
+                    return Some(sig);
+                }
+            }
+        }
+
+        // 2b. Check an existing reference at `callee_ident` (e.g. direct call whose args failed to parse).
+        if callee_end > callee_ident.0
+            && let Some(r) = self.best_ref_at(file, frags, callee_end - 1, true)
+            && r.origin_span.start == callee_ident.0
+            && r.origin_span.end == callee_end
+        {
+            if let Some(sig_data) = self.callable_signatures.get(&r.target) {
+                let is_dot_member = dot_before_offset(text, callee_ident.0).is_some();
+                let use_method = is_dot_member
+                    && sig_data.method_signature.is_some()
+                    && !self.is_static_or_module_receiver(file, text, frags, callee_ident.0);
+                let mut sig = if use_method {
+                    sig_data
+                        .method_signature
+                        .clone()
+                        .unwrap_or_else(|| sig_data.full_signature.clone())
+                } else {
+                    sig_data.full_signature.clone()
+                };
+                if let Some(rec) = self.top_symbols.get(&r.target) {
+                    sig.declaration = Some(rec.location.clone());
+                }
+                return Some(sig);
+            }
+            if let Some(sig) = parse_fn_type_as_signature(callee_ident.1, &r.ty, None) {
+                return Some(sig);
+            }
+        }
+
+        // 2c. Lexical dotted path resolution via `completion_catalog` and `visible_locals_at`.
+        let path_segments = extract_dotted_path_ending_at(text, callee_end);
+        let cur_mod = self.file_module_path(file).unwrap_or("");
+        if path_segments.len() == 1 {
+            let name = path_segments[0].1;
+            // Local callable variable / parameter (closure or fn pointer).
+            let locals = self.visible_locals_at(file, lparen_offset);
+            if let Some(local) = locals.get(name)
+                && let Some(sig) = parse_fn_type_as_signature(name, &local.ty, None)
+            {
+                return Some(sig);
+            }
+            // Same-module function / extern function.
+            if let Some((sym_id, _, _)) = self.module_item_info(cur_mod, name)
+                && let Some(sig_data) = self.callable_signatures.get(&sym_id)
+            {
+                return Some(sig_data.full_signature.clone());
+            }
+            return None;
+        }
+
+        if path_segments.len() >= 2 {
+            let member_name = path_segments.last()?.1;
+            let prefix_segs: Vec<&str> = path_segments[..path_segments.len() - 1]
+                .iter()
+                .map(|(_, s)| *s)
+                .collect();
+
+            // Imported module function: `model.read(` or `a.b.func(`.
+            if let Some(target_mod) = self.resolve_import_module_path(file, &prefix_segs)
+                && let Some((sym_id, _, _)) = self.module_item_info(&target_mod, member_name)
+                && let Some(sig_data) = self.callable_signatures.get(&sym_id)
+            {
+                return Some(sig_data.full_signature.clone());
+            }
+
+            // Local/param receiver (including field chain `p.inner.method(`):
+            if let Some(adt_key) =
+                self.resolve_local_chain_adt_key(file, frags, lparen_offset, &prefix_segs)
+                && let Some(sig) = self.lookup_adt_method_signature(&adt_key, member_name, true)
+            {
+                return Some(sig);
+            }
+
+            // Static ADT method or enum tuple variant: `Point.new(`, `model.Point.new(`, `Color.Rgb(`.
+            let joined_prefix = prefix_segs.join(".");
+            if let Some(adt_key) = self.resolve_adt_key(cur_mod, file, &joined_prefix) {
+                if let Some(sig) = self.lookup_adt_method_signature(&adt_key, member_name, false) {
+                    return Some(sig);
+                }
+                if let Some(sig) = self.lookup_enum_variant_signature(&adt_key, member_name) {
+                    return Some(sig);
+                }
+            }
+        }
+
+        // 2d. Fallback: check `type_at` right before `(` for a callable expression (e.g. `get_fn()(`).
+        if callee_end > 0
+            && let Some(tq) = self.type_at(file, callee_end - 1)
+            && let Some(sig) = parse_fn_type_as_signature(callee_ident.1, &tq.ty, None)
+        {
+            return Some(sig);
+        }
+
+        None
+    }
+
+    fn is_static_or_module_receiver(
+        &self,
+        file: FileId,
+        text: &str,
+        frags: &[&FnSemanticFragment],
+        ident_start: usize,
+    ) -> bool {
+        let Some(dot_pos) = dot_before_offset(text, ident_start) else {
+            return false;
+        };
+        let Some(recv_end) = strip_callee_type_args_before_lparen(text, dot_pos) else {
+            return false;
+        };
+        let segs = extract_dotted_path_ending_at(text, recv_end);
+        if segs.is_empty() {
+            return false;
+        }
+        let names: Vec<&str> = segs.iter().map(|(_, s)| *s).collect();
+        if self.resolve_import_module_path(file, &names).is_some() {
+            return true;
+        }
+        if self
+            .resolve_local_chain_adt_key(file, frags, ident_start, &names)
+            .is_some()
+        {
+            return false;
+        }
+        let cur_mod = self.file_module_path(file).unwrap_or("");
+        self.resolve_adt_key(cur_mod, file, &names.join("."))
+            .is_some()
+    }
+
+    fn resolve_member_target_signature(
+        &self,
+        target: &MemberCompletionTarget,
+        member_name: &str,
+    ) -> Option<SignatureInfo> {
+        match target {
+            MemberCompletionTarget::Module { target_module_path } => {
+                let (sym_id, _, _) = self.module_item_info(target_module_path, member_name)?;
+                self.callable_signatures
+                    .get(&sym_id)
+                    .map(|s| s.full_signature.clone())
+            }
+            MemberCompletionTarget::ValueAdt {
+                adt_key,
+                instantiated,
+            } => {
+                if let Some(items) = instantiated
+                    && let Some(item) = items
+                        .iter()
+                        .find(|r| r.name == member_name && r.kind == SymbolKind::Method)
+                    && let Some(sym_id) = &item.symbol
+                    && let Some(sig_data) = self.callable_signatures.get(sym_id)
+                {
+                    if let Some(sig_str) = &item.signature
+                        && let Some(parsed) =
+                            parse_fn_signature_label(sig_str, item.has_self, item.location.clone())
+                    {
+                        return Some(parsed);
+                    }
+                    return Some(
+                        sig_data
+                            .method_signature
+                            .clone()
+                            .unwrap_or_else(|| sig_data.full_signature.clone()),
+                    );
+                }
+                self.lookup_adt_method_signature(adt_key, member_name, true)
+            }
+            MemberCompletionTarget::StaticAdt {
+                adt_key,
+                instantiated,
+            } => {
+                if let Some(items) = instantiated
+                    && let Some(item) = items
+                        .iter()
+                        .find(|r| r.name == member_name && r.kind == SymbolKind::Method)
+                    && let Some(sig_str) = &item.signature
+                    && let Some(parsed) =
+                        parse_fn_signature_label(sig_str, false, item.location.clone())
+                {
+                    return Some(parsed);
+                }
+                self.lookup_adt_method_signature(adt_key, member_name, false)
+                    .or_else(|| self.lookup_enum_variant_signature(adt_key, member_name))
+            }
+            MemberCompletionTarget::Tuple { .. } | MemberCompletionTarget::Unresolved => None,
+        }
+    }
+
+    fn resolve_import_module_path(&self, file: FileId, segs: &[&str]) -> Option<String> {
+        let first = *segs.first()?;
+        let imports = self.completion_catalog.file_imports.get(&file)?;
+        for imp in imports {
+            if imp.alias == first {
+                if segs.len() == 1 {
+                    return Some(imp.target_module_path.clone());
+                }
+                let tail = segs[1..].join(".");
+                let candidate = if imp.target_module_path.is_empty() {
+                    tail
+                } else {
+                    format!("{}.{tail}", imp.target_module_path)
+                };
+                if self
+                    .completion_catalog
+                    .module_items
+                    .contains_key(&candidate)
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_local_chain_adt_key(
+        &self,
+        file: FileId,
+        frags: &[&FnSemanticFragment],
+        offset: usize,
+        segs: &[&str],
+    ) -> Option<String> {
+        let first = *segs.first()?;
+        let cur_mod = self.file_module_path(file).unwrap_or("");
+        let locals = self.visible_locals_at(file, offset);
+        let mut adt_key = if let Some(binding) = locals.get(first) {
+            binding
+                .adt_key
+                .clone()
+                .or_else(|| self.resolve_adt_key(cur_mod, file, &binding.ty))
+        } else {
+            // Fallback for recovered functions where parameters exist in `local_symbols`.
+            let mut found = None;
+            for f in frags {
+                for rec in f.local_symbols.values() {
+                    if rec.name == first
+                        && rec.location.selection_span.start <= offset
+                        && let Some(k) = self.resolve_adt_key(cur_mod, file, &rec.ty)
+                    {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        }?;
+        for &field_name in &segs[1..] {
+            let fields = self.adt_fields(&adt_key);
+            let field = fields.iter().find(|f| f.name == field_name)?;
+            adt_key = field
+                .adt_key
+                .clone()
+                .or_else(|| self.resolve_adt_key(cur_mod, file, &field.ty))?;
+        }
+        Some(adt_key)
+    }
+
+    fn lookup_adt_method_signature(
+        &self,
+        adt_key: &str,
+        method_name: &str,
+        value_receiver: bool,
+    ) -> Option<SignatureInfo> {
+        let cat = self.completion_catalog.adt_members.get(adt_key)?;
+        let item = cat
+            .methods
+            .iter()
+            .chain(&cat.generic_impl_methods)
+            .find(|m| m.name == method_name && (!value_receiver || m.has_self))
+            .or_else(|| {
+                cat.methods
+                    .iter()
+                    .chain(&cat.generic_impl_methods)
+                    .find(|m| m.name == method_name)
+            })?;
+        let sym_id = item.symbol.as_ref()?;
+        let sig_data = self.callable_signatures.get(sym_id)?;
+        if value_receiver && item.has_self {
+            Some(
+                sig_data
+                    .method_signature
+                    .clone()
+                    .unwrap_or_else(|| sig_data.full_signature.clone()),
+            )
+        } else {
+            Some(sig_data.full_signature.clone())
+        }
+    }
+
+    fn lookup_enum_variant_signature(
+        &self,
+        adt_key: &str,
+        variant_name: &str,
+    ) -> Option<SignatureInfo> {
+        let cat = self.completion_catalog.adt_members.get(adt_key)?;
+        let v = cat.variants.iter().find(|v| v.name == variant_name)?;
+        let sym_id = v.symbol.as_ref()?;
+        self.callable_signatures
+            .get(sym_id)
+            .map(|s| s.full_signature.clone())
+    }
+
+    /// Collects range-scoped inlay hints for `file` within `start_byte..=end_byte`.
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn inlay_hints_in_range(
+        &self,
+        file: FileId,
+        start_byte: usize,
+        end_byte: usize,
+        options: InlayHintOptions,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<InlayHint>, bool> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(true);
+        }
+        if (!options.types && !options.parameters) || options.max_hints == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(frags) = self.fn_fragments_by_file.get(&file) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for frag in frags {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(true);
+            }
+            if frag.fn_span.end < start_byte || frag.fn_span.start > end_byte {
+                continue;
+            }
+            for hint in &frag.inlay_hints {
+                if hint.file != file || hint.offset < start_byte || hint.offset > end_byte {
+                    continue;
+                }
+                let allowed = match hint.kind {
+                    InlayHintKind::Type => options.types,
+                    InlayHintKind::Parameter => options.parameters,
+                };
+                if allowed {
+                    out.push(hint.clone());
+                }
+            }
+        }
+        out.sort_by(|a, b| (a.offset, a.kind, &a.label).cmp(&(b.offset, b.kind, &b.label)));
+        out.dedup();
+        if out.len() > options.max_hints {
+            out.truncate(options.max_hints);
+        }
+        Ok(out)
+    }
+
+    /// Returns the hierarchical document outline for `file`.
+    pub fn document_symbols(&self, file: FileId) -> Vec<DocumentSymbolInfo> {
+        self.document_symbols_by_file
+            .get(&file)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Searches indexed declarations matching `query` (case-insensitive exact > prefix > substring).
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn workspace_symbols(
+        &self,
+        query: &str,
+        max_results: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<WorkspaceSymbolMatch>, bool> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(true);
+        }
+        if max_results == 0 {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        let q_lower = trimmed.to_ascii_lowercase();
+        let mut matches: Vec<(u8, bool, String, WorkspaceSymbolMatch)> = Vec::new();
+
+        for (step, (id, rec)) in self.top_symbols.iter().enumerate() {
+            if step % 64 == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(true);
+            }
+            match id.kind {
+                SymbolKind::Module
+                | SymbolKind::Import
+                | SymbolKind::GenericParam
+                | SymbolKind::Param
+                | SymbolKind::Local => continue,
+                SymbolKind::Function
+                | SymbolKind::Method
+                | SymbolKind::ForeignFunction
+                | SymbolKind::Struct
+                | SymbolKind::Enum
+                | SymbolKind::EnumVariant
+                | SymbolKind::Field
+                | SymbolKind::Trait
+                | SymbolKind::TypeAlias
+                | SymbolKind::Const => {}
+            }
+            if rec.name.is_empty() || is_empty_span(rec.location.selection_span) {
+                continue;
+            }
+            let name_lower = rec.name.to_ascii_lowercase();
+            let (rank, case_mismatch) = if q_lower.is_empty() {
+                let is_top_level = !matches!(
+                    id.kind,
+                    SymbolKind::Field | SymbolKind::EnumVariant | SymbolKind::Method
+                );
+                (u8::from(!is_top_level), false)
+            } else if name_lower == q_lower {
+                (0, rec.name != trimmed)
+            } else if name_lower.starts_with(&q_lower) {
+                (1, !rec.name.starts_with(trimmed))
+            } else if name_lower.contains(&q_lower) {
+                (2, !rec.name.contains(trimmed))
+            } else if (q_lower.contains('.') || q_lower.contains("::"))
+                && id.qualified_name.to_ascii_lowercase().contains(&q_lower)
+            {
+                (3, true)
+            } else {
+                continue;
+            };
+            let canon = self.canonical_symbol(id);
+            matches.push((
+                rank,
+                case_mismatch,
+                name_lower,
+                WorkspaceSymbolMatch {
+                    symbol: canon,
+                    name: rec.name.clone(),
+                    kind: id.kind,
+                    location: rec.location.clone(),
+                    container: rec.container.clone(),
+                    rank,
+                },
+            ));
+        }
+
+        matches.sort_by(|a, b| {
+            (
+                a.0,
+                a.1,
+                &a.2,
+                a.3.location.file.0,
+                a.3.location.selection_span.start,
+                a.3.location.selection_span.end,
+            )
+                .cmp(&(
+                    b.0,
+                    b.1,
+                    &b.2,
+                    b.3.location.file.0,
+                    b.3.location.selection_span.start,
+                    b.3.location.selection_span.end,
+                ))
+        });
+
+        let mut out = Vec::with_capacity(matches.len().min(max_results));
+        let mut seen: HashSet<(SymbolId, FileId, usize, usize)> = HashSet::new();
+        for (_, _, _, m) in matches {
+            let key = (
+                m.symbol.clone(),
+                m.location.file,
+                m.location.selection_span.start,
+                m.location.selection_span.end,
+            );
+            if seen.insert(key) {
+                out.push(m);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collects sorted, non-overlapping semantic tokens for `file` (optionally
+    /// filtered to spans intersecting `range = Some((start_byte, end_byte))`).
+    ///
+    /// Returns `Err(true)` if `cancel` is triggered before completion.
+    pub fn semantic_tokens_for_file(
+        &self,
+        file: FileId,
+        range: Option<(usize, usize)>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<SemanticToken>, bool> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(true);
+        }
+        let mut raw: Vec<ExtraTokenEntry> = Vec::new();
+        let in_range = |sp: Span| -> bool {
+            if sp.file != file || sp.start >= sp.end {
+                return false;
+            }
+            match range {
+                Some((rstart, rend)) => sp.end > rstart && sp.start < rend,
+                None => true,
+            }
+        };
+
+        if let Some(top_extra) = self.top_extra_tokens_by_file.get(&file) {
+            for &t in top_extra {
+                if in_range(t.span) {
+                    raw.push(t);
+                }
+            }
+        }
+        if let Some(top_decls) = self.top_decls_by_file.get(&file) {
+            for (sp, sym_id) in top_decls {
+                if in_range(*sp)
+                    && let Some(rec) = self.top_symbols.get(sym_id)
+                    && let Some((tt, mods)) = classify_symbol_token(rec, true)
+                {
+                    raw.push(ExtraTokenEntry {
+                        span: *sp,
+                        token_type: tt,
+                        modifiers: mods,
+                        priority: 2,
+                    });
+                }
+            }
+        }
+        if let Some(top_refs) = self.top_refs_by_file.get(&file) {
+            for r in top_refs {
+                if r.ref_kind == ReferenceKind::Synthetic || !in_range(r.origin_span) {
+                    continue;
+                }
+                if let Some(rec) = self.top_symbols.get(&r.target)
+                    && let Some((tt, mods)) = classify_symbol_token(rec, false)
+                {
+                    let prio = match r.ref_kind {
+                        ReferenceKind::Normal => 3,
+                        ReferenceKind::ShorthandFieldPun | ReferenceKind::ShorthandLocalPun => 4,
+                        ReferenceKind::Synthetic => continue,
+                    };
+                    raw.push(ExtraTokenEntry {
+                        span: r.origin_span,
+                        token_type: tt,
+                        modifiers: mods,
+                        priority: prio,
+                    });
+                }
+            }
+        }
+
+        if let Some(frags) = self.fn_fragments_by_file.get(&file) {
+            for frag in frags {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(true);
+                }
+                if let Some((rstart, rend)) = range
+                    && (frag.fn_span.end < rstart || frag.fn_span.start > rend)
+                {
+                    continue;
+                }
+                for &t in &frag.extra_tokens {
+                    if in_range(t.span) {
+                        raw.push(t);
+                    }
+                }
+                for (sp, sym_id) in &frag.decls {
+                    if in_range(*sp)
+                        && let Some(rec) = frag
+                            .local_symbols
+                            .get(sym_id)
+                            .or_else(|| self.top_symbols.get(sym_id))
+                        && let Some((tt, mods)) = classify_symbol_token(rec, true)
+                    {
+                        raw.push(ExtraTokenEntry {
+                            span: *sp,
+                            token_type: tt,
+                            modifiers: mods,
+                            priority: 2,
+                        });
+                    }
+                }
+                for r in &frag.refs {
+                    if r.ref_kind == ReferenceKind::Synthetic || !in_range(r.origin_span) {
+                        continue;
+                    }
+                    if let Some(rec) = frag
+                        .local_symbols
+                        .get(&r.target)
+                        .or_else(|| self.top_symbols.get(&r.target))
+                        && let Some((tt, mods)) = classify_symbol_token(rec, false)
+                    {
+                        let prio = match r.ref_kind {
+                            ReferenceKind::Normal => 3,
+                            ReferenceKind::ShorthandFieldPun => 4,
+                            ReferenceKind::ShorthandLocalPun => 5,
+                            ReferenceKind::Synthetic => continue,
+                        };
+                        raw.push(ExtraTokenEntry {
+                            span: r.origin_span,
+                            token_type: tt,
+                            modifiers: mods,
+                            priority: prio,
+                        });
+                    }
+                }
+            }
+        }
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(true);
+        }
+
+        raw.sort_by_key(|t| {
+            (
+                t.span.start,
+                t.priority,
+                t.span.end,
+                t.token_type as u32,
+                t.modifiers,
+            )
+        });
+
+        let mut out = Vec::with_capacity(raw.len());
+        let mut last_end = 0usize;
+        for t in raw {
+            if t.span.start < last_end {
+                continue;
+            }
+            last_end = t.span.end;
+            out.push(SemanticToken {
+                span: t.span,
+                token_type: t.token_type,
+                modifiers: t.modifiers,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn is_exclusive_borrow_ty_str(ty: &str) -> bool {
+    let trimmed = ty.trim();
+    trimmed.ends_with('~') || trimmed.ends_with("~&")
+}
+
+fn classify_symbol_token(rec: &SymbolRecord, is_decl: bool) -> Option<(SemanticTokenType, u32)> {
+    let mut mods = if is_decl {
+        semantic_token_modifier::DECLARATION
+    } else {
+        0
+    };
+    if rec.id.module_path == "std" || rec.id.module_path.starts_with("std.") {
+        mods |= semantic_token_modifier::DEFAULT_LIBRARY;
+    }
+    let tt = match rec.id.kind {
+        SymbolKind::Module | SymbolKind::Import => SemanticTokenType::Namespace,
+        SymbolKind::Struct => SemanticTokenType::Struct,
+        SymbolKind::Enum => SemanticTokenType::Enum,
+        SymbolKind::EnumVariant => SemanticTokenType::EnumMember,
+        SymbolKind::Field => SemanticTokenType::Property,
+        SymbolKind::Trait => SemanticTokenType::Interface,
+        SymbolKind::TypeAlias => SemanticTokenType::Type,
+        SymbolKind::Const => {
+            mods |= semantic_token_modifier::READONLY;
+            SemanticTokenType::Variable
+        }
+        SymbolKind::Function | SymbolKind::ForeignFunction => SemanticTokenType::Function,
+        SymbolKind::Method => SemanticTokenType::Method,
+        SymbolKind::GenericParam => SemanticTokenType::TypeParameter,
+        SymbolKind::Param => {
+            if rec.mutable || is_exclusive_borrow_ty_str(&rec.ty) {
+                mods |= semantic_token_modifier::MODIFICATION;
+            } else {
+                mods |= semantic_token_modifier::READONLY;
+            }
+            SemanticTokenType::Parameter
+        }
+        SymbolKind::Local => {
+            if rec.mutable || is_exclusive_borrow_ty_str(&rec.ty) {
+                mods |= semantic_token_modifier::MODIFICATION;
+            } else {
+                mods |= semantic_token_modifier::READONLY;
+            }
+            SemanticTokenType::Variable
+        }
+    };
+    Some((tt, mods))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenCallParen {
+    lparen_offset: usize,
+    comma_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DelimKind {
+    Paren,
+    Brace,
+    Bracket,
+    TypeAngle,
+}
+
+fn collect_open_call_parens(text: &str, start: usize, end: usize) -> Vec<OpenCallParen> {
+    let bytes = text.as_bytes();
+    let limit = end.min(bytes.len());
+    let mut i = start.min(limit);
+    let mut stack: Vec<(DelimKind, usize, usize)> = Vec::new();
+    let mut last_non_trivia: Option<u8> = None;
+
+    while i < limit {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < limit && b == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < limit && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < limit && b == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < limit && depth > 0 {
+                if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < limit && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < limit {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(limit);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            last_non_trivia = Some(b'"');
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            while i < limit && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(limit);
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            last_non_trivia = Some(b'\'');
+            continue;
+        }
+        match b {
+            b'(' => stack.push((DelimKind::Paren, i, 0)),
+            b'{' => stack.push((DelimKind::Brace, i, 0)),
+            b'[' => stack.push((DelimKind::Bracket, i, 0)),
+            b'<' if last_non_trivia == Some(b'.')
+                || stack
+                    .last()
+                    .is_some_and(|(k, _, _)| *k == DelimKind::TypeAngle) =>
+            {
+                stack.push((DelimKind::TypeAngle, i, 0));
+            }
+            b')' => {
+                while let Some((k, _, _)) = stack.last().copied() {
+                    stack.pop();
+                    if k == DelimKind::Paren {
+                        break;
+                    }
+                }
+            }
+            b'}' => {
+                while let Some((k, _, _)) = stack.last().copied() {
+                    stack.pop();
+                    if k == DelimKind::Brace {
+                        break;
+                    }
+                }
+            }
+            b']' => {
+                while let Some((k, _, _)) = stack.last().copied() {
+                    stack.pop();
+                    if k == DelimKind::Bracket {
+                        break;
+                    }
+                }
+            }
+            b'>' if stack
+                .last()
+                .is_some_and(|(k, _, _)| *k == DelimKind::TypeAngle) =>
+            {
+                stack.pop();
+            }
+            b',' => {
+                if let Some((DelimKind::Paren, _, commas)) = stack.last_mut() {
+                    *commas += 1;
+                }
+            }
+            _ => {}
+        }
+        last_non_trivia = Some(b);
+        i += 1;
+    }
+
+    stack
+        .into_iter()
+        .filter_map(|(k, lparen_offset, comma_count)| {
+            (k == DelimKind::Paren).then_some(OpenCallParen {
+                lparen_offset,
+                comma_count,
+            })
+        })
+        .collect()
+}
+
+fn is_trivia_only_local(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn skip_trivia_back(text: &str, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    loop {
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end >= 2 && bytes[end - 2] == b'*' && bytes[end - 1] == b'/' {
+            let mut i = end - 2;
+            let mut depth = 1usize;
+            while i >= 2 && depth > 0 {
+                if bytes[i - 2] == b'*' && bytes[i - 1] == b'/' {
+                    depth += 1;
+                    i -= 2;
+                } else if bytes[i - 2] == b'/' && bytes[i - 1] == b'*' {
+                    depth -= 1;
+                    i -= 2;
+                } else {
+                    i -= 1;
+                }
+            }
+            if depth == 0 {
+                end = i;
+                continue;
+            }
+        }
+        break;
+    }
+    end
+}
+
+fn strip_callee_type_args_before_lparen(text: &str, lparen_offset: usize) -> Option<usize> {
+    let mut end = skip_trivia_back(text, lparen_offset);
+    let bytes = text.as_bytes();
+    if end > 0 && bytes[end - 1] == b'>' {
+        let mut i = end - 1;
+        let mut depth = 1usize;
+        while i > 0 && depth > 0 {
+            i -= 1;
+            match bytes[i] {
+                b'>' => depth += 1,
+                b'<' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        end = skip_trivia_back(text, i);
+        if end > 0 && bytes[end - 1] == b'.' {
+            end = skip_trivia_back(text, end - 1);
+        }
+    }
+    (end > 0).then_some(end)
+}
+
+fn extract_ident_ending_at(text: &str, end: usize) -> Option<(usize, &str)> {
+    let mut start = end;
+    for (idx, ch) in text[..end].char_indices().rev() {
+        if ch == '_' || ch.is_alphanumeric() {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    if start == end {
+        return None;
+    }
+    let ident = &text[start..end];
+    let first = ident.chars().next()?;
+    if first == '_' || first.is_alphabetic() {
+        Some((start, ident))
+    } else {
+        None
+    }
+}
+
+fn dot_before_offset(text: &str, offset: usize) -> Option<usize> {
+    let pos = skip_trivia_back(text, offset);
+    let bytes = text.as_bytes();
+    if pos > 0 && bytes[pos - 1] == b'.' && !(pos >= 2 && bytes[pos - 2] == b'.') {
+        Some(pos - 1)
+    } else {
+        None
+    }
+}
+
+fn extract_dotted_path_ending_at(text: &str, mut end: usize) -> Vec<(usize, &str)> {
+    let mut rev = Vec::new();
+    for _ in 0..16 {
+        let Some((start, ident)) = extract_ident_ending_at(text, end) else {
+            break;
+        };
+        rev.push((start, ident));
+        let Some(dot_pos) = dot_before_offset(text, start) else {
+            break;
+        };
+        let Some(prev_end) = strip_callee_type_args_before_lparen(text, dot_pos) else {
+            break;
+        };
+        end = prev_end;
+    }
+    rev.reverse();
+    rev
+}
+
+fn preceded_by_fn_keyword(text: &str, ident_start: usize) -> bool {
+    let prev_end = skip_trivia_back(text, ident_start);
+    extract_ident_ending_at(text, prev_end).is_some_and(|(_, kw)| kw == "fn")
+}
+
+fn is_non_callable_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "loop"
+            | "match"
+            | "return"
+            | "break"
+            | "continue"
+            | "let"
+            | "var"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "type"
+            | "const"
+            | "import"
+            | "pub"
+            | "extern"
+            | "with"
+            | "where"
+            | "defer"
+    )
+}
+
+fn build_signature_info(
+    prefix: &str,
+    params: &[(String, bool)],
+    return_ty: &str,
+    omit_self_from_params: bool,
+    declaration: Option<SymbolLocation>,
+) -> SignatureInfo {
+    let mut label = String::new();
+    label.push_str(prefix);
+    label.push('(');
+    let mut param_infos = Vec::new();
+    for (idx, (param_text, is_self)) in params.iter().enumerate() {
+        if idx > 0 {
+            label.push_str(", ");
+        }
+        let byte_start = label.len();
+        label.push_str(param_text);
+        let byte_end = label.len();
+        if !(omit_self_from_params && *is_self) {
+            let utf16_start = label[..byte_start].encode_utf16().count() as u32;
+            let utf16_end = utf16_start + label[byte_start..byte_end].encode_utf16().count() as u32;
+            param_infos.push(SignatureParamInfo {
+                label: param_text.clone(),
+                byte_start,
+                byte_end,
+                utf16_start,
+                utf16_end,
+            });
+        }
+    }
+    label.push(')');
+    if !return_ty.is_empty() {
+        label.push_str(" -> ");
+        label.push_str(return_ty);
+    }
+    SignatureInfo {
+        label,
+        parameters: param_infos,
+        declaration,
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut start = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'<' => depth_angle += 1,
+            b'>' => depth_angle = depth_angle.saturating_sub(1),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace = depth_brace.saturating_sub(1),
+            b',' if depth_paren == 0
+                && depth_angle == 0
+                && depth_bracket == 0
+                && depth_brace == 0 =>
+            {
+                let part = s[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn parse_fn_signature_label(
+    label: &str,
+    omit_self: bool,
+    declaration: Option<SymbolLocation>,
+) -> Option<SignatureInfo> {
+    let open = label.find('(')?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, b) in label.bytes().enumerate().skip(open) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let prefix = &label[..open];
+    let inner = &label[open + 1..close];
+    let ret = label[close + 1..]
+        .trim()
+        .strip_prefix("->")
+        .map(str::trim)
+        .unwrap_or("");
+    let params: Vec<(String, bool)> = split_top_level_commas(inner)
+        .into_iter()
+        .map(|p| {
+            let is_self = p == "self"
+                || p.starts_with("self:")
+                || p.starts_with("self^")
+                || p.starts_with("self~")
+                || p.starts_with("self@");
+            (p.to_owned(), is_self)
+        })
+        .collect();
+    Some(build_signature_info(
+        prefix,
+        &params,
+        ret,
+        omit_self,
+        declaration,
+    ))
+}
+
+fn parse_fn_type_as_signature(
+    name: &str,
+    ty: &str,
+    declaration: Option<SymbolLocation>,
+) -> Option<SignatureInfo> {
+    let trimmed = ty.trim();
+    let rest = trimmed
+        .strip_prefix("fn")
+        .or_else(|| trimmed.strip_prefix("Fn^"))
+        .or_else(|| trimmed.strip_prefix("Fn~"))
+        .or_else(|| trimmed.strip_prefix("Fn"))?;
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let synthetic = format!("fn {name}{rest}");
+    parse_fn_signature_label(&synthetic, false, declaration)
 }
 
 /// Builds an opt-in [`SemanticIndex`] for `modules`, tolerating local type
@@ -1701,6 +3244,7 @@ pub fn build_semantic_index_with_prev_candidates(
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
     builder.populate_completion_catalog();
+    builder.populate_trait_impl_missing_methods();
     builder.collect_fn_fragments(cancel)?;
 
     let mut index = builder.finish();
@@ -1954,6 +3498,7 @@ fn build_semantic_index_from_parts_inner<'a>(
     builder.collect_all_declarations(cancel)?;
     builder.collect_top_references(cancel)?;
     builder.populate_completion_catalog();
+    builder.populate_trait_impl_missing_methods();
     builder.collect_fn_fragments(cancel)?;
     let mut index = builder.finish();
     index.tolerant_inferred_fns = extra_inferred;
@@ -3844,6 +5389,15 @@ fn best_tightest_across<'a, T>(
     best.map(|(_, item)| item)
 }
 
+struct AstBindingSite {
+    has_explicit_ty: bool,
+    obvious_rhs: bool,
+    value_is_anon_record: bool,
+    value_span: Span,
+    /// `(pattern_span, name_span, name)` pairs for each bound identifier.
+    bindings: Vec<(Span, Span, String)>,
+}
+
 struct IndexBuilder<'a, 'm> {
     modules: &'a [SemanticModuleInput<'m>],
     file_texts: HashMap<FileId, &'m str>,
@@ -3862,6 +5416,9 @@ struct IndexBuilder<'a, 'm> {
     fresh_budget_edges: Vec<Option<ExtractedBudgetEdges>>,
     active_frag: Option<FnSemanticFragment>,
     active_expr_tys: HashMap<Span, Ty>,
+    active_local_tys_by_span: HashMap<Span, Ty>,
+    active_ast_call_args: HashMap<Span, Vec<(Span, Option<String>)>>,
+    active_ast_bindings: Vec<AstBindingSite>,
     active_adt_record_spans: HashMap<Span, (AdtRef, u32)>,
     active_pat_adt_spans: HashMap<Span, (AdtRef, u32)>,
     active_local_ty_scopes: Vec<(String, Span, usize, u32, Ty)>,
@@ -3890,6 +5447,21 @@ struct IndexBuilder<'a, 'm> {
     variant_ast_spans: HashMap<(AdtRef, u32), Span>,
     /// Map from `(TraitRef, method_name)` -> method declaration span from AST.
     trait_method_ast_spans: HashMap<(TraitRef, String), Span>,
+    /// Map from `(TraitRef, method_name)` -> parameter `(name, mutable)` list from AST.
+    trait_method_param_names: HashMap<(TraitRef, String), Vec<(String, bool)>>,
+    /// Map from `(TraitRef, method_name)` -> full method AST metadata for instantiated skeleton generation.
+    trait_method_ast_meta: HashMap<(TraitRef, String), TraitMethodAstMeta<'m>>,
+    /// Map from `impl` block span -> declared scope/region parameter names from AST.
+    impl_block_region_names: HashMap<Span, Vec<String>>,
+    /// Map from extern function span -> parameter `(name, mutable)` list from AST.
+    foreign_param_names: HashMap<Span, Vec<(String, bool)>>,
+}
+
+struct TraitMethodAstMeta<'m> {
+    params: Vec<(String, bool, bool)>,
+    has_explicit_return: bool,
+    explicit_non_scope_generics: usize,
+    with_contract: Option<&'m ast::Contract>,
 }
 
 impl<'a, 'm> IndexBuilder<'a, 'm> {
@@ -3935,6 +5507,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             fresh_budget_edges,
             active_frag: None,
             active_expr_tys: HashMap::new(),
+            active_local_tys_by_span: HashMap::new(),
+            active_ast_call_args: HashMap::new(),
+            active_ast_bindings: Vec::new(),
             active_adt_record_spans: HashMap::new(),
             active_pat_adt_spans: HashMap::new(),
             active_local_ty_scopes: Vec::new(),
@@ -3961,6 +5536,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             field_ast_spans: HashMap::new(),
             variant_ast_spans: HashMap::new(),
             trait_method_ast_spans: HashMap::new(),
+            trait_method_param_names: HashMap::new(),
+            trait_method_ast_meta: HashMap::new(),
+            impl_block_region_names: HashMap::new(),
+            foreign_param_names: HashMap::new(),
         }
     }
 
@@ -4129,6 +5708,36 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    fn add_extra_token(&mut self, entry: ExtraTokenEntry) {
+        if is_empty_span(entry.span) {
+            return;
+        }
+        if let Some(frag) = &mut self.active_frag {
+            frag.extra_tokens.push(entry);
+            return;
+        }
+        self.index
+            .top_extra_tokens_by_file
+            .entry(entry.span.file)
+            .or_default()
+            .push(entry);
+    }
+
+    fn add_inlay_hint(&mut self, hint: InlayHint) {
+        if let Some(frag) = &mut self.active_frag {
+            frag.inlay_hints.push(hint);
+        }
+    }
+
+    fn add_call_site(&mut self, site: RecordedCallSite) {
+        if is_empty_span(site.call_span) {
+            return;
+        }
+        if let Some(frag) = &mut self.active_frag {
+            frag.call_sites.push(site);
+        }
+    }
+
     fn collect_all_declarations(
         &mut self,
         cancel: Option<&CancellationToken>,
@@ -4180,16 +5789,62 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 if let ast::ItemKind::Function(mf) = &member.kind {
                                     self.trait_method_ast_spans
                                         .insert((tr_ref, mf.name.clone()), mf.span);
+                                    let pnames = mf
+                                        .params
+                                        .iter()
+                                        .map(|p| (p.name.clone(), p.mutable))
+                                        .collect();
+                                    self.trait_method_param_names
+                                        .insert((tr_ref, mf.name.clone()), pnames);
+                                    let full_params = mf
+                                        .params
+                                        .iter()
+                                        .map(|p| (p.name.clone(), p.mutable, p.ghost))
+                                        .collect();
+                                    let explicit_non_scope_generics = mf
+                                        .generics
+                                        .iter()
+                                        .filter(|g| !matches!(g.kind, ast::GenericParamKind::Scope))
+                                        .count();
+                                    self.trait_method_ast_meta.insert(
+                                        (tr_ref, mf.name.clone()),
+                                        TraitMethodAstMeta {
+                                            params: full_params,
+                                            has_explicit_return: mf.return_type.is_some(),
+                                            explicit_non_scope_generics,
+                                            with_contract: mf.with_contract.as_ref(),
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
+                    ast::ItemKind::Impl(imp) => {
+                        let regions: Vec<String> = imp
+                            .generics
+                            .iter()
+                            .filter_map(|g| match g.kind {
+                                ast::GenericParamKind::Scope => Some(g.name.clone()),
+                                ast::GenericParamKind::Type(_)
+                                | ast::GenericParamKind::Const(_) => None,
+                            })
+                            .collect();
+                        if !regions.is_empty() {
+                            self.impl_block_region_names.insert(item.span, regions);
+                        }
+                    }
+                    ast::ItemKind::Extern { function, .. } => {
+                        let pnames = function
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), p.mutable))
+                            .collect();
+                        self.foreign_param_names.insert(function.span, pnames);
+                    }
                     ast::ItemKind::Import(_)
                     | ast::ItemKind::Function(_)
-                    | ast::ItemKind::Impl(_)
                     | ast::ItemKind::TypeAlias(_)
                     | ast::ItemKind::Const(_)
-                    | ast::ItemKind::Extern { .. }
                     | ast::ItemKind::Meta(_) => {}
                 }
             }
@@ -4306,22 +5961,45 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         disambiguator: 0,
                     };
                     let vlabel = format!("{bare}.{}", variant.name);
+                    let vloc = SymbolLocation {
+                        file: vspan.file,
+                        full_span: vspan,
+                        selection_span: vsel,
+                    };
                     self.register_symbol(
                         SymbolRecord {
                             id: vid.clone(),
                             name: variant.name.clone(),
-                            location: SymbolLocation {
-                                file: vspan.file,
-                                full_span: vspan,
-                                selection_span: vsel,
-                            },
-                            label: vlabel,
+                            location: vloc.clone(),
+                            label: vlabel.clone(),
                             ty: format!("{bare}{generics_str}"),
                             container: Some(adt_container.clone()),
                             mutable: false,
                         },
                         true,
                     );
+                    if variant.shape == crate::items::VariantShape::Tuple {
+                        let vparams: Vec<(String, bool)> = variant
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                (
+                                    format_ty(self.items, self.types, f.ty, &adt.generic_bounds),
+                                    false,
+                                )
+                            })
+                            .collect();
+                        let ret_ty = format!("{bare}{generics_str}");
+                        let sig =
+                            build_signature_info(&vlabel, &vparams, &ret_ty, false, Some(vloc));
+                        self.index.callable_signatures.insert(
+                            vid.clone(),
+                            CallableSigData {
+                                full_signature: sig,
+                                method_signature: None,
+                            },
+                        );
+                    }
                     self.variant_symbols.insert((adt_ref, vi as u32), vid);
                 }
 
@@ -4412,6 +6090,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     qualified_name: format!("{bare}::{}", m.name),
                     disambiguator: 0,
                 };
+                let ast_pnames = self
+                    .trait_method_param_names
+                    .get(&(tr_ref, m.name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 let params_str: Vec<String> = m
                     .params
                     .iter()
@@ -4420,21 +6103,60 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 let res_str = format_ty(self.items, self.types, m.result, &m.generics);
                 let sig = format!("fn {}({}) -> {res_str}", m.name, params_str.join(", "));
                 let fn_ty = format!("fn({}) -> {res_str}", params_str.join(", "));
+                let mloc = SymbolLocation {
+                    file: mspan.file,
+                    full_span: mspan,
+                    selection_span: msel,
+                };
                 self.register_symbol(
                     SymbolRecord {
                         id: mid.clone(),
                         name: m.name.clone(),
-                        location: SymbolLocation {
-                            file: mspan.file,
-                            full_span: mspan,
-                            selection_span: msel,
-                        },
+                        location: mloc.clone(),
                         label: sig,
                         ty: fn_ty,
                         container: Some(format!("trait {bare}")),
                         mutable: false,
                     },
                     true,
+                );
+                let formatted_params: Vec<(String, bool)> = params_str
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, ty_s)| {
+                        if let Some((pname, pmut)) = ast_pnames.get(pi) {
+                            let is_self = pname == "self";
+                            let text = if is_self {
+                                format!("self: {ty_s}")
+                            } else if *pmut {
+                                format!("var {pname}: {ty_s}")
+                            } else {
+                                format!("{pname}: {ty_s}")
+                            };
+                            (text, is_self)
+                        } else {
+                            (ty_s.clone(), false)
+                        }
+                    })
+                    .collect();
+                let has_self = formatted_params.first().is_some_and(|(_, s)| *s);
+                let prefix = format!("fn {}", m.name);
+                let full_sig = build_signature_info(
+                    &prefix,
+                    &formatted_params,
+                    &res_str,
+                    false,
+                    Some(mloc.clone()),
+                );
+                let method_sig = has_self.then(|| {
+                    build_signature_info(&prefix, &formatted_params, &res_str, true, Some(mloc))
+                });
+                self.index.callable_signatures.insert(
+                    mid.clone(),
+                    CallableSigData {
+                        full_signature: full_sig,
+                        method_signature: method_sig,
+                    },
                 );
                 self.trait_method_symbols
                     .insert((tr_ref, m.name.clone()), mid);
@@ -4475,21 +6197,41 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             let sel = self.decl_span(fdecl.ast.span);
             let sig = format_fn_signature(self.items, self.types, fdecl, None);
             let fn_ty = format_fn_type(self.items, self.types, fdecl, None);
+            let floc = SymbolLocation {
+                file: fdecl.ast.span.file,
+                full_span: fdecl.ast.span,
+                selection_span: sel,
+            };
             self.register_symbol(
                 SymbolRecord {
                     id: id.clone(),
                     name: bare,
-                    location: SymbolLocation {
-                        file: fdecl.ast.span.file,
-                        full_span: fdecl.ast.span,
-                        selection_span: sel,
-                    },
+                    location: floc.clone(),
                     label: sig,
                     ty: fn_ty,
                     container,
                     mutable: false,
                 },
                 true,
+            );
+            let has_self = fdecl.params.first().is_some_and(|p| p.name == "self");
+            let full_sig = build_fn_signature_info(
+                self.items,
+                self.types,
+                fdecl,
+                None,
+                false,
+                Some(floc.clone()),
+            );
+            let method_sig = has_self.then(|| {
+                build_fn_signature_info(self.items, self.types, fdecl, None, true, Some(floc))
+            });
+            self.index.callable_signatures.insert(
+                id.clone(),
+                CallableSigData {
+                    full_signature: full_sig,
+                    method_signature: method_sig,
+                },
             );
             self.fn_symbols.push(id);
         }
@@ -4518,6 +6260,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 fgn.name.clone(),
             );
             let sel = self.decl_span(fgn.span);
+            let ast_pnames = self
+                .foreign_param_names
+                .get(&fgn.span)
+                .cloned()
+                .unwrap_or_default();
             let pstrs: Vec<String> = fgn
                 .params
                 .iter()
@@ -4526,21 +6273,52 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             let rstr = format_ty(self.items, self.types, fgn.result, &[]);
             let label = format!("extern fn {bare}({}) -> {rstr}", pstrs.join(", "));
             let ty = format!("fn({}) -> {rstr}", pstrs.join(", "));
+            let floc = SymbolLocation {
+                file: fgn.span.file,
+                full_span: fgn.span,
+                selection_span: sel,
+            };
             self.register_symbol(
                 SymbolRecord {
                     id: id.clone(),
-                    name: bare,
-                    location: SymbolLocation {
-                        file: fgn.span.file,
-                        full_span: fgn.span,
-                        selection_span: sel,
-                    },
+                    name: bare.clone(),
+                    location: floc.clone(),
                     label,
                     ty,
                     container: None,
                     mutable: false,
                 },
                 true,
+            );
+            let formatted_params: Vec<(String, bool)> = pstrs
+                .iter()
+                .enumerate()
+                .map(|(pi, ty_s)| {
+                    if let Some((pname, pmut)) = ast_pnames.get(pi) {
+                        let text = if *pmut {
+                            format!("var {pname}: {ty_s}")
+                        } else {
+                            format!("{pname}: {ty_s}")
+                        };
+                        (text, false)
+                    } else {
+                        (ty_s.clone(), false)
+                    }
+                })
+                .collect();
+            let full_sig = build_signature_info(
+                &format!("extern fn {bare}"),
+                &formatted_params,
+                &rstr,
+                false,
+                Some(floc),
+            );
+            self.index.callable_signatures.insert(
+                id.clone(),
+                CallableSigData {
+                    full_signature: full_sig,
+                    method_signature: None,
+                },
             );
             self.foreign_symbols.push(id);
         }
@@ -4617,7 +6395,296 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
         }
 
+        // 8. Hierarchical Document Symbols per file
+        self.collect_document_symbols();
+
         Ok(())
+    }
+
+    fn collect_document_symbols(&mut self) {
+        for m in self.modules {
+            let mut syms = Vec::new();
+            for item in &m.ast.items {
+                if let Some(sym) = self.build_item_doc_symbol(m.file_id, item) {
+                    syms.push(sym);
+                }
+            }
+            self.index.document_symbols_by_file.insert(m.file_id, syms);
+        }
+    }
+
+    fn build_item_doc_symbol(&self, file: FileId, item: &ast::Item) -> Option<DocumentSymbolInfo> {
+        if item.span.file != file || item.span.start > item.span.end {
+            return None;
+        }
+        let full = item.span;
+        match &item.kind {
+            ast::ItemKind::Function(f) => {
+                if f.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(f.span));
+                Some(DocumentSymbolInfo {
+                    name: f.name.clone(),
+                    detail: Some(format_ast_fn_detail(f, false)),
+                    kind: DocumentSymbolKind::Function,
+                    full_span: full,
+                    selection_span: sel,
+                    children: Vec::new(),
+                })
+            }
+            ast::ItemKind::Aggregate(agg) => {
+                if agg.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(item.span));
+                let mut children = Vec::new();
+                for field in &agg.fields {
+                    if field.name.is_empty() {
+                        continue;
+                    }
+                    let ffull = clamp_selection_span(full, field.span);
+                    let fsel = clamp_selection_span(ffull, self.decl_span(field.span));
+                    children.push(DocumentSymbolInfo {
+                        name: field.name.clone(),
+                        detail: Some(zil_syntax::print::print_type(&field.ty)),
+                        kind: DocumentSymbolKind::Field,
+                        full_span: ffull,
+                        selection_span: fsel,
+                        children: Vec::new(),
+                    });
+                }
+                for mi in &agg.methods {
+                    if let ast::ItemKind::Function(mf) = &mi.kind
+                        && !mf.name.is_empty()
+                    {
+                        let mfull = clamp_selection_span(full, mi.span);
+                        let msel = clamp_selection_span(mfull, self.decl_span(mf.span));
+                        children.push(DocumentSymbolInfo {
+                            name: mf.name.clone(),
+                            detail: Some(format_ast_fn_detail(mf, false)),
+                            kind: DocumentSymbolKind::Method,
+                            full_span: mfull,
+                            selection_span: msel,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                Some(DocumentSymbolInfo {
+                    name: agg.name.clone(),
+                    detail: Some(format!("struct {}", agg.name)),
+                    kind: DocumentSymbolKind::Struct,
+                    full_span: full,
+                    selection_span: sel,
+                    children,
+                })
+            }
+            ast::ItemKind::Enum(en) => {
+                if en.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(item.span));
+                let mut children = Vec::new();
+                for v in &en.variants {
+                    if v.name.is_empty() {
+                        continue;
+                    }
+                    let vfull = clamp_selection_span(full, v.span);
+                    let vsel = clamp_selection_span(vfull, self.decl_span(v.span));
+                    children.push(DocumentSymbolInfo {
+                        name: v.name.clone(),
+                        detail: None,
+                        kind: DocumentSymbolKind::EnumVariant,
+                        full_span: vfull,
+                        selection_span: vsel,
+                        children: Vec::new(),
+                    });
+                }
+                Some(DocumentSymbolInfo {
+                    name: en.name.clone(),
+                    detail: Some(format!("enum {}", en.name)),
+                    kind: DocumentSymbolKind::Enum,
+                    full_span: full,
+                    selection_span: sel,
+                    children,
+                })
+            }
+            ast::ItemKind::Trait(tr) => {
+                if tr.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(item.span));
+                let mut children = Vec::new();
+                for member in &tr.members {
+                    let mfull = clamp_selection_span(full, member.span);
+                    match &member.kind {
+                        ast::ItemKind::Function(mf) if !mf.name.is_empty() => {
+                            let msel = clamp_selection_span(mfull, self.decl_span(mf.span));
+                            children.push(DocumentSymbolInfo {
+                                name: mf.name.clone(),
+                                detail: Some(format_ast_fn_detail(mf, false)),
+                                kind: DocumentSymbolKind::Method,
+                                full_span: mfull,
+                                selection_span: msel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::TypeAlias(ta) if !ta.name.is_empty() => {
+                            let tsel = clamp_selection_span(mfull, self.decl_span(member.span));
+                            children.push(DocumentSymbolInfo {
+                                name: ta.name.clone(),
+                                detail: ta.value.as_ref().map(zil_syntax::print::print_type),
+                                kind: DocumentSymbolKind::TypeAlias,
+                                full_span: mfull,
+                                selection_span: tsel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::Const(c) if !c.name.is_empty() => {
+                            let csel = clamp_selection_span(mfull, self.decl_span(member.span));
+                            children.push(DocumentSymbolInfo {
+                                name: c.name.clone(),
+                                detail: c.ty.as_ref().map(zil_syntax::print::print_type),
+                                kind: DocumentSymbolKind::Const,
+                                full_span: mfull,
+                                selection_span: csel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::Function(_)
+                        | ast::ItemKind::TypeAlias(_)
+                        | ast::ItemKind::Const(_)
+                        | ast::ItemKind::Import(_)
+                        | ast::ItemKind::Aggregate(_)
+                        | ast::ItemKind::Enum(_)
+                        | ast::ItemKind::Trait(_)
+                        | ast::ItemKind::Impl(_)
+                        | ast::ItemKind::Extern { .. }
+                        | ast::ItemKind::Meta(_) => {}
+                    }
+                }
+                Some(DocumentSymbolInfo {
+                    name: tr.name.clone(),
+                    detail: Some(format!("trait {}", tr.name)),
+                    kind: DocumentSymbolKind::Interface,
+                    full_span: full,
+                    selection_span: sel,
+                    children,
+                })
+            }
+            ast::ItemKind::Impl(imp) => {
+                let target_str = zil_syntax::print::print_type(&imp.target);
+                let name = if let Some(tr_ty) = &imp.trait_type {
+                    format!(
+                        "impl {} for {target_str}",
+                        zil_syntax::print::print_type(tr_ty)
+                    )
+                } else {
+                    format!("impl {target_str}")
+                };
+                let sel = clamp_selection_span(full, imp.target.span);
+                let mut children = Vec::new();
+                for member in &imp.members {
+                    let mfull = clamp_selection_span(full, member.span);
+                    match &member.kind {
+                        ast::ItemKind::Function(mf) if !mf.name.is_empty() => {
+                            let msel = clamp_selection_span(mfull, self.decl_span(mf.span));
+                            children.push(DocumentSymbolInfo {
+                                name: mf.name.clone(),
+                                detail: Some(format_ast_fn_detail(mf, false)),
+                                kind: DocumentSymbolKind::Method,
+                                full_span: mfull,
+                                selection_span: msel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::TypeAlias(ta) if !ta.name.is_empty() => {
+                            let tsel = clamp_selection_span(mfull, self.decl_span(member.span));
+                            children.push(DocumentSymbolInfo {
+                                name: ta.name.clone(),
+                                detail: ta.value.as_ref().map(zil_syntax::print::print_type),
+                                kind: DocumentSymbolKind::TypeAlias,
+                                full_span: mfull,
+                                selection_span: tsel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::Const(c) if !c.name.is_empty() => {
+                            let csel = clamp_selection_span(mfull, self.decl_span(member.span));
+                            children.push(DocumentSymbolInfo {
+                                name: c.name.clone(),
+                                detail: c.ty.as_ref().map(zil_syntax::print::print_type),
+                                kind: DocumentSymbolKind::Const,
+                                full_span: mfull,
+                                selection_span: csel,
+                                children: Vec::new(),
+                            });
+                        }
+                        ast::ItemKind::Function(_)
+                        | ast::ItemKind::TypeAlias(_)
+                        | ast::ItemKind::Const(_)
+                        | ast::ItemKind::Import(_)
+                        | ast::ItemKind::Aggregate(_)
+                        | ast::ItemKind::Enum(_)
+                        | ast::ItemKind::Trait(_)
+                        | ast::ItemKind::Impl(_)
+                        | ast::ItemKind::Extern { .. }
+                        | ast::ItemKind::Meta(_) => {}
+                    }
+                }
+                Some(DocumentSymbolInfo {
+                    name,
+                    detail: None,
+                    kind: DocumentSymbolKind::Impl,
+                    full_span: full,
+                    selection_span: sel,
+                    children,
+                })
+            }
+            ast::ItemKind::Const(c) => {
+                if c.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(item.span));
+                Some(DocumentSymbolInfo {
+                    name: c.name.clone(),
+                    detail: c.ty.as_ref().map(zil_syntax::print::print_type),
+                    kind: DocumentSymbolKind::Const,
+                    full_span: full,
+                    selection_span: sel,
+                    children: Vec::new(),
+                })
+            }
+            ast::ItemKind::TypeAlias(ta) => {
+                if ta.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(item.span));
+                Some(DocumentSymbolInfo {
+                    name: ta.name.clone(),
+                    detail: ta.value.as_ref().map(zil_syntax::print::print_type),
+                    kind: DocumentSymbolKind::TypeAlias,
+                    full_span: full,
+                    selection_span: sel,
+                    children: Vec::new(),
+                })
+            }
+            ast::ItemKind::Extern { function, .. } => {
+                if function.name.is_empty() {
+                    return None;
+                }
+                let sel = clamp_selection_span(full, self.decl_span(function.span));
+                Some(DocumentSymbolInfo {
+                    name: function.name.clone(),
+                    detail: Some(format_ast_fn_detail(function, true)),
+                    kind: DocumentSymbolKind::Function,
+                    full_span: full,
+                    selection_span: sel,
+                    children: Vec::new(),
+                })
+            }
+            ast::ItemKind::Import(_) | ast::ItemKind::Meta(_) => None,
+        }
     }
 
     fn find_const_span(&self, module: ModIdx, bare: &str) -> Option<Span> {
@@ -4694,6 +6761,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             self.active_frag = Some(frag);
             self.active_expr_tys.clear();
+            self.active_local_tys_by_span.clear();
+            self.active_ast_call_args.clear();
+            self.active_ast_bindings.clear();
             self.active_adt_record_spans.clear();
             self.active_pat_adt_spans.clear();
             self.active_local_ty_scopes.clear();
@@ -4710,6 +6780,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             gmap.extend(extra);
             self.record_fn_generic_completions(fdecl, &gmap);
             self.index_fn_ast_types(fdecl.module, fdecl.ast, &gmap);
+            self.collect_fn_ast_inlay_sites(fdecl.ast);
 
             if let Some(thir) = self.thir_fns.get(i).and_then(|o| o.as_deref()) {
                 let fref = FnRef(i as u32);
@@ -4722,6 +6793,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     }
                 }
             }
+            self.emit_fn_type_inlay_hints(fdecl);
             self.index_fn_post_thir_refs(fdecl, &gmap);
             self.collect_fn_ast_member_sites(fdecl);
             if let Some(active) = self.active_frag.as_mut() {
@@ -4948,6 +7020,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 self.next_top_symbol_id(mod_path.clone(), SymbolKind::GenericParam, qname)
             };
             let sel = self.decl_span(g.span);
+            if matches!(g.kind, ast::GenericParamKind::Scope) {
+                self.add_extra_token(ExtraTokenEntry {
+                    span: g.span,
+                    token_type: SemanticTokenType::Decorator,
+                    modifiers: semantic_token_modifier::DECLARATION,
+                    priority: 0,
+                });
+            }
             self.register_symbol(
                 SymbolRecord {
                     id: id.clone(),
@@ -4967,6 +7047,66 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             out.insert(g.name.clone(), id);
         }
         out
+    }
+
+    fn index_contract_tokens(&mut self, contract: &ast::Contract) {
+        for item in &contract.items {
+            match item {
+                ast::ContractItem::Sync(sp) | ast::ContractItem::Trust(sp) => {
+                    self.add_extra_token(ExtraTokenEntry {
+                        span: *sp,
+                        token_type: SemanticTokenType::Decorator,
+                        modifiers: 0,
+                        priority: 0,
+                    });
+                }
+                ast::ContractItem::Access(access) => match &access.mode {
+                    ast::AccessMode::Read => {
+                        self.add_extra_token(ExtraTokenEntry {
+                            span: access.span,
+                            token_type: SemanticTokenType::Decorator,
+                            modifiers: semantic_token_modifier::READONLY,
+                            priority: 0,
+                        });
+                    }
+                    ast::AccessMode::Write => {
+                        self.add_extra_token(ExtraTokenEntry {
+                            span: access.span,
+                            token_type: SemanticTokenType::Decorator,
+                            modifiers: semantic_token_modifier::MODIFICATION,
+                            priority: 0,
+                        });
+                    }
+                    ast::AccessMode::Fields(fields) => {
+                        for f in fields {
+                            match f {
+                                ast::FieldAccess::Place(sp) => {
+                                    self.add_extra_token(ExtraTokenEntry {
+                                        span: *sp,
+                                        token_type: SemanticTokenType::Decorator,
+                                        modifiers: 0,
+                                        priority: 0,
+                                    });
+                                }
+                                ast::FieldAccess::Field { unique, span, .. } => {
+                                    let mods = if *unique {
+                                        semantic_token_modifier::MODIFICATION
+                                    } else {
+                                        semantic_token_modifier::READONLY
+                                    };
+                                    self.add_extra_token(ExtraTokenEntry {
+                                        span: *span,
+                                        token_type: SemanticTokenType::Decorator,
+                                        modifiers: mods,
+                                        priority: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
     }
 
     fn index_generic_param_bounds(
@@ -5010,6 +7150,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             for b in &wc.bounds {
                 self.index_type_ref(midx, b, gmap);
             }
+        }
+        if let Some(contract) = &f.with_contract {
+            self.index_contract_tokens(contract);
         }
         match &f.body {
             ast::FunctionBody::Block(b) => self.index_block_ast_types(midx, b, gmap),
@@ -5407,6 +7550,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         is_error: false,
                         ref_kind: ReferenceKind::Normal,
                     });
+                } else if path.len() == 1 && is_builtin_type_name(&path[0]) {
+                    let span = seg_spans.first().copied().unwrap_or(ty_ref.span);
+                    self.add_extra_token(ExtraTokenEntry {
+                        span,
+                        token_type: SemanticTokenType::Type,
+                        modifiers: semantic_token_modifier::DEFAULT_LIBRARY,
+                        priority: 6,
+                    });
                 }
             }
             ast::TypeKind::Ref { ty, .. }
@@ -5424,8 +7575,20 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.index_type_ref(midx, e, gmap);
                 }
             }
-            ast::TypeKind::Function { params, result, .. }
-            | ast::TypeKind::ForeignFunction { params, result, .. }
+            ast::TypeKind::Function {
+                params,
+                result,
+                contract,
+            } => {
+                for p in params {
+                    self.index_type_ref(midx, p, gmap);
+                }
+                self.index_type_ref(midx, result, gmap);
+                if let Some(c) = contract {
+                    self.index_contract_tokens(c);
+                }
+            }
+            ast::TypeKind::ForeignFunction { params, result, .. }
             | ast::TypeKind::Callable { params, result, .. } => {
                 for p in params {
                     self.index_type_ref(midx, p, gmap);
@@ -5530,6 +7693,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 disambiguator: (fn_hash << 32) | ((i as u64) + 1),
             };
             let sel = self.decl_span(info.span);
+            self.active_local_tys_by_span.insert(sel, info.ty);
+            self.active_local_tys_by_span.insert(info.span, info.ty);
             let label = if is_param {
                 let mut_kw = if info.mutable { "var " } else { "" };
                 format!("{mut_kw}{}: {ty_str}", info.name)
@@ -5832,10 +7997,36 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     callee_decl,
                     Some((type_args, &fdecl.generics)),
                 );
+                let callee_span_opt = self
+                    .name_spans(expr.span.file)
+                    .and_then(|ns| ns.call_callees.get(&expr.span).copied());
+                let has_explicit_call = callee_span_opt.is_some();
+                if let Some(callee_span) = callee_span_opt {
+                    let has_self_param =
+                        callee_decl.params.first().is_some_and(|p| p.name == "self");
+                    let ast_arg_count = self.active_ast_call_args.get(&expr.span).map(Vec::len);
+                    let omit_self = has_self_param
+                        && ast_arg_count.map_or(has_self_receiver, |n| n + 1 == args.len());
+                    let sig_info = build_fn_signature_info(
+                        self.items,
+                        self.types,
+                        callee_decl,
+                        Some((type_args, &fdecl.generics)),
+                        omit_self,
+                        None,
+                    );
+                    let target_sym = self.fn_symbols.get(callee.0 as usize).cloned();
+                    self.add_call_site(RecordedCallSite {
+                        call_span: expr.span,
+                        callee_span,
+                        signature: sig_info,
+                        target_symbol: target_sym,
+                    });
+                    let param_names: Vec<&str> =
+                        callee_decl.params.iter().map(|p| p.name.as_str()).collect();
+                    self.emit_call_param_hints(expr.span, &param_names, omit_self);
+                }
                 if let Some(sym_id) = self.fn_symbols.get(callee.0 as usize).cloned() {
-                    let has_explicit_call = self
-                        .name_spans(expr.span.file)
-                        .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
                     let (origin, qual_span) = self.call_target_and_qualifier(expr.span);
                     if !has_self_receiver && let Some(qspan) = qual_span {
                         self.index_qualifier_span(fdecl.module, callee_decl, qspan);
@@ -5902,9 +8093,40 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     .get(&(*trait_ref, method.clone()))
                     .cloned()
                 {
-                    let has_explicit_call = self
+                    let callee_span_opt = self
                         .name_spans(expr.span.file)
-                        .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
+                        .and_then(|ns| ns.call_callees.get(&expr.span).copied());
+                    let has_explicit_call = callee_span_opt.is_some();
+                    if let Some(callee_span) = callee_span_opt {
+                        let ast_pnames = self
+                            .trait_method_param_names
+                            .get(&(*trait_ref, method.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        let has_self = ast_pnames.first().is_some_and(|(n, _)| n == "self");
+                        let ast_arg_count = self.active_ast_call_args.get(&expr.span).map(Vec::len);
+                        let omit_self =
+                            has_self && ast_arg_count.is_none_or(|n| n + 1 == args.len());
+                        if let Some(sig_data) = self.index.callable_signatures.get(&sym_id) {
+                            let sig_info = if omit_self {
+                                sig_data
+                                    .method_signature
+                                    .clone()
+                                    .unwrap_or_else(|| sig_data.full_signature.clone())
+                            } else {
+                                sig_data.full_signature.clone()
+                            };
+                            self.add_call_site(RecordedCallSite {
+                                call_span: expr.span,
+                                callee_span,
+                                signature: sig_info,
+                                target_symbol: Some(sym_id.clone()),
+                            });
+                        }
+                        let param_names: Vec<&str> =
+                            ast_pnames.iter().map(|(n, _)| n.as_str()).collect();
+                        self.emit_call_param_hints(expr.span, &param_names, omit_self);
+                    }
                     let (origin, _) = self.call_target_and_qualifier(expr.span);
                     let mut all_args = Vec::with_capacity(trait_args.len() + method_args.len());
                     for t in trait_args.iter().chain(method_args.iter()) {
@@ -5942,6 +8164,25 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, a);
                 }
                 if let Some(sym_id) = self.foreign_symbols.get(callee.0 as usize).cloned() {
+                    if let Some(callee_span) = self
+                        .name_spans(expr.span.file)
+                        .and_then(|ns| ns.call_callees.get(&expr.span).copied())
+                    {
+                        if let Some(sig_data) = self.index.callable_signatures.get(&sym_id) {
+                            self.add_call_site(RecordedCallSite {
+                                call_span: expr.span,
+                                callee_span,
+                                signature: sig_data.full_signature.clone(),
+                                target_symbol: Some(sym_id.clone()),
+                            });
+                        }
+                        if let Some(fgn) = self.items.foreigns.get(callee.0 as usize)
+                            && let Some(pnames) = self.foreign_param_names.get(&fgn.span).cloned()
+                        {
+                            let names: Vec<&str> = pnames.iter().map(|(n, _)| n.as_str()).collect();
+                            self.emit_call_param_hints(expr.span, &names, false);
+                        }
+                    }
                     let (origin, _) = self.call_target_and_qualifier(expr.span);
                     let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
                     self.add_ref(ReferenceEntry {
@@ -6054,6 +8295,40 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         || self
                             .name_spans(expr.span.file)
                             .is_some_and(|ns| ns.record_types.contains_key(&expr.span));
+                    if adt_decl.kind == AdtKind::Enum
+                        && let Some(callee_span) = self
+                            .name_spans(expr.span.file)
+                            .and_then(|ns| ns.call_callees.get(&expr.span).copied())
+                        && let Some(v) = adt_decl.variants.get(*variant as usize)
+                        && v.shape == crate::items::VariantShape::Tuple
+                    {
+                        let subst = (!args.is_empty())
+                            .then_some((args.as_slice(), fdecl.generics.as_slice()));
+                        let vparams: Vec<(String, bool)> = v
+                            .fields
+                            .iter()
+                            .map(|fld| {
+                                (
+                                    format_ty_with_subst(
+                                        self.items,
+                                        self.types,
+                                        fld.ty,
+                                        &adt_decl.generic_bounds,
+                                        subst,
+                                    ),
+                                    false,
+                                )
+                            })
+                            .collect();
+                        let prefix = format!("{}.{}", bare_name(&adt_decl.name), v.name);
+                        let sig = build_signature_info(&prefix, &vparams, &ty_str, false, None);
+                        self.add_call_site(RecordedCallSite {
+                            call_span: expr.span,
+                            callee_span,
+                            signature: sig,
+                            target_symbol: Some(sym_id.clone()),
+                        });
+                    }
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -6105,6 +8380,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 | ((ci as u64) + 1),
                         };
                         let sel = self.decl_span(info.span);
+                        self.active_local_tys_by_span.insert(sel, info.ty);
+                        self.active_local_tys_by_span.insert(info.span, info.ty);
                         let label = if is_param {
                             format!("{}: {cl_ty}", info.name)
                         } else {
@@ -6259,6 +8536,22 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, cond);
                 self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, body);
             }
+            ExprKind::Borrow { place, mutable, .. } => {
+                self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, place);
+                if matches!(place.kind, ExprKind::Field { .. }) {
+                    let fspan = self.member_span(place.span);
+                    self.add_extra_token(ExtraTokenEntry {
+                        span: fspan,
+                        token_type: SemanticTokenType::Property,
+                        modifiers: if *mutable {
+                            semantic_token_modifier::MODIFICATION
+                        } else {
+                            semantic_token_modifier::READONLY
+                        },
+                        priority: 1,
+                    });
+                }
+            }
             ExprKind::TupleField { base: e, .. }
             | ExprKind::Deref(e)
             | ExprKind::ScopeDeref { ptr: e, .. }
@@ -6270,7 +8563,6 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             | ExprKind::ForClose { body: e, .. }
             | ExprKind::CellNew { value: e }
             | ExprKind::CellGet { cell: e }
-            | ExprKind::Borrow { place: e, .. }
             | ExprKind::AddrOf { place: e, .. }
             | ExprKind::PtrCast { operand: e }
             | ExprKind::UnsafeBlock(e)
@@ -6330,6 +8622,26 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 for a in args {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, a);
                 }
+                if let Some(callee_span) = self
+                    .name_spans(expr.span.file)
+                    .and_then(|ns| ns.call_callees.get(&expr.span).copied())
+                {
+                    let head_ty_str = format_ty(self.items, self.types, head.ty, &fdecl.generics);
+                    let callee_name = self
+                        .text_for(callee_span.file)
+                        .get(callee_span.start..callee_span.end)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 64)
+                        .unwrap_or("call");
+                    if let Some(sig) = parse_fn_type_as_signature(callee_name, &head_ty_str, None) {
+                        self.add_call_site(RecordedCallSite {
+                            call_span: expr.span,
+                            callee_span,
+                            signature: sig,
+                            target_symbol: None,
+                        });
+                    }
+                }
             }
             ExprKind::DynCall {
                 object: head,
@@ -6349,9 +8661,37 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             .get(&(tr_ref, mdecl.name.clone()))
                             .cloned()
                     {
-                        let has_explicit_call = self
+                        let callee_span_opt = self
                             .name_spans(expr.span.file)
-                            .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
+                            .and_then(|ns| ns.call_callees.get(&expr.span).copied());
+                        let has_explicit_call = callee_span_opt.is_some();
+                        if let Some(callee_span) = callee_span_opt {
+                            let ast_pnames = self
+                                .trait_method_param_names
+                                .get(&(tr_ref, mdecl.name.clone()))
+                                .cloned()
+                                .unwrap_or_default();
+                            let has_self = ast_pnames.first().is_some_and(|(n, _)| n == "self");
+                            if let Some(sig_data) = self.index.callable_signatures.get(&sym_id) {
+                                let sig_info = if has_self {
+                                    sig_data
+                                        .method_signature
+                                        .clone()
+                                        .unwrap_or_else(|| sig_data.full_signature.clone())
+                                } else {
+                                    sig_data.full_signature.clone()
+                                };
+                                self.add_call_site(RecordedCallSite {
+                                    call_span: expr.span,
+                                    callee_span,
+                                    signature: sig_info,
+                                    target_symbol: Some(sym_id.clone()),
+                                });
+                            }
+                            let param_names: Vec<&str> =
+                                ast_pnames.iter().map(|(n, _)| n.as_str()).collect();
+                            self.emit_call_param_hints(expr.span, &param_names, has_self);
+                        }
                         let (origin, _) = self.call_target_and_qualifier(expr.span);
                         let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
                         self.add_ref(ReferenceEntry {
@@ -6519,7 +8859,30 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 }
             })
             .collect();
+        let file_text = self.text_for(owner_span.file);
         for (name, span) in matching {
+            let (tok_span, tok_mods) = if span.start > 0 {
+                match file_text.as_bytes().get(span.start - 1) {
+                    Some(b'@') => (Span::new(span.file, span.start - 1, span.end), 0u32),
+                    Some(b'^') => (
+                        Span::new(span.file, span.start - 1, span.end),
+                        semantic_token_modifier::READONLY,
+                    ),
+                    Some(b'~') => (
+                        Span::new(span.file, span.start - 1, span.end),
+                        semantic_token_modifier::MODIFICATION,
+                    ),
+                    _ => (span, 0u32),
+                }
+            } else {
+                (span, 0u32)
+            };
+            self.add_extra_token(ExtraTokenEntry {
+                span: tok_span,
+                token_type: SemanticTokenType::Decorator,
+                modifiers: tok_mods,
+                priority: 1,
+            });
             let target = gmap
                 .get(&name)
                 .cloned()
@@ -6537,6 +8900,367 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     instantiation: None,
                     is_error: false,
                     ref_kind: ReferenceKind::Normal,
+                });
+            }
+        }
+    }
+
+    fn emit_call_param_hints(&mut self, call_span: Span, param_names: &[&str], omit_self: bool) {
+        let Some(ast_args) = self.active_ast_call_args.get(&call_span).cloned() else {
+            return;
+        };
+        let param_offset = usize::from(omit_self);
+        for (idx, (arg_span, arg_ident)) in ast_args.iter().enumerate() {
+            let Some(&pname) = param_names.get(idx + param_offset) else {
+                continue;
+            };
+            if pname.is_empty()
+                || pname == "self"
+                || pname == "_"
+                || pname.starts_with('\0')
+                || is_empty_span(*arg_span)
+            {
+                continue;
+            }
+            if arg_ident.as_deref() == Some(pname) {
+                continue;
+            }
+            self.add_inlay_hint(InlayHint {
+                file: arg_span.file,
+                offset: arg_span.start,
+                label: format!("{pname}:"),
+                kind: InlayHintKind::Parameter,
+                padding_left: false,
+                padding_right: true,
+            });
+        }
+    }
+
+    fn collect_fn_ast_inlay_sites(&mut self, f: &ast::Function) {
+        match &f.body {
+            ast::FunctionBody::Block(b) => self.collect_block_inlay_sites(b),
+            ast::FunctionBody::Expression(e) => self.collect_expr_inlay_sites(e),
+            ast::FunctionBody::Declaration => {}
+        }
+    }
+
+    fn collect_block_inlay_sites(&mut self, block: &ast::Block) {
+        for stmt in &block.statements {
+            match &stmt.kind {
+                ast::StmtKind::Binding {
+                    pattern, ty, value, ..
+                } => {
+                    let mut bindings = Vec::new();
+                    self.collect_pattern_binding_spans(pattern, &mut bindings);
+                    if !bindings.is_empty() {
+                        self.active_ast_bindings.push(AstBindingSite {
+                            has_explicit_ty: ty.is_some(),
+                            obvious_rhs: is_obvious_binding_rhs(value),
+                            value_is_anon_record: matches!(
+                                value.kind,
+                                ast::ExprKind::Record { ty: None, .. }
+                            ),
+                            value_span: value.span,
+                            bindings,
+                        });
+                    }
+                    self.collect_expr_inlay_sites(value);
+                }
+                ast::StmtKind::Assign { target, value, .. }
+                | ast::StmtKind::CoalesceAssign { target, value }
+                | ast::StmtKind::XorAssign { target, value } => {
+                    self.collect_expr_inlay_sites(target);
+                    self.collect_expr_inlay_sites(value);
+                }
+                ast::StmtKind::Discard(e) | ast::StmtKind::Expression { expr: e, .. } => {
+                    self.collect_expr_inlay_sites(e);
+                }
+                ast::StmtKind::Defer(b) => self.collect_block_inlay_sites(b),
+                ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.collect_expr_inlay_sites(tail);
+        }
+    }
+
+    fn collect_pattern_binding_spans(
+        &self,
+        pat: &ast::Pattern,
+        out: &mut Vec<(Span, Span, String)>,
+    ) {
+        match &pat.kind {
+            ast::PatternKind::Name(name) => {
+                if !name.is_empty() && name != "_" {
+                    let sel = self.decl_span(pat.span);
+                    out.push((pat.span, sel, name.clone()));
+                }
+            }
+            ast::PatternKind::BindRef { pattern, .. }
+            | ast::PatternKind::BindSome { pattern }
+            | ast::PatternKind::Deref { pattern, .. }
+            | ast::PatternKind::ErrorArm { pattern, .. } => {
+                self.collect_pattern_binding_spans(pattern, out);
+            }
+            ast::PatternKind::Tuple(elems) => {
+                for p in elems {
+                    self.collect_pattern_binding_spans(p, out);
+                }
+            }
+            ast::PatternKind::Constructor { arguments, .. } => {
+                for p in arguments {
+                    self.collect_pattern_binding_spans(p, out);
+                }
+            }
+            ast::PatternKind::RecordConstructor { fields, .. } => {
+                for f in fields {
+                    self.collect_pattern_binding_spans(&f.pattern, out);
+                }
+            }
+            ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
+        }
+    }
+
+    fn collect_expr_inlay_sites(&mut self, expr: &ast::Expr) {
+        match &expr.kind {
+            ast::ExprKind::Call { callee, arguments } => {
+                let args_info: Vec<(Span, Option<String>)> = arguments
+                    .iter()
+                    .map(|a| (a.value.span, trivial_ident_name(&a.value)))
+                    .collect();
+                self.active_ast_call_args.insert(expr.span, args_info);
+                self.collect_expr_inlay_sites(callee);
+                for a in arguments {
+                    self.collect_expr_inlay_sites(&a.value);
+                }
+            }
+            ast::ExprKind::Block { block: b, .. }
+            | ast::ExprKind::Unsafe(b)
+            | ast::ExprKind::SyncBlock { block: b }
+            | ast::ExprKind::SerialBlock { body: b, .. }
+            | ast::ExprKind::Merge { body: b, .. }
+            | ast::ExprKind::Loop { body: b, .. }
+            | ast::ExprKind::MetaBlock { block: b, .. } => {
+                self.collect_block_inlay_sites(b);
+            }
+            ast::ExprKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                        self.collect_expr_inlay_sites(e);
+                    }
+                }
+                self.collect_block_inlay_sites(then_body);
+                if let Some(eb) = else_body {
+                    self.collect_expr_inlay_sites(eb);
+                }
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) | ast::Condition::Let { value: e, .. } => {
+                        self.collect_expr_inlay_sites(e);
+                    }
+                }
+                self.collect_block_inlay_sites(body);
+            }
+            ast::ExprKind::For { iterable, body, .. } => {
+                self.collect_expr_inlay_sites(iterable);
+                self.collect_block_inlay_sites(body);
+            }
+            ast::ExprKind::Match { value, arms } => {
+                self.collect_expr_inlay_sites(value);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.collect_expr_inlay_sites(g);
+                    }
+                    self.collect_expr_inlay_sites(&arm.body);
+                }
+            }
+            ast::ExprKind::Closure { body, .. } => {
+                self.collect_expr_inlay_sites(body);
+            }
+            ast::ExprKind::TypeApply { callee, .. } => {
+                self.collect_expr_inlay_sites(callee);
+            }
+            ast::ExprKind::Record { ty, base, fields } => {
+                if let Some(t) = ty {
+                    self.collect_expr_inlay_sites(t);
+                }
+                for f in fields {
+                    if let Some(v) = &f.value {
+                        self.collect_expr_inlay_sites(v);
+                    }
+                }
+                if let Some(b) = base {
+                    self.collect_expr_inlay_sites(b);
+                }
+            }
+            ast::ExprKind::Binary { left, right, .. }
+            | ast::ExprKind::Xor { left, right }
+            | ast::ExprKind::Coalesce {
+                expr: left,
+                else_expr: right,
+            }
+            | ast::ExprKind::Pipeline {
+                input: left,
+                target: right,
+            }
+            | ast::ExprKind::Index {
+                object: left,
+                index: right,
+            }
+            | ast::ExprKind::ArrayRepeat {
+                value: left,
+                length: right,
+            } => {
+                self.collect_expr_inlay_sites(left);
+                self.collect_expr_inlay_sites(right);
+            }
+            ast::ExprKind::Not { expr: e }
+            | ast::ExprKind::Neg { expr: e }
+            | ast::ExprKind::Borrow { expr: e, .. }
+            | ast::ExprKind::AddrOf { expr: e, .. }
+            | ast::ExprKind::Deref { expr: e }
+            | ast::ExprKind::Place { expr: e, .. }
+            | ast::ExprKind::Propagate { expr: e }
+            | ast::ExprKind::NumericCast { expr: e, .. }
+            | ast::ExprKind::Ascribed { value: e, .. }
+            | ast::ExprKind::Member { object: e, .. }
+            | ast::ExprKind::Group(e)
+            | ast::ExprKind::MetaEval(e)
+            | ast::ExprKind::MetaSplice(e) => {
+                self.collect_expr_inlay_sites(e);
+            }
+            ast::ExprKind::OptionalChain {
+                expr: base,
+                postfix,
+            } => {
+                self.collect_expr_inlay_sites(base);
+                for step in postfix {
+                    match step {
+                        ast::ChainStep::Index { index, .. } => {
+                            self.collect_expr_inlay_sites(index);
+                        }
+                        ast::ChainStep::Slice { start, end, .. } => {
+                            if let Some(s) = start {
+                                self.collect_expr_inlay_sites(s);
+                            }
+                            if let Some(e) = end {
+                                self.collect_expr_inlay_sites(e);
+                            }
+                        }
+                        ast::ChainStep::Call {
+                            arguments, span, ..
+                        } => {
+                            let args_info: Vec<(Span, Option<String>)> = arguments
+                                .iter()
+                                .map(|a| (a.value.span, trivial_ident_name(&a.value)))
+                                .collect();
+                            self.active_ast_call_args.insert(*span, args_info);
+                            for a in arguments {
+                                self.collect_expr_inlay_sites(&a.value);
+                            }
+                        }
+                        ast::ChainStep::Member { .. }
+                        | ast::ChainStep::TypeApply { .. }
+                        | ast::ChainStep::NumericCast { .. }
+                        | ast::ChainStep::Propagate { .. }
+                        | ast::ChainStep::Deref { .. }
+                        | ast::ChainStep::Borrow { .. }
+                        | ast::ChainStep::AddrOf { .. }
+                        | ast::ChainStep::Place { .. } => {}
+                    }
+                }
+            }
+            ast::ExprKind::Go { body, .. } => match body {
+                ast::GoBody::Expr(e) => self.collect_expr_inlay_sites(e),
+                ast::GoBody::Block(b) => self.collect_block_inlay_sites(b),
+            },
+            ast::ExprKind::Tuple(elems) | ast::ExprKind::Array(elems) => {
+                for e in elems {
+                    self.collect_expr_inlay_sites(e);
+                }
+            }
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
+                self.collect_expr_inlay_sites(object);
+                if let Some(s) = start {
+                    self.collect_expr_inlay_sites(s);
+                }
+                if let Some(e) = end {
+                    self.collect_expr_inlay_sites(e);
+                }
+            }
+            ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
+                if let Some(e) = opt {
+                    self.collect_expr_inlay_sites(e);
+                }
+            }
+            ast::ExprKind::Select { arms } => {
+                for arm in arms {
+                    self.collect_expr_inlay_sites(&arm.candidate);
+                    self.collect_expr_inlay_sites(&arm.handler);
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::Name(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => {}
+        }
+    }
+
+    fn emit_fn_type_inlay_hints(&mut self, fdecl: &FnDecl<'a>) {
+        let sites = std::mem::take(&mut self.active_ast_bindings);
+        for site in sites {
+            if site.has_explicit_ty || site.obvious_rhs {
+                continue;
+            }
+            if !site.value_is_anon_record
+                && let Some(&(adt_ref, _)) = self.active_adt_record_spans.get(&site.value_span)
+                && self.items.adt(adt_ref).kind == AdtKind::Enum
+            {
+                continue;
+            }
+            let single = site.bindings.len() == 1;
+            for (pat_span, name_span, name) in site.bindings {
+                if name.is_empty() || name == "_" || is_empty_span(name_span) {
+                    continue;
+                }
+                let ty_opt = self
+                    .active_local_tys_by_span
+                    .get(&name_span)
+                    .copied()
+                    .or_else(|| self.active_local_tys_by_span.get(&pat_span).copied())
+                    .or_else(|| {
+                        single
+                            .then(|| self.active_expr_tys.get(&site.value_span).copied())
+                            .flatten()
+                    });
+                let Some(ty) = ty_opt else {
+                    continue;
+                };
+                if ty_has_unresolved_or_error(self.types, ty, 0) {
+                    continue;
+                }
+                let ty_str = format_ty(self.items, self.types, ty, &fdecl.generics);
+                if ty_str.is_empty() || ty_str.contains("<error>") || ty_str.contains("<unknown>") {
+                    continue;
+                }
+                self.add_inlay_hint(InlayHint {
+                    file: name_span.file,
+                    offset: name_span.end,
+                    label: format!(": {ty_str}"),
+                    kind: InlayHintKind::Type,
+                    padding_left: false,
+                    padding_right: false,
                 });
             }
         }
@@ -8581,6 +11305,64 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    fn populate_trait_impl_missing_methods(&mut self) {
+        let empty_imports: &[ImportCompletionEntry] = &[];
+        let empty_regions: &[String] = &[];
+        for imp in &self.items.trait_impls {
+            let tr = self.items.trait_decl(imp.trait_ref);
+            let mut missing_entries: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let impl_mod_path = self
+                .index
+                .completion_catalog
+                .file_module_path
+                .get(&imp.span.file)
+                .map(String::as_str)
+                .unwrap_or("");
+            let file_imports = self
+                .index
+                .completion_catalog
+                .file_imports
+                .get(&imp.span.file)
+                .map(Vec::as_slice)
+                .unwrap_or(empty_imports);
+            let impl_region_names = self
+                .impl_block_region_names
+                .get(&imp.span)
+                .map(Vec::as_slice)
+                .unwrap_or(empty_regions);
+
+            for tm in &tr.methods {
+                if tm.default_ast.is_some() || imp.methods.iter().any(|(name, _)| name == &tm.name)
+                {
+                    continue;
+                }
+                let sig = self
+                    .trait_method_ast_meta
+                    .get(&(imp.trait_ref, tm.name.clone()))
+                    .and_then(|meta| {
+                        let ctx = InstantiatedTraitMethodCtx {
+                            items: self.items,
+                            types: self.types,
+                            impl_mod_path,
+                            file_imports,
+                            impl_region_names,
+                            imp,
+                            tr,
+                            tm,
+                            meta,
+                        };
+                        ctx.format_signature()
+                    });
+                missing_entries.insert(tm.name.clone(), sig);
+            }
+            if !missing_entries.is_empty() {
+                self.index
+                    .trait_impl_missing_methods
+                    .insert(imp.span, missing_entries);
+            }
+        }
+    }
+
     fn finish(mut self) -> SemanticIndex {
         for v in self.index.top_decls_by_file.values_mut() {
             v.sort_by_key(|(sp, _)| (sp.start, sp.end));
@@ -8589,10 +11371,608 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         for v in self.index.top_refs_by_file.values_mut() {
             v.sort_by_key(|r| (r.origin_span.start, r.origin_span.end));
         }
+        for v in self.index.top_extra_tokens_by_file.values_mut() {
+            v.sort_by_key(|t| (t.span.start, t.priority, t.span.end));
+            v.dedup_by(|a, b| {
+                a.span == b.span
+                    && a.token_type == b.token_type
+                    && a.modifiers == b.modifiers
+                    && a.priority == b.priority
+            });
+        }
         for v in self.index.fn_fragments_by_file.values_mut() {
             v.sort_by_key(|f| (f.fn_span.start, f.fn_span.end));
         }
         self.index
+    }
+}
+
+struct InstantiatedTraitMethodCtx<'a> {
+    items: &'a Items<'a>,
+    types: &'a Types,
+    impl_mod_path: &'a str,
+    file_imports: &'a [ImportCompletionEntry],
+    impl_region_names: &'a [String],
+    imp: &'a crate::items::TraitImplDecl,
+    tr: &'a crate::items::TraitDecl<'a>,
+    tm: &'a crate::items::TraitMethodDecl<'a>,
+    meta: &'a TraitMethodAstMeta<'a>,
+}
+
+impl<'a> InstantiatedTraitMethodCtx<'a> {
+    fn format_signature(&self) -> Option<String> {
+        if self.imp.trait_args.len() != self.tr.generics.len()
+            || self.imp.trait_region_args.len() != self.tr.region_params.len()
+            || self.meta.params.len() != self.tm.params.len()
+            || self.tm.generics.len() != self.meta.explicit_non_scope_generics
+        {
+            return None;
+        }
+        let generics_str = self.format_method_generics()?;
+        let mut params_out = Vec::with_capacity(self.tm.params.len());
+        for (idx, (&pty, (pname, pmut, pghost))) in self
+            .tm
+            .params
+            .iter()
+            .zip(self.meta.params.iter())
+            .enumerate()
+        {
+            if pname.is_empty() {
+                return None;
+            }
+            if idx == 0 && pname == "self" && !*pghost {
+                let resolved = self.types.shallow(pty);
+                let recv = if matches!(self.types.data(resolved), TyData::SelfParam) {
+                    Some("self".to_owned())
+                } else if let TyData::Ref {
+                    mutable, pointee, ..
+                } = self.types.data(resolved)
+                    && matches!(
+                        self.types.data(self.types.shallow(*pointee)),
+                        TyData::SelfParam
+                    )
+                {
+                    Some(if *mutable { "self~" } else { "self^" }.to_owned())
+                } else {
+                    None
+                };
+                if let Some(r) = recv {
+                    params_out.push(r);
+                    continue;
+                }
+            }
+            let ty_str = self.format_ty(pty, false, 0)?;
+            let mut param_s = String::new();
+            if *pghost {
+                param_s.push_str("ghost ");
+            }
+            if *pmut {
+                param_s.push_str("var ");
+            }
+            param_s.push_str(pname);
+            param_s.push_str(": ");
+            param_s.push_str(&ty_str);
+            params_out.push(param_s);
+        }
+
+        let res_resolved = self.types.shallow(self.tm.result);
+        let ret_str = if matches!(self.types.data(res_resolved), TyData::Unit)
+            && !self.meta.has_explicit_return
+        {
+            String::new()
+        } else {
+            format!(" -> {}", self.format_ty(res_resolved, false, 0)?)
+        };
+
+        let with_str = self.format_with_contract()?;
+        Some(format!(
+            "fn {}{generics_str}({}){ret_str}{with_str}",
+            self.tm.name,
+            params_out.join(", ")
+        ))
+    }
+
+    fn format_method_generics(&self) -> Option<String> {
+        if self.tm.region_params.is_empty() && self.tm.generics.is_empty() {
+            return Some(String::new());
+        }
+        let mut items = Vec::with_capacity(self.tm.region_params.len() + self.tm.generics.len());
+        for r in &self.tm.region_params {
+            items.push(format!("@{r}"));
+        }
+        for g in &self.tm.generics {
+            if let Some(cty) = g.const_ty {
+                let cty_s = self.format_ty(cty, false, 0)?;
+                items.push(format!("const {}: {cty_s}", g.name));
+                continue;
+            }
+            let mut bounds = Vec::new();
+            if g.copy {
+                bounds.push("Copy".to_owned());
+            }
+            if g.maybe_linear {
+                bounds.push("?Linear".to_owned());
+            }
+            if g.send {
+                bounds.push("Send".to_owned());
+            }
+            if g.share {
+                bounds.push("Share".to_owned());
+            }
+            for tb in &g.traits {
+                bounds.push(self.format_trait_bound(tb, false, 0)?);
+            }
+            if let Some((kind, ref cparams, cres)) = g.callable {
+                let sigil = crate::ty_fmt::closure_kind_sigil(kind);
+                let mut ps = Vec::with_capacity(cparams.len());
+                for &cp in cparams {
+                    ps.push(self.format_ty(cp, false, 0)?);
+                }
+                let res_s = self.format_ty(cres, false, 0)?;
+                bounds.push(format!("Fn{sigil}({}) -> {res_s}", ps.join(", ")));
+            }
+            if bounds.is_empty() {
+                items.push(g.name.clone());
+            } else {
+                items.push(format!("{}: {}", g.name, bounds.join(" + ")));
+            }
+        }
+        Some(format!("<{}>", items.join(", ")))
+    }
+
+    fn format_trait_bound(
+        &self,
+        tb: &crate::items::TraitBound,
+        in_impl_scope: bool,
+        depth: usize,
+    ) -> Option<String> {
+        let name = self.resolve_trait_name(tb.trait_ref)?;
+        if tb.trait_args.is_empty() && tb.assoc_bindings.is_empty() {
+            return Some(name);
+        }
+        let mut args = Vec::with_capacity(tb.trait_args.len() + tb.assoc_bindings.len());
+        for &a in &tb.trait_args {
+            args.push(self.format_ty(a, in_impl_scope, depth + 1)?);
+        }
+        for (aname, aty) in &tb.assoc_bindings {
+            args.push(format!(
+                "{aname} = {}",
+                self.format_ty(*aty, in_impl_scope, depth + 1)?
+            ));
+        }
+        Some(format!("{name}<{}>", args.join(", ")))
+    }
+
+    fn resolve_module_item_name(&self, item_mod: ModIdx, full_name: &str) -> Option<String> {
+        let bare = bare_name(full_name);
+        let item_mod_path = self
+            .items
+            .modules
+            .get(item_mod.0 as usize)
+            .map(|m| m.path.as_str())
+            .unwrap_or("");
+        if item_mod_path == self.impl_mod_path {
+            return Some(bare.to_owned());
+        }
+        if let Some(entry) = self
+            .file_imports
+            .iter()
+            .find(|e| e.target_module_path == item_mod_path)
+        {
+            return Some(format!("{}.{bare}", entry.alias));
+        }
+        None
+    }
+
+    fn resolve_adt_name(&self, adt_ref: AdtRef) -> Option<String> {
+        if adt_ref == AdtRef(0) {
+            return Some("Option".to_owned());
+        }
+        let adt = self.items.adts.get(adt_ref.0 as usize)?;
+        self.resolve_module_item_name(adt.module, &adt.name)
+    }
+
+    fn resolve_trait_name(&self, trait_ref: TraitRef) -> Option<String> {
+        let tr = self.items.traits.get(trait_ref.0 as usize)?;
+        self.resolve_module_item_name(tr.module, &tr.name)
+    }
+
+    fn resolve_region_name(&self, r: u32, in_impl_scope: bool) -> Option<&str> {
+        if in_impl_scope {
+            return self.impl_region_names.get(r as usize).map(String::as_str);
+        }
+        let tr_regions = self.tr.region_params.len();
+        if (r as usize) < tr_regions {
+            let mapped = (*self.imp.trait_region_args.get(r as usize)?)?;
+            self.impl_region_names
+                .get(mapped as usize)
+                .map(String::as_str)
+        } else {
+            self.tm
+                .region_params
+                .get(r as usize - tr_regions)
+                .map(String::as_str)
+        }
+    }
+
+    fn format_with_contract(&self) -> Option<String> {
+        if let Some(contract) = self.meta.with_contract {
+            if contract.items.is_empty() {
+                return Some(String::new());
+            }
+            let mut parts = Vec::with_capacity(contract.items.len());
+            for item in &contract.items {
+                match item {
+                    ast::ContractItem::Sync(_) => parts.push("sync".to_owned()),
+                    ast::ContractItem::Trust(_) => parts.push("trust".to_owned()),
+                    ast::ContractItem::Access(access) => {
+                        parts.push(self.format_access_clause(access)?);
+                    }
+                }
+            }
+            return Some(format!(" with {}", parts.join(", ")));
+        }
+        let mut parts = Vec::new();
+        if self.tm.sync_only {
+            parts.push("sync".to_owned());
+        }
+        if self.tm.requires_trust {
+            parts.push("trust".to_owned());
+        }
+        if parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(format!(" with {}", parts.join(", ")))
+        }
+    }
+
+    fn format_access_clause(&self, access: &ast::Access) -> Option<String> {
+        let target = match &access.scope {
+            ast::AccessTarget::SelfReceiver => "self".to_owned(),
+            ast::AccessTarget::Scope(sr) => {
+                if sr.path.is_empty() {
+                    return None;
+                }
+                if let Some(single) = sr.as_single_name()
+                    && let Some(tr_idx) = self.tr.region_params.iter().position(|r| r == single)
+                {
+                    let mapped = self.resolve_region_name(tr_idx as u32, false)?;
+                    format!("@{mapped}")
+                } else {
+                    format!("@{}", sr.path.join("."))
+                }
+            }
+        };
+        let suffix = match &access.mode {
+            ast::AccessMode::Read => "^".to_owned(),
+            ast::AccessMode::Write => "~".to_owned(),
+            ast::AccessMode::Fields(fields) => {
+                let mut rendered = Vec::with_capacity(fields.len());
+                for f in fields {
+                    match f {
+                        ast::FieldAccess::Place(_) => rendered.push("@".to_owned()),
+                        ast::FieldAccess::Field {
+                            path,
+                            wildcard,
+                            unique,
+                            ..
+                        } => {
+                            let sigil = if *unique { "~" } else { "^" };
+                            if *wildcard {
+                                rendered.push(format!("_{sigil}"));
+                            } else {
+                                rendered.push(format!("{}{sigil}", path.join(".")));
+                            }
+                        }
+                    }
+                }
+                format!("{{{}}}", rendered.join(", "))
+            }
+        };
+        Some(format!("{target}{suffix}"))
+    }
+
+    fn needs_postfix_parens(&self, ty: Ty) -> bool {
+        let r = self.types.shallow(ty);
+        matches!(
+            self.types.data(r),
+            TyData::Union { .. } | TyData::ErrorUnion { .. } | TyData::FnPtr { .. }
+        )
+    }
+
+    fn format_ty(&self, ty: Ty, in_impl_scope: bool, depth: usize) -> Option<String> {
+        if depth > 24 {
+            return None;
+        }
+        let resolved = self.types.shallow(ty);
+        let d = depth + 1;
+        match self.types.data(resolved) {
+            TyData::Unit => Some("()".to_owned()),
+            TyData::Bool => Some("bool".to_owned()),
+            TyData::Never => Some("!".to_owned()),
+            TyData::Int(i) => Some(
+                match i {
+                    IntTy::I8 => "i8",
+                    IntTy::I16 => "i16",
+                    IntTy::I32 => "i32",
+                    IntTy::I64 => "i64",
+                    IntTy::Isize => "isize",
+                    IntTy::U8 => "u8",
+                    IntTy::U16 => "u16",
+                    IntTy::U32 => "u32",
+                    IntTy::U64 => "u64",
+                    IntTy::Usize => "usize",
+                }
+                .to_owned(),
+            ),
+            TyData::Float(f) => Some(
+                match f {
+                    FloatTy::F32 => "f32",
+                    FloatTy::F64 => "f64",
+                }
+                .to_owned(),
+            ),
+            TyData::Adt {
+                adt, args, regions, ..
+            } => {
+                let name = self.resolve_adt_name(*adt)?;
+                let mut rendered = Vec::with_capacity(regions.len() + args.len());
+                for r in regions.iter().flatten() {
+                    rendered.push(format!("@{}", self.resolve_region_name(*r, in_impl_scope)?));
+                }
+                for &a in args {
+                    rendered.push(self.format_ty(a, in_impl_scope, d)?);
+                }
+                if rendered.is_empty() {
+                    Some(name)
+                } else {
+                    Some(format!("{name}<{}>", rendered.join(", ")))
+                }
+            }
+            TyData::Tuple(elems) => {
+                let mut rendered = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    rendered.push(self.format_ty(e, in_impl_scope, d)?);
+                }
+                if rendered.len() == 1 {
+                    Some(format!("({},)", rendered[0]))
+                } else {
+                    Some(format!("({})", rendered.join(", ")))
+                }
+            }
+            TyData::Union { members, .. } => {
+                let mut rendered = Vec::with_capacity(members.len());
+                for &m in members {
+                    rendered.push(self.format_ty(m, in_impl_scope, d)?);
+                }
+                Some(rendered.join(" | "))
+            }
+            TyData::Array { element, length } => {
+                let elem = self.format_ty(*element, in_impl_scope, d)?;
+                Some(format!("[{elem}; {length}]"))
+            }
+            TyData::ArrayConst { element, length } => {
+                let elem = self.format_ty(*element, in_impl_scope, d)?;
+                let len = self.format_ty(*length, in_impl_scope, d)?;
+                Some(format!("[{elem}; {len}]"))
+            }
+            TyData::Slice(elem) => {
+                let e = self.format_ty(*elem, in_impl_scope, d)?;
+                Some(format!("[{e}]"))
+            }
+            TyData::Ref {
+                mutable, pointee, ..
+            } => {
+                let sigil = if *mutable { "~" } else { "^" };
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                if self.needs_postfix_parens(*pointee) {
+                    Some(format!("({inner}){sigil}"))
+                } else {
+                    Some(format!("{inner}{sigil}"))
+                }
+            }
+            TyData::ScopePtr {
+                scope,
+                addr,
+                pointee,
+            } => {
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                let base = if self.needs_postfix_parens(*pointee) {
+                    format!("({inner})")
+                } else {
+                    inner
+                };
+                let scope_name = match scope {
+                    Some(r) => self.resolve_region_name(*r, in_impl_scope)?,
+                    None => "",
+                };
+                let addr_suffix = match addr {
+                    ScopeAddrSpec::Concrete(ScopeAddr::Native)
+                    | ScopeAddrSpec::Param(_)
+                    | ScopeAddrSpec::Var(_) => "",
+                    ScopeAddrSpec::Concrete(ScopeAddr::U32) => ":u32",
+                    ScopeAddrSpec::Concrete(ScopeAddr::U16) => ":u16",
+                };
+                Some(format!("{base}@{scope_name}{addr_suffix}"))
+            }
+            TyData::RawPtr { write, pointee } => {
+                let sigil = if *write { "~&" } else { "^&" };
+                let inner = self.format_ty(*pointee, in_impl_scope, d)?;
+                if self.needs_postfix_parens(*pointee) {
+                    Some(format!("({inner}){sigil}"))
+                } else {
+                    Some(format!("{inner}{sigil}"))
+                }
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok_s = self.format_ty(*ok, in_impl_scope, d)?;
+                let err_s = self.format_ty(*err, in_impl_scope, d)?;
+                Some(format!("{ok_s}!{err_s}"))
+            }
+            TyData::FnPtr {
+                params,
+                result,
+                requires_trust,
+                sync_only,
+            } => {
+                let mut ps = Vec::with_capacity(params.len());
+                for &p in params {
+                    ps.push(self.format_ty(p, in_impl_scope, d)?);
+                }
+                let res = self.format_ty(*result, in_impl_scope, d)?;
+                let tail = match (*sync_only, *requires_trust) {
+                    (true, true) => " with sync, trust",
+                    (true, false) => " with sync",
+                    (false, true) => " with trust",
+                    (false, false) => "",
+                };
+                Some(format!("fn({}) -> {res}{tail}", ps.join(", ")))
+            }
+            TyData::Dyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                let name = self.resolve_trait_name(*trait_ref)?;
+                if trait_args.is_empty() && assoc_bindings.is_empty() {
+                    Some(format!("dyn {name}"))
+                } else {
+                    let mut args = Vec::with_capacity(trait_args.len() + assoc_bindings.len());
+                    for &a in trait_args {
+                        args.push(self.format_ty(a, in_impl_scope, d)?);
+                    }
+                    for (an, at) in assoc_bindings {
+                        args.push(format!("{an} = {}", self.format_ty(*at, in_impl_scope, d)?));
+                    }
+                    Some(format!("dyn {name}<{}>", args.join(", ")))
+                }
+            }
+            TyData::DynCallable {
+                kind,
+                params,
+                result,
+            } => {
+                let sigil = crate::ty_fmt::closure_kind_sigil(*kind);
+                let mut ps = Vec::with_capacity(params.len());
+                for &p in params {
+                    ps.push(self.format_ty(p, in_impl_scope, d)?);
+                }
+                let res = self.format_ty(*result, in_impl_scope, d)?;
+                Some(format!("dyn Fn{sigil}({}) -> {res}", ps.join(", ")))
+            }
+            TyData::BoxDyn {
+                trait_ref,
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                let name = self.resolve_trait_name(*trait_ref)?;
+                if trait_args.is_empty() && assoc_bindings.is_empty() {
+                    Some(format!("Box<dyn {name}>"))
+                } else {
+                    let mut args = Vec::with_capacity(trait_args.len() + assoc_bindings.len());
+                    for &a in trait_args {
+                        args.push(self.format_ty(a, in_impl_scope, d)?);
+                    }
+                    for (an, at) in assoc_bindings {
+                        args.push(format!("{an} = {}", self.format_ty(*at, in_impl_scope, d)?));
+                    }
+                    Some(format!("Box<dyn {name}<{}>>", args.join(", ")))
+                }
+            }
+            TyData::Opaque(ok) => match ok {
+                OpaqueKind::Mutex(t) => {
+                    Some(format!("Mutex<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::MutexGuard(t) => Some(format!(
+                    "MutexGuard<{}>",
+                    self.format_ty(*t, in_impl_scope, d)?
+                )),
+                OpaqueKind::ForeignHandle => Some("ForeignHandle".to_owned()),
+                OpaqueKind::CVoid => Some("c_void".to_owned()),
+                OpaqueKind::ForeignCallback { params, result } => {
+                    let mut ps = Vec::with_capacity(params.len());
+                    for &p in params {
+                        ps.push(self.format_ty(p, in_impl_scope, d)?);
+                    }
+                    let res = self.format_ty(*result, in_impl_scope, d)?;
+                    Some(format!("extern fn({}) -> {res}", ps.join(", ")))
+                }
+                OpaqueKind::SyncCell(k) => Some(format!("{k:?}")),
+                OpaqueKind::ScopeArena(_) => Some("ScopeArena".to_owned()),
+                OpaqueKind::Pool(t) => {
+                    Some(format!("Pool<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::PoolKey(_) => Some("Key".to_owned()),
+                OpaqueKind::Cell(t) => {
+                    Some(format!("Cell<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::Vec(t) => {
+                    Some(format!("Vec<{}>", self.format_ty(*t, in_impl_scope, d)?))
+                }
+                OpaqueKind::VecIntoIter(t) => Some(format!(
+                    "VecIntoIter<{}>",
+                    self.format_ty(*t, in_impl_scope, d)?
+                )),
+                OpaqueKind::AsyncTaskScope(_) => Some("TaskScope".to_owned()),
+                OpaqueKind::AsyncTask { result, .. } => Some(format!(
+                    "Task<{}>",
+                    self.format_ty(*result, in_impl_scope, d)?
+                )),
+                OpaqueKind::AsyncTaskGroup => Some("TaskGroup".to_owned()),
+                OpaqueKind::AsyncTaskReservation { result, .. } => Some(format!(
+                    "TaskReservation<{}>",
+                    self.format_ty(*result, in_impl_scope, d)?
+                )),
+            },
+            TyData::Param(idx) | TyData::ConstParam(idx) => {
+                if in_impl_scope {
+                    Some(self.imp.generics.get(*idx as usize)?.name.clone())
+                } else if (*idx as usize) < self.tr.generics.len() {
+                    let arg = *self.imp.trait_args.get(*idx as usize)?;
+                    self.format_ty(arg, true, d)
+                } else {
+                    Some(
+                        self.tm
+                            .generics
+                            .get(*idx as usize - self.tr.generics.len())?
+                            .name
+                            .clone(),
+                    )
+                }
+            }
+            TyData::SelfParam => Some("Self".to_owned()),
+            TyData::Assoc {
+                base,
+                trait_ref,
+                name,
+            } => {
+                if !in_impl_scope
+                    && matches!(
+                        self.types.data(self.types.shallow(*base)),
+                        TyData::SelfParam
+                    )
+                    && trait_ref.is_none_or(|tr| tr == self.imp.trait_ref)
+                {
+                    if let Some((_, concrete)) =
+                        self.imp.assoc_types.iter().find(|(n, _)| n == name)
+                    {
+                        return self.format_ty(*concrete, true, d);
+                    }
+                    return Some(format!("Self.{name}"));
+                }
+                let base_s = self.format_ty(*base, in_impl_scope, d)?;
+                Some(format!("{base_s}.{name}"))
+            }
+            TyData::ConstU32(n) => Some(n.to_string()),
+            TyData::Type => Some("Type".to_owned()),
+            TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Var(_)
+            | TyData::Error => None,
+        }
     }
 }
 
@@ -8906,4 +12286,664 @@ fn extract_fn_type_return(fn_ty: &str) -> Option<&str> {
     }
     let after = rest.get(close_idx? + 1..)?.trim();
     after.strip_prefix("->").map(str::trim)
+}
+
+fn build_fn_signature_info(
+    items: &Items<'_>,
+    types: &Types,
+    fdecl: &FnDecl<'_>,
+    subst: Option<(&[Ty], &[crate::items::GenericInfo])>,
+    omit_self: bool,
+    declaration: Option<SymbolLocation>,
+) -> SignatureInfo {
+    let bare = &fdecl.ast.name;
+    let gen_str = if subst.is_none() && fdecl.explicit_generic_count > 0 {
+        let names: Vec<&str> = fdecl
+            .generics
+            .iter()
+            .take(fdecl.explicit_generic_count)
+            .map(|g| g.name.as_str())
+            .collect();
+        format!("<{}>", names.join(", "))
+    } else if let Some((args, caller_gens)) = subst
+        && !args.is_empty()
+    {
+        let strs: Vec<String> = args
+            .iter()
+            .map(|t| format_ty(items, types, *t, caller_gens))
+            .collect();
+        format!("<{}>", strs.join(", "))
+    } else {
+        String::new()
+    };
+    let params: Vec<(String, bool)> = fdecl
+        .params
+        .iter()
+        .map(|p| {
+            let ty_s = format_ty_with_subst(items, types, p.ty, &fdecl.generics, subst);
+            let is_self = p.name == "self";
+            let text = if is_self {
+                format!("self: {ty_s}")
+            } else if p.mutable {
+                format!("var {}: {ty_s}", p.name)
+            } else {
+                format!("{}: {ty_s}", p.name)
+            };
+            (text, is_self)
+        })
+        .collect();
+    let res_s = format_ty_with_subst(items, types, fdecl.result, &fdecl.generics, subst);
+    let prefix = format!("fn {bare}{gen_str}");
+    build_signature_info(&prefix, &params, &res_s, omit_self, declaration)
+}
+
+fn clamp_selection_span(full: Span, sel: Span) -> Span {
+    if sel.file == full.file
+        && sel.start >= full.start
+        && sel.end <= full.end
+        && sel.start <= sel.end
+    {
+        if sel.start == sel.end && full.start < full.end {
+            full
+        } else {
+            sel
+        }
+    } else {
+        let start = sel.start.clamp(full.start, full.end);
+        let end = sel.end.clamp(start, full.end);
+        if start == end && full.start < full.end {
+            full
+        } else {
+            Span::new(full.file, start, end)
+        }
+    }
+}
+
+fn format_ast_fn_detail(f: &ast::Function, is_extern: bool) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let ty_s = zil_syntax::print::print_type(&p.ty);
+            if p.name == "self" {
+                format!("self: {ty_s}")
+            } else if p.mutable {
+                format!("var {}: {ty_s}", p.name)
+            } else {
+                format!("{}: {ty_s}", p.name)
+            }
+        })
+        .collect();
+    let prefix = if is_extern { "extern fn" } else { "fn" };
+    match &f.return_type {
+        Some(rt) => format!(
+            "{prefix}({}) -> {}",
+            params.join(", "),
+            zil_syntax::print::print_type(rt)
+        ),
+        None => format!("{prefix}({})", params.join(", ")),
+    }
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+            | "Type"
+            | "c_void"
+    )
+}
+
+fn ty_has_unresolved_or_error(types: &Types, ty: Ty, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let r = types.shallow(ty);
+    let d = depth + 1;
+    match types.data(r).clone() {
+        TyData::Error => true,
+        TyData::Var(v) => matches!(types.var_kind(v), crate::ty::VarKind::General),
+        TyData::Adt { args, .. } => args
+            .iter()
+            .any(|&a| ty_has_unresolved_or_error(types, a, d)),
+        TyData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| ty_has_unresolved_or_error(types, e, d)),
+        TyData::Union { members, .. } => members
+            .iter()
+            .any(|&m| ty_has_unresolved_or_error(types, m, d)),
+        TyData::Array { element, .. } | TyData::Slice(element) => {
+            ty_has_unresolved_or_error(types, element, d)
+        }
+        TyData::ArrayConst { element, length } => {
+            ty_has_unresolved_or_error(types, element, d)
+                || ty_has_unresolved_or_error(types, length, d)
+        }
+        TyData::Ref { pointee, .. }
+        | TyData::ScopePtr { pointee, .. }
+        | TyData::RawPtr { pointee, .. } => ty_has_unresolved_or_error(types, pointee, d),
+        TyData::ErrorUnion { ok, err } => {
+            ty_has_unresolved_or_error(types, ok, d) || ty_has_unresolved_or_error(types, err, d)
+        }
+        TyData::FnPtr { params, result, .. }
+        | TyData::Closure { params, result, .. }
+        | TyData::ImplCallable { params, result, .. }
+        | TyData::DynCallable { params, result, .. } => {
+            params
+                .iter()
+                .any(|&p| ty_has_unresolved_or_error(types, p, d))
+                || ty_has_unresolved_or_error(types, result, d)
+        }
+        TyData::OpaqueReturn { owner_args, .. } => owner_args
+            .iter()
+            .any(|&a| ty_has_unresolved_or_error(types, a, d)),
+        TyData::Dyn { trait_args, .. } | TyData::BoxDyn { trait_args, .. } => trait_args
+            .iter()
+            .any(|&a| ty_has_unresolved_or_error(types, a, d)),
+        TyData::Assoc { base, .. } => ty_has_unresolved_or_error(types, base, d),
+        TyData::Opaque(ok) => match ok {
+            OpaqueKind::Mutex(t)
+            | OpaqueKind::MutexGuard(t)
+            | OpaqueKind::Pool(t)
+            | OpaqueKind::Cell(t)
+            | OpaqueKind::Vec(t)
+            | OpaqueKind::VecIntoIter(t)
+            | OpaqueKind::AsyncTask { result: t, .. }
+            | OpaqueKind::AsyncTaskReservation { result: t, .. } => {
+                ty_has_unresolved_or_error(types, t, d)
+            }
+            OpaqueKind::ForeignCallback { params, result } => {
+                params
+                    .iter()
+                    .any(|&p| ty_has_unresolved_or_error(types, p, d))
+                    || ty_has_unresolved_or_error(types, result, d)
+            }
+            OpaqueKind::ForeignHandle
+            | OpaqueKind::CVoid
+            | OpaqueKind::SyncCell(_)
+            | OpaqueKind::ScopeArena(_)
+            | OpaqueKind::PoolKey(_)
+            | OpaqueKind::AsyncTaskScope(_)
+            | OpaqueKind::AsyncTaskGroup => false,
+        },
+        TyData::Unit
+        | TyData::Bool
+        | TyData::Never
+        | TyData::Int(_)
+        | TyData::Float(_)
+        | TyData::Param(_)
+        | TyData::SelfParam
+        | TyData::ConstParam(_)
+        | TyData::ConstU32(_)
+        | TyData::Type => false,
+    }
+}
+
+fn trivial_ident_name(expr: &ast::Expr) -> Option<String> {
+    match &expr.kind {
+        ast::ExprKind::Name(n) => Some(n.clone()),
+        ast::ExprKind::Group(inner)
+        | ast::ExprKind::Borrow { expr: inner, .. }
+        | ast::ExprKind::Deref { expr: inner }
+        | ast::ExprKind::AddrOf { expr: inner, .. }
+        | ast::ExprKind::Place { expr: inner, .. } => trivial_ident_name(inner),
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Ascribed { .. }
+        | ast::ExprKind::Tuple(_)
+        | ast::ExprKind::Array(_)
+        | ast::ExprKind::Not { .. }
+        | ast::ExprKind::Neg { .. }
+        | ast::ExprKind::Propagate { .. }
+        | ast::ExprKind::OptionalChain { .. }
+        | ast::ExprKind::Coalesce { .. }
+        | ast::ExprKind::Xor { .. }
+        | ast::ExprKind::Binary { .. }
+        | ast::ExprKind::Pipeline { .. }
+        | ast::ExprKind::Match { .. }
+        | ast::ExprKind::Member { .. }
+        | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::NumericCast { .. }
+        | ast::ExprKind::Call { .. }
+        | ast::ExprKind::Index { .. }
+        | ast::ExprKind::Slice { .. }
+        | ast::ExprKind::ArrayRepeat { .. }
+        | ast::ExprKind::Record { .. }
+        | ast::ExprKind::Closure { .. }
+        | ast::ExprKind::If { .. }
+        | ast::ExprKind::While { .. }
+        | ast::ExprKind::For { .. }
+        | ast::ExprKind::Loop { .. }
+        | ast::ExprKind::Unsafe(_)
+        | ast::ExprKind::Merge { .. }
+        | ast::ExprKind::Go { .. }
+        | ast::ExprKind::Select { .. }
+        | ast::ExprKind::SyncBlock { .. }
+        | ast::ExprKind::SerialBlock { .. }
+        | ast::ExprKind::Block { .. }
+        | ast::ExprKind::Return(_)
+        | ast::ExprKind::Break { .. }
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock { .. }
+        | ast::ExprKind::SyntaxExt { .. } => None,
+    }
+}
+
+fn is_obvious_binding_rhs(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ast::ExprKind::Literal(_)
+        | ast::ExprKind::Record { ty: Some(_), .. }
+        | ast::ExprKind::Ascribed { .. }
+        | ast::ExprKind::NumericCast { .. } => true,
+        ast::ExprKind::Group(inner) => is_obvious_binding_rhs(inner),
+        ast::ExprKind::Neg { expr: inner } | ast::ExprKind::Not { expr: inner } => {
+            matches!(inner.kind, ast::ExprKind::Literal(_))
+        }
+        ast::ExprKind::Record { ty: None, .. }
+        | ast::ExprKind::Name(_)
+        | ast::ExprKind::ReceiverMember(_)
+        | ast::ExprKind::Tuple(_)
+        | ast::ExprKind::Array(_)
+        | ast::ExprKind::Borrow { .. }
+        | ast::ExprKind::Deref { .. }
+        | ast::ExprKind::Place { .. }
+        | ast::ExprKind::AddrOf { .. }
+        | ast::ExprKind::Propagate { .. }
+        | ast::ExprKind::OptionalChain { .. }
+        | ast::ExprKind::Coalesce { .. }
+        | ast::ExprKind::Xor { .. }
+        | ast::ExprKind::Binary { .. }
+        | ast::ExprKind::Pipeline { .. }
+        | ast::ExprKind::Match { .. }
+        | ast::ExprKind::Member { .. }
+        | ast::ExprKind::TypeApply { .. }
+        | ast::ExprKind::Call { .. }
+        | ast::ExprKind::Index { .. }
+        | ast::ExprKind::Slice { .. }
+        | ast::ExprKind::ArrayRepeat { .. }
+        | ast::ExprKind::Closure { .. }
+        | ast::ExprKind::If { .. }
+        | ast::ExprKind::While { .. }
+        | ast::ExprKind::For { .. }
+        | ast::ExprKind::Loop { .. }
+        | ast::ExprKind::Unsafe(_)
+        | ast::ExprKind::Merge { .. }
+        | ast::ExprKind::Go { .. }
+        | ast::ExprKind::Select { .. }
+        | ast::ExprKind::SyncBlock { .. }
+        | ast::ExprKind::SerialBlock { .. }
+        | ast::ExprKind::Block { .. }
+        | ast::ExprKind::Return(_)
+        | ast::ExprKind::Break { .. }
+        | ast::ExprKind::Continue(_)
+        | ast::ExprKind::MetaEval(_)
+        | ast::ExprKind::MetaSplice(_)
+        | ast::ExprKind::Quote { .. }
+        | ast::ExprKind::MetaBlock { .. }
+        | ast::ExprKind::SyntaxExt { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod rich_query_tests {
+    use super::*;
+    use zil_base::{ModuleId, SourceUnit};
+
+    fn build_index(files: &[(&str, &str)], recovery: bool) -> (SemanticIndex, Vec<FileId>) {
+        let parse_limits = zil_base::Limits::default();
+        let limits = Limits::default();
+        let mut parsed = Vec::with_capacity(files.len());
+        let mut fids = Vec::with_capacity(files.len());
+        for (i, (mod_path, text)) in files.iter().enumerate() {
+            let fid = FileId(i as u32);
+            fids.push(fid);
+            let src = SourceUnit::new(
+                fid,
+                ModuleId(i as u32),
+                format!("{mod_path}.zil"),
+                (*text).to_owned(),
+            );
+            let (pr, ns) = if recovery {
+                zil_syntax::parse_with_limits_and_name_spans_for_recovery(&src, &parse_limits)
+            } else {
+                zil_syntax::parse_with_limits_and_name_spans(&src, &parse_limits)
+            };
+            parsed.push(((*mod_path).to_owned(), fid, *text, pr.module, ns));
+        }
+        let inputs: Vec<SemanticModuleInput<'_>> = parsed
+            .iter()
+            .map(|(path, fid, text, ast, ns)| SemanticModuleInput {
+                path: path.clone(),
+                file_id: *fid,
+                text,
+                ast,
+                name_spans: ns,
+            })
+            .collect();
+        let index = build_semantic_index(&inputs, limits, None).expect("build semantic index");
+        (index, fids)
+    }
+
+    #[test]
+    fn signature_help_direct_cross_file_method_generic_nested_and_incomplete() {
+        let math = r#"
+pub struct Scale {
+    pub base: i32,
+    pub fn apply(self^, factor: i32, offset: i32) -> i32 {
+        return self.base * factor + offset;
+    }
+}
+pub fn add(left: i32, right: i32) -> i32 { return left + right; }
+pub fn pick<A, B>(first: A, second: B) -> A { return first; }
+"#;
+        let main = r#"
+import math;
+fn inner(a: i32, b: i32) -> i32 { return a + b; }
+fn outer(x: i32, y: i32) -> i32 { return x + y; }
+pub fn main() -> i32 {
+    let s = math.Scale { base: 2 };
+    let direct = inner(10, 20);
+    let cross = math.add(1, 2);
+    let meth = s.apply(3, 4);
+    let gen = math.pick(5, true);
+    let nested = outer(inner(1, 2), 3);
+    return direct + cross + meth + gen + nested;
+}
+"#;
+        let (idx, fids) = build_index(&[("", main), ("math", math)], false);
+        let fid = fids[0];
+
+        // Direct call arg 0 & arg 1
+        let off0 = main.find("inner(10, 20)").unwrap() + "inner(".len();
+        let s0 = idx.signature_help_at(fid, main, off0).expect("direct0");
+        assert_eq!(s0.active_parameter, 0);
+        assert_eq!(s0.signatures[0].label, "fn inner(a: i32, b: i32) -> i32");
+
+        let off1 = main.find("inner(10, 20)").unwrap() + "inner(10, ".len();
+        let s1 = idx.signature_help_at(fid, main, off1).expect("direct1");
+        assert_eq!(s1.active_parameter, 1);
+
+        // Cross-file call
+        let cross_off = main.find("math.add(1, 2)").unwrap() + "math.add(1, ".len();
+        let sc = idx.signature_help_at(fid, main, cross_off).expect("cross");
+        assert_eq!(sc.active_parameter, 1);
+        assert_eq!(
+            sc.signatures[0].label,
+            "fn add(left: i32, right: i32) -> i32"
+        );
+
+        // Method call omits self
+        let m_off = main.find("s.apply(3, 4)").unwrap() + "s.apply(3, ".len();
+        let sm = idx.signature_help_at(fid, main, m_off).expect("method");
+        assert_eq!(sm.active_parameter, 1);
+        let m_params: Vec<&str> = sm.signatures[0]
+            .parameters
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(m_params, vec!["factor: i32", "offset: i32"]);
+
+        // Generic call instantiates parameter types
+        let g_off = main.find("math.pick(5, true)").unwrap() + "math.pick(5, ".len();
+        let sg = idx.signature_help_at(fid, main, g_off).expect("generic");
+        assert_eq!(sg.active_parameter, 1);
+        let g_params: Vec<&str> = sg.signatures[0]
+            .parameters
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(g_params, vec!["first: i32", "second: bool"]);
+
+        // Nested calls
+        let ni_off = main.find("outer(inner(1, 2), 3)").unwrap() + "outer(inner(1, ".len();
+        let sni = idx
+            .signature_help_at(fid, main, ni_off)
+            .expect("nested inner");
+        assert!(sni.signatures[0].label.starts_with("fn inner("));
+        assert_eq!(sni.active_parameter, 1);
+
+        let no_off = main.find("outer(inner(1, 2), 3)").unwrap() + "outer(inner(1, 2), ".len();
+        let sno = idx
+            .signature_help_at(fid, main, no_off)
+            .expect("nested outer");
+        assert!(sno.signatures[0].label.starts_with("fn outer("));
+        assert_eq!(sno.active_parameter, 1);
+
+        // Declaration header must return None
+        let decl_off = main.find("fn outer(x: i32").unwrap() + "fn outer(".len();
+        assert!(idx.signature_help_at(fid, main, decl_off).is_none());
+
+        // Incomplete typing call
+        let typing = main.replace("let cross = math.add(1, 2);", "let cross = math.add(1, ");
+        let (idx2, fids2) = build_index(&[("", &typing), ("math", math)], true);
+        let inc_off = typing.find("math.add(1, ").unwrap() + "math.add(1, ".len();
+        let sinc = idx2
+            .signature_help_at(fids2[0], &typing, inc_off)
+            .expect("incomplete call");
+        assert_eq!(sinc.active_parameter, 1);
+        assert_eq!(
+            sinc.signatures[0].label,
+            "fn add(left: i32, right: i32) -> i32"
+        );
+    }
+
+    #[test]
+    fn inlay_hints_types_params_suppression_and_range() {
+        let src = r#"
+struct Point {
+    pub x: i32,
+    pub y: i32,
+    pub fn scale(self^, factor: i32) -> i32 {
+        return self.x * factor;
+    }
+}
+enum Color { Red, Rgb(i32, i32, i32) }
+fn compute(alpha: i32, beta: i32) -> i32 { return alpha + beta; }
+fn make_point() -> Point { return Point { x: 1, y: 2 }; }
+pub fn main() -> i32 {
+    let explicit: i32 = compute(1, 2);
+    let literal = 42;
+    let pt_lit = Point { x: 1, y: 2 };
+    let color_lit = Color.Red;
+    let inferred_sum = compute(10, 20);
+    let inferred_pt = make_point();
+    let alpha = 5;
+    let skipped_param = compute(alpha, 9);
+    let scaled = inferred_pt.scale(3);
+    return explicit + literal + pt_lit.x + inferred_sum + skipped_param + scaled;
+}
+"#;
+        let (idx, fids) = build_index(&[("", src)], false);
+        let fid = fids[0];
+        let all = idx
+            .inlay_hints_in_range(fid, 0, src.len(), InlayHintOptions::default(), None)
+            .expect("hints");
+
+        let type_hints: Vec<(&str, usize)> = all
+            .iter()
+            .filter(|h| h.kind == InlayHintKind::Type)
+            .map(|h| (h.label.as_str(), h.offset))
+            .collect();
+        let expect_type = |ident: &str, ty: &str| {
+            let pos = src.find(&format!("let {ident} =")).unwrap() + 4 + ident.len();
+            assert!(
+                type_hints.contains(&(ty, pos)),
+                "expected type hint {ty} at {ident} ({pos}), got {type_hints:?}"
+            );
+        };
+        expect_type("inferred_sum", ": i32");
+        expect_type("inferred_pt", ": Point");
+        expect_type("skipped_param", ": i32");
+        expect_type("scaled", ": i32");
+        assert_eq!(
+            type_hints.len(),
+            4,
+            "redundant type hints must be suppressed: {type_hints:?}"
+        );
+
+        let param_labels: Vec<&str> = all
+            .iter()
+            .filter(|h| h.kind == InlayHintKind::Parameter)
+            .map(|h| h.label.as_str())
+            .collect();
+        // compute(1, 2) -> alpha:, beta:
+        // compute(10, 20) -> alpha:, beta:
+        // compute(alpha, 9) -> beta: (alpha suppressed!)
+        // inferred_pt.scale(3) -> factor: (self suppressed!)
+        assert_eq!(
+            param_labels,
+            vec!["alpha:", "beta:", "alpha:", "beta:", "beta:", "factor:"]
+        );
+
+        // Toggle off types
+        let params_only = idx
+            .inlay_hints_in_range(
+                fid,
+                0,
+                src.len(),
+                InlayHintOptions {
+                    types: false,
+                    parameters: true,
+                    max_hints: 256,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            params_only
+                .iter()
+                .all(|h| h.kind == InlayHintKind::Parameter)
+        );
+        assert_eq!(params_only.len(), 6);
+    }
+
+    #[test]
+    fn document_symbols_workspace_symbols_and_semantic_tokens() {
+        let src = r#"/*中😀*/ const LIMIT: i32 = 10;
+type Count = i32;
+extern "C" fn ext_noop(n: i32) -> i32;
+struct Counter {
+    pub value: i32,
+    pub fn get(self^) -> i32 { return self.value; }
+}
+enum Mode { Idle, Active(i32) }
+trait Measurable {
+    type Output;
+    fn measure(self^) -> i32;
+}
+impl Measurable for Counter {
+    type Output = i32;
+    fn measure(self^) -> i32 { return self.value; }
+}
+fn read_dom<@D>(shared: i32^) -> i32 with @D^ {
+    return shared.*;
+}
+fn write_dom<@D>(excl: i32~) -> () with @D~ {
+    excl.* = 1;
+}
+pub fn main() -> i32 {
+    /*中😀*/ let imm: i32 = LIMIT;
+    /*中😀*/ var mut_v: i32 = 20;
+    let c = Counter { value: imm + mut_v };
+    return c.get();
+}
+"#;
+        let (idx, fids) = build_index(&[("", src)], false);
+        let fid = fids[0];
+
+        // Document symbols hierarchy + selection_span strictly inside full_span
+        let dsyms = idx.document_symbols(fid);
+        assert!(dsyms.len() >= 10);
+        fn assert_tree(nodes: &[DocumentSymbolInfo]) {
+            for n in nodes {
+                assert!(
+                    n.selection_span.start >= n.full_span.start
+                        && n.selection_span.end <= n.full_span.end
+                        && n.selection_span.start <= n.selection_span.end,
+                    "selection_span out of bounds for {}",
+                    n.name
+                );
+                assert_tree(&n.children);
+            }
+        }
+        assert_tree(&dsyms);
+        let counter = dsyms.iter().find(|s| s.name == "Counter").unwrap();
+        let c_children: Vec<&str> = counter.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(c_children, vec!["value", "get"]);
+
+        // Workspace symbols ranking
+        let ws = idx.workspace_symbols("count", 100, None).unwrap();
+        assert_eq!(ws[0].name, "Count"); // exact before prefix `Counter`
+        assert_eq!(ws[1].name, "Counter");
+
+        // Semantic tokens: non-overlapping, sorted, includes @D, @D^, @D~, let/var, ^/~
+        let toks = idx.semantic_tokens_for_file(fid, None, None).unwrap();
+        assert!(!toks.is_empty());
+        for w in toks.windows(2) {
+            assert!(
+                w[0].span.end <= w[1].span.start,
+                "overlapping tokens: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        let find_tok = |needle: &str| {
+            toks.iter()
+                .find(|t| src.get(t.span.start..t.span.end) == Some(needle))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing semantic token {needle:?} in {:?}",
+                        toks.iter()
+                            .map(|t| (src.get(t.span.start..t.span.end), t.token_type, t.modifiers))
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+        let dom_decl = find_tok("@D");
+        assert_eq!(dom_decl.token_type, SemanticTokenType::Decorator);
+        assert_ne!(dom_decl.modifiers & semantic_token_modifier::DECLARATION, 0);
+
+        let dom_read = find_tok("@D^");
+        assert_eq!(dom_read.token_type, SemanticTokenType::Decorator);
+        assert_ne!(dom_read.modifiers & semantic_token_modifier::READONLY, 0);
+
+        let dom_write = find_tok("@D~");
+        assert_eq!(dom_write.token_type, SemanticTokenType::Decorator);
+        assert_ne!(
+            dom_write.modifiers & semantic_token_modifier::MODIFICATION,
+            0
+        );
+
+        let imm = find_tok("imm");
+        assert_eq!(imm.token_type, SemanticTokenType::Variable);
+        assert_ne!(imm.modifiers & semantic_token_modifier::READONLY, 0);
+
+        let mut_v = find_tok("mut_v");
+        assert_eq!(mut_v.token_type, SemanticTokenType::Variable);
+        assert_ne!(mut_v.modifiers & semantic_token_modifier::MODIFICATION, 0);
+
+        let shared = find_tok("shared");
+        assert_eq!(shared.token_type, SemanticTokenType::Parameter);
+        assert_ne!(shared.modifiers & semantic_token_modifier::READONLY, 0);
+
+        let excl = find_tok("excl");
+        assert_eq!(excl.token_type, SemanticTokenType::Parameter);
+        assert_ne!(excl.modifiers & semantic_token_modifier::MODIFICATION, 0);
+    }
 }
