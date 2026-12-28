@@ -55,6 +55,10 @@ impl Document {
         }
     }
 
+    pub fn detached(version: i32, text: String) -> Self {
+        Self::new(0, version, text)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

@@ -14,6 +14,7 @@ mod project_manifest;
 #[cfg(feature = "formal")]
 pub mod prove;
 pub mod refactor;
+mod refactor_formal;
 mod safety_diag;
 mod semantic_cache;
 pub mod semantic_query;

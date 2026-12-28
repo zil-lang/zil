@@ -173,12 +173,44 @@ fn cursor_range(
     Ok((path, start.min(end), start.max(end)))
 }
 
+fn open_buffer_for_path<'a>(
+    client: &'a Client,
+    path: &'a str,
+) -> Option<(&'a str, &'a lsp_types::Uri)> {
+    if let Some(buf) = client.scheduler.buffers.get(path) {
+        return Some((path, &buf.uri));
+    }
+    if let Some(uri) = client.scheduler.sidecar_uris.get(path) {
+        return Some((path, uri));
+    }
+    let norm = zil_driver::normalize_input_path(std::path::Path::new(path));
+    let canon = std::fs::canonicalize(path).ok();
+    for (key, buf) in &client.scheduler.buffers {
+        if zil_driver::normalize_input_path(std::path::Path::new(key)) == norm {
+            return Some((key.as_str(), &buf.uri));
+        }
+        if let Some(ref c) = canon
+            && std::fs::canonicalize(key).ok().as_ref() == Some(c)
+        {
+            return Some((key.as_str(), &buf.uri));
+        }
+    }
+    for (key, uri) in &client.scheduler.sidecar_uris {
+        if zil_driver::normalize_input_path(std::path::Path::new(key)) == norm {
+            return Some((key.as_str(), uri));
+        }
+        if let Some(ref c) = canon
+            && std::fs::canonicalize(key).ok().as_ref() == Some(c)
+        {
+            return Some((key.as_str(), uri));
+        }
+    }
+    None
+}
+
 fn resolve_uri(client: &Client, path: &str) -> Option<lsp_types::Uri> {
-    client
-        .scheduler
-        .buffers
-        .get(path)
-        .map(|b| b.uri.clone())
+    open_buffer_for_path(client, path)
+        .map(|(_, uri)| uri.clone())
         .or_else(|| disk_uri(path))
 }
 
@@ -195,13 +227,17 @@ fn build_workspace_edit(
     }
     let mut document_changes: Vec<TextDocumentEdit> = Vec::with_capacity(by_path.len());
     for (path, file_edits) in by_path {
-        let uri = resolve_uri(client, &path)?;
-        let version = client
-            .scheduler
-            .workspace
-            .snapshot(&path)
-            .ok()
-            .map(|doc| doc.version());
+        let (uri, version) = if let Some((buf_key, buf_uri)) = open_buffer_for_path(client, &path) {
+            let ver = client
+                .scheduler
+                .workspace
+                .snapshot(buf_key)
+                .ok()
+                .map(|doc| doc.version());
+            (buf_uri.clone(), ver)
+        } else {
+            (disk_uri(&path)?, None)
+        };
         document_changes.push(TextDocumentEdit {
             text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
             edits: file_edits.into_iter().map(lsp_types::OneOf::Left).collect(),

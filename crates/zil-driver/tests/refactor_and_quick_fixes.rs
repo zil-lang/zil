@@ -389,3 +389,178 @@ fn quick_fixes_verify_safe_typo_and_missing_import_and_refuse_permission_widenin
         "must never auto-widen mutability: {actions3:?}"
     );
 }
+
+#[test]
+fn rename_updates_open_unopened_and_inline_formal_contracts_and_rejects_corrupt_sidecar() {
+    let math = "pub fn inc_pos(x: i64) -> i64 {\n    return x + 1;\n}\n";
+    let main_src = "import math;\npub fn main() -> i32 {\n    let v = math.inc_pos(5);\n    if v == 6 { return 0; }\n    return 1;\n}\n";
+    let zilp = "// inc_pos comment must stay unchanged\n#spec inc_pos {\n    requires 0 <= x && x < 100\n    no_trap\n    ensures result == x + 1\n}\n";
+
+    // 1. Open `.zilp` overlay
+    let (root1, view1) = make_overlay(&[
+        ("math.zil", math),
+        ("main.zil", main_src),
+        ("math.zilp", zilp),
+    ]);
+    let entry1 = root1.join("main.zil");
+    let math1 = root1.join("math.zil");
+    let zilp1 = root1.join("math.zilp");
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions::default();
+
+    let off = find_offset(math, "inc_pos");
+    let RefactorOutcome::Ready { result: refs1, .. } =
+        session.references_at(&entry1, &view1, &math1, off, true, &opts)
+    else {
+        panic!("expected references including open .zilp");
+    };
+    assert!(
+        refs1.references.iter().any(|r| r.path == zilp1),
+        "references must include open .zilp contract: {:?}",
+        refs1.references
+    );
+
+    let RefactorOutcome::Ready { result: plan1, .. } =
+        session.rename_at(&entry1, &view1, &math1, off, "bump_pos", &opts)
+    else {
+        panic!("expected safe rename with open .zilp to succeed");
+    };
+    let zilp_edits: Vec<_> = plan1.edits.iter().filter(|e| e.path == zilp1).collect();
+    assert_eq!(zilp_edits.len(), 1, "expected 1 edit in open math.zilp: {plan1:?}");
+    let updated_zilp = apply_verified_edits_to_text(
+        zilp,
+        &zilp_edits.into_iter().cloned().collect::<Vec<_>>(),
+    )
+    .expect("apply open .zilp edit");
+    assert!(updated_zilp.contains("#spec bump_pos {"));
+    assert!(
+        updated_zilp.contains("// inc_pos comment must stay unchanged"),
+        "comments inside .zilp must never be altered: {updated_zilp}"
+    );
+
+    // 2. Unopened on-disk `.zilp` sidecar (only .zil files in memory/disk, .zilp strictly on disk)
+    let root2 = std::env::temp_dir().join(format!(
+        "zil_rename_unopened_sidecar_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root2).unwrap();
+    std::fs::write(root2.join("math.zil"), math).unwrap();
+    std::fs::write(root2.join("main.zil"), main_src).unwrap();
+    std::fs::write(root2.join("math.zilp"), zilp).unwrap();
+    let entry2 = root2.join("main.zil");
+    let math2 = root2.join("math.zil");
+    let zilp2 = std::fs::canonicalize(root2.join("math.zilp")).unwrap();
+    let fs_view = zil_driver::FsInputView;
+    let mut session2 = CompilationSession::new();
+    let RefactorOutcome::Ready { result: plan2, .. } =
+        session2.rename_at(&entry2, &fs_view, &math2, off, "bump_pos", &opts)
+    else {
+        let _ = std::fs::remove_dir_all(&root2);
+        panic!("expected safe rename with unopened on-disk .zilp to succeed");
+    };
+    let has_disk_zilp = plan2
+        .edits
+        .iter()
+        .any(|e| std::fs::canonicalize(&e.path).ok().as_ref() == Some(&zilp2));
+    let _ = std::fs::remove_dir_all(&root2);
+    assert!(
+        has_disk_zilp,
+        "unopened on-disk .zilp must be updated by rename: {:?}",
+        plan2.edits
+    );
+
+    // 3. Inline `#spec` inside `.zil`
+    let inline_math = concat!(
+        "pub fn inc_pos(x: i64) -> i64 {\n",
+        "    return x + 1;\n",
+        "}\n",
+        "#spec inc_pos {\n",
+        "    requires 0 <= x && x < 100\n",
+        "    no_trap\n",
+        "    ensures result == x + 1\n",
+        "}\n",
+    );
+    let (root3, view3) = make_overlay(&[("math.zil", inline_math), ("main.zil", main_src)]);
+    let entry3 = root3.join("main.zil");
+    let math3 = root3.join("math.zil");
+    let mut session3 = CompilationSession::new();
+    let RefactorOutcome::Ready { result: plan3, .. } =
+        session3.rename_at(&entry3, &view3, &math3, off, "bump_pos", &opts)
+    else {
+        panic!("expected safe rename with inline #spec to succeed");
+    };
+    let math3_edits: Vec<_> = plan3
+        .edits
+        .iter()
+        .filter(|e| e.path == math3)
+        .cloned()
+        .collect();
+    let updated_inline =
+        apply_verified_edits_to_text(inline_math, &math3_edits).expect("apply inline edits");
+    assert!(updated_inline.contains("pub fn bump_pos(x: i64)"));
+    assert!(
+        updated_inline.contains("#spec bump_pos {"),
+        "inline #spec must be updated by rename: {updated_inline}"
+    );
+
+    // 4. Fail-closed on corrupt `.zilp` sidecar: must reject rather than emit partial edits
+    let corrupt_zilp = "#spec inc_pos { requires ??? broken\n";
+    let (root4, view4) = make_overlay(&[
+        ("math.zil", math),
+        ("main.zil", main_src),
+        ("math.zilp", corrupt_zilp),
+    ]);
+    let entry4 = root4.join("main.zil");
+    let math4 = root4.join("math.zil");
+    let mut session4 = CompilationSession::new();
+    match session4.rename_at(&entry4, &view4, &math4, off, "bump_pos", &opts) {
+        RefactorOutcome::Rejected {
+            reason: RenameRejectReason::PostEditVerificationFailed(_),
+            ..
+        } => {}
+        other => panic!("corrupt .zilp must fail-closed on rename, got {other:?}"),
+    }
+}
+
+#[test]
+fn rename_rejects_default_main_entrypoint_and_external_linkage_attributes() {
+    let src = concat!(
+        "#[no_mangle]\n",
+        "pub fn exported_abi(x: i32) -> i32 { return x + 1; }\n",
+        "pub fn main() -> i32 { return exported_abi(1); }\n",
+    );
+    let (root, view) = make_overlay(&[("main.zil", src)]);
+    let entry = root.join("main.zil");
+    let mut session = CompilationSession::new();
+    let opts = CompileOptions::default();
+
+    let main_off = find_offset(src, "main()");
+    match session.prepare_rename_at(&entry, &view, &entry, main_off, &opts) {
+        RefactorOutcome::Rejected {
+            reason: RenameRejectReason::ReadOnlySymbol(why),
+            ..
+        } => assert!(why.contains("main"), "unexpected reason: {why}"),
+        other => panic!("expected ReadOnlySymbol for entry `main`, got {other:?}"),
+    }
+    match session.rename_at(&entry, &view, &entry, main_off, "launch", &opts) {
+        RefactorOutcome::Rejected {
+            reason: RenameRejectReason::ReadOnlySymbol(_),
+            ..
+        } => {}
+        other => panic!("expected ReadOnlySymbol rejecting rename of `main`, got {other:?}"),
+    }
+
+    let exp_off = find_offset(src, "exported_abi");
+    match session.prepare_rename_at(&entry, &view, &entry, exp_off, &opts) {
+        RefactorOutcome::Rejected {
+            reason: RenameRejectReason::ReadOnlySymbol(_),
+            ..
+        } => {}
+        other => panic!("expected ReadOnlySymbol for #[no_mangle] fn, got {other:?}"),
+    }
+}
+

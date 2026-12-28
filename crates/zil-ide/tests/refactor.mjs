@@ -228,3 +228,114 @@ test('verified quick fixes resolve missing import, typo, and missing semicolon w
     assert.deepEqual(actions3.result, [])
   }, ['main.zil'])
 })
+
+test('safe rename updates open .zilp, unopened disk .zilp, and inline #spec contracts and rejects main entrypoint', async () => {
+  const math = 'pub fn inc_pos(x: i64) -> i64 {\n    return x + 1;\n}\n'
+  const mainSrc = 'import math;\npub fn main() -> i32 {\n    let v = math.inc_pos(5);\n    if v == 6 { return 0; }\n    return 1;\n}\n'
+  const zilp = '// inc_pos comment stays intact\n#spec inc_pos {\n    requires 0 <= x && x < 100\n    no_trap\n    ensures result == x + 1\n}\n'
+
+  // Case A: Unopened on-disk `.zilp` sidecar updated strictly via server edits + `main` rejected!
+  await withServer(exe, {'math.zil': math, 'main.zil': mainSrc, 'math.zilp': zilp}, async s => {
+    s.open('math.zil', math, 1)
+    s.open('main.zil', mainSrc, 1)
+    await verify(s, 2, 'main.zil', 'Success')
+
+    // Entry-point `main` must be rejected by both prepareRename (null) and rename (-32602).
+    const mainPrep = await s.request('textDocument/prepareRename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: posOf(mainSrc, 'main()')
+    })
+    assert.equal(mainPrep.result, null, JSON.stringify(mainPrep))
+    const mainRename = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('main.zil')},
+      position: posOf(mainSrc, 'main()'),
+      newName: 'launch'
+    })
+    assert.equal(mainRename.error.code, -32602, JSON.stringify(mainRename))
+
+    // Rename `inc_pos` -> `bump_pos` while `math.zilp` is NOT opened in editor.
+    const rn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('math.zil')},
+      position: posOf(math, 'inc_pos'),
+      newName: 'bump_pos'
+    })
+    assert(!rn.error, JSON.stringify(rn))
+    const byUri = new Map(rn.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    assert(byUri.has(s.uri('math.zilp')), `missing unopened math.zilp edit: ${JSON.stringify(rn.result)}`)
+    assert.equal(byUri.get(s.uri('math.zilp')).textDocument.version, null)
+
+    const nextMath = applyTextEdits(math, byUri.get(s.uri('math.zil')).edits)
+    const nextMain = applyTextEdits(mainSrc, byUri.get(s.uri('main.zil')).edits)
+    const nextZilp = applyTextEdits(zilp, byUri.get(s.uri('math.zilp')).edits)
+    assert(nextZilp.includes('#spec bump_pos {'), nextZilp)
+    assert(nextZilp.includes('// inc_pos comment stays intact'), nextZilp)
+
+    // Apply ONLY server edits (zero manual contract patching) and prove via Z3 if available.
+    s.change('math.zil', 2, nextMath)
+    s.change('main.zil', 2, nextMain)
+    s.open('math.zilp', nextZilp, 1)
+    await verify(s, 5, 'main.zil', 'Success')
+    const prove = await s.request('zil/prove', {
+      uri: s.uri('math.zilp'),
+      level: 'smt',
+      solver: 'z3'
+    })
+    assert(!prove.error, JSON.stringify(prove))
+    if (prove.result.status !== 'ToolMissing') {
+      assert.equal(prove.result.status, 'Proved', JSON.stringify(prove.result))
+    }
+  }, ['main.zil'])
+
+  // Case B: Open `.zilp` overlay updated with versioned TextDocumentEdit!
+  await withServer(exe, {'math.zil': math, 'main.zil': mainSrc, 'math.zilp': zilp}, async s => {
+    s.open('math.zil', math, 1)
+    s.open('main.zil', mainSrc, 1)
+    s.open('math.zilp', zilp, 7)
+    await verify(s, 3, 'main.zil', 'Success')
+
+    const rn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('math.zil')},
+      position: posOf(math, 'inc_pos'),
+      newName: 'bump_pos'
+    })
+    assert(!rn.error, JSON.stringify(rn))
+    const byUri = new Map(rn.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    assert(byUri.has(s.uri('math.zilp')), `missing open math.zilp edit: ${JSON.stringify(rn.result)}`)
+    assert.equal(byUri.get(s.uri('math.zilp')).textDocument.version, 7)
+    const nextZilp = applyTextEdits(zilp, byUri.get(s.uri('math.zilp')).edits)
+    assert(nextZilp.includes('#spec bump_pos {'), nextZilp)
+  }, ['main.zil'])
+
+  // Case C: Inline `#spec` inside `.zil` updated strictly by server edits -> Proved!
+  const inlineMath = 'pub fn inc_pos(x: i64) -> i64 {\n    return x + 1;\n}\n#spec inc_pos {\n    requires 0 <= x && x < 100\n    no_trap\n    ensures result == x + 1\n}\n'
+  await withServer(exe, {'math.zil': inlineMath, 'main.zil': mainSrc}, async s => {
+    s.open('math.zil', inlineMath, 1)
+    s.open('main.zil', mainSrc, 1)
+    await verify(s, 2, 'main.zil', 'Success')
+
+    const rn = await s.request('textDocument/rename', {
+      textDocument: {uri: s.uri('math.zil')},
+      position: posOf(inlineMath, 'inc_pos'),
+      newName: 'bump_pos'
+    })
+    assert(!rn.error, JSON.stringify(rn))
+    const byUri = new Map(rn.result.documentChanges.map(dc => [dc.textDocument.uri, dc]))
+    const nextMath = applyTextEdits(inlineMath, byUri.get(s.uri('math.zil')).edits)
+    const nextMain = applyTextEdits(mainSrc, byUri.get(s.uri('main.zil')).edits)
+    assert(nextMath.includes('pub fn bump_pos(x: i64)'), nextMath)
+    assert(nextMath.includes('#spec bump_pos {'), nextMath)
+    s.change('math.zil', 2, nextMath)
+    s.change('main.zil', 2, nextMain)
+    await verify(s, 4, 'main.zil', 'Success')
+    const prove = await s.request('zil/prove', {
+      uri: s.uri('math.zil'),
+      level: 'smt',
+      solver: 'z3'
+    })
+    assert(!prove.error, JSON.stringify(prove))
+    if (prove.result.status !== 'ToolMissing') {
+      assert.equal(prove.result.status, 'Proved', JSON.stringify(prove.result))
+    }
+  }, ['main.zil'])
+})
+

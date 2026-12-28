@@ -175,7 +175,10 @@ function M.run()
     position = { line = 0, character = 8 },
     context = { includeDeclaration = true },
   })
-  assert_true(err_r == nil and refs ~= nil and #refs == 2, "references finds decl + cross-file call")
+  assert_true(
+    err_r == nil and refs ~= nil and #refs == 3,
+    "references finds decl + cross-file call + .zilp contract"
+  )
 
   -- Step 4: PrepareRename + Safe Rename applied via vim.lsp.util.apply_workspace_edit!
   local err_pr, prep = req_sync(client, math_buf, "textDocument/prepareRename", {
@@ -238,20 +241,41 @@ function M.run()
     return #vim.diagnostic.get(main_buf) == 0
   end, "zero diagnostics after applying missing-import quick fix")
 
-  -- Step 6: Save buffers (:wall) -> Verify stays clean.
+  -- Step 6: Save buffers (:wall) -> Verify stays clean (also persists renamed math.zilp!).
   vim.cmd("silent wall")
   wait_for(5000, function()
     return #vim.diagnostic.get(main_buf) == 0 and #vim.diagnostic.get(math_buf) == 0
   end, "clean after saving all buffers")
 
-  -- Step 7: Open unsaved `.zilp` sidecar in Neovim, inspect CodeLens, explicitly run `zil/prove`!
+  -- Step 7: Attach server-renamed `math.zilp` WITHOUT any manual contract rewrite,
+  -- verify CodeLens and `zil/prove` -> Proved immediately!
   vim.cmd("badd " .. vim.fn.fnameescape(math_zilp_path))
   local zilp_buf = vim.fn.bufnr(math_zilp_path)
   vim.fn.bufload(zilp_buf)
   vim.lsp.buf_attach_client(zilp_buf, client_id)
   local zilp_uri = vim.uri_from_bufnr(zilp_buf)
 
-  -- Unsaved failing spec for renamed `bump_pos`.
+  local zilp_after = table.concat(vim.api.nvim_buf_get_lines(zilp_buf, 0, -1, false), "\n")
+  assert_true(
+    zilp_after:find("#spec bump_pos", 1, true) ~= nil,
+    "math.zilp updated automatically by server rename (no manual edit)"
+  )
+
+  local err_cl, lenses = req_sync(client, zilp_buf, "textDocument/codeLens", {
+    textDocument = { uri = zilp_uri },
+  })
+  assert_true(err_cl == nil and lenses ~= nil and #lenses == 1, "codeLens found #spec bump_pos in math.zilp")
+  assert_eq(lenses[1].command.command, "zil.prove", "codeLens invokes zil.prove")
+
+  local err_p0, initial_ok = req_sync(client, zilp_buf, "zil/prove", {
+    uri = zilp_uri,
+    level = "smt",
+    solver = "z3",
+  }, 10000)
+  assert_true(err_p0 == nil and initial_ok ~= nil, "post-rename zil/prove returned result")
+  assert_eq(initial_ok.status, "Proved", "server-renamed math.zilp proves Proved with zero manual fixes")
+
+  -- Now inject an unsaved failing spec for `bump_pos` to verify counterexample & diagnostic!
   vim.api.nvim_buf_set_lines(zilp_buf, 0, -1, false, {
     "#spec bump_pos {",
     "    requires 0 <= x && x < 100",
@@ -259,12 +283,6 @@ function M.run()
     "    ensures result == x + 2",
     "}",
   })
-
-  local err_cl, lenses = req_sync(client, zilp_buf, "textDocument/codeLens", {
-    textDocument = { uri = zilp_uri },
-  })
-  assert_true(err_cl == nil and lenses ~= nil and #lenses == 1, "codeLens found #spec bump_pos in math.zilp")
-  assert_eq(lenses[1].command.command, "zil.prove", "codeLens invokes zil.prove")
 
   local err_pf, fail_res = req_sync(client, zilp_buf, "zil/prove", {
     uri = zilp_uri,

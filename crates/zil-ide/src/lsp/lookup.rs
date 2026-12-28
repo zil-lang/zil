@@ -307,6 +307,43 @@ fn evaluate_refactor_roots(
     docs: &mut DocCache,
     q: &Query,
 ) -> Answer {
+    let max_source_bytes = q.config.limits.max_source_bytes;
+    let mut sidecar_docs: BTreeMap<PathBuf, Arc<Document>> = BTreeMap::new();
+    let project_path_range = |docs: &mut DocCache,
+                              sidecars: &mut BTreeMap<PathBuf, Arc<Document>>,
+                              snap: &SemanticQuerySnapshot,
+                              fid: FileId,
+                              path: &Path,
+                              start: usize,
+                              end: usize|
+     -> Option<(String, lsp_types::Range)> {
+        let norm = normalize_input_path(path);
+        if let Some(src) = snap
+            .source(fid)
+            .filter(|s| normalize_input_path(&s.path) == norm)
+        {
+            let doc = cached_document(docs, q, snap, fid)?;
+            let rng = selection(doc, start..end)?;
+            return Some((src.display_path.clone(), rng));
+        }
+        let doc = if let Some(existing) = sidecars.get(&norm) {
+            Arc::clone(existing)
+        } else {
+            let loaded = view
+                .read_file(path, max_source_bytes)
+                .or_else(|_| view.read_file(&norm, max_source_bytes))
+                .ok()?;
+            let d = Arc::new(Document::detached(
+                loaded.version.unwrap_or(0),
+                loaded.text.to_string(),
+            ));
+            sidecars.insert(norm.clone(), Arc::clone(&d));
+            d
+        };
+        let rng = selection(&doc, start..end)?;
+        Some((path.display().to_string(), rng))
+    };
+
     match &q.kind {
         Kind::References {
             include_declaration,
@@ -330,7 +367,13 @@ fn evaluate_refactor_roots(
                     return Err(ErrorCode::ContentModified.into());
                 }
                 participating_indices.insert(idx);
-                let Some(res) = snap.references_at(file, q.offset, *include_declaration) else {
+                let Some(res) = snap.references_with_input(
+                    view,
+                    max_source_bytes,
+                    file,
+                    q.offset,
+                    *include_declaration,
+                ) else {
                     return Ok(None);
                 };
                 let sel = res.target.record.location.selection_span;
@@ -348,23 +391,25 @@ fn evaluate_refactor_roots(
                     decl_key = Some(key);
                 }
                 for r in res.references {
-                    let Some(src) = snap.source(r.file) else {
-                        continue;
-                    };
-                    let Some(doc) = cached_document(docs, q, snap, r.file) else {
-                        continue;
-                    };
-                    let Some(rng) = selection(doc, r.span.start..r.span.end) else {
+                    let Some((display_path, rng)) = project_path_range(
+                        docs,
+                        &mut sidecar_docs,
+                        snap,
+                        r.file,
+                        &r.path,
+                        r.span.start,
+                        r.span.end,
+                    ) else {
                         continue;
                     };
                     let dedup_key = (
-                        src.display_path.clone(),
+                        display_path.clone(),
                         rng.start.line,
                         rng.start.character,
                         rng.end.line,
                         rng.end.character,
                     );
-                    occ_map.insert(dedup_key, (src.display_path.clone(), rng));
+                    occ_map.insert(dedup_key, (display_path, rng));
                 }
             }
 
@@ -385,8 +430,13 @@ fn evaluate_refactor_roots(
                     if snap.source(dfid).is_none_or(|s| s.fingerprint != decl_fp) {
                         continue;
                     }
-                    let Some(res) = snap.references_at(dfid, decl_start, *include_declaration)
-                    else {
+                    let Some(res) = snap.references_with_input(
+                        view,
+                        max_source_bytes,
+                        dfid,
+                        decl_start,
+                        *include_declaration,
+                    ) else {
                         continue;
                     };
                     let sel = res.target.record.location.selection_span;
@@ -398,23 +448,25 @@ fn evaluate_refactor_roots(
                         continue;
                     }
                     for r in res.references {
-                        let Some(src) = snap.source(r.file) else {
-                            continue;
-                        };
-                        let Some(doc) = cached_document(docs, q, snap, r.file) else {
-                            continue;
-                        };
-                        let Some(rng) = selection(doc, r.span.start..r.span.end) else {
+                        let Some((display_path, rng)) = project_path_range(
+                            docs,
+                            &mut sidecar_docs,
+                            snap,
+                            r.file,
+                            &r.path,
+                            r.span.start,
+                            r.span.end,
+                        ) else {
                             continue;
                         };
                         let dedup_key = (
-                            src.display_path.clone(),
+                            display_path.clone(),
                             rng.start.line,
                             rng.start.character,
                             rng.end.line,
                             rng.end.character,
                         );
-                        occ_map.insert(dedup_key, (src.display_path.clone(), rng));
+                        occ_map.insert(dedup_key, (display_path, rng));
                     }
                 }
             }
@@ -444,7 +496,13 @@ fn evaluate_refactor_roots(
                     return Err(ErrorCode::ContentModified.into());
                 }
                 participating_indices.insert(idx);
-                let plan = match snap.plan_rename_unverified(file, q.offset, new_name) {
+                let plan = match snap.plan_rename_with_input(
+                    view,
+                    max_source_bytes,
+                    file,
+                    q.offset,
+                    new_name,
+                ) {
                     Ok(p) => p,
                     Err(RenameRejectReason::Cancelled) => {
                         return Err(ErrorCode::RequestCanceled.into());
@@ -498,7 +556,13 @@ fn evaluate_refactor_roots(
                 if snap.source(dfid).is_none_or(|s| s.fingerprint != decl_fp) {
                     return Err(ErrorCode::ContentModified.into());
                 }
-                let plan = match snap.plan_rename_unverified(dfid, decl_start, new_name) {
+                let plan = match snap.plan_rename_with_input(
+                    view,
+                    max_source_bytes,
+                    dfid,
+                    decl_start,
+                    new_name,
+                ) {
                     Ok(p) => p,
                     Err(RenameRejectReason::Cancelled) => {
                         return Err(ErrorCode::RequestCanceled.into());
@@ -526,7 +590,7 @@ fn evaluate_refactor_roots(
 
             // Merge & conflict-check edits across all affected roots.
             type EditKey = (PathBuf, usize, usize);
-            type EditVal = (String, String, FileId, Arc<SemanticQuerySnapshot>);
+            type EditVal = (String, String, PathBuf, FileId, Arc<SemanticQuerySnapshot>);
             let mut merged_edits: BTreeMap<EditKey, EditVal> = BTreeMap::new();
             for (_, snap, plan) in &root_plans {
                 for edit in &plan.edits {
@@ -535,7 +599,7 @@ fn evaluate_refactor_roots(
                         edit.span.start,
                         edit.span.end,
                     );
-                    if let Some((prev_exp, prev_new, _, _)) = merged_edits.get(&key) {
+                    if let Some((prev_exp, prev_new, _, _, _)) = merged_edits.get(&key) {
                         if prev_exp != &edit.expected_text || prev_new != &edit.new_text {
                             return Err(QueryError::new(
                                 ErrorCode::InvalidParams,
@@ -551,6 +615,7 @@ fn evaluate_refactor_roots(
                             (
                                 edit.expected_text.clone(),
                                 edit.new_text.clone(),
+                                edit.path.clone(),
                                 edit.file,
                                 Arc::clone(snap),
                             ),
@@ -589,14 +654,21 @@ fn evaluate_refactor_roots(
                 }
             }
 
-            // Project merged edits to UTF-16 LSP ranges.
+            // Project merged edits to UTF-16 LSP ranges (covering both `.zil` and `.zilp` files).
             let mut projected = Vec::with_capacity(merged_edits.len());
-            for ((_, start, end), (_, new_text, fid, snap)) in merged_edits {
-                let src = snap.source(fid).ok_or(ErrorCode::ContentModified)?;
-                let doc = cached_document(docs, q, &snap, fid).ok_or(ErrorCode::ContentModified)?;
-                let range = selection(doc, start..end).ok_or(ErrorCode::ContentModified)?;
+            for ((_, start, end), (_, new_text, orig_path, fid, snap)) in merged_edits {
+                let (display_path, range) = project_path_range(
+                    docs,
+                    &mut sidecar_docs,
+                    &snap,
+                    fid,
+                    &orig_path,
+                    start,
+                    end,
+                )
+                .ok_or(ErrorCode::ContentModified)?;
                 projected.push(ProjectedTextEdit {
-                    path: src.display_path.clone(),
+                    path: display_path,
                     range,
                     new_text,
                 });

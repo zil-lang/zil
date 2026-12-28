@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use zil_base::{Diagnostic, FileId, Fingerprint, ResultCategory, SourceUnit, Span};
+use zil_base::{Diagnostic, FileId, Fingerprint, Limits, ResultCategory, SourceUnit, Span};
 use zil_typeck::semantic_index::{ReferenceKind, ResolvedSymbolTarget, SymbolId, SymbolKind};
 
 use crate::input_view::{
-    DiagnosticOutcome, InputError, InputFileState, InputSource, InputView, SourceOrigin,
-    normalize_input_path,
+    DiagnosticOutcome, FsInputView, InputError, InputFileState, InputSource, InputView,
+    SourceOrigin, normalize_input_path,
 };
+use crate::refactor_formal;
 use crate::semantic_query::{SemanticQueryOptions, SemanticQueryOutcome, SemanticQuerySnapshot};
 use crate::{CompilationSession, CompileOptions};
 
@@ -338,6 +339,7 @@ fn build_overlay_with_edits<'a>(
     snapshot: &SemanticQuerySnapshot,
     input: &'a dyn InputView,
     edits: &[VerifiedTextEdit],
+    max_source_bytes: usize,
 ) -> Result<(PatchedInputView<'a>, BTreeMap<PathBuf, String>), String> {
     let mut by_path: BTreeMap<PathBuf, Vec<VerifiedTextEdit>> = BTreeMap::new();
     for edit in edits {
@@ -350,16 +352,42 @@ fn build_overlay_with_edits<'a>(
     let mut updated_texts = BTreeMap::new();
     for (norm_path, file_edits) in by_path {
         let fid = file_edits[0].file;
-        let Some(src) = snapshot.source(fid) else {
-            return Err(format!("missing source for `{}`", norm_path.display()));
-        };
-        let next_text = apply_verified_edits_to_text(&src.text, &file_edits)?;
-        let next_ver = src.version.map(|v| v.saturating_add(1));
+        let orig_path = file_edits[0].path.clone();
+        let (base_text, next_ver, extra_key): (Arc<str>, Option<i32>, Option<PathBuf>) =
+            if let Some(src) = snapshot
+                .source(fid)
+                .filter(|s| normalize_input_path(&s.path) == norm_path)
+            {
+                let extra = (src.path != norm_path).then(|| src.path.clone());
+                (
+                    Arc::clone(&src.text),
+                    src.version.map(|v| v.saturating_add(1)),
+                    extra,
+                )
+            } else {
+                let loaded = input
+                    .read_file(&orig_path, max_source_bytes)
+                    .or_else(|_| input.read_file(&norm_path, max_source_bytes))
+                    .map_err(|err| {
+                        format!("missing source for `{}` ({err:?})", norm_path.display())
+                    })?;
+                let canon = input.canonicalize(&orig_path);
+                let extra = (canon != norm_path).then_some(canon);
+                (
+                    loaded.text,
+                    loaded.version.map(|v| v.saturating_add(1)),
+                    extra,
+                )
+            };
+        let next_text = apply_verified_edits_to_text(&base_text, &file_edits)?;
         let input_src =
             InputSource::from_string(next_text.clone(), SourceOrigin::Overlay, next_ver);
         patched.insert(norm_path.clone(), input_src.clone());
-        if src.path != norm_path {
-            patched.insert(src.path.clone(), input_src);
+        if let Some(extra) = extra_key {
+            patched.insert(extra, input_src.clone());
+        }
+        if orig_path != norm_path {
+            patched.insert(orig_path, input_src);
         }
         updated_texts.insert(norm_path, next_text);
     }
@@ -381,9 +409,30 @@ fn declaration_identity(
 
 impl SemanticQuerySnapshot {
     /// Resolves all semantic references for the symbol at `(file, byte_offset)` using
-    /// this frozen snapshot with zero recompilation and zero Layer-1 verification.
+    /// this frozen snapshot (plus inline and on-disk formal contracts) with zero
+    /// recompilation and zero Layer-1 verification.
     pub fn references_at(
         &self,
+        file: FileId,
+        byte_offset: usize,
+        include_declaration: bool,
+    ) -> Option<ReferencesResult> {
+        self.references_with_input(
+            &FsInputView,
+            Limits::default().max_source_bytes,
+            file,
+            byte_offset,
+            include_declaration,
+        )
+    }
+
+    /// Resolves all semantic references for the symbol at `(file, byte_offset)` across
+    /// both runtime `.zil` files and formal contracts (inline `#spec`/`#inv`/`#proof`
+    /// and open or on-disk `.zilp` sidecars read through `input`).
+    pub fn references_with_input(
+        &self,
+        input: &dyn InputView,
+        max_source_bytes: usize,
         file: FileId,
         byte_offset: usize,
         include_declaration: bool,
@@ -393,10 +442,14 @@ impl SemanticQuerySnapshot {
                 .references_at(file, byte_offset, include_declaration)?;
         let (declaration_path, declaration_fingerprint) = declaration_identity(self, &target)?;
         let mut references = Vec::with_capacity(raw_refs.len());
+        let mut seen: BTreeSet<(PathBuf, usize, usize)> = BTreeSet::new();
         for r in raw_refs {
             let Some(src) = self.source(r.file) else {
                 continue;
             };
+            if !seen.insert((normalize_input_path(&src.path), r.span.start, r.span.end)) {
+                continue;
+            }
             references.push(FileReference {
                 path: src.path.clone(),
                 file: r.file,
@@ -404,6 +457,25 @@ impl SemanticQuerySnapshot {
                 is_declaration: r.is_declaration,
                 ref_kind: r.ref_kind,
             });
+        }
+        if let Ok(formal_occs) = refactor_formal::collect_formal_occurrences(
+            self,
+            input,
+            max_source_bytes,
+            &target,
+            false,
+        ) {
+            for occ in formal_occs {
+                if seen.insert((normalize_input_path(&occ.path), occ.span.start, occ.span.end)) {
+                    references.push(FileReference {
+                        path: occ.path,
+                        file: occ.file,
+                        span: occ.span,
+                        is_declaration: false,
+                        ref_kind: ReferenceKind::Normal,
+                    });
+                }
+            }
         }
         Some(ReferencesResult {
             target,
@@ -458,6 +530,9 @@ impl SemanticQuerySnapshot {
                 ));
             }
         }
+        if let Some(why) = refactor_formal::reject_non_renameable_linkage(self, &target) {
+            return Err(RenameRejectReason::ReadOnlySymbol(why));
+        }
         let Some(tok) = slice_span_text(&src.text, target.origin_span) else {
             return Err(RenameRejectReason::NoSymbolAtCursor);
         };
@@ -483,10 +558,32 @@ impl SemanticQuerySnapshot {
     }
 
     /// Computes candidate text edits for renaming the symbol at `(file, byte_offset)` to
-    /// `new_name` and performs static same-scope collision checks. Callers MUST follow up
-    /// with [`verify_rename_plan`] against an [`InputView`] before applying edits.
+    /// `new_name` (including inline and on-disk formal contracts) and performs static
+    /// same-scope collision checks. Callers MUST follow up with [`verify_rename_plan`]
+    /// against an [`InputView`] before applying edits.
     pub fn plan_rename_unverified(
         &self,
+        file: FileId,
+        byte_offset: usize,
+        new_name: &str,
+    ) -> Result<RenamePlan, RenameRejectReason> {
+        self.plan_rename_with_input(
+            &FsInputView,
+            Limits::default().max_source_bytes,
+            file,
+            byte_offset,
+            new_name,
+        )
+    }
+
+    /// Computes candidate text edits for renaming the symbol at `(file, byte_offset)` to
+    /// `new_name` across runtime `.zil` files AND formal contracts (inline `#spec`/`#inv`/
+    /// `#proof` and open or unopened `.zilp` sidecars read via `input`). Fails closed if
+    /// any formal contract cannot be safely parsed or disambiguated.
+    pub fn plan_rename_with_input(
+        &self,
+        input: &dyn InputView,
+        max_source_bytes: usize,
         file: FileId,
         byte_offset: usize,
         new_name: &str,
@@ -507,7 +604,7 @@ impl SemanticQuerySnapshot {
         }
 
         let mut edits = Vec::with_capacity(refs.len());
-        let mut seen_spans: BTreeSet<(FileId, usize, usize)> = BTreeSet::new();
+        let mut seen_spans: BTreeSet<(PathBuf, usize, usize)> = BTreeSet::new();
         for occ in refs {
             let Some(src) = self.source(occ.file) else {
                 return Err(RenameRejectReason::CrossFileAmbiguity(
@@ -519,7 +616,8 @@ impl SemanticQuerySnapshot {
                     "occurrence is in embedded standard library",
                 ));
             }
-            if !seen_spans.insert((occ.file, occ.span.start, occ.span.end)) {
+            let norm_path = normalize_input_path(&src.path);
+            if !seen_spans.insert((norm_path, occ.span.start, occ.span.end)) {
                 continue;
             }
             let Some(actual) = slice_span_text(&src.text, occ.span) else {
@@ -550,6 +648,64 @@ impl SemanticQuerySnapshot {
                 span: occ.span,
                 expected_text: old_name.clone(),
                 new_text: replacement,
+            });
+        }
+
+        // Collect formal-contract edits across inline `#spec`/`#inv`/`#proof`/`#lemma`
+        // and companion `.zilp` sidecars (both open overlays and unopened disk files).
+        let formal_occs = refactor_formal::collect_formal_occurrences(
+            self,
+            input,
+            max_source_bytes,
+            &prep.target,
+            true,
+        )?;
+        let mut sidecar_texts: BTreeMap<PathBuf, Arc<str>> = BTreeMap::new();
+        for occ in formal_occs {
+            let norm_path = normalize_input_path(&occ.path);
+            if !seen_spans.insert((norm_path.clone(), occ.span.start, occ.span.end)) {
+                continue;
+            }
+            let text_ref: Arc<str> = if !occ.is_sidecar
+                && let Some(src) = self.source(occ.file)
+            {
+                Arc::clone(&src.text)
+            } else if let Some(cached) = sidecar_texts.get(&norm_path) {
+                Arc::clone(cached)
+            } else {
+                let loaded = input
+                    .read_file(&occ.path, max_source_bytes)
+                    .map_err(|err| {
+                        RenameRejectReason::PostEditVerificationFailed(format!(
+                            "cannot read formal contract `{}`: {err:?}",
+                            occ.path.display()
+                        ))
+                    })?;
+                sidecar_texts.insert(norm_path.clone(), Arc::clone(&loaded.text));
+                loaded.text
+            };
+            let Some(actual) = slice_span_text(&text_ref, occ.span) else {
+                return Err(RenameRejectReason::CrossFileAmbiguity(format!(
+                    "invalid formal byte span {}..{} in `{}`",
+                    occ.span.start,
+                    occ.span.end,
+                    occ.path.display()
+                )));
+            };
+            if actual != old_name {
+                return Err(RenameRejectReason::CrossFileAmbiguity(format!(
+                    "expected `{old_name}` in formal contract `{}` at {}..{}, found `{actual}`",
+                    occ.path.display(),
+                    occ.span.start,
+                    occ.span.end
+                )));
+            }
+            edits.push(VerifiedTextEdit {
+                path: occ.path,
+                file: occ.file,
+                span: occ.span,
+                expected_text: old_name.clone(),
+                new_text: new_name.to_owned(),
             });
         }
 
@@ -667,9 +823,11 @@ impl SemanticQuerySnapshot {
 /// snapshot (zero mutation to the caller's session or caches):
 /// - All original-text preconditions match and edits do not overlap.
 /// - Re-parsing & re-typechecking introduces zero new diagnostics.
-/// - Every edited occurrence resolves to the same renamed symbol with name `plan.new_name`.
-/// - The total reference count of the renamed symbol matches the expected edit count
+/// - Every edited runtime occurrence resolves to the same renamed symbol with name `plan.new_name`.
+/// - The total runtime reference count of the renamed symbol matches the expected runtime edit count
 ///   (guaranteeing zero lost references and zero accidental binding capture).
+/// - All inline formal contracts and companion `.zilp` sidecars parse cleanly, have zero orphan
+///   targets, and pass formal spec lowering (`zil_prove::lower_spec_module_with_source`).
 pub fn verify_rename_plan(
     snapshot: &SemanticQuerySnapshot,
     entry: &Path,
@@ -680,7 +838,8 @@ pub fn verify_rename_plan(
     if options.cancellation.is_cancelled() {
         return Err(RenameRejectReason::Cancelled);
     }
-    let (overlay, _) = build_overlay_with_edits(snapshot, input, &plan.edits)
+    let max_source_bytes = options.limits.max_source_bytes;
+    let (overlay, _) = build_overlay_with_edits(snapshot, input, &plan.edits, max_source_bytes)
         .map_err(RenameRejectReason::PostEditVerificationFailed)?;
 
     let mut temp_session = CompilationSession::new();
@@ -720,6 +879,8 @@ pub fn verify_rename_plan(
         return Err(RenameRejectReason::PostEditVerificationFailed(msg));
     }
 
+    let inline_formal_spans = refactor_formal::collect_inline_formal_spans(snapshot);
+
     // Track per-file cumulative byte offset deltas so we can inspect the exact renamed
     // identifier offset in `new_snap`.
     let mut edits_by_path: BTreeMap<PathBuf, Vec<&VerifiedTextEdit>> = BTreeMap::new();
@@ -731,7 +892,11 @@ pub fn verify_rename_plan(
     }
 
     let mut expected_canonical: Option<SymbolId> = None;
+    let mut runtime_zil_edit_count = 0usize;
     for (norm_path, mut file_edits) in edits_by_path {
+        if norm_path.extension().and_then(|e| e.to_str()) == Some("zilp") {
+            continue;
+        }
         file_edits.sort_by_key(|e| (e.span.start, e.span.end));
         let Some(new_fid) = new_snap.file_id_for_path(&norm_path) else {
             return Err(RenameRejectReason::PostEditVerificationFailed(format!(
@@ -739,38 +904,48 @@ pub fn verify_rename_plan(
                 norm_path.display()
             )));
         };
+        let formal_ranges = inline_formal_spans.get(&norm_path);
         let mut delta: isize = 0;
         for edit in file_edits {
-            let new_start = (edit.span.start as isize + delta) as usize;
-            // In shorthand local pun expansion `old: new`, the renamed token is after `old: `.
-            let probe_offset = if let Some(prefix) = edit.new_text.strip_suffix(&plan.new_name) {
-                new_start + prefix.len()
-            } else {
-                new_start
-            };
-            let resolved = new_snap
-                .index()
-                .symbol_at(new_fid, probe_offset)
-                .ok_or_else(|| {
-                    RenameRejectReason::PostEditVerificationFailed(format!(
-                        "renamed symbol failed to resolve in `{}` at byte {probe_offset}",
-                        norm_path.display()
-                    ))
-                })?;
-            if resolved.record.name != plan.new_name {
-                return Err(RenameRejectReason::PostEditVerificationFailed(format!(
-                    "post-rename binding resolved to `{}` instead of `{}`",
-                    resolved.record.name, plan.new_name
-                )));
-            }
-            if let Some(ref prev) = expected_canonical {
-                if &resolved.canonical_symbol != prev {
-                    return Err(RenameRejectReason::PostEditVerificationFailed(
-                        "post-rename occurrences split across different symbol bindings".into(),
-                    ));
+            let in_inline_formal = formal_ranges.is_some_and(|ranges| {
+                ranges
+                    .iter()
+                    .any(|r| r.start <= edit.span.start && edit.span.end <= r.end)
+            });
+            if !in_inline_formal {
+                let new_start = (edit.span.start as isize + delta) as usize;
+                // In shorthand local pun expansion `old: new`, the renamed token is after `old: `.
+                let probe_offset = if let Some(prefix) = edit.new_text.strip_suffix(&plan.new_name)
+                {
+                    new_start + prefix.len()
+                } else {
+                    new_start
+                };
+                let resolved = new_snap
+                    .index()
+                    .symbol_at(new_fid, probe_offset)
+                    .ok_or_else(|| {
+                        RenameRejectReason::PostEditVerificationFailed(format!(
+                            "renamed symbol failed to resolve in `{}` at byte {probe_offset}",
+                            norm_path.display()
+                        ))
+                    })?;
+                if resolved.record.name != plan.new_name {
+                    return Err(RenameRejectReason::PostEditVerificationFailed(format!(
+                        "post-rename binding resolved to `{}` instead of `{}`",
+                        resolved.record.name, plan.new_name
+                    )));
                 }
-            } else {
-                expected_canonical = Some(resolved.canonical_symbol);
+                if let Some(ref prev) = expected_canonical {
+                    if &resolved.canonical_symbol != prev {
+                        return Err(RenameRejectReason::PostEditVerificationFailed(
+                            "post-rename occurrences split across different symbol bindings".into(),
+                        ));
+                    }
+                } else {
+                    expected_canonical = Some(resolved.canonical_symbol);
+                }
+                runtime_zil_edit_count += 1;
             }
             delta += edit.new_text.len() as isize - (edit.span.end - edit.span.start) as isize;
         }
@@ -782,14 +957,17 @@ pub fn verify_rename_plan(
             .iter()
             .map(|r| (r.file, r.span.start, r.span.end))
             .collect();
-        if unique_new_spans.len() != plan.edits.len() {
+        if unique_new_spans.len() != runtime_zil_edit_count {
             return Err(RenameRejectReason::PostEditVerificationFailed(format!(
-                "reference count changed from {} to {} after rename (possible binding capture)",
-                plan.edits.len(),
+                "reference count changed from {runtime_zil_edit_count} to {} after rename (possible binding capture)",
                 unique_new_spans.len()
             )));
         }
     }
+
+    // Verify all patched inline formal contracts and companion `.zilp` sidecars parse,
+    // bind to existing targets, and pass formal spec lowering.
+    refactor_formal::verify_patched_formal_contracts(&new_snap, &overlay, max_source_bytes)?;
 
     Ok(())
 }
@@ -893,7 +1071,12 @@ fn verify_quick_fix_with_input(
     let Some(target_path) = snapshot.source(target_file).map(|s| s.path.as_path()) else {
         return false;
     };
-    let Ok((overlay, _)) = build_overlay_with_edits(snapshot, input, edits) else {
+    let Ok((overlay, _)) = build_overlay_with_edits(
+        snapshot,
+        input,
+        edits,
+        options.limits.max_source_bytes,
+    ) else {
         return false;
     };
     let mut temp_session = CompilationSession::new();
@@ -1410,7 +1593,13 @@ impl CompilationSession {
                         reason: RenameRejectReason::TargetFileNotInProject,
                     };
                 };
-                match snapshot.references_at(fid, byte_offset, include_declaration) {
+                match snapshot.references_with_input(
+                    input,
+                    options.limits.max_source_bytes,
+                    fid,
+                    byte_offset,
+                    include_declaration,
+                ) {
                     Some(result) => RefactorOutcome::Ready {
                         snapshot,
                         reused_snapshot: reused,
@@ -1512,7 +1701,13 @@ impl CompilationSession {
                         reason: RenameRejectReason::TargetFileNotInProject,
                     };
                 };
-                let plan = match snapshot.plan_rename_unverified(fid, byte_offset, new_name) {
+                let plan = match snapshot.plan_rename_with_input(
+                    input,
+                    options.limits.max_source_bytes,
+                    fid,
+                    byte_offset,
+                    new_name,
+                ) {
                     Ok(p) => p,
                     Err(reason) => {
                         return RefactorOutcome::Rejected {
