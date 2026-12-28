@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.15** | E10 LSP 非阻塞响应与增量提速返工 | [zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已完成 P0 `MAP_SHARED` `mmap` 内容一致性修复（移除元数据快捷跳过）、双测试反例验证、拆出非必要普通编译改动并补齐高精度 35 场景 + 一等域性能对照（`3956497`），待 Boss 终验批准合入 | Boss 独立复验批准合入，保持普通编译零退化与独立核验不降级 |
+| **G10.15** | E10 LSP 非阻塞响应与增量提速返工 | [zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已完成普通 CLI 冷路径外提优化（`93ffe4df9`：`split.check.noop` 3 路消融 `-0.94%`、定向 17 项 12 PASS / 5 INCONCLUSIVE / 0 FAIL、真实 LSP 产品门 8/8 与检查中补全中位 28.18 ms、双平台 CI 4/4），待 Boss 终审批准合入 | Boss 终审批准合入，保持普通编译零退化与独立核验不降级 |
 
 ---
 
