@@ -1,7 +1,8 @@
 //! SMT-LIB2 solver driver (`z3` / `cvc5`) with graded anti-vacuity checks and
 //! `--strict` Alethe proof-object verification.
 
-use crate::alethe::{AletheCheckReport, verify_alethe_proof};
+use crate::alethe::{AletheCheckReport, verify_alethe_proof_checked};
+use crate::ledger::ProofPolicy;
 use crate::reuse::{
     CachedProofArtifact, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofCacheKey, ProofGoalKey,
     ProofOrigin, ProofReuseCache, ProofReuseStats, ProofValueContext, canonical_premise_fp,
@@ -102,6 +103,20 @@ impl VcResult {
         }
     }
 
+    /// Strict policy-aware check:
+    /// - `StrictLean` is NEVER satisfied by an SMT-only `VcResult` (even with Alethe).
+    /// - `StrictHybrid` requires `SAT(H)` + `UNSAT(H ∧ ¬C)` + verified Alethe proof object
+    ///   (non-strict Z3 verdicts NEVER satisfy `StrictHybrid`!).
+    pub fn is_proved_for_policy(&self, policy: ProofPolicy) -> bool {
+        match policy {
+            ProofPolicy::StrictLean => false,
+            ProofPolicy::StrictHybrid => self.is_proved(true),
+            ProofPolicy::Auto | ProofPolicy::Smt | ProofPolicy::Lean | ProofPolicy::Bounded => {
+                self.is_proved(false)
+            }
+        }
+    }
+
     /// Machine-readable classification of why this VC was not proved.
     pub fn failure_kind(&self) -> crate::ledger::FailureKind {
         use crate::ledger::FailureKind;
@@ -115,11 +130,17 @@ impl VcResult {
             return FailureKind::ProofCheckRejected;
         }
         if let Some(err) = &self.error {
-            if err.contains("returned unknown") {
+            if err.contains("returned unknown")
+                || err.contains("timed out")
+                || err.contains("timeout")
+            {
                 return FailureKind::TruncatedOrUnknown;
             }
             if err.contains("failed to launch SMT solver") {
                 return FailureKind::ToolUnavailable;
+            }
+            if err.contains("unsupported formal expression") {
+                return FailureKind::SpecOrInputError;
             }
             return FailureKind::SolverError;
         }
@@ -318,6 +339,19 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
         && sat_line == SatStatus::Sat
         && script.contains("(get-proof)");
     if !output.status.success() && !allowed_proof_after_sat_exit {
+        let lower_err = stderr.to_ascii_lowercase();
+        let lower_out = stdout.to_ascii_lowercase();
+        if lower_err.contains("timeout")
+            || lower_out.contains("timeout")
+            || lower_err.contains("interrupted")
+        {
+            return Err(format!(
+                "solver `{}` timed out (status {:?}): {}",
+                solver.binary(),
+                output.status.code(),
+                stderr.trim()
+            ));
+        }
         return Err(format!(
             "solver `{}` failed (status {:?}): {}",
             solver.binary(),
@@ -403,17 +437,47 @@ pub fn check_vc_with_context(
     cache: Option<&dyn ProofReuseCache>,
     mut stats: Option<&mut ProofReuseStats>,
 ) -> (VcResult, ProofOrigin) {
-    let solver = ctx.solver;
+    // Non-strict Z3 is ONLY permitted for non-strict differential checking and NEVER
+    // satisfies strict (`StrictHybrid` / `StrictLean`) verification!
     let strict = ctx.strict;
+    let solver = if strict { SmtSolver::Cvc5 } else { ctx.solver };
     record_generated_vc(vc.generated_smt_lines(strict));
+
+    if vc.conclusion.contains("__unsupported_formal_expr")
+        || vc
+            .hypotheses
+            .iter()
+            .any(|h| h.contains("__unsupported_formal_expr"))
+    {
+        if let Some(st) = stats.as_deref_mut() {
+            st.vc_fresh_solves += 1;
+        }
+        return (
+            VcResult {
+                name: vc.name.clone(),
+                vacuity: VacuityStatus::Unknown,
+                conclusion: SatStatus::Unknown,
+                counterexample: None,
+                alethe_report: None,
+                error: Some(format!(
+                    "VC `{}` contains unsupported formal expression",
+                    vc.name
+                )),
+            },
+            ProofOrigin::Fresh,
+        );
+    }
+
     let pointer_width = normalize_pointer_width(ctx.pointer_width);
     let cache_key = ProofCacheKey::from_goal_and_context(goal, ctx);
     let solver_ver = live_solver_version(solver);
     let premise_key = premise_cache_key(ctx.premise_fp, solver, solver_ver, pointer_width);
 
+    let negated_goal = format!("(not {})", vc.conclusion);
     let mut expected_asserts = vc.hypotheses.clone();
-    expected_asserts.push(format!("(not {})", vc.conclusion));
+    expected_asserts.push(negated_goal.clone());
     let live_expected_asserts_fp = expected_asserts_fp(&expected_asserts);
+    let effective_logic = vc.effective_logic();
 
     // Peek cache first and drain any corrupted wire-blob evictions into telemetry.
     let cache_in_memory_trusted = cache.is_some_and(|c| c.is_in_memory_trusted());
@@ -508,7 +572,14 @@ pub fn check_vc_with_context(
                 } => {
                     if vacuity == VacuityStatus::Satisfiable
                         && cached_asserts_fp == live_expected_asserts_fp
-                        && let Ok(report) = verify_alethe_proof(&proof_text, &expected_asserts)
+                        && let Ok(report) = verify_alethe_proof_checked(
+                            &proof_text,
+                            &expected_asserts,
+                            &vc.declarations,
+                            effective_logic,
+                            Some(&negated_goal),
+                            vc.allow_vacuous,
+                        )
                     {
                         if let Some(st) = stats.as_deref_mut() {
                             st.vc_replayed_alethe += 1;
@@ -550,7 +621,14 @@ pub fn check_vc_with_context(
                     ..
                 } => {
                     if cached_asserts_fp == live_expected_asserts_fp
-                        && let Ok(report) = verify_alethe_proof(&proof_text, &expected_asserts)
+                        && let Ok(report) = verify_alethe_proof_checked(
+                            &proof_text,
+                            &expected_asserts,
+                            &vc.declarations,
+                            effective_logic,
+                            Some(&negated_goal),
+                            vc.allow_vacuous,
+                        )
                     {
                         if let Some(st) = stats.as_deref_mut() {
                             st.vc_replayed_alethe += 1;
@@ -638,7 +716,14 @@ pub fn check_vc_with_context(
             Ok(out) => {
                 let status = parse_sat_line(&out);
                 match status {
-                    SatStatus::Unsat => match verify_alethe_proof(&out, &expected_asserts) {
+                    SatStatus::Unsat => match verify_alethe_proof_checked(
+                        &out,
+                        &expected_asserts,
+                        &vc.declarations,
+                        effective_logic,
+                        Some(&negated_goal),
+                        vc.allow_vacuous,
+                    ) {
                         Ok(report) => {
                             captured_alethe = Some((out, false));
                             VcResult {
@@ -651,24 +736,34 @@ pub fn check_vc_with_context(
                             }
                         }
                         Err(e) => {
-                            // If cvc5's default arithmetic equality preprocessor emitted an
-                            // unverified `:rule hole`, retry once with `--no-arith-rewrite-equalities`
-                            // so cvc5 emits a real Farkas (`la_generic`) proof, then STILL enforce
-                            // full independent hole-free Alethe verification!
-                            if e.message.contains(":rule hole")
-                                && let Ok(out2) = run_solver_raw(
-                                    SmtSolver::Cvc5,
-                                    &script,
-                                    &[
-                                        "--produce-proofs",
-                                        "--proof-format-mode=alethe",
-                                        "--no-arith-rewrite-equalities",
-                                    ],
-                                )
+                            // Retry with `--no-arith-rewrite-equalities` (if `:rule hole` appeared)
+                            // and/or `--dag-thresh=0` (if cvc5's default DAG sharing leaked a `:named`
+                            // `@p_N` alias out of an `(anchor ...)` subproof), then STILL enforce
+                            // full independent strict Alethe verification!
+                            let mut retry_args: Vec<&str> =
+                                vec!["--produce-proofs", "--proof-format-mode=alethe"];
+                            let has_anchor = out.contains("(anchor ");
+                            let has_hole = e.message.contains(":rule hole");
+                            if has_hole {
+                                retry_args.push("--no-arith-rewrite-equalities");
+                            }
+                            if has_anchor {
+                                retry_args.push("--dag-thresh=0");
+                            }
+                            if (has_hole || has_anchor)
+                                && let Ok(out2) =
+                                    run_solver_raw(SmtSolver::Cvc5, &script, &retry_args)
                                 && parse_sat_line(&out2) == SatStatus::Unsat
-                                && let Ok(report2) = verify_alethe_proof(&out2, &expected_asserts)
+                                && let Ok(report2) = verify_alethe_proof_checked(
+                                    &out2,
+                                    &expected_asserts,
+                                    &vc.declarations,
+                                    effective_logic,
+                                    Some(&negated_goal),
+                                    vc.allow_vacuous,
+                                )
                             {
-                                captured_alethe = Some((out2, true));
+                                captured_alethe = Some((out2, has_hole));
                                 VcResult {
                                     name: vc.name.clone(),
                                     vacuity,
