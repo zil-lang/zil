@@ -1,6 +1,6 @@
 # ZIL 实时任务看板与功能全景（Goal）
 
-> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-27
+> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-28
 >
 > - **规范与源码（`main`）**：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`spec/README.md`](https://github.com/zil-lang/zil/blob/main/spec/README.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
 > - **工作流与协调**：[`workflow.md`](workflow.md) · [`coordination/README.md`](coordination/README.md) · [`AGENTS.md`](AGENTS.md)
@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.16** | LSP 与错误诊断专项终态施工（引用、安全重命名、快速修复、结构化诊断、一等形式化接入与真实编辑器联验） | `feat/e11-references-rename-codeaction` | 🔄 已基于 `main@daa032cee` 启动统一终态施工，完成后一次性提交 Boss 终验并关闭本专项 | 完整交付引用/重命名/修复/诊断/显式证明/真实编辑器联验、双平台 CI 与性能门，获 Boss 批准合入 |
+| **G10.16** | LSP 与错误诊断专项终态交付（引用/安全重命名/快速修复/结构化诊断/显式证明接入/真实编辑器联验） | [zil-lang/zil#301](https://github.com/zil-lang/zil/pull/301) | 🔄 统一候选已提交（`4ffc42f37`），双平台门禁、真实 Neovim 联验与 Release 交互/CLI 性能核验通过，待 Boss 终审批准合入 | Boss 终审批准合入，结束 LSP 与错误诊断专项 |
 
 ---
 
