@@ -32,7 +32,7 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`：观测图增量同步、真实调用计数与逐条款归属已闭环），待补 Windows 性能矩阵与外部 Lean 复验终签 | 补齐未测平台与外部 Lean 独立复验后完成终态签收 |
-| **G10.15** | E10 LSP 非阻塞响应与增量提速返工 | [zil-lang/zil#300](https://github.com/zil-lang/zil/pull/300) | 🔄 已完成普通 CLI 冷路径外提优化（`93ffe4df9`：`split.check.noop` 3 路消融 `-0.94%`、定向 17 项 12 PASS / 5 INCONCLUSIVE / 0 FAIL、真实 LSP 产品门 8/8 与检查中补全中位 28.18 ms、双平台 CI 4/4），待 Boss 终审批准合入 | Boss 终审批准合入，保持普通编译零退化与独立核验不降级 |
+| **G10.16** | LSP 与错误诊断专项终态施工（引用、安全重命名、快速修复、结构化诊断、一等形式化接入与真实编辑器联验） | `feat/e11-references-rename-codeaction` | 🔄 已基于 `main@daa032cee` 启动统一终态施工，完成后一次性提交 Boss 终验并关闭本专项 | 完整交付引用/重命名/修复/诊断/显式证明/真实编辑器联验、双平台 CI 与性能门，获 Boss 批准合入 |
 
 ---
 
@@ -44,7 +44,6 @@
 | --- | --- | --- | --- |
 | **G1.8** | `0.10.x` 查缺补漏与文档补齐 | `fix/010-conformance-and-docs` | 历史 Conformance 13 项一致性清理、复合返回值 `PoolKey` 来源专项核验、学习资料与一页纸语法速查 |
 | **G9.11** | ZUI 正式组件库与应用深化 | `feat/011-zui-components` | 在 `ui_scene` + 保留式 `WidgetHost` + `serial @w {}` 之上扩充真实控件、IME/字体与端到端交互延迟优化 |
-| **G10.16** | E11 引用、安全重命名、快速修复与后续诊断/证明接入 | `feat/e11-references-rename-codeaction` | `textDocument/references`、`prepareRename`/`rename`、`textDocument/codeAction`，接续诊断质量补齐、显式证明接入与真实编辑器联验 |
 
 ---
 
@@ -52,6 +51,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| E10 LSP 非阻塞查询、内容一致性修复与普通 CLI 冷路径隔离 | G10 | [#300](https://github.com/zil-lang/zil/pull/300) | `daa032c` |
 | Node 22/24 显式 TAP 报告格式兼容修复（`--test-reporter=tap`） | G10 | [#299](https://github.com/zil-lang/zil/pull/299) | `8b7f0b8` |
 | E9 显式 LSP 双平台 CI 与 fail-closed 真实进程 `zil-lsp` 产品门 | G10 | [#296](https://github.com/zil-lang/zil/pull/296) | `3db1ad4` |
 | Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
