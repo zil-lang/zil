@@ -250,6 +250,7 @@ fn serve_event_loop(
     let mut fast_inflight: Vec<Arc<Query>> = Vec::new();
     let mut fast_needs_driver: Vec<Arc<Query>> = Vec::new();
     let mut active_prove: Option<prover::ActiveProve> = None;
+    let mut prove_seq: u64 = 0;
     loop {
         if state == State::Running
             && let Some(fast_tx) = fast_tx
@@ -343,7 +344,7 @@ fn serve_event_loop(
             Event::Input(Message::Request(req))
                 if state == State::Running && req.method == "textDocument/codeLens" =>
             {
-                send(prover::code_lenses(&client, req).into())?;
+                send(prover::code_lenses(&client, &snapshots, req).into())?;
             }
             Event::Input(Message::Request(req))
                 if state == State::Running
@@ -361,11 +362,13 @@ fn serve_event_loop(
                         || prover::handles_execute_command(&req) == Some("zil.prove")) =>
             {
                 let _ = prover::cancel_active_prove(&mut active_prove, send)?;
-                match prover::prepare_prove_job(&client, req) {
+                prove_seq = prove_seq.wrapping_add(1);
+                match prover::prepare_prove_job(&client, req, prove_seq) {
                     Err(resp) => send(resp.into())?,
                     Ok(job) => {
                         if let Some(prover_tx) = prover_tx {
                             active_prove = Some(prover::ActiveProve {
+                                task_id: job.task_id,
                                 id: job.id.clone(),
                                 cancel: job.cancel.clone(),
                             });
@@ -464,6 +467,7 @@ fn serve_event_loop(
                     let cfg = client.scheduler.workspace.configuration();
                     let raw_view = client.scheduler.workspace.project_snapshot().view();
                     let view = zil_driver::MemoizedInputView::new(&raw_view);
+                    let proof_drifted = client.has_proof_input_drift(&view);
                     let mut drifted: std::collections::BTreeMap<String, zil_ide::DiskChange> =
                         snapshots
                             .drifted_disk_paths(rev, &cfg, &view)
@@ -481,19 +485,34 @@ fn serve_event_loop(
                         pending.clear(ErrorCode::ContentModified, send)?;
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
-                        prover::invalidate_proofs(&mut client, &mut active_prove, send)?;
+                        prover::invalidate_proofs_with_reason(
+                            &mut client,
+                            &mut active_prove,
+                            "disk_drift",
+                            send,
+                        )?;
                         "reverify_disk_drift"
-                    } else if client.scheduler.active_verify_revision() == Some(rev) {
-                        client.scheduler.expedite_verify();
-                        "reused_inflight"
-                    } else if client.scheduler.has_pending_verify() {
-                        client.scheduler.expedite_verify();
-                        "expedited_verify"
-                    } else if client.scheduler.is_revision_verified(rev) {
-                        "reused_verified"
                     } else {
-                        client.scheduler.reverify_now();
-                        "reverify_unverified"
+                        if proof_drifted {
+                            prover::invalidate_proofs_with_reason(
+                                &mut client,
+                                &mut active_prove,
+                                "disk_drift",
+                                send,
+                            )?;
+                        }
+                        if client.scheduler.active_verify_revision() == Some(rev) {
+                            client.scheduler.expedite_verify();
+                            "reused_inflight"
+                        } else if client.scheduler.has_pending_verify() {
+                            client.scheduler.expedite_verify();
+                            "expedited_verify"
+                        } else if client.scheduler.is_revision_verified(rev) {
+                            "reused_verified"
+                        } else {
+                            client.scheduler.reverify_now();
+                            "reverify_unverified"
+                        }
                     };
                     if trace {
                         eprintln!(
@@ -505,11 +524,13 @@ fn serve_event_loop(
                                 "afterRevision": client.scheduler.workspace.revision(),
                                 "action": action,
                                 "driftedPaths": drifted_list.len(),
+                                "proofDrifted": proof_drifted,
                             })
                         );
                     }
                 }
                 _ if state == State::Running => {
+                    let is_watched = note.method == "workspace/didChangeWatchedFiles";
                     let before_rev = client.scheduler.workspace.revision();
                     let before_cfg = client.scheduler.workspace.configuration();
                     client.notify(note, send)?;
@@ -519,7 +540,16 @@ fn serve_event_loop(
                         pending.clear(ErrorCode::ContentModified, send)?;
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
-                        prover::invalidate_proofs(&mut client, &mut active_prove, send)?;
+                        prover::invalidate_proofs_with_reason(
+                            &mut client,
+                            &mut active_prove,
+                            if is_watched {
+                                "disk_drift"
+                            } else {
+                                "document_changed"
+                            },
+                            send,
+                        )?;
                     }
                 }
                 _ => {}

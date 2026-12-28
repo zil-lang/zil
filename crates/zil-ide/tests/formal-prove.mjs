@@ -288,3 +288,109 @@ test(
     )
   },
 )
+
+test('unreachable target module under another entry is explicitly rejected and never falsely proved', async () => {
+  const GOOD_MAIN = `pub fn ok_add(x: i64) -> i64 { return x + 1; }
+#lemma ok_refl(a: i64) {
+    ensures a == a
+    #proof { refl }
+}
+pub fn main() -> i32 { if ok_add(1) == 2 { return 0; } return 1; }
+`
+  const BAD_ORPHAN = `pub fn bad_inc(x: i64) -> i64 { return x + 1; }
+#spec bad_inc {
+    requires 0 <= x && x < 100
+    no_trap
+    ensures result == x + 2
+}
+pub fn main() -> i32 { if bad_inc(1) == 2 { return 0; } return 1; }
+`
+  await withServer(
+    exe,
+    {'good.zil': GOOD_MAIN, 'orphan.zil': BAD_ORPHAN},
+    async ({open, jobs, wait, request, uri}) => {
+      open('good.zil', GOOD_MAIN, 1)
+      open('orphan.zil', BAD_ORPHAN, 1)
+      await wait(() => jobs.find(j => j.kind === 'verify' && j.status === 'Success'), 'good.zil verify')
+
+      // CodeLens on unreachable orphan.zil must not offer misleading prove lens under good.zil entry.
+      const orphanLenses = await request('textDocument/codeLens', {
+        textDocument: {uri: uri('orphan.zil')},
+      })
+      assert.equal(orphanLenses.error, undefined)
+      assert.deepEqual(orphanLenses.result, [])
+
+      // Explicit zil/prove on orphan.zil MUST be rejected, NEVER returning good.zil's Proved verdict.
+      const orphanRes = await request('zil/prove', {
+        uri: uri('orphan.zil'),
+        level: 'smt',
+        strict: true,
+      })
+      assert(orphanRes.error, `expected explicit rejection for unreachable orphan.zil, got ${JSON.stringify(orphanRes)}`)
+      assert(orphanRes.error.message.includes('not reachable'))
+
+      // Proving good.zil itself still succeeds cleanly.
+      const goodRes = await request('zil/prove', {
+        uri: uri('good.zil'),
+        level: 'smt',
+        strict: true,
+      })
+      assert.equal(goodRes.error, undefined)
+      assert.equal(goodRes.result.status, 'Proved')
+    },
+    ['good.zil'],
+  )
+})
+
+test(
+  'disk .zilp drift invalidates proof on didSave and reusing a cancelled prove request ID succeeds 3/3',
+  {skip: !hasZ3() && process.platform !== 'linux' ? 'z3 not installed on non-Linux runner' : false},
+  async () => {
+    const {writeFileSync} = await import('node:fs')
+    await withServer(
+      exe,
+      {'main.zil': MAIN_ZIL, 'math.zil': MATH_ZIL, 'math.zilp': GOOD_ZILP},
+      async ({open, save, jobs, proofStatuses, wait, request, startRequest, uri, path}) => {
+        open('main.zil', MAIN_ZIL, 1)
+        open('math.zil', MATH_ZIL, 1)
+        await wait(() => jobs.find(j => j.kind === 'verify' && j.status === 'Success'), 'initial verify')
+
+        // 1. Prove clean -> Proved.
+        const ok1 = await request('zil/prove', {uri: uri('main.zil'), level: 'smt', solver: 'z3'})
+        assert.equal(ok1.result?.status, 'Proved')
+
+        // 2. Mutate disk `math.zilp` to failing contract WITHOUT opening it or sending watcher event.
+        writeFileSync(path('math.zilp'), BAD_ZILP)
+        const statusBeforeSave = proofStatuses.length
+        save('main.zil')
+        const inv = await wait(
+          () => proofStatuses.slice(statusBeforeSave).find(s => s.status === 'Invalidated'),
+          'Invalidated proofStatus on didSave after disk .zilp drift',
+        )
+        assert.equal(inv.reason, 'disk_drift')
+
+        // Re-prove now detects the disk .zilp failure!
+        const failed = await request('zil/prove', {uri: uri('main.zil'), level: 'smt', solver: 'z3'})
+        assert.equal(failed.result?.status, 'Failed')
+
+        // Restore disk math.zilp so withServer checkDisk() passes cleanly at teardown.
+        writeFileSync(path('math.zilp'), GOOD_ZILP)
+        save('main.zil')
+
+        // 3. Cancel prove and IMMEDIATELY reuse the EXACT same request ID 3/3 times.
+        const REUSED_ID = 7777
+        for (let round = 0; round < 3; round++) {
+          const first = startRequest('zil/prove', {uri: uri('main.zil'), level: 'smt', solver: 'z3'}, REUSED_ID)
+          first.cancel()
+          const r1 = await first.reply
+          assert(r1.error || r1.result?.status === 'Proved')
+          const second = startRequest('zil/prove', {uri: uri('main.zil'), level: 'smt', solver: 'z3'}, REUSED_ID)
+          const r2 = await second.reply
+          assert.equal(r2.error, undefined, `round ${round}: reused ID was spuriously cancelled: ${JSON.stringify(r2)}`)
+          assert.equal(r2.result.status, 'Proved')
+        }
+      },
+      ['main.zil'],
+    )
+  },
+)

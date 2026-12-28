@@ -50,6 +50,33 @@ impl EditorSession {
         self.compiler.prove_with_input(entry, &view, options)
     }
 
+    /// Determines whether `entry`'s module graph actually loads `target_zil`
+    /// without invoking Layer-1 Verify or Layer-2 formal solvers.
+    #[cfg(feature = "formal")]
+    pub fn entry_covers_target(
+        &mut self,
+        entry: &Path,
+        input: &ProjectSnapshot,
+        options: &CompileOptions,
+        target_zil: &Path,
+    ) -> bool {
+        let norm_entry = zil_driver::normalize_input_path(entry);
+        let norm_target = zil_driver::normalize_input_path(target_zil);
+        if norm_entry == norm_target {
+            return true;
+        }
+        let view = input.view();
+        let probe_opts = CompileOptions {
+            stop_after: Stage::Types,
+            output: None,
+            ..options.clone()
+        };
+        let diag = self.compiler.diagnose(entry, &view, &probe_opts);
+        diag.sources
+            .values()
+            .any(|src| zil_driver::normalize_input_path(&src.path) == norm_target)
+    }
+
     pub fn analyze(&mut self, source: &SourceUnit, options: &CompileOptions) -> CompileReport {
         self.analyze_with_observer(source, options, &mut |_| {})
     }

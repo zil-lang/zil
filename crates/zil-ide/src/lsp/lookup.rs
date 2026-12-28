@@ -968,6 +968,41 @@ impl SharedSnapshots {
             .all(|path| store.entries.contains_key(path))
     }
 
+    /// Returns `Some(matching_entries)` when all configured `entries` have cached snapshots
+    /// for `(revision, config)` and reports which entries actually load `target_zil`.
+    pub fn covering_entries(
+        &self,
+        revision: u64,
+        config: &Arc<CompileOptions>,
+        entries: &BTreeSet<String>,
+        target_zil: &str,
+    ) -> Option<Vec<String>> {
+        let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if store.revision != revision
+            || !store
+                .config
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, config))
+        {
+            return None;
+        }
+        let target_norm = zil_driver::normalize_input_path(Path::new(target_zil));
+        let mut matched = Vec::new();
+        for entry in entries {
+            let published = store.entries.get(entry)?;
+            if zil_driver::normalize_input_path(Path::new(entry)) == target_norm
+                || published
+                    .snapshot
+                    .sources
+                    .values()
+                    .any(|s| zil_driver::normalize_input_path(&s.path) == target_norm)
+            {
+                matched.push(entry.clone());
+            }
+        }
+        Some(matched)
+    }
+
     /// Attempts to answer `q` using already-published same-revision snapshots without
     /// holding any lock during evaluation. Verifies compiler-observed input freshness
     /// through `view` (which callers wrap in [`MemoizedInputView`] to coalesce shared

@@ -5,6 +5,7 @@
 //! hover, definition, completion, references, and rename are NEVER blocked
 //! and NEVER invoke formal solvers automatically.
 
+use super::lookup::SharedSnapshots;
 use super::protocol::{Client, SendMessage, client_path, disk_uri, file_path};
 use lsp_server::{ErrorCode, Notification, Request, RequestId, Response};
 use lsp_types::{
@@ -12,21 +13,22 @@ use lsp_types::{
     DiagnosticSeverity, ExecuteCommandParams, Location, NumberOrString, Position, Range, Uri,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Instant;
-use zil_base::{FileId, ResultCategory, Span};
+use zil_base::{FileId, Fingerprint, ResultCategory, Span};
 use zil_driver::{
-    CancellationToken, CompileOptions, FailureKind, ObligationStatus, ProveCliOptions, ProveReport,
-    ProveVerdict, SmtSolver, VerificationLevel,
+    CancellationToken, CompileOptions, FailureKind, InputFileState, InputView, ObligationStatus,
+    ProveCliOptions, ProveReport, ProveVerdict, SmtSolver, VerificationLevel,
 };
 use zil_ide::{EditorSession, ProjectSnapshot};
 
 pub struct ProveJob {
+    pub task_id: u64,
     pub id: RequestId,
     pub entry_candidates: Vec<String>,
     pub target_path: Option<String>,
@@ -38,11 +40,14 @@ pub struct ProveJob {
 }
 
 pub struct ProveCompleted {
+    pub task_id: u64,
     pub id: RequestId,
     pub entry: String,
     pub revision: u64,
     pub config: Arc<CompileOptions>,
     pub report: ProveReport,
+    pub observed: Vec<(PathBuf, Option<Fingerprint>)>,
+    pub rejected_reason: Option<String>,
     pub level: VerificationLevel,
     pub solver: SmtSolver,
     pub strict: bool,
@@ -51,12 +56,15 @@ pub struct ProveCompleted {
 }
 
 pub struct ActiveProve {
+    pub task_id: u64,
     pub id: RequestId,
     pub cancel: CancellationToken,
 }
 
 /// Purely local, zero-solver CodeLens scan for formal verification anchors in `.zil` and `.zilp`.
-pub fn code_lenses(client: &Client, req: Request) -> Response {
+/// Displays the exact execution scope and omits misleading lenses when a file is unreachable from
+/// configured project entries.
+pub fn code_lenses(client: &Client, snapshots: &SharedSnapshots, req: Request) -> Response {
     let Ok(params) = serde_json::from_value::<CodeLensParams>(req.params) else {
         return Response::new_err(
             req.id,
@@ -68,6 +76,50 @@ pub fn code_lenses(client: &Client, req: Request) -> Response {
     let Ok(path) = file_path(&uri) else {
         return Response::new_ok(req.id, Vec::<CodeLens>::new());
     };
+    let comp = companion_zil_path(&path);
+    let scope_label = if let Some(entries) = &client.scheduler.entries {
+        if entries.contains(&path) {
+            let fname = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path);
+            Some(format!("entry: {fname}"))
+        } else if entries.contains(&comp) {
+            let fname = Path::new(&comp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&comp);
+            Some(format!("entry: {fname}"))
+        } else {
+            let rev = client.scheduler.workspace.revision();
+            let cfg = client.scheduler.workspace.configuration();
+            match snapshots.covering_entries(rev, &cfg, entries, &comp) {
+                Some(matched) if matched.is_empty() => {
+                    return Response::new_ok(req.id, Vec::<CodeLens>::new());
+                }
+                Some(matched) => {
+                    let names: Vec<&str> = matched
+                        .iter()
+                        .map(|e| {
+                            Path::new(e)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(e)
+                        })
+                        .collect();
+                    Some(format!("via {}", names.join(", ")))
+                }
+                None => Some("project".to_owned()),
+            }
+        }
+    } else {
+        let fname = Path::new(&comp)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&comp);
+        Some(format!("file: {fname}"))
+    };
+
     let text = match client.scheduler.workspace.snapshot(&path) {
         Ok(doc) => doc.text().to_owned(),
         Err(_) => match std::fs::read_to_string(&path) {
@@ -75,11 +127,11 @@ pub fn code_lenses(client: &Client, req: Request) -> Response {
             Err(_) => return Response::new_ok(req.id, Vec::<CodeLens>::new()),
         },
     };
-    let lenses = scan_formal_lenses(&text, &uri);
+    let lenses = scan_formal_lenses(&text, &uri, scope_label.as_deref());
     Response::new_ok(req.id, lenses)
 }
 
-fn scan_formal_lenses(text: &str, uri: &Uri) -> Vec<CodeLens> {
+fn scan_formal_lenses(text: &str, uri: &Uri, scope_label: Option<&str>) -> Vec<CodeLens> {
     let mut lenses = Vec::new();
     let mut in_block_comment = false;
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -98,9 +150,13 @@ fn scan_formal_lenses(text: &str, uri: &Uri) -> Vec<CodeLens> {
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
             .next()
             .filter(|s| !s.is_empty() && *s != "assume");
-        let title = match target_name {
+        let base_title = match target_name {
             Some(name) => format!("Prove {kind} {name}"),
             None => format!("Prove {kind}"),
+        };
+        let title = match scope_label {
+            Some(scope) => format!("{base_title} ({scope})"),
+            None => base_title,
         };
         let line_u32 = line_idx as u32;
         lenses.push(CodeLens {
@@ -151,8 +207,12 @@ fn strip_leading_block_comments<'a>(mut line: &'a str, in_block: &mut bool) -> &
 }
 
 /// Parses either a direct `zil/prove` request or `workspace/executeCommand` (`zil.prove`)
-/// into a background [`ProveJob`].
-pub fn prepare_prove_job(client: &Client, req: Request) -> Result<ProveJob, Response> {
+/// into a background [`ProveJob`] with a strictly unique monotonic `task_id`.
+pub fn prepare_prove_job(
+    client: &Client,
+    req: Request,
+    task_id: u64,
+) -> Result<ProveJob, Response> {
     let raw_params = if req.method == "workspace/executeCommand" {
         let Ok(exec) = serde_json::from_value::<ExecuteCommandParams>(req.params) else {
             return Err(Response::new_err(
@@ -266,6 +326,7 @@ pub fn prepare_prove_job(client: &Client, req: Request) -> Result<ProveJob, Resp
     options.prove.cancel = Some(cancel.clone());
 
     Ok(ProveJob {
+        task_id,
         id: req.id,
         entry_candidates,
         target_path,
@@ -282,6 +343,14 @@ fn companion_zil_path(path: &str) -> String {
         format!("{stem}.zil")
     } else {
         path.to_owned()
+    }
+}
+
+fn companion_zilp_path(path: &Path) -> Option<PathBuf> {
+    if path.extension().and_then(|e| e.to_str()) == Some("zil") {
+        Some(path.with_extension("zilp"))
+    } else {
+        None
     }
 }
 
@@ -313,6 +382,40 @@ fn resolve_entry_candidates(client: &Client, target_path: Option<&str>) -> Vec<S
         .collect()
 }
 
+fn collect_observed_proof_inputs(
+    report: &ProveReport,
+    input: &ProjectSnapshot,
+    max_source_bytes: usize,
+) -> Vec<(PathBuf, Option<Fingerprint>)> {
+    let view = input.view();
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for src in report.sources.values() {
+        if src.logical_path.starts_with("std.") {
+            continue;
+        }
+        let norm = zil_driver::normalize_input_path(&src.path);
+        if let Some(sidecar) = companion_zilp_path(&norm) {
+            paths.insert(sidecar);
+        }
+        paths.insert(norm);
+    }
+    for sidecar in &report.sidecar_files {
+        paths.insert(zil_driver::normalize_input_path(sidecar));
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let fp = match view.file_state(&p) {
+            InputFileState::Overlay | InputFileState::Disk => view
+                .read_file(&p, max_source_bytes)
+                .ok()
+                .map(|src| Fingerprint::of(src.text.as_bytes())),
+            InputFileState::Missing => None,
+        };
+        out.push((p, fp));
+    }
+    out
+}
+
 pub fn spawn_prover_worker(
     event_tx: SyncSender<super::Event>,
     trace: bool,
@@ -330,26 +433,30 @@ pub fn spawn_prover_worker(
                 let strict = job.options.prove.strict;
                 let target_match = job.target_path.as_deref().map(companion_zil_path);
                 let mut chosen_entry = job.entry_candidates[0].clone();
-                let mut chosen_report: Option<ProveReport> = None;
+
+                let empty_report = |status: ResultCategory| ProveReport {
+                    proved: None,
+                    diagnostics: Vec::new(),
+                    phase: zil_base::Phase::Driver,
+                    status,
+                    seconds: start.elapsed().as_secs_f64(),
+                    sidecar_files: Vec::new(),
+                    sources: BTreeMap::new(),
+                    verification_runs: 0,
+                    prover_calls: 0,
+                    external_solver_invocations: 0,
+                };
 
                 if job.cancel.is_cancelled() {
                     let completed = ProveCompleted {
+                        task_id: job.task_id,
                         id: job.id,
                         entry: chosen_entry,
                         revision: job.revision,
                         config: job.config,
-                        report: ProveReport {
-                            proved: None,
-                            diagnostics: Vec::new(),
-                            phase: zil_base::Phase::Driver,
-                            status: ResultCategory::Cancelled,
-                            seconds: 0.0,
-                            sidecar_files: Vec::new(),
-                            sources: BTreeMap::new(),
-                            verification_runs: 0,
-                            prover_calls: 0,
-                            external_solver_invocations: 0,
-                        },
+                        report: empty_report(ResultCategory::Cancelled),
+                        observed: Vec::new(),
+                        rejected_reason: None,
                         level,
                         solver,
                         strict,
@@ -365,45 +472,134 @@ pub fn spawn_prover_worker(
                     continue;
                 }
 
-                for candidate in &job.entry_candidates {
+                let covering_entries: Vec<String> = match target_match.as_deref() {
+                    None => vec![job.entry_candidates[0].clone()],
+                    Some(comp) => {
+                        let comp_path = Path::new(comp);
+                        job.entry_candidates
+                            .iter()
+                            .filter(|cand| {
+                                !job.cancel.is_cancelled()
+                                    && session.entry_covers_target(
+                                        Path::new(cand.as_str()),
+                                        &job.input,
+                                        &job.options.compile,
+                                        comp_path,
+                                    )
+                            })
+                            .cloned()
+                            .collect()
+                    }
+                };
+
+                if job.cancel.is_cancelled() {
+                    let completed = ProveCompleted {
+                        task_id: job.task_id,
+                        id: job.id,
+                        entry: chosen_entry,
+                        revision: job.revision,
+                        config: job.config,
+                        report: empty_report(ResultCategory::Cancelled),
+                        observed: Vec::new(),
+                        rejected_reason: None,
+                        level,
+                        solver,
+                        strict,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        cancelled: true,
+                    };
+                    if event_tx
+                        .send(super::Event::ProveDone(Box::new(completed)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+
+                if covering_entries.is_empty() {
+                    let target_disp = job
+                        .target_path
+                        .as_deref()
+                        .map(|p| client_path(p).into_owned())
+                        .unwrap_or_else(|| "<unknown>".to_owned());
+                    let completed = ProveCompleted {
+                        task_id: job.task_id,
+                        id: job.id,
+                        entry: chosen_entry,
+                        revision: job.revision,
+                        config: job.config,
+                        report: empty_report(ResultCategory::SafeReject),
+                        observed: Vec::new(),
+                        rejected_reason: Some(format!(
+                            "cannot prove `{target_disp}`: file is not reachable from any configured project entry"
+                        )),
+                        level,
+                        solver,
+                        strict,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        cancelled: false,
+                    };
+                    if event_tx
+                        .send(super::Event::ProveDone(Box::new(completed)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+
+                let mut chosen_report: Option<ProveReport> = None;
+                let mut observed_all: BTreeMap<PathBuf, Option<Fingerprint>> = BTreeMap::new();
+                let max_bytes = job.options.compile.limits.max_source_bytes;
+
+                for candidate in &covering_entries {
                     if job.cancel.is_cancelled() {
                         break;
                     }
                     let rep = session.prove_project(Path::new(candidate), &job.input, &job.options);
-                    let covers_target = match (&job.target_path, &target_match) {
-                        (None, _) => true,
-                        (Some(raw), Some(comp)) => {
-                            rep.sources.values().any(|s| {
-                                let p = s.path.to_string_lossy();
-                                p == raw.as_str() || p == comp.as_str()
-                            }) || rep
-                                .sidecar_files
-                                .iter()
-                                .any(|p| p.to_string_lossy() == raw.as_str())
-                        }
-                        _ => true,
+                    for (p, fp) in collect_observed_proof_inputs(&rep, &job.input, max_bytes) {
+                        observed_all.insert(p, fp);
+                    }
+                    let replace = match &chosen_report {
+                        None => true,
+                        Some(prev) => verdict_severity(&rep) > verdict_severity(prev),
                     };
-                    if chosen_report.is_none() || covers_target {
+                    if replace {
                         chosen_entry = candidate.clone();
                         chosen_report = Some(rep);
-                        if covers_target {
-                            break;
-                        }
                     }
                 }
 
-                let report = chosen_report.unwrap_or_else(|| ProveReport {
-                    proved: None,
-                    diagnostics: Vec::new(),
-                    phase: zil_base::Phase::Driver,
-                    status: ResultCategory::Cancelled,
-                    seconds: start.elapsed().as_secs_f64(),
-                    sidecar_files: Vec::new(),
-                    sources: BTreeMap::new(),
-                    verification_runs: 0,
-                    prover_calls: 0,
-                    external_solver_invocations: 0,
-                });
+                let report =
+                    chosen_report.unwrap_or_else(|| empty_report(ResultCategory::Cancelled));
+                let rejected_reason = if !job.cancel.is_cancelled()
+                    && report.status != ResultCategory::Cancelled
+                    && let (Some(raw), Some(comp)) =
+                        (job.target_path.as_deref(), target_match.as_deref())
+                {
+                    let norm_raw = zil_driver::normalize_input_path(Path::new(raw));
+                    let norm_comp = zil_driver::normalize_input_path(Path::new(comp));
+                    let covered = report.sources.values().any(|s| {
+                        let p = zil_driver::normalize_input_path(&s.path);
+                        p == norm_raw || p == norm_comp
+                    }) || report
+                        .sidecar_files
+                        .iter()
+                        .any(|p| zil_driver::normalize_input_path(p) == norm_raw);
+                    if !covered && report.proved.is_some() {
+                        Some(format!(
+                            "refusing proof attribution: `{}` was not loaded by entry `{}`",
+                            client_path(raw),
+                            client_path(&chosen_entry)
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let cancelled =
                     job.cancel.is_cancelled() || report.status == ResultCategory::Cancelled;
                 let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -412,6 +608,7 @@ pub fn spawn_prover_worker(
                         "{}",
                         json!({
                             "event": "prove",
+                            "taskId": job.task_id,
                             "entry": client_path(&chosen_entry),
                             "revision": job.revision,
                             "level": level.as_str(),
@@ -419,6 +616,7 @@ pub fn spawn_prover_worker(
                             "strict": strict,
                             "verdict": report.verdict().map(|v| v.as_str()),
                             "status": report.status.as_str(),
+                            "rejected": rejected_reason.is_some(),
                             "cancelled": cancelled,
                             "proverCalls": report.prover_calls,
                             "externalSolvers": report.external_solver_invocations,
@@ -427,11 +625,14 @@ pub fn spawn_prover_worker(
                     );
                 }
                 let completed = ProveCompleted {
+                    task_id: job.task_id,
                     id: job.id,
                     entry: chosen_entry,
                     revision: job.revision,
                     config: job.config,
                     report,
+                    observed: observed_all.into_iter().collect(),
+                    rejected_reason,
                     level,
                     solver,
                     strict,
@@ -449,47 +650,81 @@ pub fn spawn_prover_worker(
     Ok((prove_tx, handle))
 }
 
+fn verdict_severity(rep: &ProveReport) -> u8 {
+    match rep.verdict() {
+        Some(ProveVerdict::Failed) => 5,
+        None if rep.status != ResultCategory::Cancelled => 4,
+        Some(ProveVerdict::Incomplete) => 3,
+        Some(ProveVerdict::BoundedPass) => 2,
+        Some(ProveVerdict::Proved) => 1,
+        Some(ProveVerdict::Cancelled) | None => 0,
+    }
+}
+
 pub fn finish_prove(
     client: &mut Client,
     active: &mut Option<ActiveProve>,
     completed: ProveCompleted,
     send: &mut SendMessage,
 ) -> io::Result<()> {
-    let is_current_id = active.as_ref().is_some_and(|a| a.id == completed.id);
-    if is_current_id {
-        *active = None;
+    let is_current_task = active
+        .as_ref()
+        .is_some_and(|a| a.task_id == completed.task_id);
+    if !is_current_task {
+        return Ok(());
     }
+    *active = None;
 
     let cur_rev = client.scheduler.workspace.revision();
     let cur_cfg = client.scheduler.workspace.configuration();
     if completed.cancelled
-        || !is_current_id
         || completed.revision != cur_rev
         || !Arc::ptr_eq(&completed.config, &cur_cfg)
     {
-        if is_current_id {
-            send(
-                Response::new_err(
-                    completed.id,
-                    ErrorCode::RequestCanceled as i32,
-                    "formal verification cancelled".into(),
-                )
-                .into(),
-            )?;
-        }
+        send(
+            Response::new_err(
+                completed.id,
+                ErrorCode::RequestCanceled as i32,
+                "formal verification cancelled".into(),
+            )
+            .into(),
+        )?;
+        return Ok(());
+    }
+
+    if let Some(reason) = completed.rejected_reason {
+        let _ = client.clear_proof_diagnostics(send)?;
+        send(
+            Notification::new(
+                "zil/proofStatus".into(),
+                json!({
+                    "status": "Rejected",
+                    "reason": reason,
+                    "revision": completed.revision,
+                }),
+            )
+            .into(),
+        )?;
+        send(Response::new_err(completed.id, ErrorCode::InvalidParams as i32, reason).into())?;
         return Ok(());
     }
 
     let (payload, diags_by_file) = build_prove_output(client, &completed);
-    client.publish_proof_diagnostics(completed.revision, diags_by_file, send)?;
+    client.publish_proof_diagnostics(
+        completed.revision,
+        diags_by_file,
+        completed.observed,
+        send,
+    )?;
     send(Notification::new("zil/proofStatus".into(), payload.clone()).into())?;
     send(Response::new_ok(completed.id, payload).into())?;
     Ok(())
 }
 
-pub fn invalidate_proofs(
+pub fn invalidate_proofs_with_reason(
     client: &mut Client,
     active: &mut Option<ActiveProve>,
+    reason: &str,
     send: &mut SendMessage,
 ) -> io::Result<()> {
     let mut invalidated = false;
@@ -514,6 +749,7 @@ pub fn invalidate_proofs(
                 "zil/proofStatus".into(),
                 json!({
                     "status": "Invalidated",
+                    "reason": reason,
                     "revision": client.scheduler.workspace.revision(),
                 }),
             )

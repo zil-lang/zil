@@ -222,6 +222,7 @@ pub struct Client {
     pub caps: PublishDiagnosticsClientCapabilities,
     pub proof_diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     pub proof_revision: Option<u64>,
+    pub proof_observed: Vec<(std::path::PathBuf, Option<zil_base::Fingerprint>)>,
 }
 
 impl Client {
@@ -319,12 +320,14 @@ impl Client {
         &mut self,
         revision: u64,
         next: BTreeMap<String, Vec<Diagnostic>>,
+        observed: Vec<(std::path::PathBuf, Option<zil_base::Fingerprint>)>,
         send: &mut SendMessage,
     ) -> io::Result<()> {
         let mut touched: BTreeSet<String> = self.proof_diagnostics.keys().cloned().collect();
         touched.extend(next.keys().cloned());
         self.proof_diagnostics = next;
         self.proof_revision = Some(revision);
+        self.proof_observed = observed;
         for path in touched {
             self.republish_path(&path, send)?;
         }
@@ -332,14 +335,53 @@ impl Client {
     }
 
     pub(super) fn clear_proof_diagnostics(&mut self, send: &mut SendMessage) -> io::Result<bool> {
-        let had = !self.proof_diagnostics.is_empty() || self.proof_revision.is_some();
+        let had = !self.proof_diagnostics.is_empty()
+            || self.proof_revision.is_some()
+            || !self.proof_observed.is_empty();
         let touched: Vec<String> = self.proof_diagnostics.keys().cloned().collect();
         self.proof_diagnostics.clear();
         self.proof_revision = None;
+        self.proof_observed.clear();
         for path in touched {
             self.republish_path(&path, send)?;
         }
         Ok(had)
+    }
+
+    /// Checks every `.zil` and `.zilp` path observed (or probed absent) during the last
+    /// published proof against `view`. Any content change, creation, or deletion invalidates
+    /// the cached proof state.
+    pub(super) fn has_proof_input_drift(&self, view: &dyn zil_driver::InputView) -> bool {
+        if self.proof_revision.is_none() || self.proof_observed.is_empty() {
+            return false;
+        }
+        let max_bytes = self
+            .scheduler
+            .workspace
+            .configuration()
+            .limits
+            .max_source_bytes;
+        for (path, expected_fp) in &self.proof_observed {
+            match expected_fp {
+                None => {
+                    if matches!(
+                        view.file_state(path),
+                        zil_driver::InputFileState::Overlay | zil_driver::InputFileState::Disk
+                    ) {
+                        return true;
+                    }
+                }
+                Some(fp) => match view.read_file(path, max_bytes) {
+                    Ok(src) => {
+                        if zil_base::Fingerprint::of(src.text.as_bytes()) != *fp {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                },
+            }
+        }
+        false
     }
 
     fn republish_path(&self, path: &str, send: &mut SendMessage) -> io::Result<()> {
