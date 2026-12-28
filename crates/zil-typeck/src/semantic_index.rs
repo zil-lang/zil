@@ -147,6 +147,41 @@ pub struct HoverResult {
     pub container: Option<String>,
 }
 
+/// Semantic classification of a reference occurrence for safe refactoring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReferenceKind {
+    Normal,
+    /// Shorthand record literal or pattern field (`Point { x }`) acting as the field name.
+    ShorthandFieldPun,
+    /// Shorthand record literal or pattern field (`Point { x }`) acting as the local variable.
+    ShorthandLocalPun,
+    /// Desugared or synthetic reference (e.g. operator call) that must not be text-renamed.
+    Synthetic,
+}
+
+/// One semantic occurrence (declaration or reference) returned by [`SemanticIndex::references_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticReference {
+    pub file: FileId,
+    pub span: Span,
+    pub symbol: SymbolId,
+    pub is_declaration: bool,
+    pub ref_kind: ReferenceKind,
+}
+
+/// Resolved target symbol at a cursor offset for references and safe rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSymbolTarget {
+    pub origin_span: Span,
+    pub canonical_symbol: SymbolId,
+    pub record: SymbolRecord,
+    /// All equivalent symbols in the same rename/reference group (e.g., a trait method
+    /// together with all of its `impl Trait for T` implementations).
+    pub group_symbols: Vec<SymbolId>,
+    pub is_declaration: bool,
+    pub ref_kind: ReferenceKind,
+}
+
 #[derive(Clone, Debug)]
 struct ReferenceEntry {
     origin_span: Span,
@@ -155,6 +190,7 @@ struct ReferenceEntry {
     signature: Option<String>,
     instantiation: Option<GenericInstantiation>,
     is_error: bool,
+    ref_kind: ReferenceKind,
 }
 
 #[derive(Clone, Debug)]
@@ -501,6 +537,10 @@ pub struct SemanticIndex {
     top_refs_by_file: BTreeMap<FileId, Vec<ReferenceEntry>>,
     fn_fragments: BTreeMap<String, Arc<FnSemanticFragment>>,
     fn_fragments_by_file: BTreeMap<FileId, Vec<Arc<FnSemanticFragment>>>,
+    /// Maps each `impl Trait for T` method `SymbolId` to its canonical `trait Trait` method `SymbolId`.
+    trait_method_links: BTreeMap<SymbolId, SymbolId>,
+    /// Maps each explicit `import a.b as m` `SymbolKind::Import` alias to its target `SymbolKind::Module`.
+    import_alias_targets: BTreeMap<SymbolId, SymbolId>,
     completion_catalog: CompletionCatalog,
     program_sigs_fp: Fingerprint,
     /// Exact count of functions whose `FnSemanticFragment` was reused without rebuilding.
@@ -539,6 +579,7 @@ impl SemanticIndex {
             max_items,
         )
     }
+
     pub fn symbol_info(&self, id: &SymbolId) -> Option<&SymbolRecord> {
         if let Some(rec) = self.top_symbols.get(id) {
             return Some(rec);
@@ -549,6 +590,46 @@ impl SemanticIndex {
             }
         }
         None
+    }
+
+    /// All module-level / item-level symbols recorded in this index.
+    pub fn all_top_symbols(&self) -> &BTreeMap<SymbolId, SymbolRecord> {
+        &self.top_symbols
+    }
+
+    /// All local / parameter / closure symbols declared in functions overlapping `(file, byte_offset)`.
+    pub fn local_symbols_at(&self, file: FileId, byte_offset: usize) -> Vec<&SymbolRecord> {
+        let mut out = Vec::new();
+        for frag in self.frags_at(file, byte_offset) {
+            out.extend(frag.local_symbols.values());
+        }
+        out
+    }
+
+    /// Maps an `impl Trait for T` method symbol to its canonical `trait Trait` method symbol.
+    pub fn canonical_symbol(&self, id: &SymbolId) -> SymbolId {
+        self.trait_method_links
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.clone())
+    }
+
+    /// Returns all equivalent symbols in the same rename/reference group (the canonical
+    /// symbol plus any trait-impl methods linked to it).
+    pub fn equivalent_symbols(&self, canonical: &SymbolId) -> Vec<SymbolId> {
+        let canon = self.canonical_symbol(canonical);
+        let mut group = vec![canon.clone()];
+        for (impl_sym, trait_sym) in &self.trait_method_links {
+            if trait_sym == &canon && !group.contains(impl_sym) {
+                group.push(impl_sym.clone());
+            }
+        }
+        group
+    }
+
+    /// If `id` is an explicit `import ... as alias` symbol, returns the imported module `SymbolId`.
+    pub fn import_alias_target(&self, id: &SymbolId) -> Option<&SymbolId> {
+        self.import_alias_targets.get(id)
     }
 
     pub fn symbol_count(&self) -> usize {
@@ -587,23 +668,74 @@ impl SemanticIndex {
         self.symbol_info(id)
     }
 
+    fn best_ref_at<'s>(
+        &'s self,
+        file: FileId,
+        frags: &[&'s FnSemanticFragment],
+        byte_offset: usize,
+        prefer_non_synthetic: bool,
+    ) -> Option<&'s ReferenceEntry> {
+        let mut best: Option<&'s ReferenceEntry> = None;
+        let mut consider = |r: &'s ReferenceEntry| {
+            if prefer_non_synthetic && r.ref_kind == ReferenceKind::Synthetic {
+                return;
+            }
+            if !span_contains_inclusive(r.origin_span, byte_offset) {
+                return;
+            }
+            let len = span_len(r.origin_span);
+            let prio = match r.ref_kind {
+                ReferenceKind::Normal => 0u8,
+                ReferenceKind::ShorthandLocalPun => 1u8,
+                ReferenceKind::ShorthandFieldPun => 2u8,
+                ReferenceKind::Synthetic => 3u8,
+            };
+            let replace = best.is_none_or(|b| {
+                let blen = span_len(b.origin_span);
+                let bprio = match b.ref_kind {
+                    ReferenceKind::Normal => 0u8,
+                    ReferenceKind::ShorthandLocalPun => 1u8,
+                    ReferenceKind::ShorthandFieldPun => 2u8,
+                    ReferenceKind::Synthetic => 3u8,
+                };
+                len < blen || (len == blen && prio < bprio)
+            });
+            if replace {
+                best = Some(r);
+            }
+        };
+        if let Some(top) = self.top_refs_by_file.get(&file) {
+            for r in top {
+                consider(r);
+            }
+        }
+        for f in frags {
+            for r in &f.refs {
+                consider(r);
+            }
+        }
+        best
+    }
+
     /// Resolves the definition at `(file, byte_offset)`.
     pub fn definition_at(&self, file: FileId, byte_offset: usize) -> Option<DefinitionResult> {
         let frags = self.frags_at(file, byte_offset);
-        if let Some(entry) = best_tightest_across(
-            self.top_refs_by_file.get(&file).map(Vec::as_slice),
-            &frags,
-            |f| f.refs.as_slice(),
-            |r| r.origin_span,
-            byte_offset,
-        ) && let Some(sym) = self.lookup_symbol_with_frags(&entry.target, &frags)
+        if let Some(entry) = self
+            .best_ref_at(file, &frags, byte_offset, true)
+            .or_else(|| self.best_ref_at(file, &frags, byte_offset, false))
         {
-            return Some(DefinitionResult {
-                origin_span: entry.origin_span,
-                symbol: sym.id.clone(),
-                target: sym.location.clone(),
-                instantiation: entry.instantiation.clone(),
-            });
+            let target_id = self
+                .import_alias_targets
+                .get(&entry.target)
+                .unwrap_or(&entry.target);
+            if let Some(sym) = self.lookup_symbol_with_frags(target_id, &frags) {
+                return Some(DefinitionResult {
+                    origin_span: entry.origin_span,
+                    symbol: sym.id.clone(),
+                    target: sym.location.clone(),
+                    instantiation: entry.instantiation.clone(),
+                });
+            }
         }
         if let Some((span, sym_id)) = best_tightest_across(
             self.top_decls_by_file.get(&file).map(Vec::as_slice),
@@ -611,16 +743,174 @@ impl SemanticIndex {
             |f| f.decls.as_slice(),
             |(sp, _)| *sp,
             byte_offset,
-        ) && let Some(sym) = self.lookup_symbol_with_frags(sym_id, &frags)
-        {
-            return Some(DefinitionResult {
-                origin_span: *span,
-                symbol: sym.id.clone(),
-                target: sym.location.clone(),
-                instantiation: None,
-            });
+        ) {
+            let target_id = self.import_alias_targets.get(sym_id).unwrap_or(sym_id);
+            if let Some(sym) = self.lookup_symbol_with_frags(target_id, &frags) {
+                return Some(DefinitionResult {
+                    origin_span: *span,
+                    symbol: sym.id.clone(),
+                    target: sym.location.clone(),
+                    instantiation: None,
+                });
+            }
         }
         None
+    }
+
+    /// Resolves the canonical target symbol (and rename equivalence group) at `(file, byte_offset)`.
+    pub fn symbol_at(&self, file: FileId, byte_offset: usize) -> Option<ResolvedSymbolTarget> {
+        let frags = self.frags_at(file, byte_offset);
+        let best_decl = best_tightest_across(
+            self.top_decls_by_file.get(&file).map(Vec::as_slice),
+            &frags,
+            |f| f.decls.as_slice(),
+            |(sp, _)| *sp,
+            byte_offset,
+        );
+        let best_ref = self.best_ref_at(file, &frags, byte_offset, true);
+
+        let decl_len = best_decl.map(|(sp, _)| span_len(*sp)).unwrap_or(usize::MAX);
+        let ref_len = best_ref
+            .map(|r| span_len(r.origin_span))
+            .unwrap_or(usize::MAX);
+
+        if let Some((sp, sym_id)) = best_decl
+            && decl_len <= ref_len
+            && let Some(raw_sym) = self.lookup_symbol_with_frags(sym_id, &frags)
+        {
+            let canon = self.canonical_symbol(&raw_sym.id);
+            let record = self
+                .lookup_symbol_with_frags(&canon, &frags)
+                .unwrap_or(raw_sym)
+                .clone();
+            let group_symbols = self.equivalent_symbols(&canon);
+            return Some(ResolvedSymbolTarget {
+                origin_span: *sp,
+                canonical_symbol: canon,
+                record,
+                group_symbols,
+                is_declaration: true,
+                ref_kind: ReferenceKind::Normal,
+            });
+        }
+
+        if let Some(r) = best_ref
+            && let Some(raw_sym) = self.lookup_symbol_with_frags(&r.target, &frags)
+        {
+            let canon = self.canonical_symbol(&raw_sym.id);
+            let record = self
+                .lookup_symbol_with_frags(&canon, &frags)
+                .unwrap_or(raw_sym)
+                .clone();
+            let group_symbols = self.equivalent_symbols(&canon);
+            return Some(ResolvedSymbolTarget {
+                origin_span: r.origin_span,
+                canonical_symbol: canon,
+                record,
+                group_symbols,
+                is_declaration: false,
+                ref_kind: r.ref_kind,
+            });
+        }
+
+        None
+    }
+
+    /// Collects all semantic occurrences (optionally including declarations) of `canonical`
+    /// and its trait-impl equivalence group across all indexed files.
+    pub fn references_for(
+        &self,
+        canonical: &SymbolId,
+        include_declaration: bool,
+    ) -> Vec<SemanticReference> {
+        let group: HashSet<SymbolId> = self.equivalent_symbols(canonical).into_iter().collect();
+        let mut out = Vec::new();
+        let mut seen: HashSet<(FileId, usize, usize, ReferenceKind)> = HashSet::new();
+
+        let mut push_occ =
+            |span: Span, symbol: &SymbolId, is_decl: bool, ref_kind: ReferenceKind| {
+                if is_empty_span(span) || ref_kind == ReferenceKind::Synthetic {
+                    return;
+                }
+                if seen.insert((span.file, span.start, span.end, ref_kind)) {
+                    out.push(SemanticReference {
+                        file: span.file,
+                        span,
+                        symbol: symbol.clone(),
+                        is_declaration: is_decl,
+                        ref_kind,
+                    });
+                }
+            };
+
+        if include_declaration {
+            for decls in self.top_decls_by_file.values() {
+                for (sp, sym_id) in decls {
+                    if group.contains(sym_id) {
+                        push_occ(*sp, sym_id, true, ReferenceKind::Normal);
+                    }
+                }
+            }
+            for frag in self.fn_fragments.values() {
+                for (sp, sym_id) in &frag.decls {
+                    if group.contains(sym_id) {
+                        push_occ(*sp, sym_id, true, ReferenceKind::Normal);
+                    }
+                }
+            }
+        }
+
+        for refs in self.top_refs_by_file.values() {
+            for r in refs {
+                if group.contains(&r.target) {
+                    push_occ(r.origin_span, &r.target, false, r.ref_kind);
+                }
+            }
+        }
+        for frag in self.fn_fragments.values() {
+            for r in &frag.refs {
+                if group.contains(&r.target) {
+                    push_occ(r.origin_span, &r.target, false, r.ref_kind);
+                }
+            }
+        }
+
+        // If a declaration span also appeared as a reference (e.g., ref-binding pattern),
+        // keep the declaration record if `include_declaration`, or drop it if not.
+        if !include_declaration {
+            let decl_spans: HashSet<(FileId, usize, usize)> = self
+                .top_decls_by_file
+                .values()
+                .flatten()
+                .chain(self.fn_fragments.values().flat_map(|f| f.decls.iter()))
+                .filter(|(_, sym_id)| group.contains(sym_id))
+                .map(|(sp, _)| (sp.file, sp.start, sp.end))
+                .collect();
+            out.retain(|occ| !decl_spans.contains(&(occ.file, occ.span.start, occ.span.end)));
+        }
+
+        out.sort_by_key(|o| {
+            (
+                o.file.0,
+                o.span.start,
+                o.span.end,
+                !o.is_declaration,
+                o.ref_kind,
+            )
+        });
+        out
+    }
+
+    /// Resolves the target symbol at `(file, byte_offset)` and returns all its semantic references.
+    pub fn references_at(
+        &self,
+        file: FileId,
+        byte_offset: usize,
+        include_declaration: bool,
+    ) -> Option<(ResolvedSymbolTarget, Vec<SemanticReference>)> {
+        let target = self.symbol_at(file, byte_offset)?;
+        let refs = self.references_for(&target.canonical_symbol, include_declaration);
+        Some((target, refs))
     }
 
     /// Queries the inferred type, callable signature, and generic instantiation
@@ -3216,6 +3506,8 @@ struct IndexBuilder<'a, 'm> {
     fresh_budget_edges: Vec<Option<ExtractedBudgetEdges>>,
     active_frag: Option<FnSemanticFragment>,
     active_expr_tys: HashMap<Span, Ty>,
+    active_adt_record_spans: HashMap<Span, (AdtRef, u32)>,
+    active_pat_adt_spans: HashMap<Span, (AdtRef, u32)>,
     active_local_ty_scopes: Vec<(String, Span, usize, u32, Ty)>,
     active_scope_depth: u32,
     active_closure_stack: Vec<ClosureRef>,
@@ -3224,6 +3516,7 @@ struct IndexBuilder<'a, 'm> {
     index: SemanticIndex,
     /// Lookup tables from internal typeck IDs to canonical SymbolIds.
     mod_symbols: Vec<SymbolId>,
+    import_alias_symbols: HashMap<(ModIdx, String), SymbolId>,
     fn_symbols: Vec<SymbolId>,
     adt_symbols: Vec<SymbolId>,
     variant_symbols: HashMap<(AdtRef, u32), SymbolId>,
@@ -3286,6 +3579,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             fresh_budget_edges,
             active_frag: None,
             active_expr_tys: HashMap::new(),
+            active_adt_record_spans: HashMap::new(),
+            active_pat_adt_spans: HashMap::new(),
             active_local_ty_scopes: Vec::new(),
             active_scope_depth: 0,
             active_closure_stack: Vec::new(),
@@ -3296,6 +3591,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 ..SemanticIndex::default()
             },
             mod_symbols: Vec::new(),
+            import_alias_symbols: HashMap::new(),
             fn_symbols: Vec::new(),
             adt_symbols: Vec::new(),
             variant_symbols: HashMap::new(),
@@ -3318,6 +3614,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
 
     fn name_spans(&self, file: FileId) -> Option<&'m zil_syntax::SyntaxNameSpans> {
         self.file_name_spans.get(&file).copied()
+    }
+
+    fn is_shorthand_pun(&self, span: Span) -> bool {
+        self.name_spans(span.file)
+            .is_some_and(|ns| ns.shorthand_puns.contains(&span))
     }
 
     /// Exact parser-emitted identifier token span for a declaration/field/variant/param/generic.
@@ -3837,6 +4138,21 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             self.fn_symbols.push(id);
         }
 
+        // Link every `impl Trait for T` method to its canonical `trait Trait` method so
+        // semantic references and safe rename treat them as a single equivalence group.
+        for ti in &self.items.trait_impls {
+            for (method_name, fref) in &ti.methods {
+                if let Some(impl_sym) = self.fn_symbols.get(fref.0 as usize).cloned()
+                    && let Some(trait_sym) = self
+                        .trait_method_symbols
+                        .get(&(ti.trait_ref, method_name.clone()))
+                        .cloned()
+                {
+                    self.index.trait_method_links.insert(impl_sym, trait_sym);
+                }
+            }
+        }
+
         // 6. Foreign functions
         for fgn in &self.items.foreigns {
             let bare = bare_name(&fgn.name).to_owned();
@@ -4022,6 +4338,8 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             self.active_frag = Some(frag);
             self.active_expr_tys.clear();
+            self.active_adt_record_spans.clear();
+            self.active_pat_adt_spans.clear();
             self.active_local_ty_scopes.clear();
             self.active_scope_depth = 0;
             self.active_closure_stack.clear();
@@ -4048,6 +4366,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     }
                 }
             }
+            self.index_fn_post_thir_refs(fdecl, &gmap);
             self.collect_fn_ast_member_sites(fdecl);
             if let Some(active) = self.active_frag.as_mut() {
                 dedup_local_bindings(&mut active.completion.local_bindings);
@@ -4106,18 +4425,36 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: Some(format!("module {display}")),
                         instantiation: None,
                         is_error: false,
+                        ref_kind: ReferenceKind::Normal,
                     });
-                    if let Some(alias_span) = alias_span
+                    if let (Some(alias_name), Some(alias_span)) = (&imp.alias, alias_span)
                         && alias_span != origin
                     {
-                        self.add_ref(ReferenceEntry {
-                            origin_span: alias_span,
-                            target: target_sym,
-                            ty: format!("module {display}"),
-                            signature: Some(format!("module {display}")),
-                            instantiation: None,
-                            is_error: false,
-                        });
+                        let mod_path = self.mod_path(midx);
+                        let alias_id = self.next_top_symbol_id(
+                            mod_path,
+                            SymbolKind::Import,
+                            alias_name.clone(),
+                        );
+                        self.register_symbol(
+                            SymbolRecord {
+                                id: alias_id.clone(),
+                                name: alias_name.clone(),
+                                location: SymbolLocation {
+                                    file: alias_span.file,
+                                    full_span: item.span,
+                                    selection_span: alias_span,
+                                },
+                                label: format!("import {display} as {alias_name}"),
+                                ty: format!("module {display}"),
+                                container: self.mod_container(midx),
+                                mutable: false,
+                            },
+                            true,
+                        );
+                        self.import_alias_symbols
+                            .insert((midx, alias_name.clone()), alias_id.clone());
+                        self.index.import_alias_targets.insert(alias_id, target_sym);
                     }
                 }
             }
@@ -4126,9 +4463,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             ast::ItemKind::Aggregate(agg) => {
                 let gmap = self.register_generic_params(midx, &agg.name, &agg.generics, false);
+                self.index_generic_param_bounds(midx, &agg.generics, &gmap);
                 for field in &agg.fields {
                     self.index_type_ref(midx, &field.ty, &gmap);
                 }
+                self.index_scope_refs_in_span(item.span, &gmap, None);
                 if !gmap.is_empty() {
                     for method_item in &agg.methods {
                         if let ast::ItemKind::Function(mf) = &method_item.kind {
@@ -4139,6 +4478,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             ast::ItemKind::Enum(en) => {
                 let gmap = self.register_generic_params(midx, &en.name, &en.generics, false);
+                self.index_generic_param_bounds(midx, &en.generics, &gmap);
                 for v in &en.variants {
                     match &v.fields {
                         ast::VariantFields::Unit => {}
@@ -4154,12 +4494,15 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         }
                     }
                 }
+                self.index_scope_refs_in_span(item.span, &gmap, None);
             }
             ast::ItemKind::Trait(tr) => {
                 let gmap = self.register_generic_params(midx, &tr.name, &tr.generics, false);
+                self.index_generic_param_bounds(midx, &tr.generics, &gmap);
                 for b in &tr.bounds {
                     self.index_type_ref(midx, b, &gmap);
                 }
+                self.index_scope_refs_in_span(item.span, &gmap, None);
                 for member in &tr.members {
                     if let ast::ItemKind::Function(mf) = &member.kind {
                         let mut mgmap = gmap.clone();
@@ -4171,6 +4514,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         );
                         mgmap.extend(extra);
                         self.index_fn_ast_types(midx, mf, &mgmap);
+                        self.index_scope_refs_in_span(mf.span, &mgmap, None);
                     }
                 }
             }
@@ -4178,6 +4522,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 let owner = format!("impl#{impl_ord}");
                 *impl_ord += 1;
                 let gmap = self.register_generic_params(midx, &owner, &imp.generics, false);
+                self.index_generic_param_bounds(midx, &imp.generics, &gmap);
                 if let Some(tr_ty) = &imp.trait_type {
                     self.index_type_ref(midx, tr_ty, &gmap);
                 }
@@ -4190,6 +4535,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         self.index_type_ref(midx, b, &gmap);
                     }
                 }
+                self.index_scope_refs_in_span(item.span, &gmap, None);
                 if !gmap.is_empty() {
                     for member in &imp.members {
                         if let ast::ItemKind::Function(mf) = &member.kind {
@@ -4200,12 +4546,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             }
             ast::ItemKind::TypeAlias(ta) => {
                 let gmap = self.register_generic_params(midx, &ta.name, &ta.generics, false);
+                self.index_generic_param_bounds(midx, &ta.generics, &gmap);
                 for b in &ta.bounds {
                     self.index_type_ref(midx, b, &gmap);
                 }
                 if let Some(v) = &ta.value {
                     self.index_type_ref(midx, v, &gmap);
                 }
+                self.index_scope_refs_in_span(item.span, &gmap, None);
             }
             ast::ItemKind::Const(c) => {
                 let empty = HashMap::new();
@@ -4265,12 +4613,34 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         out
     }
 
+    fn index_generic_param_bounds(
+        &mut self,
+        midx: ModIdx,
+        generics: &[ast::GenericParam],
+        gmap: &HashMap<String, SymbolId>,
+    ) {
+        for g in generics {
+            match &g.kind {
+                ast::GenericParamKind::Type(bounds) => {
+                    for b in bounds {
+                        self.index_type_ref(midx, b, gmap);
+                    }
+                }
+                ast::GenericParamKind::Const(ty) => {
+                    self.index_type_ref(midx, ty, gmap);
+                }
+                ast::GenericParamKind::Scope => {}
+            }
+        }
+    }
+
     fn index_fn_ast_types(
         &mut self,
         midx: ModIdx,
         f: &ast::Function,
         gmap: &HashMap<String, SymbolId>,
     ) {
+        self.index_generic_param_bounds(midx, &f.generics, gmap);
         for p in &f.params {
             self.index_type_ref(midx, &p.ty, gmap);
         }
@@ -4441,6 +4811,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                         fdecl.ty,
                                         &adt.generic_bounds,
                                     );
+                                    let ref_kind = if self.is_shorthand_pun(fspan) {
+                                        ReferenceKind::ShorthandFieldPun
+                                    } else {
+                                        ReferenceKind::Normal
+                                    };
                                     self.add_ref(ReferenceEntry {
                                         origin_span: fspan,
                                         target: sym_id,
@@ -4448,6 +4823,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                         signature: None,
                                         instantiation: None,
                                         is_error: false,
+                                        ref_kind,
                                     });
                                 }
                             }
@@ -4580,6 +4956,29 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
     }
 
+    fn resolve_module_qualifier_symbol(
+        &self,
+        midx: ModIdx,
+        ident: &str,
+    ) -> Option<(SymbolId, String)> {
+        if let Some(alias_sym) = self.import_alias_symbols.get(&(midx, ident.to_owned())) {
+            let mname = self
+                .index
+                .import_alias_targets
+                .get(alias_sym)
+                .map(|m| m.qualified_name.clone())
+                .unwrap_or_else(|| ident.to_owned());
+            return Some((alias_sym.clone(), mname));
+        }
+        let target_mod = self
+            .items
+            .modules
+            .get(midx.0 as usize)
+            .and_then(|ms| ms.imports.get(ident).copied())?;
+        let msym = self.mod_symbols.get(target_mod.0 as usize).cloned()?;
+        Some((msym, self.mod_path(target_mod)))
+    }
+
     fn index_type_ref(
         &mut self,
         midx: ModIdx,
@@ -4612,20 +5011,16 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             signature: None,
                             instantiation: None,
                             is_error: false,
+                            ref_kind: ReferenceKind::Normal,
                         });
                         return;
                     }
                 } else if path.len() >= 2 {
-                    // Record module qualifier reference (`model` in `model.Point`).
-                    if let Some(target_mod) = self
-                        .items
-                        .modules
-                        .get(midx.0 as usize)
-                        .and_then(|ms| ms.imports.get(&path[0]).copied())
-                        && let Some(msym) = self.mod_symbols.get(target_mod.0 as usize).cloned()
+                    // Record module qualifier / import alias reference (`model` in `model.Point`).
+                    if let Some((msym, mname)) =
+                        self.resolve_module_qualifier_symbol(midx, &path[0])
                     {
                         let mspan = seg_spans.first().copied().unwrap_or(ty_ref.span);
-                        let mname = self.mod_path(target_mod);
                         self.add_ref(ReferenceEntry {
                             origin_span: mspan,
                             target: msym,
@@ -4633,6 +5028,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             signature: Some(format!("module {mname}")),
                             instantiation: None,
                             is_error: false,
+                            ref_kind: ReferenceKind::Normal,
                         });
                     }
                 }
@@ -4653,6 +5049,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: None,
                         is_error: false,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -4689,15 +5086,31 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         self.index_type_ref(midx, t, gmap);
                     }
                 }
+                let seg_spans = self
+                    .name_spans(ty_ref.span.file)
+                    .and_then(|ns| ns.type_path_spans.get(&ty_ref.span))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if path.len() >= 2
+                    && let Some((msym, mname)) =
+                        self.resolve_module_qualifier_symbol(midx, &path[0])
+                {
+                    let mspan = seg_spans.first().copied().unwrap_or(ty_ref.span);
+                    self.add_ref(ReferenceEntry {
+                        origin_span: mspan,
+                        target: msym,
+                        ty: format!("module {mname}"),
+                        signature: Some(format!("module {mname}")),
+                        instantiation: None,
+                        is_error: false,
+                        ref_kind: ReferenceKind::Normal,
+                    });
+                }
                 if let Some(item_ref) = self.items.lookup_item(midx, path)
                     && let Some(target_sym) = self.symbol_for_item_ref(item_ref)
                 {
                     let last = path.last().map(String::as_str).unwrap_or("");
-                    let span = self
-                        .name_spans(ty_ref.span.file)
-                        .and_then(|ns| ns.type_path_spans.get(&ty_ref.span))
-                        .and_then(|segs| segs.last().copied())
-                        .unwrap_or(ty_ref.span);
+                    let span = seg_spans.last().copied().unwrap_or(ty_ref.span);
                     self.add_ref(ReferenceEntry {
                         origin_span: span,
                         target: target_sym,
@@ -4705,6 +5118,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: None,
                         is_error: false,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -4836,13 +5250,20 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     if let Some(rec) = self.lookup_symbol(sym_id).cloned()
                         && pat.span != rec.location.selection_span
                     {
+                        let origin_span = self.decl_span(pat.span);
+                        let ref_kind = if self.is_shorthand_pun(origin_span) {
+                            ReferenceKind::ShorthandLocalPun
+                        } else {
+                            ReferenceKind::Normal
+                        };
                         self.add_ref(ReferenceEntry {
-                            origin_span: self.decl_span(pat.span),
+                            origin_span,
                             target: sym_id.clone(),
                             ty: ty_str,
                             signature: None,
                             instantiation: None,
                             is_error: ty_contains_error(self.types, pat.ty),
+                            ref_kind,
                         });
                     }
                 }
@@ -4863,6 +5284,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 args,
                 fields,
             } => {
+                if !is_empty_span(pat.span) {
+                    self.active_pat_adt_spans.insert(pat.span, (*adt, *variant));
+                }
                 let adt_decl = self.items.adt(*adt);
                 let target_sym = if adt_decl.kind == AdtKind::Enum {
                     self.variant_symbols
@@ -4897,6 +5321,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                             signature: None,
                             instantiation: inst.clone(),
                             is_error: ty_contains_error(self.types, pat.ty),
+                            ref_kind: ReferenceKind::Normal,
                         });
                     }
                     let span = seg_spans.last().copied().unwrap_or(pat.span);
@@ -4907,6 +5332,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: inst,
                         is_error: ty_contains_error(self.types, pat.ty),
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
                 for p in fields {
@@ -4942,6 +5368,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         match &expr.kind {
             ExprKind::Local(lid) => {
                 if let Some(Some(sym_id)) = local_symbols.get(lid.0 as usize) {
+                    let ref_kind = if self.is_shorthand_pun(expr.span) {
+                        ReferenceKind::ShorthandLocalPun
+                    } else {
+                        ReferenceKind::Normal
+                    };
                     self.add_ref(ReferenceEntry {
                         origin_span: expr.span,
                         target: sym_id.clone(),
@@ -4949,6 +5380,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: None,
                         is_error: is_err,
+                        ref_kind,
                     });
                 }
             }
@@ -4958,6 +5390,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         .lookup_symbol(sym_id)
                         .map(|s| s.ty.clone())
                         .unwrap_or(ty_str);
+                    let ref_kind = if self.is_shorthand_pun(expr.span) {
+                        ReferenceKind::ShorthandLocalPun
+                    } else {
+                        ReferenceKind::Normal
+                    };
                     self.add_ref(ReferenceEntry {
                         origin_span: expr.span,
                         target: sym_id.clone(),
@@ -4965,6 +5402,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: None,
                         is_error: is_err,
+                        ref_kind,
                     });
                 }
             }
@@ -5002,6 +5440,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         )),
                         instantiation: inst,
                         is_error: is_err,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -5038,6 +5477,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     Some((type_args, &fdecl.generics)),
                 );
                 if let Some(sym_id) = self.fn_symbols.get(callee.0 as usize).cloned() {
+                    let has_explicit_call = self
+                        .name_spans(expr.span.file)
+                        .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
                     let (origin, qual_span) = self.call_target_and_qualifier(expr.span);
                     if !has_self_receiver && let Some(qspan) = qual_span {
                         self.index_qualifier_span(fdecl.module, callee_decl, qspan);
@@ -5049,6 +5491,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: Some(sig),
                         instantiation: inst,
                         is_error: is_err,
+                        ref_kind: if has_explicit_call {
+                            ReferenceKind::Normal
+                        } else {
+                            ReferenceKind::Synthetic
+                        },
                     });
                 }
             }
@@ -5079,6 +5526,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: Some(sig),
                         instantiation: inst,
                         is_error: is_err,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -5098,6 +5546,9 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     .get(&(*trait_ref, method.clone()))
                     .cloned()
                 {
+                    let has_explicit_call = self
+                        .name_spans(expr.span.file)
+                        .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
                     let (origin, _) = self.call_target_and_qualifier(expr.span);
                     let mut all_args = Vec::with_capacity(trait_args.len() + method_args.len());
                     for t in trait_args.iter().chain(method_args.iter()) {
@@ -5122,6 +5573,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: sig,
                         instantiation: inst,
                         is_error: is_err,
+                        ref_kind: if has_explicit_call {
+                            ReferenceKind::Normal
+                        } else {
+                            ReferenceKind::Synthetic
+                        },
                     });
                 }
             }
@@ -5139,6 +5595,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: sig,
                         instantiation: None,
                         is_error: is_err,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -5153,6 +5610,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: sig,
                         instantiation: None,
                         is_error: is_err,
+                        ref_kind: ReferenceKind::Normal,
                     });
                 }
             }
@@ -5163,6 +5621,10 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 fields,
                 ..
             } => {
+                if !is_empty_span(expr.span) {
+                    self.active_adt_record_spans
+                        .insert(expr.span, (*adt, *variant));
+                }
                 for f in fields {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, f);
                 }
@@ -5199,19 +5661,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                     signature: None,
                                     instantiation: inst.clone(),
                                     is_error: is_err,
+                                    ref_kind: ReferenceKind::Normal,
                                 });
                             }
                             if qsegs.len() >= 2
                                 && let Some((mspan, mname_tok)) = qsegs.first().copied()
-                                && let Some(target_mod) = self
-                                    .items
-                                    .modules
-                                    .get(fdecl.module.0 as usize)
-                                    .and_then(|ms| ms.imports.get(mname_tok).copied())
-                                && let Some(msym) =
-                                    self.mod_symbols.get(target_mod.0 as usize).cloned()
+                                && let Some((msym, mname)) =
+                                    self.resolve_module_qualifier_symbol(fdecl.module, mname_tok)
                             {
-                                let mname = self.mod_path(target_mod);
                                 self.add_ref(ReferenceEntry {
                                     origin_span: mspan,
                                     target: msym,
@@ -5219,17 +5676,13 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                     signature: Some(format!("module {mname}")),
                                     instantiation: None,
                                     is_error: false,
+                                    ref_kind: ReferenceKind::Normal,
                                 });
                             }
                         } else if let Some((mspan, mname_tok)) = qsegs.first().copied()
-                            && let Some(target_mod) = self
-                                .items
-                                .modules
-                                .get(fdecl.module.0 as usize)
-                                .and_then(|ms| ms.imports.get(mname_tok).copied())
-                            && let Some(msym) = self.mod_symbols.get(target_mod.0 as usize).cloned()
+                            && let Some((msym, mname)) =
+                                self.resolve_module_qualifier_symbol(fdecl.module, mname_tok)
                         {
-                            let mname = self.mod_path(target_mod);
                             self.add_ref(ReferenceEntry {
                                 origin_span: mspan,
                                 target: msym,
@@ -5237,9 +5690,14 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                                 signature: Some(format!("module {mname}")),
                                 instantiation: None,
                                 is_error: false,
+                                ref_kind: ReferenceKind::Normal,
                             });
                         }
                     }
+                    let has_explicit_head = origin != expr.span
+                        || self
+                            .name_spans(expr.span.file)
+                            .is_some_and(|ns| ns.record_types.contains_key(&expr.span));
                     self.add_ref(ReferenceEntry {
                         origin_span: origin,
                         target: sym_id,
@@ -5247,6 +5705,11 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         signature: None,
                         instantiation: inst,
                         is_error: is_err,
+                        ref_kind: if has_explicit_head {
+                            ReferenceKind::Normal
+                        } else {
+                            ReferenceKind::Synthetic
+                        },
                     });
                 }
             }
@@ -5506,13 +5969,49 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 closure: head,
                 args,
                 ..
-            }
-            | ExprKind::DynCall {
-                object: head, args, ..
             } => {
                 self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, head);
                 for a in args {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, a);
+                }
+            }
+            ExprKind::DynCall {
+                object: head,
+                slot,
+                args,
+            } => {
+                self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, head);
+                for a in args {
+                    self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, a);
+                }
+                let trait_ref = self.peel_dyn_trait_ref(head.ty);
+                if let Some(tr_ref) = trait_ref {
+                    let tr = self.items.trait_decl(tr_ref);
+                    if let Some(mdecl) = tr.methods.get(*slot as usize)
+                        && let Some(sym_id) = self
+                            .trait_method_symbols
+                            .get(&(tr_ref, mdecl.name.clone()))
+                            .cloned()
+                    {
+                        let has_explicit_call = self
+                            .name_spans(expr.span.file)
+                            .is_some_and(|ns| ns.call_callees.contains_key(&expr.span));
+                        let (origin, _) = self.call_target_and_qualifier(expr.span);
+                        let sig = self.lookup_symbol(&sym_id).map(|s| s.label.clone());
+                        self.add_ref(ReferenceEntry {
+                            origin_span: origin,
+                            target: sym_id,
+                            ty: ty_str,
+                            signature: sig,
+                            instantiation: None,
+                            is_error: is_err,
+                            ref_kind: if has_explicit_call {
+                                ReferenceKind::Normal
+                            } else {
+                                ReferenceKind::Synthetic
+                            },
+                        });
+                    }
                 }
             }
             ExprKind::Intrinsic { args, .. }
@@ -5566,8 +6065,27 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     self.index_thir_expr(fref, fdecl, thir, local_symbols, capture_symbols, e);
                 }
             }
+            ExprKind::ConstGeneric(idx) => {
+                if let Some(g) = fdecl.generics.get(*idx as usize)
+                    && let Some(frag) = self.active_frag.as_ref()
+                    && let Some(sym) = frag
+                        .local_symbols
+                        .values()
+                        .find(|s| s.id.kind == SymbolKind::GenericParam && s.name == g.name)
+                        .map(|s| s.id.clone())
+                {
+                    self.add_ref(ReferenceEntry {
+                        origin_span: expr.span,
+                        target: sym,
+                        ty: ty_str,
+                        signature: None,
+                        instantiation: None,
+                        is_error: is_err,
+                        ref_kind: ReferenceKind::Normal,
+                    });
+                }
+            }
             ExprKind::Lit(_)
-            | ExprKind::ConstGeneric(_)
             | ExprKind::StaticUtf(_)
             | ExprKind::ScopeArenaNew { .. }
             | ExprKind::ScopeArenaReset { .. }
@@ -5576,6 +6094,570 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
             | ExprKind::ClosureFnRef(_)
             | ExprKind::Continue(_)
             | ExprKind::Trap => {}
+        }
+    }
+
+    fn peel_dyn_trait_ref(&self, mut ty: Ty) -> Option<TraitRef> {
+        for _ in 0..4 {
+            match self.types.data(ty) {
+                TyData::Dyn { trait_ref, .. } | TyData::BoxDyn { trait_ref, .. } => {
+                    return Some(*trait_ref);
+                }
+                TyData::Ref { pointee, .. } | TyData::ScopePtr { pointee, .. } => {
+                    ty = *pointee;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn index_scope_refs_in_span(
+        &mut self,
+        owner_span: Span,
+        gmap: &HashMap<String, SymbolId>,
+        local_name_map: Option<&HashMap<String, SymbolId>>,
+    ) {
+        let Some(ns) = self.name_spans(owner_span.file) else {
+            return;
+        };
+        let matching: Vec<(String, Span)> = ns
+            .scope_refs
+            .iter()
+            .filter_map(|(path, spans)| {
+                let first_name = path.first()?;
+                let first_span = *spans.first()?;
+                if first_span.file == owner_span.file
+                    && first_span.start >= owner_span.start
+                    && first_span.end <= owner_span.end
+                {
+                    Some((first_name.clone(), first_span))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (name, span) in matching {
+            let target = gmap
+                .get(&name)
+                .cloned()
+                .or_else(|| local_name_map.and_then(|m| m.get(&name).cloned()));
+            if let Some(sym_id) = target {
+                let ty = self
+                    .lookup_symbol(&sym_id)
+                    .map(|s| s.ty.clone())
+                    .unwrap_or_else(|| format!("@{name}"));
+                self.add_ref(ReferenceEntry {
+                    origin_span: span,
+                    target: sym_id,
+                    ty,
+                    signature: None,
+                    instantiation: None,
+                    is_error: false,
+                    ref_kind: ReferenceKind::Normal,
+                });
+            }
+        }
+    }
+
+    fn index_fn_post_thir_refs(&mut self, fdecl: &FnDecl<'a>, gmap: &HashMap<String, SymbolId>) {
+        // Build local scope-variable map (params/locals in this function) for `@w` / `serial @w` / `x@p`.
+        let local_name_map: HashMap<String, SymbolId> = self
+            .active_frag
+            .as_ref()
+            .map(|frag| {
+                frag.local_symbols
+                    .values()
+                    .filter(|s| matches!(s.id.kind, SymbolKind::Param | SymbolKind::Local))
+                    .map(|s| (s.name.clone(), s.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.index_scope_refs_in_span(fdecl.ast.span, gmap, Some(&local_name_map));
+
+        // Walk AST body to cover inferred record literals `.{ x: 1 }`, enum record variants
+        // `E.V { x: 1 }`, record pattern fields `Point { x: a }` / `Point { x }`, and module `const`s.
+        let existing_ref_spans: HashSet<Span> = self
+            .active_frag
+            .as_ref()
+            .map(|f| f.refs.iter().map(|r| r.origin_span).collect())
+            .unwrap_or_default();
+        match &fdecl.ast.body {
+            ast::FunctionBody::Block(b) => {
+                self.walk_block_post_thir(fdecl.module, b, &local_name_map, &existing_ref_spans);
+            }
+            ast::FunctionBody::Expression(e) => {
+                self.walk_expr_post_thir(fdecl.module, e, &local_name_map, &existing_ref_spans);
+            }
+            ast::FunctionBody::Declaration => {}
+        }
+    }
+
+    fn walk_block_post_thir(
+        &mut self,
+        midx: ModIdx,
+        block: &ast::Block,
+        local_name_map: &HashMap<String, SymbolId>,
+        existing_ref_spans: &HashSet<Span>,
+    ) {
+        for stmt in &block.statements {
+            match &stmt.kind {
+                ast::StmtKind::Binding { pattern, value, .. } => {
+                    self.walk_pat_post_thir(midx, pattern);
+                    self.walk_expr_post_thir(midx, value, local_name_map, existing_ref_spans);
+                }
+                ast::StmtKind::Assign { target, value, .. }
+                | ast::StmtKind::CoalesceAssign { target, value }
+                | ast::StmtKind::XorAssign { target, value } => {
+                    self.walk_expr_post_thir(midx, target, local_name_map, existing_ref_spans);
+                    self.walk_expr_post_thir(midx, value, local_name_map, existing_ref_spans);
+                }
+                ast::StmtKind::Discard(e) | ast::StmtKind::Expression { expr: e, .. } => {
+                    self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                }
+                ast::StmtKind::Defer(b) => {
+                    self.walk_block_post_thir(midx, b, local_name_map, existing_ref_spans);
+                }
+                ast::StmtKind::Empty | ast::StmtKind::Meta(_) => {}
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.walk_expr_post_thir(midx, tail, local_name_map, existing_ref_spans);
+        }
+    }
+
+    fn walk_pat_post_thir(&mut self, midx: ModIdx, pat: &ast::Pattern) {
+        match &pat.kind {
+            ast::PatternKind::RecordConstructor { path, fields, .. } => {
+                let resolved = self
+                    .active_pat_adt_spans
+                    .get(&pat.span)
+                    .copied()
+                    .or_else(|| {
+                        if let Some(adt_ref) = self.items.resolve_adt_of(midx, path, self.types) {
+                            Some((adt_ref, 0))
+                        } else if path.len() >= 2 {
+                            let adt_ref = self.items.resolve_adt_of(
+                                midx,
+                                &path[..path.len() - 1],
+                                self.types,
+                            )?;
+                            let vname = path.last()?;
+                            let vi = self
+                                .items
+                                .adt(adt_ref)
+                                .variants
+                                .iter()
+                                .position(|v| &v.name == vname)?;
+                            Some((adt_ref, vi as u32))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((adt_ref, variant_idx)) = resolved {
+                    let adt = self.items.adt(adt_ref);
+                    if let Some(v) = adt.variants.get(variant_idx as usize) {
+                        for f in fields {
+                            if let Some((fi, fdecl)) = v
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, fd)| fd.name == f.name)
+                                && let Some(sym_id) = self
+                                    .field_symbols
+                                    .get(&(adt_ref, variant_idx, fi as u32))
+                                    .cloned()
+                            {
+                                let fspan = self.decl_span(f.span);
+                                let fty = format_ty(
+                                    self.items,
+                                    self.types,
+                                    fdecl.ty,
+                                    &adt.generic_bounds,
+                                );
+                                let ref_kind = if self.is_shorthand_pun(fspan) {
+                                    ReferenceKind::ShorthandFieldPun
+                                } else {
+                                    ReferenceKind::Normal
+                                };
+                                self.add_ref(ReferenceEntry {
+                                    origin_span: fspan,
+                                    target: sym_id,
+                                    ty: fty,
+                                    signature: None,
+                                    instantiation: None,
+                                    is_error: false,
+                                    ref_kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                for f in fields {
+                    self.walk_pat_post_thir(midx, &f.pattern);
+                }
+            }
+            ast::PatternKind::Constructor { arguments, .. } => {
+                for p in arguments {
+                    self.walk_pat_post_thir(midx, p);
+                }
+            }
+            ast::PatternKind::Tuple(fields) => {
+                for p in fields {
+                    self.walk_pat_post_thir(midx, p);
+                }
+            }
+            ast::PatternKind::BindRef { pattern, .. }
+            | ast::PatternKind::BindSome { pattern }
+            | ast::PatternKind::Deref { pattern, .. }
+            | ast::PatternKind::ErrorArm { pattern, .. } => {
+                self.walk_pat_post_thir(midx, pattern);
+            }
+            ast::PatternKind::Wildcard
+            | ast::PatternKind::Name(_)
+            | ast::PatternKind::Literal(_) => {}
+        }
+    }
+
+    fn walk_expr_post_thir(
+        &mut self,
+        midx: ModIdx,
+        expr: &ast::Expr,
+        local_name_map: &HashMap<String, SymbolId>,
+        existing_ref_spans: &HashSet<Span>,
+    ) {
+        match &expr.kind {
+            ast::ExprKind::Record { ty, base, fields } => {
+                // Handle inferred record literals `.{ x: 1 }` and enum record variants `E.V { x: 1 }`
+                // that AST-only `index_expr_ast_types` could not resolve.
+                if let Some(&(adt_ref, variant_idx)) = self.active_adt_record_spans.get(&expr.span)
+                {
+                    let adt = self.items.adt(adt_ref);
+                    if let Some(v) = adt.variants.get(variant_idx as usize) {
+                        for f in fields {
+                            let fspan = self.decl_span(f.span);
+                            // Skip if AST-only pass already emitted this field reference on variant 0.
+                            if ty.is_some()
+                                && variant_idx == 0
+                                && existing_ref_spans.contains(&fspan)
+                            {
+                                continue;
+                            }
+                            if let Some((fi, fdecl)) = v
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, fd)| fd.name == f.name)
+                                && let Some(sym_id) = self
+                                    .field_symbols
+                                    .get(&(adt_ref, variant_idx, fi as u32))
+                                    .cloned()
+                            {
+                                let fty = format_ty(
+                                    self.items,
+                                    self.types,
+                                    fdecl.ty,
+                                    &adt.generic_bounds,
+                                );
+                                let ref_kind = if self.is_shorthand_pun(fspan) {
+                                    ReferenceKind::ShorthandFieldPun
+                                } else {
+                                    ReferenceKind::Normal
+                                };
+                                self.add_ref(ReferenceEntry {
+                                    origin_span: fspan,
+                                    target: sym_id,
+                                    ty: fty,
+                                    signature: None,
+                                    instantiation: None,
+                                    is_error: false,
+                                    ref_kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = ty {
+                    self.walk_expr_post_thir(midx, t, local_name_map, existing_ref_spans);
+                }
+                for f in fields {
+                    if let Some(v) = &f.value {
+                        self.walk_expr_post_thir(midx, v, local_name_map, existing_ref_spans);
+                    }
+                }
+                if let Some(b) = base {
+                    self.walk_expr_post_thir(midx, b, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Name(name) => {
+                if !existing_ref_spans.contains(&expr.span)
+                    && !local_name_map.contains_key(name)
+                    && let Some(ItemRef::Const(cref)) =
+                        self.items.lookup_item(midx, std::slice::from_ref(name))
+                    && let Some(sym_id) = self.const_symbols.get(cref.0 as usize).cloned()
+                {
+                    let ty = self
+                        .lookup_symbol(&sym_id)
+                        .map(|s| s.ty.clone())
+                        .unwrap_or_default();
+                    self.add_ref(ReferenceEntry {
+                        origin_span: expr.span,
+                        target: sym_id,
+                        ty,
+                        signature: None,
+                        instantiation: None,
+                        is_error: false,
+                        ref_kind: ReferenceKind::Normal,
+                    });
+                }
+            }
+            ast::ExprKind::Member { object, member } => {
+                let mspan = self.member_span(expr.span);
+                if !existing_ref_spans.contains(&mspan)
+                    && let ast::MemberName::Name(member_name) = member
+                    && let ast::ExprKind::Name(mod_alias) = &object.kind
+                    && let Some(ItemRef::Const(cref)) = self
+                        .items
+                        .lookup_item(midx, &[mod_alias.clone(), member_name.clone()])
+                    && let Some(sym_id) = self.const_symbols.get(cref.0 as usize).cloned()
+                {
+                    if let Some((msym, mname)) =
+                        self.resolve_module_qualifier_symbol(midx, mod_alias)
+                    {
+                        self.add_ref(ReferenceEntry {
+                            origin_span: object.span,
+                            target: msym,
+                            ty: format!("module {mname}"),
+                            signature: Some(format!("module {mname}")),
+                            instantiation: None,
+                            is_error: false,
+                            ref_kind: ReferenceKind::Normal,
+                        });
+                    }
+                    let ty = self
+                        .lookup_symbol(&sym_id)
+                        .map(|s| s.ty.clone())
+                        .unwrap_or_default();
+                    self.add_ref(ReferenceEntry {
+                        origin_span: mspan,
+                        target: sym_id,
+                        ty,
+                        signature: None,
+                        instantiation: None,
+                        is_error: false,
+                        ref_kind: ReferenceKind::Normal,
+                    });
+                } else {
+                    self.walk_expr_post_thir(midx, object, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Block { block: b, .. }
+            | ast::ExprKind::Unsafe(b)
+            | ast::ExprKind::SyncBlock { block: b }
+            | ast::ExprKind::Loop { body: b, .. }
+            | ast::ExprKind::Merge { body: b, .. }
+            | ast::ExprKind::SerialBlock { body: b, .. }
+            | ast::ExprKind::MetaBlock { block: b, .. } => {
+                self.walk_block_post_thir(midx, b, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) => {
+                        self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                    }
+                    ast::Condition::Let { pattern, value } => {
+                        self.walk_pat_post_thir(midx, pattern);
+                        self.walk_expr_post_thir(midx, value, local_name_map, existing_ref_spans);
+                    }
+                }
+                self.walk_block_post_thir(midx, then_body, local_name_map, existing_ref_spans);
+                if let Some(eb) = else_body {
+                    self.walk_expr_post_thir(midx, eb, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::While {
+                condition, body, ..
+            } => {
+                match condition.as_ref() {
+                    ast::Condition::Expression(e) => {
+                        self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                    }
+                    ast::Condition::Let { pattern, value } => {
+                        self.walk_pat_post_thir(midx, pattern);
+                        self.walk_expr_post_thir(midx, value, local_name_map, existing_ref_spans);
+                    }
+                }
+                self.walk_block_post_thir(midx, body, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::For {
+                pattern,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_pat_post_thir(midx, pattern);
+                self.walk_expr_post_thir(midx, iterable, local_name_map, existing_ref_spans);
+                self.walk_block_post_thir(midx, body, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::Match { value, arms } => {
+                self.walk_expr_post_thir(midx, value, local_name_map, existing_ref_spans);
+                for arm in arms {
+                    self.walk_pat_post_thir(midx, &arm.pattern);
+                    if let Some(g) = &arm.guard {
+                        self.walk_expr_post_thir(midx, g, local_name_map, existing_ref_spans);
+                    }
+                    self.walk_expr_post_thir(midx, &arm.body, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Closure { body, .. } => {
+                self.walk_expr_post_thir(midx, body, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::Call { callee, arguments } => {
+                self.walk_expr_post_thir(midx, callee, local_name_map, existing_ref_spans);
+                for a in arguments {
+                    self.walk_expr_post_thir(midx, &a.value, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::TypeApply { callee, .. } => {
+                self.walk_expr_post_thir(midx, callee, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::Binary { left, right, .. }
+            | ast::ExprKind::Xor { left, right }
+            | ast::ExprKind::Coalesce {
+                expr: left,
+                else_expr: right,
+            }
+            | ast::ExprKind::Pipeline {
+                input: left,
+                target: right,
+            }
+            | ast::ExprKind::Index {
+                object: left,
+                index: right,
+            }
+            | ast::ExprKind::ArrayRepeat {
+                value: left,
+                length: right,
+            } => {
+                self.walk_expr_post_thir(midx, left, local_name_map, existing_ref_spans);
+                self.walk_expr_post_thir(midx, right, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::Not { expr: e }
+            | ast::ExprKind::Neg { expr: e }
+            | ast::ExprKind::Borrow { expr: e, .. }
+            | ast::ExprKind::AddrOf { expr: e, .. }
+            | ast::ExprKind::Deref { expr: e }
+            | ast::ExprKind::Place { expr: e, .. }
+            | ast::ExprKind::Propagate { expr: e }
+            | ast::ExprKind::NumericCast { expr: e, .. }
+            | ast::ExprKind::Ascribed { value: e, .. }
+            | ast::ExprKind::Group(e)
+            | ast::ExprKind::MetaEval(e)
+            | ast::ExprKind::MetaSplice(e) => {
+                self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+            }
+            ast::ExprKind::OptionalChain {
+                expr: base,
+                postfix,
+            } => {
+                self.walk_expr_post_thir(midx, base, local_name_map, existing_ref_spans);
+                for step in postfix {
+                    match step {
+                        ast::ChainStep::Index { index, .. } => {
+                            self.walk_expr_post_thir(
+                                midx,
+                                index,
+                                local_name_map,
+                                existing_ref_spans,
+                            );
+                        }
+                        ast::ChainStep::Slice { start, end, .. } => {
+                            if let Some(s) = start {
+                                self.walk_expr_post_thir(
+                                    midx,
+                                    s,
+                                    local_name_map,
+                                    existing_ref_spans,
+                                );
+                            }
+                            if let Some(e) = end {
+                                self.walk_expr_post_thir(
+                                    midx,
+                                    e,
+                                    local_name_map,
+                                    existing_ref_spans,
+                                );
+                            }
+                        }
+                        ast::ChainStep::Call { arguments, .. } => {
+                            for a in arguments {
+                                self.walk_expr_post_thir(
+                                    midx,
+                                    &a.value,
+                                    local_name_map,
+                                    existing_ref_spans,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ast::ExprKind::Go { body, .. } => match body {
+                ast::GoBody::Expr(e) => {
+                    self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                }
+                ast::GoBody::Block(b) => {
+                    self.walk_block_post_thir(midx, b, local_name_map, existing_ref_spans);
+                }
+            },
+            ast::ExprKind::Tuple(elems) | ast::ExprKind::Array(elems) => {
+                for e in elems {
+                    self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Slice {
+                object, start, end, ..
+            } => {
+                self.walk_expr_post_thir(midx, object, local_name_map, existing_ref_spans);
+                if let Some(s) = start {
+                    self.walk_expr_post_thir(midx, s, local_name_map, existing_ref_spans);
+                }
+                if let Some(e) = end {
+                    self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Return(opt) | ast::ExprKind::Break { value: opt, .. } => {
+                if let Some(e) = opt {
+                    self.walk_expr_post_thir(midx, e, local_name_map, existing_ref_spans);
+                }
+            }
+            ast::ExprKind::Select { arms } => {
+                for arm in arms {
+                    self.walk_pat_post_thir(midx, &arm.pattern);
+                    self.walk_expr_post_thir(
+                        midx,
+                        &arm.candidate,
+                        local_name_map,
+                        existing_ref_spans,
+                    );
+                    self.walk_expr_post_thir(
+                        midx,
+                        &arm.handler,
+                        local_name_map,
+                        existing_ref_spans,
+                    );
+                }
+            }
+            ast::ExprKind::Literal(_)
+            | ast::ExprKind::ReceiverMember(_)
+            | ast::ExprKind::Continue(_)
+            | ast::ExprKind::Quote { .. }
+            | ast::ExprKind::SyntaxExt { .. } => {}
         }
     }
 
@@ -5591,14 +6673,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
         }
         let (first_span, first_ident) = segs[0];
         // Check imported module alias (`model` in `model.value()` or `model.Pair.new()`).
-        if let Some(target_mod) = self
-            .items
-            .modules
-            .get(caller_mod.0 as usize)
-            .and_then(|ms| ms.imports.get(first_ident).copied())
-            && let Some(msym) = self.mod_symbols.get(target_mod.0 as usize).cloned()
-        {
-            let mname = self.mod_path(target_mod);
+        if let Some((msym, mname)) = self.resolve_module_qualifier_symbol(caller_mod, first_ident) {
             self.add_ref(ReferenceEntry {
                 origin_span: first_span,
                 target: msym,
@@ -5606,6 +6681,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 signature: Some(format!("module {mname}")),
                 instantiation: None,
                 is_error: false,
+                ref_kind: ReferenceKind::Normal,
             });
             if segs.len() == 1 {
                 return;
@@ -5628,6 +6704,7 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                 signature: None,
                 instantiation: None,
                 is_error: false,
+                ref_kind: ReferenceKind::Normal,
             });
         }
     }

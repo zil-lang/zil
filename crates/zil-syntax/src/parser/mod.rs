@@ -521,6 +521,18 @@ impl Parser<'_> {
             ns.pattern_path_spans.insert(pat_span, seg_spans);
         }
     }
+    #[inline]
+    pub(super) fn record_scope_ref(&mut self, path: Vec<String>, spans: Vec<Span>) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.scope_refs.push((path, spans));
+        }
+    }
+    #[inline]
+    pub(super) fn record_shorthand_pun(&mut self, name_span: Span) {
+        if let Some(ns) = self.name_spans.as_mut() {
+            ns.shorthand_puns.insert(name_span);
+        }
+    }
     fn recover(&mut self, before: usize, in_block: bool) {
         // Keep a closing brace for its owner; otherwise make progress and stop at
         // a complete separator. Skipped text remains in the lossless token tape.

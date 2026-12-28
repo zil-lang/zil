@@ -13,6 +13,7 @@ pub mod input_view;
 mod project_manifest;
 #[cfg(feature = "formal")]
 pub mod prove;
+pub mod refactor;
 mod safety_diag;
 mod semantic_cache;
 pub mod semantic_query;
@@ -31,6 +32,12 @@ pub use prove::{
     ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
     prove_verified_with_cache,
 };
+pub use refactor::{
+    CodeActionPlan, FileReference, PrepareRenameResult, QuickFixApplicability, RefactorOutcome,
+    ReferencesResult, RenamePlan, RenameRejectReason, VerifiedTextEdit,
+    apply_verified_edits_to_text, code_actions_for_snapshot, is_zil_keyword,
+    validate_new_identifier, verify_rename_plan,
+};
 pub use semantic_query::{
     CompletionCandidate, CompletionOptions, CompletionOutcome, CompletionResult, CompletionTrigger,
     CompletionUnavailableReason, CompletionVisibility, DefinitionResult, GenericInstantiation,
@@ -38,6 +45,7 @@ pub use semantic_query::{
     SemanticQueryStats, SemanticQueryStatus, SessionFrontendStats, SnapshotFreshness, SymbolId,
     SymbolKind, SymbolLocation, SymbolRecord, TypeQueryResult,
 };
+pub use zil_typeck::semantic_index::{ReferenceKind, ResolvedSymbolTarget, SemanticReference};
 
 /// Real-time execution phase of an active [`CompilationSession::diagnose`] run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

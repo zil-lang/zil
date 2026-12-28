@@ -350,6 +350,10 @@ impl SemanticQuerySnapshot {
     pub const fn is_verified(&self) -> bool {
         matches!(self.status, SemanticQueryStatus::Verified)
     }
+
+    pub(crate) fn index(&self) -> &SemanticIndex {
+        &self.index
+    }
 }
 
 #[derive(Clone)]

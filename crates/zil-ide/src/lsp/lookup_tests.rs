@@ -244,13 +244,13 @@ fn dual_dependency_drift_wins_over_other_file_fault_and_same_length_edit_detecte
         fs::write(p.path(dep_name), BAD).unwrap();
         let err = p.query("a", "hover", 1).unwrap_err();
         assert_eq!(
-            err as i32,
+            err.code as i32,
             ErrorCode::RequestFailed as i32,
             "dual limit fault ({dep_name}/{aux_name}) must not return stale hover"
         );
         // Retry must also fail cleanly (not return stale i32).
         assert_eq!(
-            p.query("a", "hover", 1).unwrap_err() as i32,
+            p.query("a", "hover", 1).unwrap_err().code as i32,
             ErrorCode::RequestFailed as i32
         );
 
@@ -279,7 +279,7 @@ fn dual_dependency_drift_wins_over_other_file_fault_and_same_length_edit_detecte
                 fs::write(p.path(dep_name), BAD).unwrap();
                 let io_err = p.query("a", "hover", 1).unwrap_err();
                 assert_ne!(
-                    io_err as i32,
+                    io_err.code as i32,
                     ErrorCode::RequestCanceled as i32,
                     "dual io fault ({dep_name}/{aux_name}) must reject stale data"
                 );

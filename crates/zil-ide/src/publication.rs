@@ -345,6 +345,14 @@ impl Workspace {
         self.publisher.config.clone()
     }
 
+    /// Current merged diagnostics published for `path` (including Layer-1 verify errors).
+    pub fn active_diagnostics(&self, path: &str) -> Vec<zil_base::Diagnostic> {
+        self.publisher
+            .merged(path)
+            .map(|items| items.into_iter().map(|d| d.raw.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Replacing the immutable configuration also invalidates all in-flight results.
     pub fn configure(&mut self, options: CompileOptions) {
         self.publisher.config = Arc::new(options);
