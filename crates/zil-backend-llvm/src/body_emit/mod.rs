@@ -449,6 +449,13 @@ impl<'a> PreparedBodyUnits<'a> {
                 + 512,
         );
         out.push_str(&self.header);
+        if unit_idx == 0 && self.reach.uses_vec {
+            refs.llvm_intrinsics
+                .insert("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)");
+        }
+        for decl in &refs.llvm_intrinsics {
+            let _ = writeln!(out, "{decl}");
+        }
         out.push_str(&inline_frames.type_defs);
         if !refs.statics.is_empty() {
             refs.statics
@@ -589,6 +596,7 @@ struct UnitRefs {
     dyns: Vec<usize>,
     statics: Vec<usize>,
     slot_dtors: Vec<TyId>,
+    llvm_intrinsics: std::collections::BTreeSet<&'static str>,
     tbaa: TbaaTable,
 }
 

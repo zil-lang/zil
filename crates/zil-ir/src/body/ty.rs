@@ -23,21 +23,30 @@ pub enum IntTy {
 }
 
 impl IntTy {
-    pub const fn signed(self) -> bool {
+    pub const fn format(self) -> zil_base::numeric::IntFormat {
         match self {
-            IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::Isize => true,
-            IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::U64 | IntTy::Usize => false,
+            IntTy::I8 => zil_base::numeric::IntFormat::I8,
+            IntTy::I16 => zil_base::numeric::IntFormat::I16,
+            IntTy::I32 => zil_base::numeric::IntFormat::I32,
+            IntTy::I64 => zil_base::numeric::IntFormat::I64,
+            IntTy::Isize => zil_base::numeric::IntFormat::Isize,
+            IntTy::U8 => zil_base::numeric::IntFormat::U8,
+            IntTy::U16 => zil_base::numeric::IntFormat::U16,
+            IntTy::U32 => zil_base::numeric::IntFormat::U32,
+            IntTy::U64 => zil_base::numeric::IntFormat::U64,
+            IntTy::Usize => zil_base::numeric::IntFormat::Usize,
         }
+    }
+    pub const fn signed(self) -> bool {
+        self.format().signed()
     }
     /// Width in bits for a target with `pointer_bits`.
     pub const fn bits(self, pointer_bits: u32) -> u32 {
-        match self {
-            IntTy::I8 | IntTy::U8 => 8,
-            IntTy::I16 | IntTy::U16 => 16,
-            IntTy::I32 | IntTy::U32 => 32,
-            IntTy::I64 | IntTy::U64 => 64,
-            IntTy::Isize | IntTy::Usize => pointer_bits,
-        }
+        self.format().bits(pointer_bits)
+    }
+    /// Resolved numeric specification for a target with `pointer_bits`.
+    pub const fn spec(self, pointer_bits: u32) -> zil_base::numeric::IntSpec {
+        self.format().spec(pointer_bits)
     }
 }
 
@@ -45,6 +54,15 @@ impl IntTy {
 pub enum FloatTy {
     F32,
     F64,
+}
+
+impl FloatTy {
+    pub const fn format(self) -> zil_base::numeric::FloatFormat {
+        match self {
+            FloatTy::F32 => zil_base::numeric::FloatFormat::F32,
+            FloatTy::F64 => zil_base::numeric::FloatFormat::F64,
+        }
+    }
 }
 
 /// Access mode of an address window (`&T` / `&mut T`).

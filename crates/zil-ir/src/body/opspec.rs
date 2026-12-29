@@ -362,6 +362,48 @@ impl InstructionKind {
     }
 }
 
+/// Whether a unary operation can trap when applied to a value of type `kind`.
+///
+/// Checked integer negation traps on signed `MIN`; float negation, bitwise/logical
+/// NOT, and wrapping negation never trap.
+pub const fn unop_may_trap_on(op: UnOp, kind: &TyKind) -> bool {
+    match op {
+        UnOp::Neg => matches!(kind, TyKind::Int(_)),
+        UnOp::Not | UnOp::WrappingNeg => false,
+    }
+}
+
+/// Whether a binary operation can trap when applied to operands of type `kind`.
+///
+/// Checked integer `+ - * / % << >>` may trap (overflow, division by zero, or
+/// shift amount outside `0..N`); IEEE float operations, explicit wrapping ops
+/// (`+% -% *%`), bitwise ops, and comparisons never trap.
+pub const fn binop_may_trap_on(op: BinOp, kind: &TyKind) -> bool {
+    match op {
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::Shl
+        | BinOp::Shr => {
+            matches!(kind, TyKind::Int(_))
+        }
+        BinOp::WrappingAdd
+        | BinOp::WrappingSub
+        | BinOp::WrappingMul
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge => false,
+    }
+}
+
 fn rvalue_effects(rvalue: &Rvalue) -> EffectSet {
     let e = EffectSet::EMPTY;
     match rvalue {

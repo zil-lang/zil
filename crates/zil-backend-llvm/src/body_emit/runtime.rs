@@ -162,8 +162,6 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
         runtime_decls.push_str("declare void @__zil_pool_drop(ptr)\n");
     }
     if reach.uses_vec {
-        header.push_str("declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n");
-        header.push_str("declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n");
         runtime_decls
             .push_str("declare noalias ptr @__zil_vec_realloc_or_abort(ptr, i64, i64) nounwind\n");
         runtime_decls.push_str(

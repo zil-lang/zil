@@ -900,7 +900,7 @@ fn uppercase_ascii(items: [u8]~) {
     while i < items.len() {
         let b = items[i];
         if b >= u8(97) && b <= u8(122) {
-            items[i] = b - u8(32);
+            items[i] = b -% u8(32);
         }
         i = i + 1;
     }

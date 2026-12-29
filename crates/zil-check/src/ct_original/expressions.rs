@@ -101,7 +101,19 @@ impl Checker<'_, '_, '_> {
             }
             s::ExprKind::Neg { expr: operand } => {
                 let mut value = self.expression(env, operand, expected, depth + 1)?;
-                if !number(&value.ty) {
+                let signed_number = matches!(
+                    value.ty,
+                    Ty::Scalar(
+                        Scalar::I8
+                            | Scalar::I16
+                            | Scalar::I32
+                            | Scalar::I64
+                            | Scalar::Isize
+                            | Scalar::F32
+                            | Scalar::F64
+                    )
+                );
+                if !signed_number {
                     return Err(bad(
                         span,
                         "original CT negation has no scalar capability in this Γ",
@@ -110,10 +122,21 @@ impl Checker<'_, '_, '_> {
                 if let Some(constant) = value.constant.take() {
                     let carrier = constant.carrier;
                     let term = match &constant.term {
-                        Term::Integer(n) => Term::Integer(
-                            n.checked_neg()
-                                .ok_or_else(|| bad(span, "CT scalar negation overflows"))?,
-                        ),
+                        Term::Integer(n) => {
+                            let spec = self.int_spec(carrier).ok_or_else(|| {
+                                bad(span, "CT scalar negation has noninteger carrier")
+                            })?;
+                            let bits = spec.encode_checked(*n).ok_or_else(|| {
+                                bad(span, "CT scalar negation operand out of range")
+                            })?;
+                            let res = zil_base::numeric::eval_int_unary(
+                                spec,
+                                zil_base::numeric::IntUnOp::Neg,
+                                bits,
+                            )
+                            .map_err(|_| bad(span, "CT scalar negation overflows"))?;
+                            Term::Integer(spec.decode_twos_complement(res))
+                        }
                         _ => {
                             self.alloc(std::mem::size_of::<Constant>(), span)?;
                             Term::Unary(CtUnOp::Neg, Box::new(constant))
@@ -134,7 +157,21 @@ impl Checker<'_, '_, '_> {
                 if let Some(constant) = value.constant.take() {
                     let carrier = constant.carrier;
                     let term = match &constant.term {
-                        Term::Integer(n) => Term::Integer(!n),
+                        Term::Integer(n) => {
+                            let spec = self
+                                .int_spec(carrier)
+                                .ok_or_else(|| bad(span, "CT complement has noninteger carrier"))?;
+                            let bits = spec
+                                .encode_checked(*n)
+                                .ok_or_else(|| bad(span, "CT complement operand out of range"))?;
+                            let res = zil_base::numeric::eval_int_unary(
+                                spec,
+                                zil_base::numeric::IntUnOp::Not,
+                                bits,
+                            )
+                            .map_err(|_| bad(span, "CT complement failed"))?;
+                            Term::Integer(spec.decode_twos_complement(res))
+                        }
                         Term::Bool(v) => Term::Bool(!v),
                         _ => {
                             self.alloc(std::mem::size_of::<Constant>(), span)?;
@@ -162,7 +199,25 @@ impl Checker<'_, '_, '_> {
                     (Some(lc), Some(rc)) => {
                         let carrier = lc.carrier;
                         let term = match (&lc.term, &rc.term) {
-                            (Term::Integer(x), Term::Integer(y)) => Term::Integer(x ^ y),
+                            (Term::Integer(x), Term::Integer(y)) => {
+                                let spec = self
+                                    .int_spec(carrier)
+                                    .ok_or_else(|| bad(span, "CT xor has noninteger carrier"))?;
+                                let lx = spec
+                                    .encode_checked(*x)
+                                    .ok_or_else(|| bad(span, "CT xor operand out of range"))?;
+                                let ly = spec
+                                    .encode_checked(*y)
+                                    .ok_or_else(|| bad(span, "CT xor operand out of range"))?;
+                                let res = zil_base::numeric::eval_int_binary(
+                                    spec,
+                                    zil_base::numeric::IntBinOp::BitXor,
+                                    lx,
+                                    ly,
+                                )
+                                .map_err(|_| bad(span, "CT xor failed"))?;
+                                Term::Integer(spec.decode_twos_complement(res))
+                            }
                             _ => {
                                 self.alloc(std::mem::size_of::<Constant>(), span)?;
                                 Term::Xor(Box::new(lc), Box::new(rc))
@@ -812,22 +867,10 @@ impl Checker<'_, '_, '_> {
                             .checked_neg()
                             .ok_or_else(|| bad(span, "CT integer literal negation overflows"))?;
                     }
-                    let (signed, bits) = match carrier {
-                        Scalar::I8 => (true, 8),
-                        Scalar::I16 => (true, 16),
-                        Scalar::I32 => (true, 32),
-                        Scalar::I64 => (true, 64),
-                        Scalar::Isize => (true, self.target.pointer_width as u32),
-                        Scalar::U8 => (false, 8),
-                        Scalar::U16 => (false, 16),
-                        Scalar::U32 => (false, 32),
-                        Scalar::U64 => (false, 64),
-                        Scalar::Usize => (false, self.target.pointer_width as u32),
-                        _ => return Err(bad(span, "CT integer literal has nonscalar carrier")),
-                    };
-                    if (signed && !(-(1i128 << (bits - 1))..(1i128 << (bits - 1))).contains(&value))
-                        || (!signed && !(0..(1i128 << bits)).contains(&value))
-                    {
+                    let spec = self
+                        .int_spec(carrier)
+                        .ok_or_else(|| bad(span, "CT integer literal has nonscalar carrier"))?;
+                    if !spec.contains(value) {
                         return Err(bad(
                             span,
                             "CT integer literal overflows its original carrier",
@@ -846,6 +889,24 @@ impl Checker<'_, '_, '_> {
             }
         }
     }
+    fn int_spec(&self, carrier: Scalar) -> Option<zil_base::numeric::IntSpec> {
+        let ptr = self.target.pointer_width as u32;
+        use zil_base::numeric::IntFormat;
+        let fmt = match carrier {
+            Scalar::I8 => IntFormat::I8,
+            Scalar::I16 => IntFormat::I16,
+            Scalar::I32 => IntFormat::I32,
+            Scalar::I64 => IntFormat::I64,
+            Scalar::Isize => IntFormat::Isize,
+            Scalar::U8 => IntFormat::U8,
+            Scalar::U16 => IntFormat::U16,
+            Scalar::U32 => IntFormat::U32,
+            Scalar::U64 => IntFormat::U64,
+            Scalar::Usize => IntFormat::Usize,
+            _ => return None,
+        };
+        Some(fmt.spec(ptr))
+    }
     fn constant_binary(
         &mut self,
         op: s::BinaryOp,
@@ -856,27 +917,49 @@ impl Checker<'_, '_, '_> {
         self.work(1, span)?;
         use s::BinaryOp::*;
         if let (Term::Integer(a), Term::Integer(b)) = (&left.term, &right.term) {
-            let integer = match op {
-                Add => a.checked_add(*b),
-                Subtract => a.checked_sub(*b),
-                Multiply => a.checked_mul(*b),
-                Divide => a.checked_div(*b),
-                Remainder => a.checked_rem(*b),
-                BitAnd => Some(a & b),
-                BitOr => Some(a | b),
-                ShiftLeft => u32::try_from(*b).ok().and_then(|b| a.checked_shl(b)),
-                ShiftRight => u32::try_from(*b).ok().and_then(|b| a.checked_shr(b)),
-                Equal => return Ok(Some(Term::Bool(a == b))),
-                NotEqual => return Ok(Some(Term::Bool(a != b))),
-                Less => return Ok(Some(Term::Bool(a < b))),
-                LessEqual => return Ok(Some(Term::Bool(a <= b))),
-                Greater => return Ok(Some(Term::Bool(a > b))),
-                GreaterEqual => return Ok(Some(Term::Bool(a >= b))),
+            if left.carrier != right.carrier {
+                return Err(bad(span, "CT constant operands have mismatched carriers"));
+            }
+            let spec = self
+                .int_spec(left.carrier)
+                .ok_or_else(|| bad(span, "CT integer constant operation has noninteger carrier"))?;
+            let lx = spec
+                .encode_checked(*a)
+                .ok_or_else(|| bad(span, "CT integer constant operand is out of carrier range"))?;
+            let ly = spec
+                .encode_checked(*b)
+                .ok_or_else(|| bad(span, "CT integer constant operand is out of carrier range"))?;
+            use zil_base::numeric::{CmpOp, IntBinOp, eval_compare, eval_int_binary};
+            let cmp = match op {
+                Equal => Some(CmpOp::Eq),
+                NotEqual => Some(CmpOp::Ne),
+                Less => Some(CmpOp::Lt),
+                LessEqual => Some(CmpOp::Le),
+                Greater => Some(CmpOp::Gt),
+                GreaterEqual => Some(CmpOp::Ge),
+                _ => None,
+            };
+            if let Some(cmp_op) = cmp {
+                return Ok(Some(Term::Bool(eval_compare(cmp_op, Some(a.cmp(b))))));
+            }
+            let int_op = match op {
+                Add => IntBinOp::Add,
+                Subtract => IntBinOp::Sub,
+                Multiply => IntBinOp::Mul,
+                Divide => IntBinOp::Div,
+                Remainder => IntBinOp::Rem,
+                AddWrapping => IntBinOp::WrappingAdd,
+                SubtractWrapping => IntBinOp::WrappingSub,
+                MultiplyWrapping => IntBinOp::WrappingMul,
+                BitAnd => IntBinOp::BitAnd,
+                BitOr => IntBinOp::BitOr,
+                ShiftLeft => IntBinOp::Shl,
+                ShiftRight => IntBinOp::Shr,
                 _ => return Ok(None),
             };
-            return Ok(Some(Term::Integer(integer.ok_or_else(|| {
-                bad(span, "closed original CT constant operation is invalid")
-            })?)));
+            let res_bits = eval_int_binary(spec, int_op, lx, ly)
+                .map_err(|_| bad(span, "closed original CT constant operation is invalid"))?;
+            return Ok(Some(Term::Integer(spec.decode_twos_complement(res_bits))));
         }
         if let (Term::Bool(a), Term::Bool(b)) = (&left.term, &right.term) {
             return Ok(match op {
@@ -955,5 +1038,95 @@ impl Checker<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod numeric_tests {
+    use super::*;
+    use zil_base::{FileId, SourceUnit};
+
+    fn check_ct_expr(ty: &str, expr: &str) -> CompileResult<()> {
+        let src = format!("fn ct_test(t: Type) -> Type {{ let x: {ty} = {expr}; return t; }}\n");
+        let unit = SourceUnit::new(FileId(0), ModuleId(0), "ct_numeric_test.zil", &src);
+        let parsed = zil_syntax::parse(&unit);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "test source failed to parse ({src}): {:?}",
+            parsed.diagnostics
+        );
+        let modules = [CtOriginalModule {
+            syntax: &parsed.module,
+            imports: &[],
+        }];
+        let target = TargetProfile::host_llvm();
+        let limits = Limits::default();
+        let mut meter = CtVerificationMeter::new(1_000_000);
+        verify_ct_original_definitions(&modules, &[], &target, &limits, &mut meter)
+    }
+
+    #[test]
+    fn ct_original_rejects_narrow_overflow_div_min_neg1_and_oob_shifts() {
+        let bad_cases = [
+            ("i8", "127i8 + 1i8"),
+            ("i8", "-128i8 - 1i8"),
+            ("i8", "16i8 * 8i8"),
+            ("i8", "-(-128i8)"),
+            ("i8", "(-128i8) / (-1i8)"),
+            ("u8", "255u8 + 1u8"),
+            ("u8", "0u8 - 1u8"),
+            ("u8", "16u8 * 16u8"),
+            ("i16", "32767i16 + 1i16"),
+            ("u16", "65535u16 + 1u16"),
+            ("i32", "2147483647i32 + 1i32"),
+            ("u32", "0u32 - 1u32"),
+            ("isize", "9223372036854775807isize + 1isize"),
+            ("usize", "0usize - 1usize"),
+            ("i8", "1i8 << 8i8"),
+            ("i8", "1i8 >> 8i8"),
+            ("i8", "1i8 << -1i8"),
+            ("i8", "1i8 >> -1i8"),
+            ("u16", "1u16 << 16u16"),
+            ("u32", "1u32 >> 32u32"),
+            ("i8", "1i8 / 0i8"),
+            ("i8", "1i8 % 0i8"),
+            ("u8", "-(1u8)"),
+            // Verify wrapped value is actually -128i8 so subtracting 1 overflows i8.
+            ("i8", "(127i8 +% 1i8) - 1i8"),
+            // Verify !0u8 is actually 255u8 so adding 1 overflows u8.
+            ("u8", "(!0u8) + 1u8"),
+        ];
+        for (ty, expr) in bad_cases {
+            assert!(
+                check_ct_expr(ty, expr).is_err(),
+                "ct_original MUST reject invalid constant expression: {ty} = {expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn ct_original_accepts_wrapping_min_rem_neg1_valid_shifts_and_unsigned_not() {
+        let good_cases = [
+            ("i8", "127i8 +% 1i8"),
+            ("i8", "-128i8 -% 1i8"),
+            ("i8", "16i8 *% 8i8"),
+            ("u8", "255u8 +% 1u8"),
+            ("u8", "0u8 -% 1u8"),
+            ("u8", "16u8 *% 16u8"),
+            ("i8", "(-128i8) % (-1i8)"),
+            ("i8", "1i8 << 7i8"),
+            ("i8", "(-128i8) >> 7i8"),
+            ("u8", "!0u8"),
+            ("u8", "(!0u8) - 255u8"),
+            ("i8", "(127i8 +% 1i8) + 127i8"),
+            ("i8", "((-128i8) % (-1i8)) + 127i8"),
+        ];
+        for (ty, expr) in good_cases {
+            let res = check_ct_expr(ty, expr);
+            assert!(
+                res.is_ok(),
+                "ct_original MUST accept valid constant expression: {ty} = {expr}, got {res:?}"
+            );
+        }
     }
 }

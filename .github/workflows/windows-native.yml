@@ -11,6 +11,7 @@ on:
       - 'crates/zil-semantics/**'
       - 'crates/zil-solve/**'
       - 'crates/zil-check/**'
+      - 'crates/zil-interp/**'
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
@@ -35,6 +36,7 @@ on:
       - 'crates/zil-semantics/**'
       - 'crates/zil-solve/**'
       - 'crates/zil-check/**'
+      - 'crates/zil-interp/**'
       - 'crates/zil-backend-llvm/**'
       - 'crates/zil-driver/**'
       - 'crates/zil-cli/**'
@@ -141,9 +143,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p zil-base --lib
+          cargo test --locked -p zil-interp --test arith --test convert
           cargo test --locked -p zil-llvm-api --features native --lib --test structured_llvm_builder --test native_object_emission --test machine_preflight_and_builder --test llvm_builder_allocation_cleanup
           cargo test --locked -p zil-backend-llvm --features llvm-api
           cargo test --locked -p zil-driver --features llvm-api --lib
+          cargo test --locked -p zil-driver --features llvm-api --test numeric_correctness_native -- --nocapture
           cargo test --locked -p zil-driver --features llvm-api --test win64_pipeline_native
           cargo test --locked -p zil-driver --features llvm-api --test win64_abi_and_runtime_native
           cargo test --locked -p zil-driver --features llvm-api --test win64_concurrency_and_async_native
