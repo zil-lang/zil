@@ -1080,6 +1080,7 @@ fn benchmark_32_scope_generic_sharing_ir_compile_and_binary_size() {
             let limits = zil_typeck::Limits {
                 instances: 4096,
                 share_generics,
+                ..zil_typeck::Limits::default()
             };
             let t0 = Instant::now();
             let (lowered, ir) = lower_verify_and_emit_ir(tag, &src, limits);

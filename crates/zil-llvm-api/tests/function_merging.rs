@@ -148,10 +148,7 @@ fn merging_preserves_distinct_addresses_exports_and_current_validation() {
         "{}",
         String::from_utf8_lossy(&foreign.stderr)
     );
-    let config = Config {
-        triple: "x86_64-unknown-linux-gnu",
-        optimization: Optimization::O2,
-    };
+    let config = Config::x86_64("x86_64-unknown-linux-gnu", Optimization::O2);
     for policy in [
         FunctionMerging::Disabled,
         FunctionMerging::AfterOptimization,

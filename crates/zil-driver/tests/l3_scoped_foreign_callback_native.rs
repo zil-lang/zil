@@ -427,6 +427,7 @@ fn l3_b3_raw_wire_scoped_callback_role_enforcement() {
     };
 
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "forged_direct_scoped_close".into(),

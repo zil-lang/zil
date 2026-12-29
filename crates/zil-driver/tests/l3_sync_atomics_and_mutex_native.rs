@@ -456,6 +456,7 @@ fn l3_a_raw_wire_invalid_memory_order_rejected_by_checker() {
         ],
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "forged_cas".into(),
@@ -616,6 +617,7 @@ fn l3_b2_raw_wire_sync_and_mutex_unlock_verification() {
     });
 
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "forged_cas".into(),

@@ -1,14 +1,114 @@
-//! Native build driver for `zil_check::VerifiedModule` using LLVM 23 clang at O0/O2.
+//! Native & Wasm32 build driver for `zil_check::VerifiedModule` using LLVM 23.
 
 #[cfg(feature = "llvm-api")]
 use crate::body_emit::prepare_verified_body_units_with_no_heap;
-use crate::body_emit::{BodyEmitError, emit_verified_body_units_with_no_heap_for_target};
+use crate::body_emit::{
+    BodyEmitError, WasmEntryEmitSpec, emit_verified_body_units_with_no_heap_for_target,
+    prepare_verified_body_units_for_wasm32,
+};
+use crate::wasm_validate::{
+    WASM_VALIDATION_POLICY_VERSION, WasmValidationBudget, WasmValidationError,
+    WasmValidationReport, validate_wasm32_module,
+};
 use crate::{NativeBackend, Optimization, WindowsLinkOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zil_base::TargetProfile;
+use zil_base::{
+    CancellationToken, ResolvedTarget, TargetProfile, WasmAbiKind, WasmFeatureProfile,
+    WasmLinkConfig,
+};
 use zil_check::VerifiedModule;
+
+/// Explicit Wasm32 build entry specification passed from the verified driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmEntryBuildSpec {
+    pub fn_id: zil_ir::body::FnId,
+    pub entry_name: String,
+    pub abi: WasmAbiKind,
+    pub link_config: WasmLinkConfig,
+}
+
+/// Structured build receipt recorded for every published Wasm32 artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmBuildReceipt {
+    pub target: String,
+    pub entry: String,
+    pub abi: String,
+    pub backend: String,
+    pub cpu: String,
+    pub features: String,
+    pub relocation: String,
+    pub optimization: String,
+    pub tool_version: String,
+    pub stack_size: u32,
+    pub input_window_cap: Option<u32>,
+    pub wasm_sha256: String,
+    pub ir_path: Option<PathBuf>,
+    pub ir_sha256: Option<String>,
+    pub codegen_link_key: String,
+    pub validation: WasmValidationReport,
+}
+
+impl WasmBuildReceipt {
+    pub fn to_json(&self) -> String {
+        let exports_json: Vec<String> = self
+            .validation
+            .exports
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"name\":{},\"kind\":{},\"signature\":{}}}",
+                    zil_base::json_string(&e.name),
+                    zil_base::json_string(&e.kind),
+                    zil_base::json_string(&e.signature),
+                )
+            })
+            .collect();
+        let tf_json: Vec<String> = self
+            .validation
+            .target_features_section
+            .iter()
+            .map(|f| zil_base::json_string(f))
+            .collect();
+        let cap_json = self
+            .input_window_cap
+            .map_or_else(|| "null".to_owned(), |c| c.to_string());
+        let ir_path_json = self.ir_path.as_ref().map_or_else(
+            || "null".to_owned(),
+            |p| zil_base::json_string(&p.display().to_string()),
+        );
+        let ir_sha_json = self
+            .ir_sha256
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), zil_base::json_string);
+        format!(
+            "{{\"target\":{},\"entry\":{},\"abi\":{},\"backend\":{},\"cpu\":{},\"features\":{},\"relocation\":{},\"optimization\":{},\"tool_version\":{},\"stack_size\":{},\"input_window_cap\":{},\"wasm_sha256\":{},\"ir_path\":{},\"ir_sha256\":{},\"codegen_link_key\":{},\"validation\":{{\"passed\":true,\"policy_version\":{},\"memory_pages\":{},\"memory_bytes\":{},\"function_count\":{},\"operator_count\":{},\"exports\":[{}],\"target_features_section\":[{}]}}}}",
+            zil_base::json_string(&self.target),
+            zil_base::json_string(&self.entry),
+            zil_base::json_string(&self.abi),
+            zil_base::json_string(&self.backend),
+            zil_base::json_string(&self.cpu),
+            zil_base::json_string(&self.features),
+            zil_base::json_string(&self.relocation),
+            zil_base::json_string(&self.optimization),
+            zil_base::json_string(&self.tool_version),
+            self.stack_size,
+            cap_json,
+            zil_base::json_string(&self.wasm_sha256),
+            ir_path_json,
+            ir_sha_json,
+            zil_base::json_string(&self.codegen_link_key),
+            self.validation.policy_version,
+            self.validation.memory_pages,
+            self.validation.memory_bytes,
+            self.validation.function_count,
+            self.validation.operator_count,
+            exports_json.join(","),
+            tf_json.join(","),
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct BodyBuildOptions {
@@ -18,6 +118,9 @@ pub struct BodyBuildOptions {
     pub target: TargetProfile,
     pub windows: Option<WindowsLinkOptions>,
     pub clang: Option<PathBuf>,
+    pub wasm_ld: Option<PathBuf>,
+    pub wasm_entry: Option<WasmEntryBuildSpec>,
+    pub cancel: Option<CancellationToken>,
     pub extra_c_sources: Vec<PathBuf>,
     pub emit_c_main: bool,
     pub entry: Option<String>,
@@ -30,8 +133,8 @@ pub struct BodyBuildOptions {
     /// current build are never evicted, so cache size may temporarily exceed the
     /// budget when the active working set itself is larger than the budget.
     pub object_cache_max_bytes: Option<u64>,
-    /// Whether `NativeBackend::LlvmApi` should write the diagnostic `<output>.ll`
-    /// text dump to disk. Disabling it avoids multi-MB IR text I/O on cached builds.
+    /// Whether to write the diagnostic `<output>.ll` text dump to disk.
+    /// On Wasm32, writes IR to an immutable versioned path before atomic `.wasm` publish.
     pub emit_ir_file: bool,
     /// When `Some`, emits static BSS pools for the stackless async runtime so
     /// `--no-heap` binaries perform zero runtime `calloc`/`realloc`/`free` calls.
@@ -44,6 +147,7 @@ pub struct BodyBuildOutput {
     pub ir_path: PathBuf,
     pub commands: Vec<Vec<String>>,
     pub object_reports: Vec<String>,
+    pub wasm_receipt: Option<WasmBuildReceipt>,
     pub actual_units: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
@@ -55,13 +159,13 @@ pub struct BodyBuildOutput {
     pub link_skipped: bool,
 }
 
-/// Locates the bundled LLVM `ld.lld` sitting next to `clang` (without
-/// canonicalizing the symlink so multicall `lld` keeps `argv[0] = ld.lld`).
-fn resolve_sibling_lld(clang: &Path) -> Option<PathBuf> {
+/// Locates a sibling LLVM tool (such as `ld.lld` or `wasm-ld`) sitting next to
+/// `clang` without canonicalizing the symlink so multicall `lld` preserves `argv[0]`.
+fn resolve_sibling_tool(clang: &Path, tool_name: &str) -> Option<PathBuf> {
     if let Some(parent) = clang.parent()
         && !parent.as_os_str().is_empty()
     {
-        let candidate = parent.join("ld.lld");
+        let candidate = parent.join(tool_name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -70,11 +174,52 @@ fn resolve_sibling_lld(clang: &Path) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
         if dir.join(clang).is_file() {
-            let candidate = dir.join("ld.lld");
+            let candidate = dir.join(tool_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
             return None;
+        }
+    }
+    None
+}
+
+fn resolve_sibling_lld(clang: &Path) -> Option<PathBuf> {
+    resolve_sibling_tool(clang, "ld.lld")
+}
+
+/// Resolves `wasm-ld` fresh per request (explicit option -> `ZIL_WASM_LD` -> sibling of `clang` -> `PATH`).
+pub fn resolve_wasm_ld_path(explicit: Option<&Path>, clang: &Path) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return resolve_tool_path_any(p);
+    }
+    if let Some(env_p) = std::env::var_os("ZIL_WASM_LD").filter(|v| !v.is_empty()) {
+        return resolve_tool_path_any(Path::new(&env_p));
+    }
+    if let Some(sib) = resolve_sibling_tool(clang, "wasm-ld") {
+        return Some(sib);
+    }
+    resolve_tool_path_any(Path::new("wasm-ld"))
+}
+
+fn resolve_tool_path_any(tool: &Path) -> Option<PathBuf> {
+    if tool.components().count() > 1 || tool.is_absolute() {
+        return tool.is_file().then(|| tool.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(tool);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            if candidate.extension().is_none() {
+                let with_exe = candidate.with_extension("exe");
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
         }
     }
     None
@@ -228,10 +373,20 @@ fn record_linked_output(cache_dir: &Path, output: &Path, link_key: &str, pid: u3
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyBuildErrorKind {
+    InfraError,
+    Unsupported,
+    Cancelled,
+    ResourceLimit,
+    SafeReject,
+}
+
 #[derive(Clone, Debug)]
 pub struct BodyBuildError {
     pub message: String,
     pub unsupported: bool,
+    pub kind: BodyBuildErrorKind,
 }
 
 impl BodyBuildError {
@@ -239,6 +394,39 @@ impl BodyBuildError {
         Self {
             message: message.into(),
             unsupported: false,
+            kind: BodyBuildErrorKind::SafeReject,
+        }
+    }
+
+    pub(crate) fn infra(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: false,
+            kind: BodyBuildErrorKind::InfraError,
+        }
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: true,
+            kind: BodyBuildErrorKind::Unsupported,
+        }
+    }
+
+    pub(crate) fn cancelled(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: false,
+            kind: BodyBuildErrorKind::Cancelled,
+        }
+    }
+
+    pub(crate) fn resource_limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: false,
+            kind: BodyBuildErrorKind::ResourceLimit,
         }
     }
 }
@@ -248,19 +436,21 @@ impl From<BodyEmitError> for BodyBuildError {
         Self {
             message: e.message,
             unsupported: e.unsupported,
+            kind: if e.unsupported {
+                BodyBuildErrorKind::Unsupported
+            } else {
+                BodyBuildErrorKind::SafeReject
+            },
         }
     }
 }
 
-#[cfg(feature = "llvm-api")]
 static CACHE_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(feature = "llvm-api")]
 struct StageDirGuard {
     path: PathBuf,
 }
 
-#[cfg(feature = "llvm-api")]
 impl Drop for StageDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -293,14 +483,13 @@ fn receipt_to_json(receipt: &zil_llvm_api::Receipt) -> String {
 #[cfg(feature = "llvm-api")]
 fn cache_hit_receipt_json(triple: &str, pipeline: &str) -> String {
     format!(
-        "{{\"backend\":\"llvm-api\",\"llvm_version\":{},\"triple\":{},\"cpu\":\"generic\",\"features\":\"\",\"data_layout\":\"\",\"pipeline\":{},\"relocation\":\"pic\",\"code_model\":\"default\",\"verify_before_after\":true,\"input_kind\":\"object-cache-hit\",\"preflight_ns\":0,\"builder_ns\":0,\"parse_ns\":0,\"optimize_ns\":0,\"emit_ns\":0,\"total_ns\":0}}",
+        "{{\"backend\":\"llvm-api\",\"llvm_version\":{},\"triple\":{},\"cpu\":\"x86-64\",\"features\":\"\",\"data_layout\":\"\",\"pipeline\":{},\"relocation\":\"PIC\",\"code_model\":\"default\",\"verify_before_after\":true,\"input_kind\":\"object-cache-hit\",\"preflight_ns\":0,\"builder_ns\":0,\"parse_ns\":0,\"optimize_ns\":0,\"emit_ns\":0,\"total_ns\":0}}",
         zil_base::json_string(zil_llvm_api::LLVM_VERSION),
         zil_base::json_string(triple),
         zil_base::json_string(pipeline),
     )
 }
 
-#[cfg(feature = "llvm-api")]
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = zil_base::FingerprintBuilder::new();
     h.update(bytes);
@@ -311,7 +500,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// sidecars. Bump whenever `body_emit`, `body_structured`, `zil-llvm-api` builder
 /// lowering, or machine object emission changes in a way that can alter output bytes.
 #[cfg_attr(not(feature = "llvm-api"), allow(dead_code))]
-pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 31;
+pub const OBJECT_CACHE_CODEGEN_ABI: u32 = 32;
 
 #[cfg(feature = "llvm-api")]
 fn body_unit_cache_key(
@@ -334,7 +523,7 @@ fn body_unit_cache_key(
     h.update(obj_ext.as_bytes());
     h.update(b"\0");
     h.update(pipeline.as_bytes());
-    h.update(b"\0cpu=generic|features=|reloc=pic|cm=default|verify=true\0");
+    h.update(b"\0cpu=x86-64|features=|reloc=PIC|cm=default|verify=true\0");
     if let Some(plan) = no_heap {
         h.update(b"no_heap=1\0");
         h.update(&plan.scope_slots.to_le_bytes());
@@ -368,14 +557,21 @@ fn format_cache_meta(
     )
 }
 
-#[cfg(feature = "llvm-api")]
-fn has_valid_object_magic(bytes: &[u8], obj_ext: &str) -> bool {
-    if obj_ext == "obj" {
+fn has_valid_object_magic(bytes: &[u8], expected_triple: &str) -> bool {
+    if expected_triple == ResolvedTarget::Wasm32Unknown.triple() {
+        // WebAssembly relocatable object magic: \0asm + version 1
+        bytes.len() >= 8 && &bytes[..4] == b"\0asm"
+    } else if expected_triple.contains("windows") {
         // x86_64 Windows COFF header: IMAGE_FILE_MACHINE_AMD64 (0x8664 little-endian)
         bytes.len() >= 20 && bytes[0] == 0x64 && bytes[1] == 0x86
     } else {
-        // ELF magic header: 0x7f 'E' 'L' 'F'
-        bytes.len() >= 16 && &bytes[..4] == b"\x7fELF"
+        // ELF64 little-endian x86_64 (e_ident[4]=2, e_ident[5]=1, e_machine=62)
+        bytes.len() >= 20
+            && &bytes[..4] == b"\x7fELF"
+            && bytes[4] == 2
+            && bytes[5] == 1
+            && bytes[18] == 62
+            && bytes[19] == 0
     }
 }
 
@@ -383,7 +579,6 @@ fn has_valid_object_magic(bytes: &[u8], obj_ext: &str) -> bool {
 fn verify_cache_integrity(
     meta_text: &str,
     staged_bytes: &[u8],
-    obj_ext: &str,
     expected_key: &str,
     expected_llvm: &str,
     expected_triple: &str,
@@ -428,7 +623,7 @@ fn verify_cache_integrity(
     if expected_len == 0 || staged_bytes.len() != expected_len {
         return false;
     }
-    if !has_valid_object_magic(staged_bytes, obj_ext) {
+    if !has_valid_object_magic(staged_bytes, expected_triple) {
         return false;
     }
     digest == Some(sha256_hex(staged_bytes).as_str())
@@ -637,18 +832,421 @@ fn link_windows_lld(
     Ok(())
 }
 
-/// Emits LLVM 23 IR from `verified` and compiles/links a native executable.
+fn query_tool_version(tool: &Path) -> String {
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .map(|l| l.trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn check_cancelled(cancel: Option<&CancellationToken>, phase: &str) -> Result<(), BodyBuildError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        Err(BodyBuildError::cancelled(format!(
+            "build cancelled ({phase})"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn compute_wasm_codegen_link_key(
+    options: &BodyBuildOptions,
+    spec: &WasmEntryBuildSpec,
+    ir_sha256: &str,
+    tool_version: &str,
+) -> String {
+    let mut h = zil_base::FingerprintBuilder::new();
+    h.update(b"zil-wasm32-codegen-link-v1\0");
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(b"\0");
+    h.update(ResolvedTarget::Wasm32Unknown.canonical_id().as_bytes());
+    h.update(b"\0");
+    h.update(spec.entry_name.as_bytes());
+    h.update(b"\0");
+    h.update(spec.abi.name().as_bytes());
+    h.update(b"\0");
+    h.update(options.backend.name().as_bytes());
+    h.update(b"\0");
+    h.update(WasmFeatureProfile::CPU.as_bytes());
+    h.update(b"\0");
+    h.update(WasmFeatureProfile::LLVM_FEATURES.as_bytes());
+    h.update(b"\0Static\0");
+    h.update(match options.optimization {
+        Optimization::O0 => b"O0\0",
+        Optimization::O2 => b"O2\0",
+    });
+    h.update(tool_version.as_bytes());
+    h.update(b"\0");
+    h.update(&spec.link_config.stack_size.to_le_bytes());
+    h.update(&spec.link_config.input_window_cap.to_le_bytes());
+    h.update(&WASM_VALIDATION_POLICY_VERSION.to_le_bytes());
+    h.update(ir_sha256.as_bytes());
+    h.digest().to_hex()
+}
+
+/// Dedicated freestanding Wasm32 codegen, link, `wasmparser` pre-publish validation,
+/// and single-commit-point atomic publication pipeline covering both `clang` and `llvm-api`.
+fn build_verified_body_wasm32(
+    verified: &VerifiedModule,
+    options: &BodyBuildOptions,
+) -> Result<BodyBuildOutput, BodyBuildError> {
+    if !options.extra_c_sources.is_empty() {
+        return Err(BodyBuildError::unsupported(
+            "extra C sources are unsupported for wasm32-unknown-unknown",
+        ));
+    }
+    if options.windows.is_some() {
+        return Err(BodyBuildError::unsupported(
+            "Windows link options are unsupported for wasm32-unknown-unknown",
+        ));
+    }
+    let spec = options.wasm_entry.as_ref().ok_or_else(|| {
+        BodyBuildError::infra("wasm32 build missing verified entry specification")
+    })?;
+
+    let cancel = options.cancel.as_ref();
+    check_cancelled(cancel, "before wasm32 codegen")?;
+
+    let clang = options
+        .clang
+        .clone()
+        .or_else(|| {
+            std::env::var_os("ZIL_CLANG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("clang"));
+
+    // Resolve wasm-ld fresh per build request (never cached across requests).
+    let wasm_ld = resolve_wasm_ld_path(options.wasm_ld.as_deref(), &clang).ok_or_else(|| {
+        BodyBuildError::infra(
+            "wasm-ld linker not found (checked ZIL_WASM_LD, clang sibling dir, and PATH)",
+        )
+    })?;
+    let wasm_ld_version = query_tool_version(&wasm_ld);
+
+    let out_parent = options
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(out_parent)
+        .map_err(|e| BodyBuildError::infra(format!("failed to create output directory: {e}")))?;
+
+    // Private temporary directory on the SAME filesystem as `options.output` for atomic rename.
+    let pid = std::process::id();
+    let seq = CACHE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_dir = out_parent.join(format!(".zil-wasm-tmp-{pid}-{seq}"));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| BodyBuildError::infra(format!("failed to create private temp dir: {e}")))?;
+    let _temp_guard = StageDirGuard {
+        path: temp_dir.clone(),
+    };
+
+    let emit_started = std::time::Instant::now();
+    let plan = prepare_verified_body_units_for_wasm32(
+        verified,
+        WasmEntryEmitSpec {
+            fn_id: spec.fn_id,
+            abi: spec.abi,
+            input_window_cap: spec.link_config.input_window_cap,
+        },
+    )?;
+    let ir = plan.emit_unit_ir(0)?;
+    let emit_ns = emit_started.elapsed().as_nanos() as u64;
+    let ir_sha256 = sha256_hex(ir.as_bytes());
+    check_cancelled(cancel, "after wasm32 IR emit")?;
+
+    let temp_ll = temp_dir.join("unit.ll");
+    let temp_obj = temp_dir.join("unit.o");
+    let temp_wasm = temp_dir.join("module.wasm");
+
+    let opt_flag = match options.optimization {
+        Optimization::O0 => "-O0",
+        Optimization::O2 => "-O2",
+    };
+    let opt_name = match options.optimization {
+        Optimization::O0 => "O0",
+        Optimization::O2 => "O2",
+    };
+    let triple = ResolvedTarget::Wasm32Unknown.triple();
+
+    let mut commands = Vec::new();
+    #[cfg_attr(not(feature = "llvm-api"), allow(unused_mut))]
+    let mut object_reports = Vec::new();
+    let tool_version: String;
+
+    match options.backend {
+        NativeBackend::Clang => {
+            fs::write(&temp_ll, &ir)
+                .map_err(|e| BodyBuildError::infra(format!("failed to write temp IR: {e}")))?;
+            let clang_version = query_tool_version(&clang);
+            tool_version = format!("{clang_version}; {wasm_ld_version}");
+            let target_flag = format!("--target={triple}");
+            let mut cmd = Command::new(&clang);
+            let mut argv = vec![
+                clang.display().to_string(),
+                target_flag.clone(),
+                "-ffreestanding".into(),
+                "-fno-builtin".into(),
+                "-fno-pic".into(),
+            ];
+            cmd.arg(&target_flag)
+                .arg("-ffreestanding")
+                .arg("-fno-builtin")
+                .arg("-fno-pic");
+            for flag in WasmFeatureProfile::CLANG_FLAGS {
+                cmd.arg(flag);
+                argv.push((*flag).to_owned());
+            }
+            cmd.arg("-x")
+                .arg("ir")
+                .arg(opt_flag)
+                .arg("-c")
+                .arg(&temp_ll)
+                .arg("-o")
+                .arg(&temp_obj);
+            argv.extend([
+                "-x".into(),
+                "ir".into(),
+                opt_flag.into(),
+                "-c".into(),
+                temp_ll.display().to_string(),
+                "-o".into(),
+                temp_obj.display().to_string(),
+            ]);
+            run_checked_command(cmd, "clang", &clang)?;
+            commands.push(argv);
+            let obj_bytes = fs::read(&temp_obj).map_err(|e| {
+                BodyBuildError::infra(format!("failed to read temp wasm object: {e}"))
+            })?;
+            if !has_valid_object_magic(&obj_bytes, triple) {
+                return Err(BodyBuildError::infra(
+                    "clang produced an invalid wasm32 relocatable object (missing \\0asm magic)",
+                ));
+            }
+        }
+        NativeBackend::LlvmApi => {
+            #[cfg(feature = "llvm-api")]
+            {
+                let api_opt = match options.optimization {
+                    Optimization::O0 => zil_llvm_api::Optimization::O0,
+                    Optimization::O2 => zil_llvm_api::Optimization::O2,
+                };
+                let structured =
+                    crate::body_structured::build_structured_module(&ir, triple, "wasm32-unit-0")
+                        .map_err(|e| {
+                        BodyBuildError::infra(format!(
+                            "zil-llvm-api wasm32 structured build failed: {}",
+                            e.message
+                        ))
+                    })?;
+                let api_config = zil_llvm_api::Config::wasm32_mvp(api_opt);
+                let is_cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+                let object = zil_llvm_api::compile_module(&structured, &api_config, &is_cancelled)
+                    .map_err(|e| match e.kind {
+                        zil_llvm_api::ErrorKind::Unsupported => BodyBuildError::unsupported(
+                            format!("zil-llvm-api wasm32 unsupported: {e}"),
+                        ),
+                        zil_llvm_api::ErrorKind::Cancelled => {
+                            BodyBuildError::cancelled(format!("zil-llvm-api wasm32 cancelled: {e}"))
+                        }
+                        _ => BodyBuildError::infra(format!("zil-llvm-api wasm32 failed: {e}")),
+                    })?;
+                if !has_valid_object_magic(&object.bytes, triple) {
+                    return Err(BodyBuildError::infra(
+                        "zil-llvm-api produced an invalid wasm32 relocatable object (missing \\0asm magic)",
+                    ));
+                }
+                fs::write(&temp_obj, &object.bytes).map_err(|e| {
+                    BodyBuildError::infra(format!("failed to write temp wasm object: {e}"))
+                })?;
+                tool_version = format!("LLVM {}; {wasm_ld_version}", object.receipt.llvm_version);
+                object_reports.push(receipt_to_json(&object.receipt));
+            }
+            #[cfg(not(feature = "llvm-api"))]
+            {
+                let _ = (&wasm_ld_version, &temp_ll, &temp_obj, &temp_wasm, opt_flag);
+                return Err(BodyBuildError::unsupported(
+                    "llvm-api backend is not enabled in this build",
+                ));
+            }
+        }
+    }
+
+    check_cancelled(cancel, "after wasm32 object compile")?;
+
+    let link_started = std::time::Instant::now();
+    let stack_arg = format!("stack-size={}", spec.link_config.stack_size);
+    let mut link_cmd = Command::new(&wasm_ld);
+    let mut link_argv = vec![
+        wasm_ld.display().to_string(),
+        "--no-entry".into(),
+        "--stack-first".into(),
+        "-z".into(),
+        stack_arg.clone(),
+        "--no-growable-memory".into(),
+        "--gc-sections".into(),
+        "--error-unresolved-symbols".into(),
+        "--export-memory".into(),
+        opt_flag.into(),
+    ];
+    link_cmd
+        .arg("--no-entry")
+        .arg("--stack-first")
+        .arg("-z")
+        .arg(&stack_arg)
+        .arg("--no-growable-memory")
+        .arg("--gc-sections")
+        .arg("--error-unresolved-symbols")
+        .arg("--export-memory")
+        .arg(opt_flag);
+    for export_name in spec.abi.exported_functions() {
+        let flag = format!("--export={export_name}");
+        link_cmd.arg(&flag);
+        link_argv.push(flag);
+    }
+    link_cmd.arg(&temp_obj).arg("-o").arg(&temp_wasm);
+    link_argv.push(temp_obj.display().to_string());
+    link_argv.push("-o".into());
+    link_argv.push(temp_wasm.display().to_string());
+    run_checked_command(link_cmd, "wasm-ld", &wasm_ld)?;
+    commands.push(link_argv);
+    let link_ns = link_started.elapsed().as_nanos() as u64;
+
+    check_cancelled(cancel, "after wasm-ld link")?;
+
+    // Pre-publish validation of the temporary `.wasm` using locked `wasmparser 0.240.0`.
+    let wasm_bytes = fs::read(&temp_wasm)
+        .map_err(|e| BodyBuildError::infra(format!("failed to read temp wasm output: {e}")))?;
+    let validation = validate_wasm32_module(&wasm_bytes, spec.abi, WasmValidationBudget::default())
+        .map_err(|e| match e {
+            WasmValidationError::ResourceLimit(msg) => BodyBuildError::resource_limit(msg),
+            WasmValidationError::InvalidModule(msg) => BodyBuildError::infra(msg),
+        })?;
+    let wasm_sha256 = sha256_hex(&wasm_bytes);
+    let codegen_link_key = compute_wasm_codegen_link_key(options, spec, &ir_sha256, &tool_version);
+
+    // If IR output was explicitly requested, write to an immutable versioned path BEFORE
+    // the single atomic `.wasm` commit rename so no existing `.ll` file is ever clobbered.
+    let mut published_ir_path: Option<PathBuf> = None;
+    let mut created_ir_dir: Option<PathBuf> = None;
+    if options.emit_ir_file {
+        let stem = options
+            .output
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module");
+        let ver_dir = out_parent.join(format!(".zil-ir-{}", &wasm_sha256[..16]));
+        fs::create_dir_all(&ver_dir).map_err(|e| {
+            BodyBuildError::infra(format!("failed to create immutable IR directory: {e}"))
+        })?;
+        let ver_ir = ver_dir.join(format!("{stem}.ll"));
+        if !ver_ir.exists() {
+            let tmp_ver_ir = ver_dir.join(format!(".{stem}.ll.tmp.{pid}.{seq}"));
+            fs::write(&tmp_ver_ir, &ir).map_err(|e| {
+                BodyBuildError::infra(format!("failed to stage versioned LLVM IR: {e}"))
+            })?;
+            if let Err(e) = fs::rename(&tmp_ver_ir, &ver_ir) {
+                let _ = fs::remove_file(&tmp_ver_ir);
+                return Err(BodyBuildError::infra(format!(
+                    "failed to finalize versioned LLVM IR: {e}"
+                )));
+            }
+            created_ir_dir = Some(ver_dir);
+        }
+        published_ir_path = Some(ver_ir);
+    }
+
+    // FINAL cancellation check strictly BEFORE the single atomic commit point.
+    if let Err(err) = check_cancelled(cancel, "before atomic wasm publish") {
+        if let Some(dir) = created_ir_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(err);
+    }
+
+    // SINGLE ATOMIC COMMIT POINT: replace final `.wasm` on the same filesystem.
+    // Once this rename succeeds, the build is committed and cancellation is no longer reported.
+    if let Err(e) = fs::rename(&temp_wasm, &options.output) {
+        if let Some(dir) = created_ir_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(BodyBuildError::infra(format!(
+            "failed to atomically publish wasm output {}: {e}",
+            options.output.display()
+        )));
+    }
+
+    let receipt = WasmBuildReceipt {
+        target: ResolvedTarget::Wasm32Unknown.canonical_id().to_owned(),
+        entry: spec.entry_name.clone(),
+        abi: spec.abi.name().to_owned(),
+        backend: options.backend.name().to_owned(),
+        cpu: WasmFeatureProfile::CPU.to_owned(),
+        features: WasmFeatureProfile::LLVM_FEATURES.to_owned(),
+        relocation: ResolvedTarget::Wasm32Unknown
+            .reloc_model()
+            .as_str()
+            .to_owned(),
+        optimization: opt_name.to_owned(),
+        tool_version,
+        stack_size: spec.link_config.stack_size,
+        input_window_cap: matches!(spec.abi, WasmAbiKind::BytesV1)
+            .then_some(spec.link_config.input_window_cap),
+        wasm_sha256,
+        ir_path: published_ir_path.clone(),
+        ir_sha256: published_ir_path.as_ref().map(|_| ir_sha256),
+        codegen_link_key,
+        validation,
+    };
+
+    Ok(BodyBuildOutput {
+        ir: if options.emit_ir_file {
+            ir
+        } else {
+            String::new()
+        },
+        ir_path: published_ir_path.unwrap_or_default(),
+        commands,
+        object_reports,
+        wasm_receipt: Some(receipt),
+        actual_units: 1,
+        cache_hits: 0,
+        cache_misses: 0,
+        cache_evicted_entries: 0,
+        cache_evicted_bytes: 0,
+        cache_evict_ns: 0,
+        emit_ns,
+        link_ns,
+        link_skipped: false,
+    })
+}
+
+/// Emits LLVM 23 IR from `verified` and compiles/links a native executable or Wasm32 module.
 ///
-/// For `NativeBackend::LlvmApi` (when built with feature `llvm-api`), partitions
-/// the module into `actual_units = codegen_units.clamp(1, fn_count.max(1))`
-/// independent IR units, compiles each unit in parallel (up to `codegen_jobs`)
-/// through `zil-llvm-api` to its own object file (`.o` on ELF, `.obj` on COFF),
-/// and invokes `clang` (or explicit `WindowsLinkOptions::linker`) strictly for
-/// linking the produced object files into the final executable.
+/// For `wasm32-unknown-unknown`, executes the dedicated freestanding single-CGU
+/// build/link/`wasmparser`-validation/single-commit-point pipeline.
+/// For native x86_64 targets with `NativeBackend::LlvmApi`, partitions into CGUs,
+/// compiles through `zil-llvm-api`, and links with `clang` / `lld-link`.
 pub fn build_verified_body(
     verified: &VerifiedModule,
     options: &BodyBuildOptions,
 ) -> Result<BodyBuildOutput, BodyBuildError> {
+    if options.target.triple == ResolvedTarget::Wasm32Unknown.triple() {
+        return build_verified_body_wasm32(verified, options);
+    }
     let triple = options.target.triple.as_str();
     let is_windows = triple.contains("windows");
     let obj_ext = if is_windows { "obj" } else { "o" };
@@ -798,7 +1396,6 @@ pub fn build_verified_body(
                                 verify_cache_integrity(
                                     &meta_txt,
                                     &bytes,
-                                    obj_ext,
                                     key,
                                     zil_llvm_api::LLVM_VERSION,
                                     triple,
@@ -908,8 +1505,14 @@ pub fn build_verified_body(
                             e.message
                         )
                     })?;
+                    let is_cancelled = || {
+                        options
+                            .cancel
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                    };
                     let object = worker
-                        .compile_module(&structured, &|| false)
+                        .compile_module(&structured, &is_cancelled)
                         .map_err(|e| format!("zil-llvm-api unit {idx} failed: {e}"))?;
                     let mut cache_entry_path = None;
                     let mut staged_path = None;
@@ -973,10 +1576,7 @@ pub fn build_verified_body(
                 let results: Vec<std::sync::Mutex<Option<Result<UnitCompiled, String>>>> =
                     hit_slots.into_iter().map(std::sync::Mutex::new).collect();
                 let dirty_count = dirty_units.len();
-                let api_config = zil_llvm_api::Config {
-                    triple,
-                    optimization: api_opt,
-                };
+                let api_config = zil_llvm_api::Config::x86_64(triple, api_opt);
                 if dirty_count == 1 || (dirty_count > 1 && jobs <= 1) {
                     let worker = zil_llvm_api::WorkerSession::new(
                         &api_config,
@@ -1196,6 +1796,7 @@ pub fn build_verified_body(
                     ir_path,
                     commands,
                     object_reports,
+                    wasm_receipt: None,
                     actual_units,
                     cache_hits,
                     cache_misses,
@@ -1326,6 +1927,7 @@ pub fn build_verified_body(
                 ir_path,
                 commands,
                 object_reports: Vec::new(),
+                wasm_receipt: None,
                 actual_units: 1,
                 cache_hits: 0,
                 cache_misses: 0,

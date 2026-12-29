@@ -86,10 +86,10 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
 
     fn hash_unit(&mut self) {
         let is_unit0 = self.unit_idx == 0;
-        self.tag(b"zil-cgu-body-fp-v2\0");
+        self.tag(b"zil-cgu-body-fp-v3\0");
+        self.tag(&self.plan.target.wire_id().to_le_bytes());
         self.tag(&[
             u8::from(is_unit0),
-            u8::from(self.plan.is_windows),
             u8::from(self.plan.single_exe),
             u8::from(self.plan.actual_units > 1),
             u8::from(self.plan.reach.uses_scope_arena),

@@ -89,6 +89,7 @@ fn make_report(
         source_files,
         source_snapshots,
         async_capacity_report: None,
+        wasm_receipt: None,
     }
 }
 

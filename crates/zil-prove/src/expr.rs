@@ -4663,6 +4663,7 @@ mod tests {
         let mut tys = TyTable::new();
         let ty_i32 = tys.intern(TyKind::Int(IntTy::I32));
         let ir = IrModule {
+            target: Default::default(),
             tys,
             functions: Vec::new(),
             foreigns: Vec::new(),
@@ -4827,6 +4828,7 @@ mod tests {
             length: 16,
         });
         let ir = IrModule {
+            target: Default::default(),
             tys,
             functions: Vec::new(),
             foreigns: Vec::new(),
@@ -4915,6 +4917,7 @@ mod tests {
         };
 
         let ir = IrModule {
+            target: Default::default(),
             tys,
             functions: Vec::new(),
             foreigns: Vec::new(),
@@ -5033,6 +5036,7 @@ mod tests {
             not_share: false,
         });
         let ir = IrModule {
+            target: Default::default(),
             tys,
             functions: Vec::new(),
             foreigns: Vec::new(),

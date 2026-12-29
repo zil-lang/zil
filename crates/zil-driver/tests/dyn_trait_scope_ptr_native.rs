@@ -1223,6 +1223,7 @@ fn raw_wire_forged_dyn_scope_ptr_attacks_rejected_by_zil_check() {
             }],
         };
         let module = Module {
+            target: zil_ir::body::ModuleTargetHeader::default(),
             tys,
             functions: vec![Function {
                 name: "forged_unsize".into(),
@@ -1401,6 +1402,7 @@ fn main() -> i32 {
             ],
         };
         let module = Module {
+            target: zil_ir::body::ModuleTargetHeader::default(),
             tys,
             functions: vec![Function {
                 name: "forged_consume_via_ref".into(),

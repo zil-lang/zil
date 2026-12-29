@@ -843,6 +843,7 @@ fn raw_wire_unannotated_lending_and_region_escape_verified_independently() {
 
     // 1. Helper alone passes both Solver and independent zil-check after wire round-trip.
     let helper_mod = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys: tys.clone(),
         functions: vec![helper_fn.clone()],
         foreigns: Vec::new(),
@@ -857,6 +858,7 @@ fn raw_wire_unannotated_lending_and_region_escape_verified_independently() {
 
     // 2. Caller escaping local borrow across helper MUST be rejected independently by zil-check.
     let caller_mod = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys: tys.clone(),
         functions: vec![helper_fn, caller_fn],
         foreigns: Vec::new(),
@@ -884,6 +886,7 @@ fn raw_wire_unannotated_lending_and_region_escape_verified_independently() {
 
     // 3. Returning `'b` as `'a` MUST be rejected independently by zil-check with RegionEscape(1).
     let bad_region_mod = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![bad_region_fn],
         foreigns: Vec::new(),

@@ -16,7 +16,10 @@ mod structural;
 pub use certificate::{
     CheckBudget, CheckError, CheckErrorKind, check_function, check_function_with_cancel,
 };
-pub use fidelity::{FidelityError, check_fidelity, check_fidelity_with_modules};
+pub use fidelity::{
+    EntryResolveError, FidelityError, VerifiedEntryCandidate, VerifiedEntryTable,
+    VerifiedWasmEntry, check_fidelity, check_fidelity_with_modules, verify_fidelity_and_entries,
+};
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
 pub use zil_semantics::{
     ASYNC_GROUP_BYTES, ASYNC_IO_REACTOR_TABLES_BYTES, ASYNC_PARK_BUCKET_BYTES,
@@ -26,21 +29,28 @@ pub use zil_semantics::{
     ASYNC_TIMER_SHARD_BYTES, ASYNC_TIMER_SHARDS_COUNT, ASYNC_WAIT_NODE_BYTES, ASYNC_WAKER_BYTES,
     ASYNC_WORKER_Q_BYTES, ASYNC_WORKER_QS_COUNT, AsyncDeploymentViolation,
     HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MAX_BYTES, HOST_SCOPE_SLAB_MIN_BYTES,
-    NO_HEAP_TIMER_POOL_BYTES, Violation, ViolationKind, host_heterogeneous_scope_slabs_upper_bound,
+    NO_HEAP_TIMER_POOL_BYTES, TargetDeploymentViolation, Violation, ViolationKind,
+    Wasm32DeploymentReport, host_heterogeneous_scope_slabs_upper_bound,
     host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes,
+    verify_async_deployment_for_entry, verify_wasm32_deployment,
 };
 
 use std::sync::Arc;
 
-use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, CancellationToken};
-use zil_ir::body::{Certificate, FnId, Module, Sigs};
+use zil_base::{
+    AsyncCapacityReport, AsyncDeploymentPolicy, CancellationToken, ResolvedTarget, WasmAbiKind,
+};
+use zil_ir::body::{
+    Certificate, ConstValue, FnId, InstructionKind, Module, ModuleTargetHeader, Operand, Rvalue,
+    Sigs, Terminator,
+};
 
 use crate::contracts::check_contracts;
 use crate::structural::{check_drop_bindings, check_dyn_impls};
 
 /// A module whose every function passed the checker. The only constructors
-/// are [`check_module`], [`check_module_shared`], and [`check_module_shared_with_cancel`];
-/// the fields are private so no other crate can forge one.
+/// are [`check_module`], [`check_module_shared`], [`check_module_shared_with_cancel`],
+/// and their `*_for_target` variants; the fields are private so no other crate can forge one.
 #[derive(Debug)]
 pub struct VerifiedModule {
     module: Arc<Module>,
@@ -67,6 +77,147 @@ pub fn check_async_deployment(
     zil_semantics::verify_async_deployment(module, policy)
 }
 
+/// Entry-aware variant of [`check_async_deployment`] rooted at a resolved entry `FnId`.
+pub fn check_async_deployment_for_entry(
+    module: &Module,
+    policy: &AsyncDeploymentPolicy,
+    entry: Option<FnId>,
+) -> Result<AsyncCapacityReport, AsyncDeploymentViolation> {
+    zil_semantics::verify_async_deployment_for_entry(module, policy, entry)
+}
+
+/// Independently verifies `wasm32-unknown-unknown` capability and language subset
+/// obligations for the resolved `entry` and `abi`.
+pub fn check_wasm32_deployment(
+    verified: &VerifiedModule,
+    entry: FnId,
+    abi: WasmAbiKind,
+    policy: &AsyncDeploymentPolicy,
+) -> Result<Wasm32DeploymentReport, TargetDeploymentViolation> {
+    zil_semantics::verify_wasm32_deployment(verified.module(), entry, abi, policy)
+}
+
+fn check_operand_const_widths(
+    op: &Operand,
+    pointer_bits: u32,
+    fn_id: FnId,
+) -> Result<(), CheckError> {
+    if let Operand::Const(ConstValue::Int { ty, bits }) = op {
+        let mask = ty.spec(pointer_bits).mask();
+        if *bits & !mask != 0 {
+            return Err(CheckError {
+                function: fn_id,
+                kind: CheckErrorKind::CertificateShape(
+                    "integer constant bits exceed target pointer/integer width",
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_module_target_and_const_widths(
+    module: &Module,
+    expected_target: ResolvedTarget,
+) -> Result<(), CheckError> {
+    let expected_header = ModuleTargetHeader::for_target(expected_target);
+    if module.target != expected_header {
+        return Err(CheckError {
+            function: FnId(0),
+            kind: CheckErrorKind::CertificateShape(
+                "module target header disagrees with expected compilation target",
+            ),
+        });
+    }
+    let pw = expected_target.pointer_width().bits();
+    for (idx, func) in module.functions.iter().enumerate() {
+        let fn_id = FnId::from_index(idx);
+        for block in &func.body.blocks {
+            for inst in &block.instructions {
+                match &inst.kind {
+                    InstructionKind::Assign { value, .. } => match value {
+                        Rvalue::Use(op)
+                        | Rvalue::Unary { operand: op, .. }
+                        | Rvalue::Convert { operand: op, .. }
+                        | Rvalue::PtrCast { operand: op, .. }
+                        | Rvalue::UnsizeDyn { operand: op, .. }
+                        | Rvalue::ErrorUnion { value: op, .. } => {
+                            check_operand_const_widths(op, pw, fn_id)?;
+                        }
+                        Rvalue::Binary { lhs, rhs, .. } => {
+                            check_operand_const_widths(lhs, pw, fn_id)?;
+                            check_operand_const_widths(rhs, pw, fn_id)?;
+                        }
+                        Rvalue::PtrAdd { ptr, count } => {
+                            check_operand_const_widths(ptr, pw, fn_id)?;
+                            check_operand_const_widths(count, pw, fn_id)?;
+                        }
+                        Rvalue::SliceRef { start, end, .. } => {
+                            if let Some(op) = start {
+                                check_operand_const_widths(op, pw, fn_id)?;
+                            }
+                            if let Some(op) = end {
+                                check_operand_const_widths(op, pw, fn_id)?;
+                            }
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                check_operand_const_widths(op, pw, fn_id)?;
+                            }
+                        }
+                        Rvalue::Ref { .. }
+                        | Rvalue::Reserve { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::Discriminant(_)
+                        | Rvalue::ErrorArm(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::FnRef(_)
+                        | Rvalue::ForeignFnRef(_)
+                        | Rvalue::StaticUtf(_) => {}
+                    },
+                    InstructionKind::Replace { value, .. } => {
+                        check_operand_const_widths(value, pw, fn_id)?;
+                    }
+                    InstructionKind::RegisterDefer { closure, .. } => {
+                        check_operand_const_widths(closure, pw, fn_id)?;
+                    }
+                    InstructionKind::Drop { .. }
+                    | InstructionKind::Abandon { .. }
+                    | InstructionKind::Swap { .. }
+                    | InstructionKind::StorageLive(_)
+                    | InstructionKind::StorageDead(_)
+                    | InstructionKind::ScopeEnter(_)
+                    | InstructionKind::ScopeExit { .. }
+                    | InstructionKind::UnsafeEnter
+                    | InstructionKind::UnsafeExit
+                    | InstructionKind::SyncEnter
+                    | InstructionKind::SyncExit
+                    | InstructionKind::SerialEnter { .. }
+                    | InstructionKind::SerialExit { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Terminator::Switch { discr, .. } => {
+                    check_operand_const_widths(discr, pw, fn_id)?;
+                }
+                Terminator::Call { args, .. } => {
+                    for arg in args {
+                        check_operand_const_widths(arg, pw, fn_id)?;
+                    }
+                }
+                Terminator::Assert { cond, .. } => {
+                    check_operand_const_widths(cond, pw, fn_id)?;
+                }
+                Terminator::Return { value } => {
+                    check_operand_const_widths(value, pw, fn_id)?;
+                }
+                Terminator::Goto { .. } | Terminator::Trap(_) | Terminator::Unreachable => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks `certificate` against `module` and grants admission.
 pub fn check_module(
     module: Module,
@@ -74,6 +225,22 @@ pub fn check_module(
     budget: CheckBudget,
 ) -> Result<VerifiedModule, CheckError> {
     check_module_shared(Arc::new(module), certificate, budget)
+}
+
+/// Checks `certificate` against `module` for an explicit `expected_target`.
+pub fn check_module_for_target(
+    module: Module,
+    certificate: &Certificate,
+    expected_target: ResolvedTarget,
+    budget: CheckBudget,
+) -> Result<VerifiedModule, CheckError> {
+    check_module_shared_for_target_with_cancel(
+        Arc::new(module),
+        certificate,
+        expected_target,
+        budget,
+        None,
+    )
 }
 
 /// Checks `certificate` against a shared read-only `Arc<Module>` and grants
@@ -87,12 +254,25 @@ pub fn check_module_shared(
 }
 
 /// Cancellation-aware variant of [`check_module_shared`].
-///
-/// Checks `cancel` at structural/contract boundaries, per function, and inside
-/// block verification loops. Never returns [`VerifiedModule`] if cancelled.
 pub fn check_module_shared_with_cancel(
     module: Arc<Module>,
     certificate: &Certificate,
+    budget: CheckBudget,
+    cancel: Option<&CancellationToken>,
+) -> Result<VerifiedModule, CheckError> {
+    let expected = module.target.target;
+    check_module_shared_for_target_with_cancel(module, certificate, expected, budget, cancel)
+}
+
+/// Target-bound, cancellation-aware variant of [`check_module_shared`].
+///
+/// Independently validates that `module.target` and every integer constant
+/// bit-width match `expected_target` (self-reported wire width never grants
+/// authorization).
+pub fn check_module_shared_for_target_with_cancel(
+    module: Arc<Module>,
+    certificate: &Certificate,
+    expected_target: ResolvedTarget,
     budget: CheckBudget,
     cancel: Option<&CancellationToken>,
 ) -> Result<VerifiedModule, CheckError> {
@@ -104,6 +284,7 @@ pub fn check_module_shared_with_cancel(
     if is_cancelled() {
         return Err(cancelled_err());
     }
+    verify_module_target_and_const_widths(&module, expected_target)?;
     check_drop_bindings(&module)?;
     structural::check_abandon_bindings(&module)?;
     structural::check_linear_abandon_paths(&module)?;

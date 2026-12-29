@@ -3,7 +3,14 @@
 //! Stable identities, diagnostics, limits, and byte-compatible SHA-256 fingerprints.
 
 pub mod numeric;
+pub mod target;
 pub mod telemetry;
+
+pub use target::{
+    LAYOUT_RULE_VERSION, ObjectFormat, PointerWidth, RelocModel, ResolvedTarget, RuntimeProfile,
+    TargetArch, TargetError, TargetLayout, TargetOs, TrapStrategy, WasmAbiKind, WasmFeatureProfile,
+    WasmLinkConfig,
+};
 
 mod cancellation;
 pub use cancellation::CancellationToken;
@@ -586,6 +593,17 @@ pub struct TargetProfile {
     pub checked_arithmetic: bool,
 }
 impl TargetProfile {
+    pub fn linux_x64_llvm() -> Self {
+        Self {
+            id: "linux-x86_64-llvm".into(),
+            triple: "x86_64-unknown-linux-gnu".into(),
+            pointer_width: 64,
+            endian: Endian::Little,
+            backend: "llvm".into(),
+            rule_version: RULE_VERSION.into(),
+            checked_arithmetic: true,
+        }
+    }
     pub fn windows_x64_llvm() -> Self {
         Self {
             id: "win64-llvm".into(),
@@ -597,15 +615,25 @@ impl TargetProfile {
             checked_arithmetic: true,
         }
     }
+    pub fn wasm32_unknown_llvm() -> Self {
+        Self {
+            id: "wasm32-llvm".into(),
+            triple: "wasm32-unknown-unknown".into(),
+            pointer_width: 32,
+            endian: Endian::Little,
+            backend: "llvm".into(),
+            rule_version: RULE_VERSION.into(),
+            checked_arithmetic: true,
+        }
+    }
+    pub fn resolve(&self) -> Result<ResolvedTarget, TargetError> {
+        ResolvedTarget::from_profile(self)
+    }
     pub fn is_supported_x64_llvm(&self) -> bool {
         matches!(
-            self.triple.as_str(),
-            "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
-        ) && self.pointer_width == 64
-            && self.endian == Endian::Little
-            && self.backend == "llvm"
-            && self.rule_version == RULE_VERSION
-            && self.checked_arithmetic
+            self.resolve(),
+            Ok(ResolvedTarget::LinuxX64 | ResolvedTarget::WindowsX64)
+        )
     }
     pub fn host_llvm() -> Self {
         let triple = match (std::env::consts::ARCH, std::env::consts::OS) {

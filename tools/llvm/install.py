@@ -52,7 +52,7 @@ def install(prefix, archive, release, receipt):
     listing = run('archive-list', ['tar', '-I', compression, '-tf', archive]).splitlines()
     root = release['archive_root']
     names = set(x.rstrip('/') for x in listing)
-    tools = ['clang', 'clang-23', 'clang++', 'opt', 'llvm-config', 'llvm-ar', 'lld', 'ld.lld', 'lld-link']
+    tools = ['clang', 'clang-23', 'clang++', 'opt', 'llvm-config', 'llvm-ar', 'lld', 'ld.lld', 'lld-link', 'wasm-ld']
     selected = [root + '/bin/' + name for name in tools]
     selected += [root + '/lib/clang/23', root + '/lib/cmake/llvm']
     selected += sorted(x for x in names if re.fullmatch(re.escape(root) + r'/lib/libLLVM[^/]*\.a', x))
@@ -114,7 +114,7 @@ def install(prefix, archive, release, receipt):
         receipt['runtime_dependencies'][str(path)] = sha(path)
     receipt['library'] = {'path': str(library.relative_to(prefix)), 'sha256': sha(library), 'version': version}
     receipt['tools'] = {}
-    for name in ('clang', 'opt', 'llvm-config', 'lld-link'):
+    for name in ('clang', 'opt', 'llvm-config', 'lld-link', 'wasm-ld'):
         banner = run(name + '-version', [prefix / 'bin' / name, '--version'], env)
         if not re.search(r'(?<![0-9.])' + re.escape(version) + r'(?![0-9.])', banner):
             raise ValueError(f'{name} does not report {version}')

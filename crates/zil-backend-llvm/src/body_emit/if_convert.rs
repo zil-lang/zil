@@ -19,7 +19,11 @@ impl<'a> FnEmitter<'a> {
         arms: &[(u128, BlockId)],
         otherwise: BlockId,
     ) -> Result<bool, BodyEmitError> {
-        if self.is_stackless_frame || arms.len() != 1 || self.body.blocks.len() > 256 {
+        if self.target == zil_base::ResolvedTarget::Wasm32Unknown
+            || self.is_stackless_frame
+            || arms.len() != 1
+            || self.body.blocks.len() > 256
+        {
             return Ok(false);
         }
         if !body_allows_exclusive_if_convert(self.body) {
@@ -107,7 +111,7 @@ impl<'a> FnEmitter<'a> {
         let Some(elem_ty) = exclusive_scalar_slice_elem(self.body, self.tys(), slice_local) else {
             return Ok(false);
         };
-        if !rvalue_is_pure_non_trapping(store_rval, self.body, self.tys()) {
+        if !rvalue_is_pure_non_trapping(store_rval, self.body, self.tys(), self.pointer_bits()) {
             return Ok(false);
         }
         let index_origin = resolve_block_index_origin(then_blk, idx_use_local);
@@ -138,7 +142,7 @@ impl<'a> FnEmitter<'a> {
                         && index_origin.converted_to == Some(*to)
                 );
             if !is_proven_index_convert
-                && !rvalue_is_pure_non_trapping(value, self.body, self.tys())
+                && !rvalue_is_pure_non_trapping(value, self.body, self.tys(), self.pointer_bits())
             {
                 return Ok(false);
             }
@@ -154,7 +158,7 @@ impl<'a> FnEmitter<'a> {
         for &pi in prefix_insts {
             self.emit_instruction(pi)?;
         }
-        let elem_lt = llvm_ty(self.tys(), elem_ty)?;
+        let elem_lt = llvm_ty(self.module, elem_ty)?;
         let tmp_slot = self.alloc_entry(&elem_lt);
         self.emit_assign_to_ptr(&tmp_slot, elem_ty, None, store_rval)?;
         let new_v = self.fresh();
@@ -344,6 +348,7 @@ fn convert_is_statically_infallible(
     to: TyId,
     body: &Body,
     tys: &TyTable,
+    pointer_bits: u32,
 ) -> bool {
     if !operand_is_pure_plain(operand) {
         return false;
@@ -351,12 +356,10 @@ fn convert_is_statically_infallible(
     let Some(TyKind::Int(b)) = tys.get(to) else {
         return false;
     };
-    let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+    let b_spec = b.spec(pointer_bits);
     match operand {
         Operand::Const(ConstValue::Int { ty, bits }) => {
-            let v = ty
-                .spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
-                .decode_twos_complement(*bits);
+            let v = ty.spec(pointer_bits).decode_twos_complement(*bits);
             b_spec.contains(v)
         }
         Operand::Copy(p) | Operand::Move(p) => {
@@ -365,8 +368,7 @@ fn convert_is_statically_infallible(
                 && let Some(decl) = body.locals.get(loc.0 as usize)
                 && let Some(TyKind::Int(a)) = tys.get(decl.ty)
             {
-                a.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
-                    .can_widen_infallibly_to(b_spec)
+                a.spec(pointer_bits).can_widen_infallibly_to(b_spec)
             } else {
                 false
             }
@@ -376,7 +378,7 @@ fn convert_is_statically_infallible(
     }
 }
 
-fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable) -> bool {
+fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable, pointer_bits: u32) -> bool {
     match rv {
         Rvalue::Use(op) => operand_is_pure_plain(op),
         Rvalue::Unary { op, operand } => match op {
@@ -404,7 +406,7 @@ fn rvalue_is_pure_non_trapping(rv: &Rvalue, body: &Body, tys: &TyTable) -> bool 
             BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => false,
         },
         Rvalue::Convert { operand, to } => {
-            convert_is_statically_infallible(operand, *to, body, tys)
+            convert_is_statically_infallible(operand, *to, body, tys, pointer_bits)
         }
         Rvalue::Ref { .. }
         | Rvalue::Reserve { .. }

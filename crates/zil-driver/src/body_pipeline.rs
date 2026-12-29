@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 use zil_backend_llvm::{BodyBuildOptions, Optimization, build_verified_body};
 use zil_base::{Diagnostic, FileId, ModuleId, Phase, SourceUnit, Span};
-use zil_check::{CheckBudget, VerifiedModule, check_fidelity_with_modules, check_module};
+use zil_check::{
+    CheckBudget, VerifiedEntryTable, VerifiedModule, check_module_for_target,
+    verify_fidelity_and_entries,
+};
 use zil_interp::{EvalBudget, Value, evaluate};
 use zil_ir::body::{FnId, Module};
 use zil_solve::{Budget as SolveBudget, solve_module};
@@ -52,9 +55,10 @@ impl ConstEvaluator for InterpCtEvaluator {
                 )
             }
         })?;
+        let ct_target = module.target.target;
         let verified =
-            check_module(module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
-                match e.kind {
+            check_module_for_target(module, &cert, ct_target, CheckBudget { steps: 1_000_000 })
+                .map_err(|e| match e.kind {
                     zil_check::CheckErrorKind::Cancelled => Diagnostic::new(
                         Phase::Ct,
                         zil_base::ResultCategory::Cancelled,
@@ -73,8 +77,7 @@ impl ConstEvaluator for InterpCtEvaluator {
                         Some(span),
                         format!("CT checker rejected: {e:?}"),
                     ),
-                }
-            })?;
+                })?;
         let val = evaluate(
             &verified,
             entry,
@@ -150,15 +153,17 @@ fn value_to_ct(val: Value, span: Span) -> Result<CtValue, Diagnostic> {
 /// (both AST-backed fidelity and certificate soundness) a multi-module program.
 pub fn verify_body_program(sources: &[(&str, &str)]) -> Result<VerifiedModule, BodyCompileError> {
     let mut attempts = 0;
-    verify_body_program_counted(sources, &mut attempts)
+    let target = zil_base::ResolvedTarget::host().unwrap_or(zil_base::ResolvedTarget::LinuxX64);
+    verify_body_program_for_target_counted(sources, target, &mut attempts).map(|(v, _)| v)
 }
 
-/// Internal variant of [`verify_body_program`] that increments
-/// `verification_attempts` immediately before invoking `check_module`.
-pub(crate) fn verify_body_program_counted(
+/// Internal variant of [`verify_body_program`] targeting an explicit [`zil_base::ResolvedTarget`]
+/// and returning both the sealed [`VerifiedModule`] and [`VerifiedEntryTable`].
+pub(crate) fn verify_body_program_for_target_counted(
     sources: &[(&str, &str)],
+    target: zil_base::ResolvedTarget,
     verification_attempts: &mut usize,
-) -> Result<VerifiedModule, BodyCompileError> {
+) -> Result<(VerifiedModule, VerifiedEntryTable), BodyCompileError> {
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
@@ -317,24 +322,29 @@ pub(crate) fn verify_body_program_counted(
     })?;
 
     let mut ct = InterpCtEvaluator;
-    let lowered =
-        lower_program(&inputs, TypeckLimits::default(), Some(&mut ct)).map_err(|diags| {
-            BodyCompileError {
-                phase: Phase::Types,
-                message: format!("typeck failed with {} diagnostic(s)", diags.len()),
-                diagnostics: diags,
-            }
-        })?;
+    let lowered = lower_program(
+        &inputs,
+        TypeckLimits {
+            target,
+            ..TypeckLimits::default()
+        },
+        Some(&mut ct),
+    )
+    .map_err(|diags| BodyCompileError {
+        phase: Phase::Types,
+        message: format!("typeck failed with {} diagnostic(s)", diags.len()),
+        diagnostics: diags,
+    })?;
 
     let ast_pairs: Vec<(&str, &zil_syntax::ast::Module)> =
         parsed.iter().map(|(p, ast)| (*p, ast)).collect();
-    check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs).map_err(|e| {
-        BodyCompileError {
+    let root_mod_path = ast_pairs.first().map(|(p, _)| *p).unwrap_or("");
+    zil_check::check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs)
+        .map_err(|e| BodyCompileError {
             phase: Phase::Verify,
             message: format!("fidelity check failed in {:?}: {}", e.function, e.reason),
             diagnostics: Vec::new(),
-        }
-    })?;
+        })?;
 
     let cert = solve_module(&lowered.module, SolveBudget { steps: 1_000_000 }).map_err(|e| {
         let diag = crate::classify_solve_errors(&e).1;
@@ -346,14 +356,28 @@ pub(crate) fn verify_body_program_counted(
     })?;
 
     *verification_attempts += 1;
-    check_module(lowered.module, &cert, CheckBudget { steps: 1_000_000 }).map_err(|e| {
+    let verified = check_module_for_target(
+        lowered.module,
+        &cert,
+        target,
+        CheckBudget { steps: 1_000_000 },
+    )
+    .map_err(|e| {
         let diag = crate::classify_check_error(&e).1;
         BodyCompileError {
             phase: Phase::Verify,
             message: format!("checker rejected: {e:?}"),
             diagnostics: vec![diag],
         }
-    })
+    })?;
+    let entries =
+        verify_fidelity_and_entries(&verified, &lowered.source_map, &ast_pairs, root_mod_path)
+            .map_err(|e| BodyCompileError {
+                phase: Phase::Verify,
+                message: format!("fidelity check failed in {:?}: {}", e.function, e.reason),
+                diagnostics: Vec::new(),
+            })?;
+    Ok((verified, entries))
 }
 
 /// Verifies a single-file ZIL program and compiles it to a native executable
@@ -375,6 +399,9 @@ pub fn build_body_source_native(
             target: zil_base::TargetProfile::host_llvm(),
             windows: None,
             clang: None,
+            wasm_ld: None,
+            wasm_entry: None,
+            cancel: None,
             extra_c_sources,
             emit_c_main: true,
             entry: None,

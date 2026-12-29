@@ -3268,7 +3268,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             }
             return Some(FunctionSourceMap {
                 function: curr_fn_id,
+                module_path: prev_smap.module_path.clone(),
                 declaration: prev_smap.declaration,
+                declaration_span: prev_smap.declaration_span,
+                origin: prev_smap.origin,
                 relations,
                 spans: prev_smap.spans.clone(),
             });
@@ -3278,6 +3281,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             return None;
         }
         let declaration = sr.curr_decl_node();
+        let declaration_span = sr.remap_span(prev_smap.declaration_span)?;
         let curr_decl_start = declaration.0;
         let mut spans = Vec::with_capacity(prev_smap.spans.len());
         let mut span_by_loc: HashMap<OpLocation, Span> =
@@ -3319,7 +3323,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         }
         Some(FunctionSourceMap {
             function: curr_fn_id,
+            module_path: prev_smap.module_path.clone(),
             declaration,
+            declaration_span,
+            origin: prev_smap.origin,
             relations,
             spans,
         })
@@ -4700,7 +4707,10 @@ impl Show for u8 {
         for i in 0..3 {
             sm.functions.push(FunctionSourceMap {
                 function: FnId::from_index(i),
+                module_path: String::new(),
                 declaration: zil_base::NodeId(i as u32),
+                declaration_span: zil_base::Span::default(),
+                origin: zil_ir::body::FunctionOrigin::TopLevel,
                 relations: Vec::new(),
                 spans: Vec::new(),
             });

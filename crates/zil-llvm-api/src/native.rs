@@ -2,7 +2,9 @@
 //! Invariants: every owned handle is released once; module dies before context;
 //! ParseIR consumes its memory buffer even on failure; target refs are borrowed;
 //! all LLVM work for one unit stays on one thread. No raw handle is Send/Sync.
-use super::{Config, Error, ErrorKind, FunctionMerging, Object, Optimization, Receipt};
+use super::{
+    Config, Error, ErrorKind, FunctionMerging, Object, Optimization, Receipt, RelocationModel,
+};
 enum Input<'a> {
     #[cfg(feature = "text-reference")]
     Text(&'a str),
@@ -11,7 +13,7 @@ enum Input<'a> {
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     ptr,
-    sync::Once,
+    sync::OnceLock,
     time::Instant,
 };
 
@@ -112,7 +114,204 @@ owned!(Layout, LLVMDisposeTargetData);
 owned!(PassOptions, LLVMDisposePassBuilderOptions);
 owned!(Buffer, LLVMDisposeMemoryBuffer);
 mod builder;
-static INIT: Once = Once::new();
+
+/// Process-wide availability outcome for the optional WebAssembly LLVM target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WasmTargetStatus {
+    /// All five WebAssembly initializer symbols were resolved from the already-loaded
+    /// `libLLVM-23.so` DSO and invoked during the single process-level registry barrier.
+    Registered,
+    /// Cleanly absent (e.g. X86-only LLVM DSO or non-Linux-x86_64 host).
+    MissingComponent(String),
+    /// Partial/corrupt symbol set or DSO ownership mismatch; zero initializers invoked.
+    IncompleteOrCorrupt(String),
+}
+
+/// Process-wide TargetRegistry state initialized once behind a single `OnceLock` barrier.
+/// LLVM 23.1.4's `TargetRegistry` forbids concurrent registration while another thread
+/// queries targets, so X86 and optional WebAssembly registration both complete here before
+/// any worker performs `LLVMGetTargetFromTriple`.
+struct RegistryState {
+    wasm: WasmTargetStatus,
+}
+
+static REGISTRY: OnceLock<RegistryState> = OnceLock::new();
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+const WASM_INIT_SYMBOL_NAMES: [&CStr; 5] = [
+    c"LLVMInitializeWebAssemblyTargetInfo",
+    c"LLVMInitializeWebAssemblyTarget",
+    c"LLVMInitializeWebAssemblyTargetMC",
+    c"LLVMInitializeWebAssemblyAsmPrinter",
+    c"LLVMInitializeWebAssemblyAsmParser",
+];
+
+/// Pure classification of the five WebAssembly initializer symbols:
+/// - 0 found -> `MissingComponent` (normal X86-only package -> `Unsupported`).
+/// - 5 found and all verified inside the same loaded DSO -> returns `Ok([ptr; 5])`.
+/// - 1..=4 found or any symbol resolves outside the loaded DSO -> `IncompleteOrCorrupt`
+///   (caller MUST NOT invoke any initializer, preventing half-registration).
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn classify_wasm_init_symbols(
+    resolved: [Option<*const c_void>; 5],
+    in_same_dso: impl Fn(*const c_void) -> bool,
+) -> Result<[*const c_void; 5], WasmTargetStatus> {
+    let mut present = 0usize;
+    let mut missing: Vec<&str> = Vec::new();
+    let mut foreign: Vec<&str> = Vec::new();
+    let mut ptrs = [ptr::null(); 5];
+    for (idx, sym) in resolved.iter().enumerate() {
+        let name = WASM_INIT_SYMBOL_NAMES[idx].to_str().unwrap_or("wasm_init");
+        match sym {
+            Some(p) if !p.is_null() => {
+                present += 1;
+                if !in_same_dso(*p) {
+                    foreign.push(name);
+                } else {
+                    ptrs[idx] = *p;
+                }
+            }
+            _ => missing.push(name),
+        }
+    }
+    if present == 0 {
+        return Err(WasmTargetStatus::MissingComponent(
+            "loaded LLVM library does not include the WebAssembly target component".into(),
+        ));
+    }
+    if !foreign.is_empty() {
+        return Err(WasmTargetStatus::IncompleteOrCorrupt(format!(
+            "WebAssembly LLVM initializer symbol(s) resolved outside the loaded LLVM DSO: {}",
+            foreign.join(", ")
+        )));
+    }
+    if !missing.is_empty() {
+        return Err(WasmTargetStatus::IncompleteOrCorrupt(format!(
+            "incomplete WebAssembly LLVM target component (missing {}); refusing partial registration",
+            missing.join(", ")
+        )));
+    }
+    Ok(ptrs)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_and_init_wasm_from_loaded_llvm() -> WasmTargetStatus {
+    const RTLD_NOW: c_int = 2;
+    const RTLD_NOLOAD: c_int = 4;
+
+    #[repr(C)]
+    struct DlInfo {
+        filename: *const c_char,
+        base: *mut c_void,
+        symbol: *const c_char,
+        address: *mut c_void,
+    }
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
+        fn dlopen(filename: *const c_char, flags: c_int) -> Handle;
+        fn dlsym(handle: Handle, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: Handle) -> c_int;
+    }
+
+    struct DlHandle(Handle);
+    impl Drop for DlHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle was acquired via dlopen(RTLD_NOW | RTLD_NOLOAD) and is closed once.
+                unsafe {
+                    let _ = dlclose(self.0);
+                }
+            }
+        }
+    }
+
+    let mut ver_info = DlInfo {
+        filename: ptr::null(),
+        base: ptr::null_mut(),
+        symbol: ptr::null(),
+        address: ptr::null_mut(),
+    };
+    // SAFETY: LLVMGetVersion is a directly linked symbol inside the loaded libLLVM DSO.
+    if unsafe { dladdr(LLVMGetVersion as *const () as *const c_void, &mut ver_info) } == 0
+        || ver_info.filename.is_null()
+        || ver_info.base.is_null()
+    {
+        return WasmTargetStatus::IncompleteOrCorrupt(
+            "cannot locate loaded LLVM shared object via dladdr".into(),
+        );
+    }
+
+    // SAFETY: ver_info.filename is loader-owned NUL-terminated path of the already-loaded DSO.
+    // RTLD_NOLOAD guarantees we never load any new shared library from disk.
+    let raw_handle = unsafe { dlopen(ver_info.filename, RTLD_NOW | RTLD_NOLOAD) };
+    if raw_handle.is_null() {
+        return WasmTargetStatus::IncompleteOrCorrupt(
+            "failed to open handle to already-loaded LLVM shared object via RTLD_NOLOAD".into(),
+        );
+    }
+    let handle = DlHandle(raw_handle);
+
+    let mut resolved: [Option<*const c_void>; 5] = [None; 5];
+    for (idx, sym_name) in WASM_INIT_SYMBOL_NAMES.iter().enumerate() {
+        // SAFETY: handle is valid for the already-loaded libLLVM DSO; sym_name is NUL-terminated.
+        let p = unsafe { dlsym(handle.0, sym_name.as_ptr()) };
+        if !p.is_null() {
+            resolved[idx] = Some(p.cast_const());
+        }
+    }
+
+    let loaded_base = ver_info.base;
+    let in_same_dso = |sym_ptr: *const c_void| -> bool {
+        let mut sym_info = DlInfo {
+            filename: ptr::null(),
+            base: ptr::null_mut(),
+            symbol: ptr::null(),
+            address: ptr::null_mut(),
+        };
+        // SAFETY: sym_ptr is a non-null symbol address returned by dlsym on handle.0.
+        unsafe { dladdr(sym_ptr, &mut sym_info) != 0 && sym_info.base == loaded_base }
+    };
+
+    match classify_wasm_init_symbols(resolved, in_same_dso) {
+        Ok(ptrs) => {
+            // SAFETY: all 5 initializers have exact signature `extern "C" fn()`, belong to
+            // the verified already-loaded pinned LLVM 23.1.4 DSO, and are invoked inside the
+            // single process-level OnceLock before any TargetRegistry lookup can occur.
+            unsafe {
+                for p in ptrs {
+                    let init_fn: unsafe extern "C" fn() = std::mem::transmute(p);
+                    init_fn();
+                }
+            }
+            WasmTargetStatus::Registered
+        }
+        Err(status) => status,
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn probe_and_init_wasm_from_loaded_llvm() -> WasmTargetStatus {
+    WasmTargetStatus::MissingComponent(
+        "WebAssembly LLVM API target is currently supported on Linux x86_64 hosts only".into(),
+    )
+}
+
+fn ensure_targets_initialized() -> &'static RegistryState {
+    REGISTRY.get_or_init(|| {
+        // SAFETY: single process-wide initialization barrier before any worker lookups.
+        unsafe {
+            LLVMInitializeX86TargetInfo();
+            LLVMInitializeX86Target();
+            LLVMInitializeX86TargetMC();
+            LLVMInitializeX86AsmPrinter();
+            LLVMInitializeX86AsmParser();
+        }
+        let wasm = probe_and_init_wasm_from_loaded_llvm();
+        RegistryState { wasm }
+    })
+}
+
 fn error(kind: ErrorKind, message: impl Into<String>) -> Error {
     Error {
         kind,
@@ -181,14 +380,40 @@ pub(super) fn compile_module(
     )
 }
 pub(super) fn check_config(config: &Config<'_>) -> Result<[u32; 3], Error> {
-    if !matches!(
-        config.triple,
-        "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
-    ) {
-        return Err(error(
-            ErrorKind::Target,
-            "LLVM API v1 supports only the two checked x86-64 profiles",
-        ));
+    match config.triple {
+        "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc" => {
+            if config.cpu != "x86-64"
+                || !config.features.is_empty()
+                || config.relocation != RelocationModel::Pic
+                || config.pointer_bytes != 8
+            {
+                return Err(error(
+                    ErrorKind::Target,
+                    "x86_64 LLVM API configuration violates the checked x64 profile",
+                ));
+            }
+        }
+        "wasm32-unknown-unknown" => {
+            if config.cpu != "mvp"
+                || config.features != "+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory"
+                || config.relocation != RelocationModel::Static
+                || config.pointer_bytes != 4
+            {
+                return Err(error(
+                    ErrorKind::Target,
+                    "wasm32 LLVM API configuration violates the checked mvp+features Static profile",
+                ));
+            }
+        }
+        _ => {
+            return Err(error(
+                ErrorKind::Target,
+                format!(
+                    "LLVM API does not support target triple '{}'",
+                    config.triple
+                ),
+            ));
+        }
     }
     let mut version = [0; 3];
     // SAFETY: distinct, initialized u32 outputs. No target initialization needed.
@@ -302,6 +527,9 @@ pub(super) struct NativeSession {
     machine: Machine,
     data_layout: String,
     triple: String,
+    cpu: String,
+    features: String,
+    relocation: RelocationModel,
     optimization: Optimization,
     function_merging: FunctionMerging,
 }
@@ -316,18 +544,23 @@ impl NativeSession {
         {
             return Err(error(ErrorKind::Optimize, "function merging requires O2"));
         }
-        INIT.call_once(|| {
-            // SAFETY: target registry is initialized once, before worker lookups.
-            unsafe {
-                LLVMInitializeX86TargetInfo();
-                LLVMInitializeX86Target();
-                LLVMInitializeX86TargetMC();
-                LLVMInitializeX86AsmPrinter();
-                LLVMInitializeX86AsmParser();
+        let registry = ensure_targets_initialized();
+        if config.triple == "wasm32-unknown-unknown" {
+            match &registry.wasm {
+                WasmTargetStatus::Registered => {}
+                WasmTargetStatus::MissingComponent(msg) => {
+                    return Err(error(ErrorKind::Unsupported, msg.clone()));
+                }
+                WasmTargetStatus::IncompleteOrCorrupt(msg) => {
+                    return Err(error(ErrorKind::Target, msg.clone()));
+                }
             }
-        });
+        }
         let triple =
             CString::new(config.triple).map_err(|e| error(ErrorKind::Target, e.to_string()))?;
+        let cpu = CString::new(config.cpu).map_err(|e| error(ErrorKind::Target, e.to_string()))?;
+        let features =
+            CString::new(config.features).map_err(|e| error(ErrorKind::Target, e.to_string()))?;
         let mut target = ptr::null_mut();
         let mut msg = ptr::null_mut();
         let failed = unsafe { LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut msg) };
@@ -336,15 +569,16 @@ impl NativeSession {
             return Err(error(ErrorKind::Target, message));
         }
         let optimized = config.optimization == Optimization::O2;
-        // Fixed generic CPU; never inherit host features. PIC=2, Default code model=0.
+        // Explicit CPU, features, and relocation model; never inherit host features.
+        // Default code model = 0.
         let machine = Machine(unsafe {
             LLVMCreateTargetMachine(
                 target,
                 triple.as_ptr(),
-                c"x86-64".as_ptr(),
-                c"".as_ptr(),
+                cpu.as_ptr(),
+                features.as_ptr(),
                 if optimized { 2 } else { 0 },
-                2,
+                config.relocation.llvm_enum(),
                 0,
             )
         });
@@ -355,11 +589,16 @@ impl NativeSession {
         if layout.0.is_null() {
             return Err(error(ErrorKind::Target, "missing target data layout"));
         }
-        // LLVMLittleEndian=1, byte width=8: do not use host pointer size/alignment.
-        if unsafe { LLVMPointerSize(layout.0) != 8 || LLVMByteOrder(layout.0) != 1 } {
+        // LLVMLittleEndian=1; verify target pointer size matches the requested profile.
+        let actual_ptr_bytes = unsafe { LLVMPointerSize(layout.0) };
+        let actual_byte_order = unsafe { LLVMByteOrder(layout.0) };
+        if actual_ptr_bytes != config.pointer_bytes || actual_byte_order != 1 {
             return Err(error(
                 ErrorKind::Target,
-                "target data layout violates the checked x64 little-endian profile",
+                format!(
+                    "target data layout violates checked profile (expected {}-byte little-endian, got {}-byte order={})",
+                    config.pointer_bytes, actual_ptr_bytes, actual_byte_order
+                ),
             ));
         }
         let data_layout = unsafe { take_message(LLVMCopyStringRepOfTargetData(layout.0)) };
@@ -385,6 +624,9 @@ impl NativeSession {
             machine,
             data_layout,
             triple: config.triple.to_owned(),
+            cpu: config.cpu.to_owned(),
+            features: config.features.to_owned(),
+            relocation: config.relocation,
             optimization: config.optimization,
             function_merging,
         })
@@ -517,11 +759,11 @@ impl NativeSession {
             receipt: Receipt {
                 llvm_version: super::LLVM_VERSION.into(),
                 triple: self.triple.clone(),
-                cpu: "x86-64".into(),
-                features: String::new(),
+                cpu: self.cpu.clone(),
+                features: self.features.clone(),
                 data_layout: self.data_layout.clone(),
                 pipeline: super::pipeline_identity(self.optimization, self.function_merging).into(),
-                relocation: "PIC".into(),
+                relocation: self.relocation.as_str().into(),
                 code_model: "default".into(),
                 verify_before_after: true,
                 input_kind: input_kind.into(),
@@ -545,4 +787,54 @@ fn compile_input(
     check(cancelled)?;
     let session = NativeSession::new(config, function_merging)?;
     session.compile_input_inner(input, cancelled)
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn classify_wasm_symbols_missing_all_reports_missing_component() {
+        let res = classify_wasm_init_symbols([None; 5], |_| true);
+        assert!(matches!(res, Err(WasmTargetStatus::MissingComponent(_))));
+    }
+
+    #[test]
+    fn classify_wasm_symbols_single_missing_rejects_without_half_registration() {
+        let dummy = 0x1000usize as *const c_void;
+        for missing_idx in 0..5 {
+            let mut syms = [Some(dummy); 5];
+            syms[missing_idx] = None;
+            let res = classify_wasm_init_symbols(syms, |_| true);
+            assert!(
+                matches!(res, Err(WasmTargetStatus::IncompleteOrCorrupt(ref m)) if m.contains("refusing partial registration")),
+                "missing index {missing_idx} must refuse partial registration, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_wasm_symbols_foreign_dso_symbol_is_rejected() {
+        let local = 0x1000usize as *const c_void;
+        let foreign = 0x2000usize as *const c_void;
+        let syms = [
+            Some(local),
+            Some(local),
+            Some(foreign),
+            Some(local),
+            Some(local),
+        ];
+        let res = classify_wasm_init_symbols(syms, |p| p == local);
+        assert!(
+            matches!(res, Err(WasmTargetStatus::IncompleteOrCorrupt(ref m)) if m.contains("outside the loaded LLVM DSO")),
+            "foreign DSO symbol must be rejected, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn classify_wasm_symbols_complete_same_dso_succeeds() {
+        let dummy = 0x1000usize as *const c_void;
+        let res = classify_wasm_init_symbols([Some(dummy); 5], |p| p == dummy);
+        assert_eq!(res, Ok([dummy; 5]));
+    }
 }

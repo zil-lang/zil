@@ -38,8 +38,8 @@ mod stmt;
 use async_go::{GoParentCallFrame, TaskScopeFrame};
 use capture::*;
 use chain::*;
+pub use finalize::check_defer_suspend_effects;
 use finalize::*;
-pub use finalize::{POINTER_BITS, check_defer_suspend_effects};
 pub(crate) use finalize::{
     check_defer_suspend_effects_with_seeds, compute_may_suspend_for_cancel_with_seeds,
     resolve_closure_for_suspend,
@@ -600,6 +600,7 @@ fn infer_fn_inner<'a>(
         types,
         diags,
         generics: &decl.generics,
+        layout: limits.target.layout(),
         explicit_direct,
         reported_inference: false,
         reported_linear_generic: std::collections::HashSet::new(),

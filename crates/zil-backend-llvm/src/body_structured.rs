@@ -42,6 +42,8 @@ pub fn build_structured_module(
     triple: &str,
     fingerprint: &str,
 ) -> Result<Module, StructuredBuildError> {
+    let pointer_abi_align =
+        zil_base::ResolvedTarget::parse_cli(triple).map_or(8, |t| t.layout().pointer_abi_align);
     let raw_lines: Vec<&str> = unit_ir.lines().collect();
     let mut items = Vec::new();
     let mut i = 0usize;
@@ -63,7 +65,7 @@ pub fn build_structured_module(
         } else if line.starts_with("declare ") {
             items.push(Item::Function(parse_declare(line)?));
         } else if line.starts_with("define ") {
-            let (func, next_i) = parse_define(line, &raw_lines, i)?;
+            let (func, next_i) = parse_define(line, &raw_lines, i, pointer_abi_align)?;
             items.push(Item::Function(func));
             i = next_i;
         } else if line.starts_with('!') && line.contains(" = !{") {
@@ -293,6 +295,7 @@ fn parse_define(
     header_line: &str,
     lines: &[&str],
     mut idx: usize,
+    pointer_abi_align: u32,
 ) -> Result<(Function, usize), StructuredBuildError> {
     let rest = header_line
         .strip_prefix("define ")
@@ -349,7 +352,7 @@ fn parse_define(
         if stmt.starts_with("switch ") {
             lower_switch(&stmt, &mut blocks, &mut switch_counter)?;
         } else {
-            let inst = parse_instruction(&stmt)?;
+            let inst = parse_instruction(&stmt, pointer_abi_align)?;
             let bb = blocks.last_mut().ok_or_else(|| {
                 StructuredBuildError::new(format!(
                     "instruction outside basic block in @{name}: {stmt}"
@@ -614,7 +617,7 @@ fn lower_switch(
     Ok(())
 }
 
-fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
+fn parse_instruction(stmt: &str, pointer_abi_align: u32) -> Result<Inst, StructuredBuildError> {
     let mut cur = Cursor::new(stmt);
     cur.skip_ws();
 
@@ -651,7 +654,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 let ordering = parse_ordering(&mut cur)?;
                 let align = parse_optional_align(&mut cur)?;
                 let align = if align == 0 {
-                    natural_align(&ty)
+                    natural_align(&ty, pointer_abi_align)
                 } else {
                     align
                 };
@@ -684,7 +687,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
                 let ordering = parse_ordering(&mut cur)?;
                 let align = parse_optional_align(&mut cur)?;
                 let align = if align == 0 {
-                    natural_align(&ty)
+                    natural_align(&ty, pointer_abi_align)
                 } else {
                     align
                 };
@@ -737,7 +740,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
             let ordering = parse_ordering(&mut cur)?;
             let align = parse_optional_align(&mut cur)?;
             let align = if align == 0 {
-                natural_align(&ty)
+                natural_align(&ty, pointer_abi_align)
             } else {
                 align
             };
@@ -769,7 +772,7 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
             let failure = parse_ordering(&mut cur)?;
             let align = parse_optional_align(&mut cur)?;
             let align = if align == 0 {
-                natural_align(&ty)
+                natural_align(&ty, pointer_abi_align)
             } else {
                 align
             };
@@ -1060,11 +1063,12 @@ fn parse_instruction(stmt: &str) -> Result<Inst, StructuredBuildError> {
     Ok(Inst::new(result, op).with_tbaa(tbaa).with_range(range))
 }
 
-fn natural_align(ty: &Ty) -> u32 {
+fn natural_align(ty: &Ty, pointer_abi_align: u32) -> u32 {
     match ty {
         Ty::Int(bits) => (*bits / 8).max(1),
         Ty::F32 => 4,
-        Ty::F64 | Ty::Ptr => 8,
+        Ty::F64 => 8,
+        Ty::Ptr => pointer_abi_align,
         _ => 1,
     }
 }
@@ -1541,10 +1545,10 @@ def:
 
         #[cfg(feature = "llvm-api")]
         {
-            let config = zil_llvm_api::Config {
-                triple: "x86_64-unknown-linux-gnu",
-                optimization: zil_llvm_api::Optimization::O2,
-            };
+            let config = zil_llvm_api::Config::x86_64(
+                "x86_64-unknown-linux-gnu",
+                zil_llvm_api::Optimization::O2,
+            );
             let text_err = zil_llvm_api::compile(ir, &config, &|| false)
                 .expect_err("formal llvm-api backend must not link text-reference parser");
             assert_eq!(text_err.kind, zil_llvm_api::ErrorKind::Unavailable);
@@ -1629,10 +1633,10 @@ entry:
 
         #[cfg(feature = "llvm-api")]
         {
-            let config = zil_llvm_api::Config {
-                triple: "x86_64-unknown-linux-gnu",
-                optimization: zil_llvm_api::Optimization::O2,
-            };
+            let config = zil_llvm_api::Config::x86_64(
+                "x86_64-unknown-linux-gnu",
+                zil_llvm_api::Optimization::O2,
+            );
             let obj = zil_llvm_api::compile_module(&module, &config, &|| false)
                 .expect("structured compile_module should emit ELF object");
             assert!(!obj.bytes.is_empty());
@@ -1682,10 +1686,7 @@ entry:
             ] {
                 let obj = zil_llvm_api::compile_module(
                     &module,
-                    &zil_llvm_api::Config {
-                        triple,
-                        optimization: opt,
-                    },
+                    &zil_llvm_api::Config::x86_64(triple, opt),
                     &|| false,
                 )
                 .expect("structured compile_module should emit AMD64 COFF object");
@@ -1729,10 +1730,7 @@ entry:
         {
             let obj = zil_llvm_api::compile_module(
                 &module,
-                &zil_llvm_api::Config {
-                    triple,
-                    optimization: zil_llvm_api::Optimization::O2,
-                },
+                &zil_llvm_api::Config::x86_64(triple, zil_llvm_api::Optimization::O2),
                 &|| false,
             )
             .expect("secondary Win64 unit should emit AMD64 COFF object");
@@ -1794,10 +1792,7 @@ entry:
             ] {
                 let obj = zil_llvm_api::compile_module(
                     &module,
-                    &zil_llvm_api::Config {
-                        triple,
-                        optimization: opt,
-                    },
+                    &zil_llvm_api::Config::x86_64(triple, opt),
                     &|| false,
                 )
                 .expect("Win64 W3 runtime should emit AMD64 COFF object");
@@ -2120,10 +2115,7 @@ entry:
             ] {
                 let obj = zil_llvm_api::compile_module(
                     &module,
-                    &zil_llvm_api::Config {
-                        triple,
-                        optimization: opt,
-                    },
+                    &zil_llvm_api::Config::x86_64(triple, opt),
                     &|| false,
                 )
                 .expect(

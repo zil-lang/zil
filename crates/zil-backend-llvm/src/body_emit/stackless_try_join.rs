@@ -29,7 +29,7 @@ impl<'a> FnEmitter<'a> {
         let dest_ty = type_place(dest, &cx)
             .map_err(|_| BodyEmitError::new("failed to type TryJoin dest"))?
             .ty();
-        let dest_stor = llvm_storage_ty(self.tys(), dest_ty)?;
+        let dest_stor = llvm_storage_ty(self.module, dest_ty)?;
         let Some(TyKind::ErrorUnion {
             ok: pair_ty,
             err: err_ty,
@@ -45,7 +45,7 @@ impl<'a> FnEmitter<'a> {
                 "TryJoin dest ok tuple must have 2 elements",
             ));
         }
-        let err_stor = llvm_storage_ty(self.tys(), err_ty)?;
+        let err_stor = llvm_storage_ty(self.module, err_ty)?;
 
         let inline_tj = self.inline_frames.layout(self.fn_id).and_then(|l| {
             let (sel_field, st_ty, arm_inline) = l.select_state_field.get(&self.cur_block_idx)?;
@@ -116,10 +116,10 @@ impl<'a> FnEmitter<'a> {
                 .tys()
                 .subst_lookup(cdef.result, cargs)
                 .unwrap_or(cdef.result);
-            let res_lt = llvm_ty(self.tys(), res_ty)?;
-            let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
-            let ok_stor = llvm_storage_ty(self.tys(), elems[i])?;
-            let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
+            let res_lt = llvm_ty(self.module, res_ty)?;
+            let res_stor = llvm_storage_ty(self.module, res_ty)?;
+            let ok_stor = llvm_storage_ty(self.module, elems[i])?;
+            let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
             // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> [, %__zil_frame_<csym>] }`
             // status: 0 = unstarted, 1 = running, 2 = ok_ready/raced_ready, 3 = winning_err, 4 = cancelled
             if is_inline {

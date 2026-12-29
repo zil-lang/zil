@@ -649,12 +649,14 @@ impl<'m> Machine<'m> {
             },
             Rvalue::Unary { op, operand } => {
                 let v = self.scalar(operand)?;
-                Cell::Scalar(arith::unary(*op, v).map_err(|e| self.arith(e))?)
+                let pw = self.module.target.pointer_width.bits();
+                Cell::Scalar(arith::unary(*op, v, pw).map_err(|e| self.arith(e))?)
             }
             Rvalue::Binary { op, lhs, rhs } => {
                 let l = self.scalar(lhs)?;
                 let r = self.scalar(rhs)?;
-                Cell::Scalar(arith::binary(*op, l, r).map_err(|e| self.arith(e))?)
+                let pw = self.module.target.pointer_width.bits();
+                Cell::Scalar(arith::binary(*op, l, r, pw).map_err(|e| self.arith(e))?)
             }
             Rvalue::Convert { operand, to } => {
                 let target = match tys.get(*to) {
@@ -682,7 +684,8 @@ impl<'m> Machine<'m> {
                     | None => return Err(self.internal("conversion to a non-numeric type")),
                 };
                 let v = self.scalar(operand)?;
-                Cell::Scalar(arith::convert(v, target).map_err(|e| self.arith(e))?)
+                let pw = self.module.target.pointer_width.bits();
+                Cell::Scalar(arith::convert(v, target, pw).map_err(|e| self.arith(e))?)
             }
             Rvalue::Discriminant(p) => {
                 let r = self.resolve(p)?;

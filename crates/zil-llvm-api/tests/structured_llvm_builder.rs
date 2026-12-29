@@ -9,10 +9,7 @@ use std::{
 use zil_llvm_api::{Config, ErrorKind, Optimization, compile_module, model::*};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 fn config() -> Config<'static> {
-    Config {
-        triple: "x86_64-unknown-linux-gnu",
-        optimization: Optimization::O0,
-    }
+    Config::x86_64("x86_64-unknown-linux-gnu", Optimization::O0)
 }
 struct Dir(std::path::PathBuf);
 impl Dir {
@@ -40,15 +37,7 @@ fn execute(module: &Module, opt: Optimization) -> i32 {
     };
     let mut host_module = module.clone();
     host_module.triple = triple.into();
-    let out = compile_module(
-        &host_module,
-        &Config {
-            triple,
-            optimization: opt,
-        },
-        &|| false,
-    )
-    .unwrap();
+    let out = compile_module(&host_module, &Config::x86_64(triple, opt), &|| false).unwrap();
     assert_eq!(out.receipt.input_kind, "builder");
     assert_eq!(out.receipt.parse_ns, 0);
     assert!(out.receipt.verify_before_after);
@@ -80,11 +69,9 @@ fn cache_runtime_identifies_loaded_llvm_library() {
     } else {
         "x86_64-unknown-linux-gnu"
     };
-    let (version, lib_path) = zil_llvm_api::cache_runtime(&Config {
-        triple,
-        optimization: Optimization::O0,
-    })
-    .expect("cache_runtime must resolve loaded LLVM library");
+    let (version, lib_path) =
+        zil_llvm_api::cache_runtime(&Config::x86_64(triple, Optimization::O0))
+            .expect("cache_runtime must resolve loaded LLVM library");
     assert_eq!(version, zil_llvm_api::LLVM_VERSION);
     assert!(
         lib_path.is_file(),
@@ -127,15 +114,7 @@ fn direct_target_not_host_and_optimization_modes() {
         ] {
             let mut m = aggregate_module();
             m.triple = triple.into();
-            let out = compile_module(
-                &m,
-                &Config {
-                    triple,
-                    optimization: opt,
-                },
-                &|| false,
-            )
-            .unwrap();
+            let out = compile_module(&m, &Config::x86_64(triple, opt), &|| false).unwrap();
             assert!(out.bytes.starts_with(magic));
             assert_eq!(out.receipt.input_kind, "builder");
             assert_eq!(out.receipt.parse_ns, 0);
@@ -310,10 +289,7 @@ fn worker_session_reuses_target_machine_with_bit_identical_objects() {
     let m1 = loop_module();
     let m2 = aggregate_module();
     for opt in [Optimization::O0, Optimization::O2] {
-        let cfg = Config {
-            triple: "x86_64-unknown-linux-gnu",
-            optimization: opt,
-        };
+        let cfg = Config::x86_64("x86_64-unknown-linux-gnu", opt);
         let fresh1 = compile_module(&m1, &cfg, &|| false).expect("fresh m1");
         let fresh2 = compile_module(&m2, &cfg, &|| false).expect("fresh m2");
 

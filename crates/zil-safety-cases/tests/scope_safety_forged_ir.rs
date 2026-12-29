@@ -267,6 +267,7 @@ fn forged_swap_escaping_local_borrow_is_rejected_by_checker() {
         body,
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![func],
         foreigns: Vec::new(),
@@ -372,6 +373,7 @@ fn forged_swap_deref_after_index_may_overlap_is_rejected_by_checker() {
         body: body2,
     };
     let module2 = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys: tys2,
         functions: vec![func2],
         foreigns: Vec::new(),
@@ -583,6 +585,7 @@ fn forged_compact_deref_wrong_arena_is_rejected_by_checker() {
         body,
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![func],
         foreigns: Vec::new(),
@@ -820,6 +823,7 @@ fn forged_linear_drop_is_rejected_by_checker() {
         },
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![main_fn, abandon_fn],
         foreigns: Vec::new(),
@@ -979,6 +983,7 @@ fn forged_linear_abandon_on_normal_return_is_rejected_by_checker() {
         },
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![main_fn, abandon_fn],
         foreigns: Vec::new(),
@@ -1231,6 +1236,7 @@ fn forged_merge_commit_wrong_parent_is_rejected_by_checker() {
         },
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![func],
         foreigns: Vec::new(),

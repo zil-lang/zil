@@ -33,14 +33,9 @@ fn run(module: &Module, optimization: Optimization) -> Output {
     let triple = host_triple();
     let mut host_module = module.clone();
     host_module.triple = triple.into();
-    let object = compile_module(
-        &host_module,
-        &Config {
-            triple,
-            optimization,
-        },
-        &|| false,
-    )
+    let object = compile_module(&host_module, &Config::x86_64(triple, optimization), &|| {
+        false
+    })
     .unwrap();
     let obj_path = path.join(if cfg!(target_os = "windows") {
         "unit.obj"

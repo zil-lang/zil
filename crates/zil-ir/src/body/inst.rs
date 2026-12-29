@@ -1009,8 +1009,37 @@ pub struct DynImpl {
     pub methods: Vec<FnId>,
 }
 
+/// Target identity and layout contract bound into a Body IR [`Module`] header (Wire v9).
+///
+/// Self-reported header values never grant authorization on their own; `zil-check`
+/// independently compares this header against the caller's resolved request target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleTargetHeader {
+    pub target: zil_base::ResolvedTarget,
+    pub layout_rule_version: u32,
+    pub pointer_width: zil_base::PointerWidth,
+}
+
+impl ModuleTargetHeader {
+    pub const fn for_target(target: zil_base::ResolvedTarget) -> Self {
+        let layout = target.layout();
+        Self {
+            target,
+            layout_rule_version: layout.layout_rule_version,
+            pointer_width: layout.pointer_width,
+        }
+    }
+}
+
+impl Default for ModuleTargetHeader {
+    fn default() -> Self {
+        Self::for_target(zil_base::ResolvedTarget::LinuxX64)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Module {
+    pub target: ModuleTargetHeader,
     pub tys: TyTable,
     pub functions: Vec<Function>,
     /// Indexed by [`ForeignId`].

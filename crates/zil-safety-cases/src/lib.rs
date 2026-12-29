@@ -121,6 +121,7 @@ impl ModuleBuilder {
 
     pub fn finish(self) -> Module {
         Module {
+            target: zil_ir::body::ModuleTargetHeader::default(),
             tys: self.tys,
             functions: self.functions,
             foreigns: self.foreigns,

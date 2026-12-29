@@ -258,10 +258,11 @@ pub fn host_multi_scope_slabs_upper_bound(
 /// `void` (`Unit` / `Never` / empty tuple) lowers to `i8` `(1, 1)` when stored in composites.
 fn storage_size_align(
     tys: &TyTable,
+    layout: zil_base::TargetLayout,
     ty: TyId,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), &'static str> {
-    let (sz, al) = ty_size_align(tys, ty, seen)?;
+    let (sz, al) = ty_size_align_for_layout(tys, layout, ty, seen)?;
     if sz == 0 { Ok((1, 1)) } else { Ok((sz, al)) }
 }
 
@@ -279,16 +280,32 @@ fn layout_pairs(pairs: &[(u64, u64)]) -> Result<(u64, u64), &'static str> {
     Ok((total, max_align))
 }
 
-/// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`),
-/// matching `zil-backend-llvm`'s concrete LLVM struct layouts so static RAM budgets never
-/// underestimate emitted frame storage.
+#[cfg(test)]
 fn ty_size_align(
     tys: &TyTable,
     ty: TyId,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), &'static str> {
+    ty_size_align_for_layout(tys, zil_base::TargetLayout::X64_LITTLE, ty, seen)
+}
+
+/// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`),
+/// matching `zil-backend-llvm`'s concrete LLVM struct layouts so static RAM budgets never
+/// underestimate emitted frame storage.
+fn ty_size_align_for_layout(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    ty: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), &'static str> {
+    let ptr_sz = u64::from(layout.pointer_bytes());
+    let ptr_al = u64::from(layout.pointer_abi_align);
+    let fat_ptr = (ptr_sz * 2, ptr_al);
+    let slice_lay = layout.slice_size_align();
+    let vec_lay = layout.vec_size_align();
+
     if seen.contains(&ty) {
-        return Ok((8, 8));
+        return Ok((ptr_sz, ptr_al));
     }
     seen.push(ty);
     let res = match tys.get(ty) {
@@ -300,7 +317,8 @@ fn ty_size_align(
                 IntTy::I8 | IntTy::U8 => Ok((1, 1)),
                 IntTy::I16 | IntTy::U16 => Ok((2, 2)),
                 IntTy::I32 | IntTy::U32 => Ok((4, 4)),
-                IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => Ok((8, 8)),
+                IntTy::I64 | IntTy::U64 => Ok((8, 8)),
+                IntTy::Isize | IntTy::Usize => Ok((ptr_sz, ptr_al)),
             }
         }
         Some(TyKind::Float(ft)) => {
@@ -310,33 +328,30 @@ fn ty_size_align(
                 FloatTy::F64 => Ok((8, 8)),
             }
         }
-        Some(TyKind::Ref { pointee, .. }) => {
-            if matches!(
-                tys.get(*pointee),
-                Some(TyKind::Slice(_) | TyKind::Dyn { .. })
-            ) {
-                Ok((16, 8))
-            } else {
-                Ok((8, 8))
-            }
-        }
+        Some(TyKind::Ref { pointee, .. }) => match tys.get(*pointee) {
+            Some(TyKind::Slice(_)) => Ok(slice_lay),
+            Some(TyKind::Dyn { .. }) => Ok(fat_ptr),
+            _ => Ok((ptr_sz, ptr_al)),
+        },
         Some(TyKind::ScopePtr { addr, pointee, .. }) => {
             if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
-                Ok((16, 8))
+                Ok(fat_ptr)
             } else {
                 match addr {
-                    ScopeAddr::Native => Ok((8, 8)),
+                    ScopeAddr::Native => Ok((ptr_sz, ptr_al)),
                     ScopeAddr::U32 => Ok((4, 4)),
                     ScopeAddr::U16 => Ok((2, 2)),
                 }
             }
         }
-        Some(TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_)) => Ok((8, 8)),
+        Some(TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_)) => {
+            Ok((ptr_sz, ptr_al))
+        }
         Some(TyKind::Opaque(op)) => match op {
             // `{ ptr, i64, i64 }` in `body_emit::llvm_ty`
-            OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. } => Ok((24, 8)),
+            OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. } => Ok(vec_lay),
             // `llvm_storage_ty(inner)` in `body_emit::llvm_ty`
-            OpaqueTy::Cell { inner } => storage_size_align(tys, *inner, seen),
+            OpaqueTy::Cell { inner } => storage_size_align(tys, layout, *inner, seen),
             // `i64` in `body_emit::llvm_ty`
             OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. } => Ok((8, 8)),
             // Opaque handle pointers (`ptr`) in `body_emit::llvm_ty`
@@ -352,11 +367,12 @@ fn ty_size_align(
             | OpaqueTy::AsyncTask { .. }
             | OpaqueTy::AsyncTaskGroup
             | OpaqueTy::AsyncTaskReservation { .. }
-            | OpaqueTy::SerialExec => Ok((8, 8)),
+            | OpaqueTy::SerialExec => Ok((ptr_sz, ptr_al)),
         },
-        Some(TyKind::Slice(_) | TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok((16, 8)),
+        Some(TyKind::Slice(_)) => Ok(slice_lay),
+        Some(TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok(fat_ptr),
         Some(TyKind::Array { element, length }) => {
-            let (es, ea) = storage_size_align(tys, *element, seen)?;
+            let (es, ea) = storage_size_align(tys, layout, *element, seen)?;
             let stride = align_up(es, ea).ok_or("array stride overflow")?;
             let total = stride
                 .checked_mul(*length as u64)
@@ -367,18 +383,18 @@ fn ty_size_align(
             if elems.is_empty() {
                 Ok((0, 1))
             } else {
-                layout_seq(tys, elems.iter().copied(), seen)
+                layout_seq(tys, layout, elems.iter().copied(), seen)
             }
         }
         Some(TyKind::ErrorUnion { ok, err }) => {
             // Matches `body_emit::llvm_ty`: `{ i1, <ok_storage>, <err_storage> }`.
-            let ok_lay = storage_size_align(tys, *ok, seen)?;
-            let err_lay = storage_size_align(tys, *err, seen)?;
+            let ok_lay = storage_size_align(tys, layout, *ok, seen)?;
+            let err_lay = storage_size_align(tys, layout, *err, seen)?;
             layout_pairs(&[(1, 1), ok_lay, err_lay])
         }
         Some(TyKind::Adt { adt, args }) => {
             let Some(def) = tys.get_adt(*adt) else {
-                return Ok((8, 8));
+                return Ok((ptr_sz, ptr_al));
             };
             match def.kind {
                 AdtKind::Record => {
@@ -395,7 +411,7 @@ fn ty_size_align(
                             .iter()
                             .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
                             .collect();
-                        layout_seq(tys, field_tys.into_iter(), seen)
+                        layout_seq(tys, layout, field_tys.into_iter(), seen)
                     }
                 }
                 AdtKind::Enum => {
@@ -413,7 +429,7 @@ fn ty_size_align(
                                 .iter()
                                 .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
                                 .collect();
-                            parts.push(layout_seq(tys, field_tys.into_iter(), seen)?);
+                            parts.push(layout_seq(tys, layout, field_tys.into_iter(), seen)?);
                         }
                     }
                     layout_pairs(&parts)
@@ -422,7 +438,7 @@ fn ty_size_align(
         }
         Some(TyKind::Closure { def, args }) => {
             let Some(cdef) = tys.closure(*def) else {
-                return Ok((8, 8));
+                return Ok((ptr_sz, ptr_al));
             };
             if cdef.captures.is_empty() {
                 // Matches `body_emit::llvm_ty`: `{ i8 }`.
@@ -433,7 +449,7 @@ fn ty_size_align(
                     .iter()
                     .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
                     .collect();
-                layout_seq(tys, cap_tys.into_iter(), seen)
+                layout_seq(tys, layout, cap_tys.into_iter(), seen)
             }
         }
     };
@@ -443,13 +459,14 @@ fn ty_size_align(
 
 fn layout_seq(
     tys: &TyTable,
+    layout: zil_base::TargetLayout,
     items: impl Iterator<Item = TyId>,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), &'static str> {
     let mut offset = 0u64;
     let mut max_align = 1u64;
     for ty in items {
-        let (sz, al) = storage_size_align(tys, ty, seen)?;
+        let (sz, al) = storage_size_align(tys, layout, ty, seen)?;
         max_align = max_align.max(al);
         offset = align_up(offset, al).ok_or("struct field offset overflow")?;
         offset = offset.checked_add(sz).ok_or("struct size overflow")?;
@@ -524,21 +541,29 @@ fn is_general_heap_op(op: IntrinsicOp) -> bool {
     )
 }
 
-/// Computes reachable functions starting from `main` (if present) or all module functions.
+/// Computes reachable functions starting from `explicit_root` (if provided),
+/// otherwise `main` (if present), or all module functions.
 fn compute_reachable(
     module: &Module,
     closure_to_fn: &HashMap<ClosureId, FnId>,
+    explicit_root: Option<FnId>,
 ) -> (Vec<usize>, Vec<bool>, Vec<Vec<usize>>) {
     let n = module.functions.len();
     let mut roots = Vec::new();
-    for (i, func) in module.functions.iter().enumerate() {
-        let name = func.name.as_str();
-        if name == "main" || name.ends_with("::main") || name.ends_with(".main") {
-            roots.push(i);
+    if let Some(root) = explicit_root {
+        if root.index() < n {
+            roots.push(root.index());
         }
-    }
-    if roots.is_empty() {
-        roots.extend(0..n);
+    } else {
+        for (i, func) in module.functions.iter().enumerate() {
+            let name = func.name.as_str();
+            if name == "main" || name.ends_with("::main") || name.ends_with(".main") {
+                roots.push(i);
+            }
+        }
+        if roots.is_empty() {
+            roots.extend(0..n);
+        }
     }
 
     let mut edges = vec![Vec::new(); n];
@@ -1531,6 +1556,15 @@ pub fn verify_async_deployment(
     module: &Module,
     policy: &AsyncDeploymentPolicy,
 ) -> Result<AsyncCapacityReport, AsyncDeploymentViolation> {
+    verify_async_deployment_for_entry(module, policy, None)
+}
+
+/// Entry-aware variant of [`verify_async_deployment`] rooted at an explicit resolved `FnId`.
+pub fn verify_async_deployment_for_entry(
+    module: &Module,
+    policy: &AsyncDeploymentPolicy,
+    entry: Option<FnId>,
+) -> Result<AsyncCapacityReport, AsyncDeploymentViolation> {
     let mut closure_to_fn: HashMap<ClosureId, FnId> = HashMap::new();
     for (i, func) in module.functions.iter().enumerate() {
         if let Some(cid) = func.body.closure {
@@ -1539,7 +1573,7 @@ pub fn verify_async_deployment(
     }
 
     let suspends = compute_stackless_suspend_summary(module);
-    let (roots, reachable, edges) = compute_reachable(module, &closure_to_fn);
+    let (roots, reachable, edges) = compute_reachable(module, &closure_to_fn, entry);
     let n = module.functions.len();
 
     // 1. Check bare_metal & no_heap violations across all reachable functions (`§10.3`)
@@ -1884,15 +1918,15 @@ pub fn verify_async_deployment(
             } else {
                 (1, 1)
             });
+            let layout = module.target.target.layout();
             for local in &func.body.locals {
-                let lay =
-                    storage_size_align(&module.tys, local.ty, &mut seen).map_err(|reason| {
-                        AsyncDeploymentViolation {
-                            function: fid,
-                            code: "E-ASYNC-RAM-BUDGET",
-                            message: format!("frame layout overflow in `{}`: {reason}", func.name),
-                        }
-                    })?;
+                let lay = storage_size_align(&module.tys, layout, local.ty, &mut seen).map_err(
+                    |reason| AsyncDeploymentViolation {
+                        function: fid,
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: format!("frame layout overflow in `{}`: {reason}", func.name),
+                    },
+                )?;
                 fields.push(lay);
             }
             let mut self_fields = fields.clone();
@@ -1910,8 +1944,10 @@ pub fn verify_async_deployment(
             self_frame_bytes[fi] = sz;
             self_frame_align[fi] = al.max(8);
         } else {
+            let layout = module.target.target.layout();
             let (locals_bytes, locals_align) = layout_seq(
                 &module.tys,
+                layout,
                 func.body.locals.iter().map(|l| l.ty),
                 &mut seen,
             )
@@ -2044,9 +2080,10 @@ pub fn verify_async_deployment(
                                 }
                                 Operand::Const(_) | Operand::Pooled(_) => None,
                             };
+                            let layout = module.target.target.layout();
                             let cl_lay = match cl_ty_opt {
                                 Some(ct) => {
-                                    storage_size_align(&module.tys, ct, &mut seen_tys).map_err(
+                                    storage_size_align(&module.tys, layout, ct, &mut seen_tys).map_err(
                                         |reason| AsyncDeploymentViolation {
                                             function: fid,
                                             code: "E-ASYNC-RAM-BUDGET",
@@ -2099,7 +2136,7 @@ pub fn verify_async_deployment(
                             };
                             let res_lay = match res_ty_opt {
                                 Some(rt) => {
-                                    storage_size_align(&module.tys, rt, &mut seen_tys).map_err(
+                                    storage_size_align(&module.tys, layout, rt, &mut seen_tys).map_err(
                                         |reason| AsyncDeploymentViolation {
                                             function: fid,
                                             code: "E-ASYNC-RAM-BUDGET",
@@ -2671,39 +2708,40 @@ pub fn verify_async_deployment(
     // Exact maximum contiguous task block size across all reachable spawn sites.
     let mut max_task_block_bytes = 0u64;
     let mut distinct_block_sizes: HashSet<u64> = HashSet::new();
+    let layout = module.target.target.layout();
     for &(cl_ty, res_ty, c_fn) in &spawn_sites {
         let mut seen = Vec::new();
-        let (cl_sz, _) = storage_size_align(&module.tys, cl_ty, &mut seen).map_err(|msg| {
-            AsyncDeploymentViolation {
-                function: c_fn,
-                code: "E-ASYNC-RAM-BUDGET",
-                message: format!("spawn closure env layout error: {msg}"),
-            }
-        })?;
+        let (cl_sz, _) =
+            storage_size_align(&module.tys, layout, cl_ty, &mut seen).map_err(|msg| {
+                AsyncDeploymentViolation {
+                    function: c_fn,
+                    code: "E-ASYNC-RAM-BUDGET",
+                    message: format!("spawn closure env layout error: {msg}"),
+                }
+            })?;
         let cl_al = align_up(cl_sz, 16).ok_or(AsyncDeploymentViolation {
             function: c_fn,
             code: "E-ASYNC-RAM-BUDGET",
             message: "spawn closure env size overflow".into(),
         })?;
-        let res_al = match module.tys.get(res_ty) {
-            None | Some(TyKind::Unit | TyKind::Never) => 0u64,
-            _ => {
-                seen.clear();
-                let (rsz, _) =
-                    storage_size_align(&module.tys, res_ty, &mut seen).map_err(|msg| {
-                        AsyncDeploymentViolation {
+        let res_al =
+            match module.tys.get(res_ty) {
+                None | Some(TyKind::Unit | TyKind::Never) => 0u64,
+                _ => {
+                    seen.clear();
+                    let (rsz, _) = storage_size_align(&module.tys, layout, res_ty, &mut seen)
+                        .map_err(|msg| AsyncDeploymentViolation {
                             function: c_fn,
                             code: "E-ASYNC-RAM-BUDGET",
                             message: format!("spawn result layout error: {msg}"),
-                        }
-                    })?;
-                align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
-                    function: c_fn,
-                    code: "E-ASYNC-RAM-BUDGET",
-                    message: "spawn result size overflow".into(),
-                })?
-            }
-        };
+                        })?;
+                    align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
+                        function: c_fn,
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: "spawn result size overflow".into(),
+                    })?
+                }
+            };
         let frame_al = if c_fn.index() < n && suspends[c_fn.index()] {
             align_up(total_frame_bytes[c_fn.index()], 16).ok_or(AsyncDeploymentViolation {
                 function: c_fn,

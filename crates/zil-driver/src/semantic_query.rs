@@ -1210,6 +1210,11 @@ impl CompilationSession {
 
             let typeck_limits = zil_typeck::Limits {
                 instances: options.compile.limits.max_functions,
+                target: options
+                    .compile
+                    .target
+                    .resolve()
+                    .unwrap_or_else(|_| zil_typeck::Limits::default().target),
                 ..zil_typeck::Limits::default()
             };
             let prev_indices = self.prev_semantic_indices_for_entry(&canon_entry, &options.compile);

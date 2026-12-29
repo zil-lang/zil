@@ -77,6 +77,7 @@ jobs:
             rm -f "$LLVM_PREFIX"/lib/libLLVM*.a
           fi
           echo "ZIL_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+          echo "ZIL_WASM_LD=$LLVM_PREFIX/bin/wasm-ld" >> "$GITHUB_ENV"
           echo "ZIL_LLVM_LIB_DIR=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
@@ -105,6 +106,8 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
           rustc -vV > "$RUNNER_TEMP/receipts/toolchain.txt"
           "$ZIL_CLANG" --version >> "$RUNNER_TEMP/receipts/toolchain.txt"
+          "$ZIL_WASM_LD" --version >> "$RUNNER_TEMP/receipts/toolchain.txt"
+          node --version >> "$RUNNER_TEMP/receipts/toolchain.txt"
           python3 tools/llvm/check_toolchain.py > "$RUNNER_TEMP/receipts/llvm-api-toolchain.json"
           cp "$HOME/.cache/zil-llvm/23.1.4/install-receipt.json" "$RUNNER_TEMP/receipts/llvm-install.json"
       - name: Formatting
@@ -244,6 +247,7 @@ jobs:
             rm -f "$LLVM_PREFIX"/lib/libLLVM*.a
           fi
           echo "ZIL_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+          echo "ZIL_WASM_LD=$LLVM_PREFIX/bin/wasm-ld" >> "$GITHUB_ENV"
           echo "ZIL_LLVM_LIB_DIR=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"

@@ -1156,6 +1156,7 @@ mod tests {
             source_files: BTreeMap::new(),
             source_snapshots: BTreeMap::new(),
             async_capacity_report: None,
+            wasm_receipt: None,
         }
     }
 

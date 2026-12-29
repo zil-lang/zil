@@ -1353,6 +1353,7 @@ fn raw_wire_valid_cert_owned_dyn_double_byval_consume_rejected() {
     };
 
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "bad_double_consume".into(),

@@ -19,6 +19,92 @@ pub fn prepare_verified_body_units<'a>(
     )
 }
 
+/// Prepares a single-CGU freestanding Wasm32 LLVM IR plan pruned strictly from
+/// `entry.fn_id` with zero host runtime/libc/pthread/Win32 declarations.
+pub fn prepare_verified_body_units_for_wasm32<'a>(
+    verified: &'a VerifiedModule,
+    entry: WasmEntryEmitSpec,
+) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
+    let module = verified.module();
+    if module.target.target != zil_base::ResolvedTarget::Wasm32Unknown {
+        return Err(BodyEmitError::new(format!(
+            "wasm32 emitter received module for target '{}'",
+            module.target.target.canonical_id()
+        )));
+    }
+    if entry.fn_id.index() >= module.functions.len() {
+        return Err(BodyEmitError::new(format!(
+            "wasm32 entry FnId({}) out of bounds",
+            entry.fn_id.0
+        )));
+    }
+    let fn_count = module.functions.len();
+    let syms = compute_stable_fn_symbols(module);
+    let static_syms = compute_stable_static_symbols(module);
+    let reach = compute_codegen_reachability(module, Some(entry.fn_id));
+
+    let header = format!(
+        "; ZIL Verified Body IR -> LLVM 23 IR (wasm32 freestanding)\ntarget triple = \"{}\"\n\n",
+        zil_base::ResolvedTarget::Wasm32Unknown.triple()
+    );
+    let runtime_defs = String::new();
+    let runtime_decls = String::new();
+    let foreign_header = String::new();
+
+    let unit_of_fn = vec![0usize; fn_count];
+    let mut unit_fn_list = Vec::new();
+    for (idx, &reachable) in reach.fns.iter().enumerate().take(fn_count) {
+        if reachable {
+            unit_fn_list.push(idx);
+        }
+    }
+    unit_fn_list.sort_by(|&a, &b| syms[a].cmp(&syms[b]));
+
+    let mut closure_fn_by_def = std::collections::HashMap::new();
+    let mut drop_fn_by_adt = std::collections::HashMap::new();
+    for (idx, f) in module.functions.iter().enumerate() {
+        if let Some(cid) = f.body.closure {
+            closure_fn_by_def.entry(cid).or_insert(idx);
+        }
+        if let FnRole::Drop(adt) = f.sig.role {
+            drop_fn_by_adt.entry(adt).or_insert(idx);
+        }
+    }
+    let stackless_suspends = vec![false; fn_count];
+
+    let header_fp = zil_base::Fingerprint::of(header.as_bytes());
+    let runtime_defs_fp = zil_base::Fingerprint::of(runtime_defs.as_bytes());
+    let runtime_decls_fp = zil_base::Fingerprint::of(runtime_decls.as_bytes());
+    let foreign_header_fp = zil_base::Fingerprint::of(foreign_header.as_bytes());
+
+    Ok(PreparedBodyUnits {
+        module,
+        target: zil_base::ResolvedTarget::Wasm32Unknown,
+        wasm_entry: Some(entry),
+        emit_c_main: false,
+        custom_entry: false,
+        actual_units: 1,
+        single_exe: true,
+        header,
+        runtime_defs,
+        runtime_decls,
+        foreign_header,
+        header_fp,
+        runtime_defs_fp,
+        runtime_decls_fp,
+        foreign_header_fp,
+        syms,
+        static_syms,
+        main_fn: None,
+        reach,
+        unit_of_fn,
+        unit_fn_lists: vec![unit_fn_list],
+        closure_fn_by_def,
+        drop_fn_by_adt,
+        stackless_suspends,
+    })
+}
+
 pub fn prepare_verified_body_units_with_no_heap<'a>(
     verified: &'a VerifiedModule,
     emit_c_main: bool,
@@ -28,7 +114,14 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
 ) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
     let module = verified.module();
-    let is_windows = target_triple.contains("windows");
+    let target = zil_base::ResolvedTarget::parse_cli(target_triple).unwrap_or_else(|_| {
+        if target_triple.contains("windows") {
+            zil_base::ResolvedTarget::WindowsX64
+        } else {
+            zil_base::ResolvedTarget::LinuxX64
+        }
+    });
+    let is_windows = target == zil_base::ResolvedTarget::WindowsX64;
     let fn_count = module.functions.len();
     let actual_units = if no_heap.is_some() {
         1
@@ -1165,10 +1258,10 @@ done:\n\
             let _ = writeln!(foreign_header, "}}");
             continue;
         }
-        let ret = llvm_ty(&module.tys, f.result)?;
+        let ret = llvm_ty(module, f.result)?;
         let mut params = Vec::with_capacity(f.params.len());
         for &p in &f.params {
-            let t = llvm_ty(&module.tys, p)?;
+            let t = llvm_ty(module, p)?;
             if t != "void" {
                 params.push(t);
             }
@@ -1263,7 +1356,8 @@ done:\n\
 
     Ok(PreparedBodyUnits {
         module,
-        is_windows,
+        target,
+        wasm_entry: None,
         emit_c_main,
         custom_entry,
         actual_units,
