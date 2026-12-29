@@ -11,11 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+pub use crate::ast::FormalOrigin;
 use crate::ast::{
     self, Aggregate, Argument, Block, EnumDecl, Expr, ExprKind, Field, Function, FunctionBody,
     ImplBlock, Item, ItemKind, MetaItem, MetaStatement, Module, Param, RecordField, Stmt, StmtKind,
     TraitDecl, Variant, VariantFields,
 };
+pub use crate::formal_int::FormalInt;
 use zil_base::Span;
 
 // ---- Named Formal AST -------------------------------------------------------
@@ -30,6 +32,8 @@ pub struct FormalParseError {
 pub enum FormalUnOp {
     Not,
     Neg,
+    WrappingNeg,
+    BitNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,6 +43,14 @@ pub enum FormalBinOp {
     Mul,
     Div,
     Mod,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Concat,
     Eq,
     Ne,
@@ -68,7 +80,7 @@ pub enum AfterPhase {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormalExpr {
     Bool(bool),
-    Int(i64),
+    Int(FormalInt),
     Str(String),
     Ident(String),
     EmptySeq,
@@ -81,6 +93,10 @@ pub enum FormalExpr {
         op: FormalBinOp,
         lhs: Box<FormalExpr>,
         rhs: Box<FormalExpr>,
+    },
+    Cast {
+        expr: Box<FormalExpr>,
+        ty: String,
     },
     If {
         cond: Box<FormalExpr>,
@@ -198,6 +214,8 @@ pub enum FormalClause {
     EnsuresCancel(FormalExpr),
     Invariant(FormalExpr),
     Decreases(FormalExpr),
+    Terminates,
+    Modifies(FormalExpr),
     NoTrap,
     NoAlloc,
     NoOom,
@@ -224,6 +242,9 @@ pub enum FormalClause {
 pub struct SpecDecl {
     pub target: Vec<String>,
     pub clauses: Vec<FormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
+    pub block_id: usize,
     pub span: Span,
 }
 
@@ -231,6 +252,8 @@ pub struct SpecDecl {
 pub struct InvDecl {
     pub target: Vec<String>,
     pub clauses: Vec<FormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -241,6 +264,8 @@ pub struct ModelFnDecl {
     pub params: Vec<(String, String)>,
     pub return_ty: Option<String>,
     pub body: Option<FormalExpr>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -255,6 +280,8 @@ pub struct LemmaDecl {
     pub ensures: Vec<FormalExpr>,
     pub proof: Vec<ProofStep>,
     pub body_expr: Option<FormalExpr>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -264,6 +291,8 @@ pub struct LawDecl {
     pub params: Vec<(String, String)>,
     pub prop: FormalExpr,
     pub proof: Vec<ProofStep>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -272,6 +301,8 @@ pub struct ProtocolDecl {
     pub name: String,
     pub params: Vec<(String, String)>,
     pub clauses: Vec<FormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -280,6 +311,7 @@ pub struct ProofDecl {
     pub target: Vec<String>,
     pub clauses: Vec<FormalClause>,
     pub steps: Vec<ProofStep>,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -289,6 +321,8 @@ pub struct AxiomDecl {
     pub name: String,
     pub params: Vec<(String, String)>,
     pub prop: FormalExpr,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -297,6 +331,8 @@ pub struct GhostStructDecl {
     pub linear: bool,
     pub name: String,
     pub fields: Vec<(String, String)>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -948,7 +984,7 @@ pub struct SpannedTypeText {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpannedFormalExpr {
     Bool(bool, Span),
-    Int(i64, Span),
+    Int(FormalInt, Span),
     Str(String, Span),
     Ident(SpannedIdent),
     EmptySeq(Span),
@@ -961,6 +997,10 @@ pub enum SpannedFormalExpr {
         op: FormalBinOp,
         lhs: Box<SpannedFormalExpr>,
         rhs: Box<SpannedFormalExpr>,
+    },
+    Cast {
+        expr: Box<SpannedFormalExpr>,
+        ty: SpannedTypeText,
     },
     If {
         cond: Box<SpannedFormalExpr>,
@@ -1024,6 +1064,10 @@ impl SpannedFormalExpr {
                 op,
                 lhs: Box::new(lhs.into_unspanned()),
                 rhs: Box::new(rhs.into_unspanned()),
+            },
+            Self::Cast { expr, ty } => FormalExpr::Cast {
+                expr: Box::new(expr.into_unspanned()),
+                ty: ty.text,
             },
             Self::If {
                 cond,
@@ -1252,6 +1296,8 @@ pub enum SpannedFormalClause {
     EnsuresCancel(SpannedFormalExpr),
     Invariant(SpannedFormalExpr),
     Decreases(SpannedFormalExpr),
+    Terminates,
+    Modifies(SpannedFormalExpr),
     NoTrap,
     NoAlloc,
     NoOom,
@@ -1282,6 +1328,8 @@ impl SpannedFormalClause {
             Self::EnsuresCancel(e) => FormalClause::EnsuresCancel(e.into_unspanned()),
             Self::Invariant(e) => FormalClause::Invariant(e.into_unspanned()),
             Self::Decreases(e) => FormalClause::Decreases(e.into_unspanned()),
+            Self::Terminates => FormalClause::Terminates,
+            Self::Modifies(e) => FormalClause::Modifies(e.into_unspanned()),
             Self::NoTrap => FormalClause::NoTrap,
             Self::NoAlloc => FormalClause::NoAlloc,
             Self::NoOom => FormalClause::NoOom,
@@ -1323,6 +1371,9 @@ pub struct SpannedSpecDecl {
     pub target: Vec<SpannedIdent>,
     pub assume: bool,
     pub clauses: Vec<SpannedFormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
+    pub block_id: usize,
     pub span: Span,
 }
 
@@ -1330,6 +1381,8 @@ pub struct SpannedSpecDecl {
 pub struct SpannedInvDecl {
     pub target: Vec<SpannedIdent>,
     pub clauses: Vec<SpannedFormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1340,6 +1393,8 @@ pub struct SpannedModelFnDecl {
     pub params: Vec<(SpannedIdent, SpannedTypeText)>,
     pub return_ty: Option<SpannedTypeText>,
     pub body: Option<SpannedFormalExpr>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1354,6 +1409,8 @@ pub struct SpannedLemmaDecl {
     pub ensures: Vec<SpannedFormalExpr>,
     pub proof: Vec<SpannedProofStep>,
     pub body_expr: Option<SpannedFormalExpr>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1363,6 +1420,8 @@ pub struct SpannedLawDecl {
     pub params: Vec<(SpannedIdent, SpannedTypeText)>,
     pub prop: SpannedFormalExpr,
     pub proof: Vec<SpannedProofStep>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1371,6 +1430,8 @@ pub struct SpannedProtocolDecl {
     pub name: SpannedIdent,
     pub params: Vec<(SpannedIdent, SpannedTypeText)>,
     pub clauses: Vec<SpannedFormalClause>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1379,6 +1440,7 @@ pub struct SpannedProofDecl {
     pub target: Vec<SpannedIdent>,
     pub clauses: Vec<SpannedFormalClause>,
     pub steps: Vec<SpannedProofStep>,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1388,6 +1450,8 @@ pub struct SpannedAxiomDecl {
     pub name: SpannedIdent,
     pub params: Vec<(SpannedIdent, SpannedTypeText)>,
     pub prop: SpannedFormalExpr,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1396,6 +1460,8 @@ pub struct SpannedGhostStructDecl {
     pub linear: bool,
     pub name: SpannedIdent,
     pub fields: Vec<(SpannedIdent, SpannedTypeText)>,
+    pub is_public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 
@@ -1422,6 +1488,9 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(SpannedFormalClause::into_unspanned)
                     .collect(),
+                is_public: s.is_public,
+                origin: s.origin,
+                block_id: s.block_id,
                 span: s.span,
             }),
             Self::Inv(iv) => FormalDecl::Inv(InvDecl {
@@ -1431,6 +1500,8 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(SpannedFormalClause::into_unspanned)
                     .collect(),
+                is_public: iv.is_public,
+                origin: iv.origin,
                 span: iv.span,
             }),
             Self::Model(m) => FormalDecl::Model(ModelFnDecl {
@@ -1443,6 +1514,8 @@ impl SpannedFormalDecl {
                     .collect(),
                 return_ty: m.return_ty.map(|t| t.text),
                 body: m.body.map(SpannedFormalExpr::into_unspanned),
+                is_public: m.is_public,
+                origin: m.origin,
                 span: m.span,
             }),
             Self::Lemma(l) => FormalDecl::Lemma(LemmaDecl {
@@ -1471,6 +1544,8 @@ impl SpannedFormalDecl {
                     .map(SpannedProofStep::into_unspanned)
                     .collect(),
                 body_expr: l.body_expr.map(SpannedFormalExpr::into_unspanned),
+                is_public: l.is_public,
+                origin: l.origin,
                 span: l.span,
             }),
             Self::Law(l) => FormalDecl::Law(LawDecl {
@@ -1486,6 +1561,8 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(SpannedProofStep::into_unspanned)
                     .collect(),
+                is_public: l.is_public,
+                origin: l.origin,
                 span: l.span,
             }),
             Self::Protocol(p) => FormalDecl::Protocol(ProtocolDecl {
@@ -1500,6 +1577,8 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(SpannedFormalClause::into_unspanned)
                     .collect(),
+                is_public: p.is_public,
+                origin: p.origin,
                 span: p.span,
             }),
             Self::Proof(p) => FormalDecl::Proof(ProofDecl {
@@ -1514,6 +1593,7 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(SpannedProofStep::into_unspanned)
                     .collect(),
+                origin: p.origin,
                 span: p.span,
             }),
             Self::Axiom(a) => FormalDecl::Axiom(AxiomDecl {
@@ -1525,6 +1605,8 @@ impl SpannedFormalDecl {
                     .map(|(n, ty)| (n.name, ty.text))
                     .collect(),
                 prop: a.prop.into_unspanned(),
+                is_public: a.is_public,
+                origin: a.origin,
                 span: a.span,
             }),
             Self::GhostStruct(g) => FormalDecl::GhostStruct(GhostStructDecl {
@@ -1535,6 +1617,8 @@ impl SpannedFormalDecl {
                     .into_iter()
                     .map(|(n, ty)| (n.name, ty.text))
                     .collect(),
+                is_public: g.is_public,
+                origin: g.origin,
                 span: g.span,
             }),
         }
@@ -1579,7 +1663,7 @@ impl SpannedFormalStmtNode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Tok {
     Ident(String),
-    Int(i64),
+    Int(FormalInt),
     Str(String),
     LParen,
     RParen,
@@ -1589,6 +1673,7 @@ enum Tok {
     RBracket,
     Comma,
     Colon,
+    ColonGt,
     Semi,
     Dot,
     DotDot,
@@ -1597,6 +1682,12 @@ enum Tok {
     DoubleArrow,
     Iff,
     PlusPlus,
+    PlusPercent,
+    MinusPercent,
+    StarPercent,
+    LtLt,
+    GtGt,
+    PipeCaret,
     PlusEq,
     PipeEq,
     EqEq,
@@ -1619,6 +1710,7 @@ enum Tok {
     At,
     Hash,
     Pipe,
+    Amp,
     Eof,
 }
 
@@ -1628,7 +1720,11 @@ struct SpannedTok {
     span: Span,
 }
 
-fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) -> Vec<SpannedTok> {
+fn lex_formal_spanned(
+    src: &str,
+    file_id: zil_base::FileId,
+    base_offset: usize,
+) -> Result<Vec<SpannedTok>, FormalParseError> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -1648,26 +1744,45 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
             }
             continue;
         }
-        // Block comment
+        // Block comment (strict: must be terminated)
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
             i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < n {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(n);
+            if !closed {
+                return Err(FormalParseError {
+                    message: "unterminated block comment in formal syntax".to_owned(),
+                    span: mk_span(start, n),
+                });
+            }
             continue;
         }
-        // String literal
+        // String literal (strict: must be terminated)
         if b == b'"' {
             let start = i;
             i += 1;
             let mut s = String::new();
-            while i < n && bytes[i] != b'"' {
+            let mut closed = false;
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
                 if bytes[i] == b'\\' && i + 1 < n {
                     i += 1;
                     match bytes[i] {
                         b'n' => s.push('\n'),
                         b't' => s.push('\t'),
+                        b'r' => s.push('\r'),
                         b'"' => s.push('"'),
                         b'\\' => s.push('\\'),
                         other => s.push(other as char),
@@ -1680,8 +1795,11 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
                     break;
                 }
             }
-            if i < n {
-                i += 1;
+            if !closed {
+                return Err(FormalParseError {
+                    message: "unterminated string literal in formal syntax".to_owned(),
+                    span: mk_span(start, n),
+                });
             }
             out.push(SpannedTok {
                 tok: Tok::Str(s),
@@ -1689,14 +1807,19 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
             });
             continue;
         }
-        // Integer literal
+        // Exact arbitrary-precision integer literal (decimal, 0x, 0b, 0o with `_` separators).
+        // Captures any trailing alphanumeric characters so malformed literals / unknown suffixes
+        // fail closed instead of silently splitting into adjacent tokens.
         if b.is_ascii_digit() {
             let start = i;
-            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let raw = src[start..i].replace('_', "");
-            let v = raw.parse::<i64>().unwrap_or(0);
+            let raw = &src[start..i];
+            let v = FormalInt::parse_literal(raw).map_err(|msg| FormalParseError {
+                message: msg,
+                span: mk_span(start, i),
+            })?;
             out.push(SpannedTok {
                 tok: Tok::Int(v),
                 span: mk_span(start, i),
@@ -1745,6 +1868,13 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
                 "->" => Some(Tok::Arrow),
                 "=>" => Some(Tok::FatArrow),
                 "++" => Some(Tok::PlusPlus),
+                "+%" => Some(Tok::PlusPercent),
+                "-%" => Some(Tok::MinusPercent),
+                "*%" => Some(Tok::StarPercent),
+                "<<" => Some(Tok::LtLt),
+                ">>" => Some(Tok::GtGt),
+                ":>" => Some(Tok::ColonGt),
+                "|^" => Some(Tok::PipeCaret),
                 "+=" => Some(Tok::PlusEq),
                 "|=" => Some(Tok::PipeEq),
                 "==" => Some(Tok::EqEq),
@@ -1791,9 +1921,14 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
             b'@' => Tok::At,
             b'#' => Tok::Hash,
             b'|' => Tok::Pipe,
+            b'&' => Tok::Amp,
             _ => {
-                i += 1;
-                continue;
+                let ch = src[i..].chars().next().unwrap_or(b as char);
+                let end = i + ch.len_utf8();
+                return Err(FormalParseError {
+                    message: format!("unexpected character `{ch}` in formal syntax"),
+                    span: mk_span(start, end),
+                });
             }
         };
         i += 1;
@@ -1806,32 +1941,60 @@ fn lex_formal_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize) 
         tok: Tok::Eof,
         span: mk_span(n, n),
     });
-    out
+    Ok(out)
+}
+
+fn is_clause_starter_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "requires"
+            | "ensures"
+            | "ensures_cancel"
+            | "invariant"
+            | "decreases"
+            | "terminates"
+            | "modifies"
+            | "no_trap"
+            | "no_alloc"
+            | "no_oom"
+            | "stable"
+            | "let"
+            | "var"
+            | "ghost"
+            | "after"
+            | "after_body"
+            | "after_cleanup"
+    )
 }
 
 struct FParser {
     toks: Vec<SpannedTok>,
     pos: usize,
-    span: Span,
+    _span: Span,
     eof: SpannedTok,
 }
 
 impl FParser {
-    fn new(src: &str, span: Span) -> Self {
+    fn new(src: &str, span: Span) -> Result<Self, FormalParseError> {
         Self::new_spanned(src, span.file, span.start, span)
     }
-    fn new_spanned(src: &str, file_id: zil_base::FileId, base_offset: usize, span: Span) -> Self {
-        let toks = lex_formal_spanned(src, file_id, base_offset);
+    fn new_spanned(
+        src: &str,
+        file_id: zil_base::FileId,
+        base_offset: usize,
+        span: Span,
+    ) -> Result<Self, FormalParseError> {
+        let toks = lex_formal_spanned(src, file_id, base_offset)?;
         let eof_span = toks.last().map(|t| t.span).unwrap_or(span);
-        Self {
+        Ok(Self {
             toks,
             pos: 0,
-            span,
+            _span: span,
             eof: SpannedTok {
                 tok: Tok::Eof,
                 span: eof_span,
             },
-        }
+        })
     }
     fn peek_spanned(&self) -> &SpannedTok {
         self.toks.get(self.pos).unwrap_or(&self.eof)
@@ -1874,7 +2037,7 @@ impl FParser {
     fn err(&self, msg: impl Into<String>) -> FormalParseError {
         FormalParseError {
             message: msg.into(),
-            span: self.span,
+            span: self.peek_spanned().span,
         }
     }
     fn expect(&mut self, t: &Tok) -> Result<(), FormalParseError> {
@@ -1884,6 +2047,17 @@ impl FParser {
             Err(self.err(format!("expected {t:?}, found {:?}", self.peek())))
         }
     }
+    fn expect_eof(&mut self) -> Result<(), FormalParseError> {
+        let _ = self.eat(&Tok::Semi);
+        if *self.peek() == Tok::Eof {
+            Ok(())
+        } else {
+            Err(self.err(format!(
+                "unexpected trailing token {:?} in formal syntax",
+                self.peek()
+            )))
+        }
+    }
     fn expect_ident(&mut self) -> Result<SpannedIdent, FormalParseError> {
         let st = self.bump_spanned();
         match st.tok {
@@ -1891,7 +2065,10 @@ impl FParser {
                 name,
                 span: st.span,
             }),
-            other => Err(self.err(format!("expected identifier, found {other:?}"))),
+            other => Err(FormalParseError {
+                message: format!("expected identifier, found {other:?}"),
+                span: st.span,
+            }),
         }
     }
     fn parse_path(&mut self) -> Result<Vec<SpannedIdent>, FormalParseError> {
@@ -1901,9 +2078,9 @@ impl FParser {
         }
         Ok(p)
     }
-    fn parse_generics(&mut self) -> Vec<SpannedIdent> {
+    fn parse_generics(&mut self) -> Result<Vec<SpannedIdent>, FormalParseError> {
         if !self.eat(&Tok::Lt) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out = Vec::new();
         let mut depth = 1usize;
@@ -1912,16 +2089,36 @@ impl FParser {
             match st.tok {
                 Tok::Lt => depth += 1,
                 Tok::Gt => depth -= 1,
+                Tok::GtGt => {
+                    if depth >= 2 {
+                        depth -= 2;
+                    } else {
+                        return Err(FormalParseError {
+                            message: "unexpected `>>` in generic parameter list".to_owned(),
+                            span: st.span,
+                        });
+                    }
+                }
                 Tok::Ident(name) if depth == 1 => out.push(SpannedIdent {
                     name,
                     span: st.span,
                 }),
-                _ => {}
+                Tok::Comma | Tok::Colon | Tok::Plus | Tok::At | Tok::Caret | Tok::Tilde => {}
+                Tok::Ident(_) if depth > 1 => {}
+                other => {
+                    return Err(FormalParseError {
+                        message: format!("unexpected token {other:?} in generic parameter list"),
+                        span: st.span,
+                    });
+                }
             }
         }
-        out
+        if depth != 0 {
+            return Err(self.err("unclosed `<` in generic parameter list"));
+        }
+        Ok(out)
     }
-    fn parse_type_text(&mut self) -> SpannedTypeText {
+    fn parse_type_text(&mut self) -> Result<SpannedTypeText, FormalParseError> {
         let mut s = String::new();
         let mut idents = Vec::new();
         let mut angle = 0usize;
@@ -1933,7 +2130,16 @@ impl FParser {
                 && bracket == 0
                 && matches!(
                     self.peek(),
-                    Tok::Comma | Tok::RParen | Tok::LBrace | Tok::Semi | Tok::Eq | Tok::FatArrow
+                    Tok::Comma
+                        | Tok::RParen
+                        | Tok::RBracket
+                        | Tok::RBrace
+                        | Tok::LBrace
+                        | Tok::Semi
+                        | Tok::Eq
+                        | Tok::FatArrow
+                        | Tok::Gt
+                        | Tok::GtGt
                 )
             {
                 break;
@@ -1954,10 +2160,23 @@ impl FParser {
                 }
                 Tok::Gt => {
                     if angle == 0 {
-                        break;
+                        return Err(FormalParseError {
+                            message: "unexpected `>` in formal type".to_owned(),
+                            span: st.span,
+                        });
                     }
                     angle -= 1;
                     s.push('>');
+                }
+                Tok::GtGt => {
+                    if angle < 2 {
+                        return Err(FormalParseError {
+                            message: "unexpected `>>` in formal type".to_owned(),
+                            span: st.span,
+                        });
+                    }
+                    angle -= 2;
+                    s.push_str(">>");
                 }
                 Tok::LParen => {
                     paren += 1;
@@ -1965,7 +2184,10 @@ impl FParser {
                 }
                 Tok::RParen => {
                     if paren == 0 {
-                        break;
+                        return Err(FormalParseError {
+                            message: "unexpected `)` in formal type".to_owned(),
+                            span: st.span,
+                        });
                     }
                     paren -= 1;
                     s.push(')');
@@ -1976,33 +2198,49 @@ impl FParser {
                 }
                 Tok::RBracket => {
                     if bracket == 0 {
-                        break;
+                        return Err(FormalParseError {
+                            message: "unexpected `]` in formal type".to_owned(),
+                            span: st.span,
+                        });
                     }
                     bracket -= 1;
                     s.push(']');
                 }
                 Tok::Dot => s.push('.'),
                 Tok::Comma => s.push_str(", "),
+                Tok::Semi => s.push_str("; "),
                 Tok::Caret => s.push('^'),
                 Tok::Tilde => s.push('~'),
                 Tok::At => s.push('@'),
+                Tok::Amp => s.push('&'),
                 Tok::Arrow => s.push_str(" -> "),
                 Tok::Colon => s.push_str(": "),
-                Tok::EqEq => s.push_str(" == "),
-                Tok::BangEq => s.push_str(" != "),
-                Tok::LtEq => s.push_str(" <= "),
-                Tok::GtEq => s.push_str(" >= "),
-                Tok::PlusPlus => s.push_str(" ++ "),
-                Tok::Plus => s.push_str(" + "),
-                Tok::Minus => s.push_str(" - "),
+                Tok::EqEq if angle > 0 => s.push_str(" == "),
+                Tok::BangEq if angle > 0 => s.push_str(" != "),
+                Tok::LtEq if angle > 0 => s.push_str(" <= "),
+                Tok::GtEq if angle > 0 => s.push_str(" >= "),
+                Tok::PlusPlus if angle > 0 => s.push_str(" ++ "),
+                Tok::Plus if angle > 0 => s.push_str(" + "),
+                Tok::Minus if angle > 0 => s.push_str(" - "),
                 Tok::Star => s.push('*'),
-                _ => {}
+                other => {
+                    return Err(FormalParseError {
+                        message: format!("unexpected token {other:?} in formal type"),
+                        span: st.span,
+                    });
+                }
             }
         }
-        SpannedTypeText {
-            text: s.trim().to_owned(),
-            idents,
+        if angle != 0 || paren != 0 || bracket != 0 {
+            return Err(self.err("unclosed delimiter in formal type"));
         }
+        let text = s.trim().to_owned();
+        if text.is_empty()
+            || (idents.is_empty() && !text.starts_with('(') && !text.starts_with('['))
+        {
+            return Err(self.err("expected formal type, found invalid or empty type"));
+        }
+        Ok(SpannedTypeText { text, idents })
     }
     fn parse_params(&mut self) -> Result<Vec<(SpannedIdent, SpannedTypeText)>, FormalParseError> {
         let mut out = Vec::new();
@@ -2013,7 +2251,7 @@ impl FParser {
             let _ghost = self.eat_kw("ghost");
             let name = self.expect_ident()?;
             let ty = if self.eat(&Tok::Colon) {
-                self.parse_type_text()
+                self.parse_type_text()?
             } else {
                 let mut suffix = String::from("Self");
                 if self.eat(&Tok::Caret) {
@@ -2035,7 +2273,52 @@ impl FParser {
         Ok(out)
     }
 
-    // ---- Expressions (standard precedence) ----------------------------------
+    /// Returns true when the token immediately after a `^` or `~` CANNOT begin an
+    /// expression operand, so `^`/`~` is unambiguously a postfix borrow suffix
+    /// (e.g. `req.query^`, `xs~`, `xs^.len()`) rather than binary `a ^ b`.
+    fn next_is_postfix_borrow_boundary(&self) -> bool {
+        match self.peek_at(1) {
+            Tok::Eof
+            | Tok::RParen
+            | Tok::RBracket
+            | Tok::RBrace
+            | Tok::Comma
+            | Tok::Semi
+            | Tok::Dot
+            | Tok::DotDot
+            | Tok::Colon
+            | Tok::ColonGt
+            | Tok::Hash
+            | Tok::Eq
+            | Tok::EqEq
+            | Tok::BangEq
+            | Tok::Lt
+            | Tok::LtEq
+            | Tok::Gt
+            | Tok::GtEq
+            | Tok::AndAnd
+            | Tok::OrOr
+            | Tok::DoubleArrow
+            | Tok::FatArrow
+            | Tok::Iff
+            | Tok::PlusPlus
+            | Tok::Plus
+            | Tok::PlusPercent
+            | Tok::Star
+            | Tok::StarPercent
+            | Tok::Slash
+            | Tok::Percent
+            | Tok::Pipe
+            | Tok::PipeCaret
+            | Tok::Amp
+            | Tok::LtLt
+            | Tok::GtGt => true,
+            Tok::Ident(s) => is_clause_starter_keyword(s),
+            _ => false,
+        }
+    }
+
+    // ---- Expressions (matching ZIL's expression precedence) -----------------
     fn parse_expr(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
         self.parse_quant_or_if()
     }
@@ -2051,7 +2334,7 @@ impl FParser {
             };
             let var = self.expect_ident()?;
             let ty = if self.eat(&Tok::Colon) {
-                self.parse_type_text()
+                self.parse_type_text()?
             } else {
                 SpannedTypeText {
                     text: "Any".to_owned(),
@@ -2145,7 +2428,7 @@ impl FParser {
         Ok(lhs)
     }
     fn parse_cmp(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
-        let mut lhs = self.parse_concat()?;
+        let mut lhs = self.parse_bitor()?;
         loop {
             let op = match self.peek() {
                 Tok::EqEq => FormalBinOp::Eq,
@@ -2154,6 +2437,60 @@ impl FParser {
                 Tok::LtEq => FormalBinOp::Le,
                 Tok::Gt => FormalBinOp::Gt,
                 Tok::GtEq => FormalBinOp::Ge,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_bitor()?;
+            lhs = SpannedFormalExpr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitor(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.eat(&Tok::Pipe) {
+            let rhs = self.parse_bitxor()?;
+            lhs = SpannedFormalExpr::Binary {
+                op: FormalBinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitxor(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat(&Tok::Caret) || self.eat(&Tok::PipeCaret) {
+            let rhs = self.parse_bitand()?;
+            lhs = SpannedFormalExpr::Binary {
+                op: FormalBinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitand(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
+        let mut lhs = self.parse_shift()?;
+        while self.eat(&Tok::Amp) {
+            let rhs = self.parse_shift()?;
+            lhs = SpannedFormalExpr::Binary {
+                op: FormalBinOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_shift(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
+        let mut lhs = self.parse_concat()?;
+        loop {
+            let op = match self.peek() {
+                Tok::LtLt => FormalBinOp::Shl,
+                Tok::GtGt => FormalBinOp::Shr,
                 _ => break,
             };
             self.bump();
@@ -2184,6 +2521,8 @@ impl FParser {
             let op = match self.peek() {
                 Tok::Plus => FormalBinOp::Add,
                 Tok::Minus => FormalBinOp::Sub,
+                Tok::PlusPercent => FormalBinOp::WrappingAdd,
+                Tok::MinusPercent => FormalBinOp::WrappingSub,
                 _ => break,
             };
             self.bump();
@@ -2203,6 +2542,7 @@ impl FParser {
                 Tok::Star => FormalBinOp::Mul,
                 Tok::Slash => FormalBinOp::Div,
                 Tok::Percent => FormalBinOp::Mod,
+                Tok::StarPercent => FormalBinOp::WrappingMul,
                 _ => break,
             };
             self.bump();
@@ -2230,6 +2570,20 @@ impl FParser {
                 expr: Box::new(e),
             });
         }
+        if self.eat(&Tok::MinusPercent) {
+            let e = self.parse_unary()?;
+            return Ok(SpannedFormalExpr::Unary {
+                op: FormalUnOp::WrappingNeg,
+                expr: Box::new(e),
+            });
+        }
+        if self.eat(&Tok::Tilde) {
+            let e = self.parse_unary()?;
+            return Ok(SpannedFormalExpr::Unary {
+                op: FormalUnOp::BitNot,
+                expr: Box::new(e),
+            });
+        }
         self.parse_postfix()
     }
     fn parse_postfix(&mut self) -> Result<SpannedFormalExpr, FormalParseError> {
@@ -2251,7 +2605,12 @@ impl FParser {
                         name: idx.to_string(),
                         span: st.span,
                     },
-                    other => return Err(self.err(format!("expected member, found {other:?}"))),
+                    other => {
+                        return Err(FormalParseError {
+                            message: format!("expected member, found {other:?}"),
+                            span: st.span,
+                        });
+                    }
                 };
                 if self.eat(&Tok::LParen) {
                     let args = self.parse_expr_list(&Tok::RParen)?;
@@ -2303,8 +2662,22 @@ impl FParser {
                         };
                     }
                 }
-            } else if self.eat(&Tok::Caret) || self.eat(&Tok::Tilde) {
-                // Borrow suffix in formal expressions (e.g. `req.query^`) is logically transparent.
+            } else if self.eat(&Tok::ColonGt) {
+                let target_id = self.expect_ident()?;
+                let ty = SpannedTypeText {
+                    text: target_id.name.clone(),
+                    idents: vec![target_id],
+                };
+                base = SpannedFormalExpr::Cast {
+                    expr: Box::new(base),
+                    ty,
+                };
+            } else if matches!(self.peek(), Tok::Caret | Tok::Tilde)
+                && self.next_is_postfix_borrow_boundary()
+            {
+                // Borrow suffix in formal expressions (e.g. `req.query^`) is logically transparent,
+                // while `a ^ b` remains binary `BitXor`!
+                self.bump();
                 continue;
             } else {
                 break;
@@ -2395,26 +2768,36 @@ impl FParser {
     }
 
     // ---- Clauses & Ghost Statements -----------------------------------------
-    fn parse_clauses_in_braces(&mut self) -> Result<Vec<SpannedFormalClause>, FormalParseError> {
+    fn parse_clauses_in_braces(
+        &mut self,
+        allow_bare_prop: bool,
+    ) -> Result<Vec<SpannedFormalClause>, FormalParseError> {
         self.expect(&Tok::LBrace)?;
         let mut out = Vec::new();
         while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
             if self.eat(&Tok::Semi) {
                 continue;
             }
-            out.push(self.parse_clause()?);
+            out.push(self.parse_clause(allow_bare_prop)?);
             let _ = self.eat(&Tok::Semi);
         }
         self.expect(&Tok::RBrace)?;
         Ok(out)
     }
-    fn parse_clause(&mut self) -> Result<SpannedFormalClause, FormalParseError> {
+    fn parse_clause(
+        &mut self,
+        allow_bare_prop: bool,
+    ) -> Result<SpannedFormalClause, FormalParseError> {
         if self.eat(&Tok::Hash) {
             if self.eat_kw("reason") {
                 let text = match self.bump() {
                     Tok::Str(s) => s,
                     Tok::Ident(s) => s,
-                    other => format!("{other:?}"),
+                    other => {
+                        return Err(self.err(format!(
+                            "expected string or identifier after `#reason`, found {other:?}"
+                        )));
+                    }
                 };
                 return Ok(SpannedFormalClause::Reason(text));
             }
@@ -2472,6 +2855,12 @@ impl FParser {
         if self.eat_kw("decreases") {
             return Ok(SpannedFormalClause::Decreases(self.parse_expr()?));
         }
+        if self.eat_kw("terminates") {
+            return Ok(SpannedFormalClause::Terminates);
+        }
+        if self.eat_kw("modifies") {
+            return Ok(SpannedFormalClause::Modifies(self.parse_expr()?));
+        }
         if self.eat_kw("no_trap") {
             return Ok(SpannedFormalClause::NoTrap);
         }
@@ -2483,6 +2872,21 @@ impl FParser {
         }
         if self.eat_kw("stable") {
             return Ok(SpannedFormalClause::Stable(self.parse_expr()?));
+        }
+        if self.eat_kw("ghost") {
+            if self.eat_kw("let") {
+                let name = self.expect_ident()?;
+                self.expect(&Tok::Eq)?;
+                let value = self.parse_expr()?;
+                return Ok(SpannedFormalClause::GhostLet { name, value });
+            }
+            if self.eat_kw("var") {
+                let name = self.expect_ident()?;
+                self.expect(&Tok::Eq)?;
+                let value = self.parse_expr()?;
+                return Ok(SpannedFormalClause::GhostVar { name, value });
+            }
+            return Err(self.err("expected `let` or `var` after `ghost` in formal clause"));
         }
         if self.eat_kw("let") {
             let name = self.expect_ident()?;
@@ -2510,7 +2914,15 @@ impl FParser {
                 phase = match p.name.as_str() {
                     "body" => AfterPhase::Body,
                     "cleanup" => AfterPhase::Cleanup,
-                    _ => AfterPhase::All,
+                    "all" => AfterPhase::All,
+                    other => {
+                        return Err(FormalParseError {
+                            message: format!(
+                                "unknown `after` phase `{other}` (expected `body`, `cleanup`, or `all`)"
+                            ),
+                            span: p.span,
+                        });
+                    }
                 };
                 self.expect(&Tok::RBracket)?;
             }
@@ -2539,8 +2951,14 @@ impl FParser {
                 stmts,
             }));
         }
-        // Fallback: bare proposition expression treated as `Ensures` (e.g. inside `#inv`)
-        Ok(SpannedFormalClause::Ensures(self.parse_expr()?))
+        if allow_bare_prop {
+            // Bare proposition expression is valid ONLY inside `#inv { ... }`.
+            return Ok(SpannedFormalClause::Ensures(self.parse_expr()?));
+        }
+        Err(self.err(format!(
+            "expected formal clause keyword (`requires`, `ensures`, `no_trap`, `no_alloc`, `no_oom`, `invariant`, `stable`, `decreases`, `terminates`, `modifies`, `let`, `var`, `ghost`, `after`, `#proof`, `#reason`), found {:?}",
+            self.peek()
+        )))
     }
 
     fn parse_ghost_block(&mut self) -> Result<Vec<SpannedGhostStmt>, FormalParseError> {
@@ -2744,6 +3162,8 @@ impl FParser {
         &mut self,
         kind: ast::FormalItemKind,
         assume: bool,
+        is_public: bool,
+        origin: FormalOrigin,
         span: Span,
     ) -> Result<SpannedFormalDecl, FormalParseError> {
         match kind {
@@ -2753,30 +3173,35 @@ impl FParser {
                 } else {
                     self.parse_path()?
                 };
-                let clauses = self.parse_clauses_in_braces()?;
+                let clauses = self.parse_clauses_in_braces(false)?;
                 Ok(SpannedFormalDecl::Spec(SpannedSpecDecl {
                     target,
                     assume,
                     clauses,
+                    is_public,
+                    origin,
+                    block_id: 0,
                     span,
                 }))
             }
             ast::FormalItemKind::Inv => {
                 let target = self.parse_path()?;
-                let clauses = self.parse_clauses_in_braces()?;
+                let clauses = self.parse_clauses_in_braces(true)?;
                 Ok(SpannedFormalDecl::Inv(SpannedInvDecl {
                     target,
                     clauses,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
             ast::FormalItemKind::Model => {
                 let _ = self.eat_kw("fn");
                 let name = self.expect_ident()?;
-                let generics = self.parse_generics();
+                let generics = self.parse_generics()?;
                 let params = self.parse_params()?;
                 let return_ty = if self.eat(&Tok::Arrow) {
-                    Some(self.parse_type_text())
+                    Some(self.parse_type_text()?)
                 } else {
                     None
                 };
@@ -2796,16 +3221,18 @@ impl FParser {
                     params,
                     return_ty,
                     body,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
             ast::FormalItemKind::Lemma => {
                 let _ = self.eat_kw("fn");
                 let name = self.expect_ident()?;
-                let generics = self.parse_generics();
+                let generics = self.parse_generics()?;
                 let params = self.parse_params()?;
                 let return_ty = if self.eat(&Tok::Arrow) {
-                    Some(self.parse_type_text())
+                    Some(self.parse_type_text()?)
                 } else {
                     None
                 };
@@ -2817,13 +3244,10 @@ impl FParser {
                 if *self.peek() == Tok::LBrace {
                     let looks_structured = matches!(
                         self.peek_at(1),
-                        Tok::Ident(s) if matches!(
-                            s.as_str(),
-                            "requires" | "ensures" | "decreases" | "invariant" | "let" | "var"
-                        )
+                        Tok::Ident(s) if is_clause_starter_keyword(s)
                     ) || *self.peek_at(1) == Tok::Hash;
                     if looks_structured {
-                        let clauses = self.parse_clauses_in_braces()?;
+                        let clauses = self.parse_clauses_in_braces(false)?;
                         for c in clauses {
                             match c {
                                 SpannedFormalClause::Decreases(e) => decreases = Some(e),
@@ -2851,6 +3275,8 @@ impl FParser {
                     ensures,
                     proof,
                     body_expr,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
@@ -2877,18 +3303,22 @@ impl FParser {
                     params,
                     prop,
                     proof,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
             ast::FormalItemKind::Protocol => {
                 let name = self.expect_ident()?;
-                let _generics = self.parse_generics();
+                let _generics = self.parse_generics()?;
                 let params = self.parse_params()?;
-                let clauses = self.parse_clauses_in_braces()?;
+                let clauses = self.parse_clauses_in_braces(false)?;
                 Ok(SpannedFormalDecl::Protocol(SpannedProtocolDecl {
                     name,
                     params,
                     clauses,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
@@ -2898,20 +3328,30 @@ impl FParser {
                 } else {
                     self.parse_path()?
                 };
-                let clauses = self.parse_clauses_in_braces()?;
+                let looks_like_clauses = matches!(
+                    self.peek_at(1),
+                    Tok::Ident(s) if is_clause_starter_keyword(s)
+                ) || *self.peek_at(1) == Tok::Hash
+                    || *self.peek_at(1) == Tok::RBrace;
                 let mut steps = Vec::new();
                 let mut kept = Vec::new();
-                for c in clauses {
-                    if let SpannedFormalClause::ProofBlock(s) = c {
-                        steps.extend(s);
-                    } else {
-                        kept.push(c);
+                if looks_like_clauses {
+                    let clauses = self.parse_clauses_in_braces(false)?;
+                    for c in clauses {
+                        if let SpannedFormalClause::ProofBlock(s) = c {
+                            steps.extend(s);
+                        } else {
+                            kept.push(c);
+                        }
                     }
+                } else {
+                    steps = self.parse_proof_block()?;
                 }
                 Ok(SpannedFormalDecl::Proof(SpannedProofDecl {
                     target,
                     clauses: kept,
                     steps,
+                    origin,
                     span,
                 }))
             }
@@ -2923,9 +3363,13 @@ impl FParser {
                     let s = match self.bump() {
                         Tok::Str(s) => s,
                         Tok::Ident(s) => s,
-                        _ => "unspecified".to_owned(),
+                        other => {
+                            return Err(self.err(format!(
+                                "expected axiom reason string or identifier, found {other:?}"
+                            )));
+                        }
                     };
-                    let _ = self.eat(&Tok::RParen);
+                    self.expect(&Tok::RParen)?;
                     s
                 } else {
                     "external axiom".to_owned()
@@ -2949,6 +3393,8 @@ impl FParser {
                     name,
                     params,
                     prop,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
@@ -2964,7 +3410,7 @@ impl FParser {
                         }
                         let fname = self.expect_ident()?;
                         self.expect(&Tok::Colon)?;
-                        let fty = self.parse_type_text();
+                        let fty = self.parse_type_text()?;
                         fields.push((fname, fty));
                         let _ = self.eat(&Tok::Semi) || self.eat(&Tok::Comma);
                     }
@@ -2974,6 +3420,8 @@ impl FParser {
                     linear,
                     name,
                     fields,
+                    is_public,
+                    origin,
                     span,
                 }))
             }
@@ -2983,7 +3431,7 @@ impl FParser {
     fn parse_stmt_kind(
         &mut self,
         kind: ast::FormalStmtKind,
-        raw_fallback: &str,
+        _raw_fallback: &str,
     ) -> Result<SpannedFormalStmtNode, FormalParseError> {
         match kind {
             ast::FormalStmtKind::Proof => {
@@ -2999,10 +3447,18 @@ impl FParser {
             }
             ast::FormalStmtKind::Assert => Ok(SpannedFormalStmtNode::Assert(self.parse_expr()?)),
             ast::FormalStmtKind::Reason => {
-                let text = match self.bump() {
+                let st = self.bump_spanned();
+                let text = match st.tok {
                     Tok::Str(s) => s,
                     Tok::Ident(s) => s,
-                    _ => raw_fallback.trim().to_owned(),
+                    other => {
+                        return Err(FormalParseError {
+                            message: format!(
+                                "expected string or identifier in `#reason`, found {other:?}"
+                            ),
+                            span: st.span,
+                        });
+                    }
                 };
                 Ok(SpannedFormalStmtNode::Reason(text))
             }
@@ -3078,16 +3534,24 @@ fn formal_payload_slice(source_text: &str, span: Span, skip_assume: bool) -> Opt
 /// Lazily parses one `ast::FormalItem` into its named semantic `FormalDecl`.
 /// Called ONLY by `zil-prove`; never invoked during normal `zil check`/`zil build`.
 pub fn parse_formal_item(item: &ast::FormalItem) -> Result<FormalDecl, FormalParseError> {
-    let mut p = FParser::new(&item.raw, item.span);
-    p.parse_item_kind(item.kind, false, item.span)
-        .map(SpannedFormalDecl::into_unspanned)
+    let mut p = FParser::new(&item.raw, item.span)?;
+    let decl = p.parse_item_kind(
+        item.kind,
+        false,
+        item.public,
+        item.origin.clone(),
+        item.span,
+    )?;
+    p.expect_eof()?;
+    Ok(decl.into_unspanned())
 }
 
 /// Lazily parses one `ast::FormalStmt` inside a function body into its named AST.
 pub fn parse_formal_stmt(stmt: &ast::FormalStmt) -> Result<FormalStmtNode, FormalParseError> {
-    let mut p = FParser::new(&stmt.raw, stmt.span);
-    p.parse_stmt_kind(stmt.kind, &stmt.raw)
-        .map(SpannedFormalStmtNode::into_unspanned)
+    let mut p = FParser::new(&stmt.raw, stmt.span)?;
+    let node = p.parse_stmt_kind(stmt.kind, &stmt.raw)?;
+    p.expect_eof()?;
+    Ok(node.into_unspanned())
 }
 
 /// Parses one `MetaItem` (`#spec`, `#inv`, `#model`, `#lemma`, `#law`, `#protocol`,
@@ -3097,6 +3561,26 @@ pub fn parse_formal_meta_item_spanned(
     file_id: zil_base::FileId,
     source_text: &str,
     meta: &MetaItem,
+) -> Option<Result<SpannedFormalDecl, FormalParseError>> {
+    let is_public = match meta {
+        MetaItem::Formal(f) => f.public,
+        _ => false,
+    };
+    let origin = match meta {
+        MetaItem::Formal(f) => f.origin.clone(),
+        _ => FormalOrigin::Inline,
+    };
+    parse_formal_meta_item_spanned_with_meta(file_id, source_text, meta, is_public, origin)
+}
+
+/// Parses one `MetaItem` into a spanned formal declaration while preserving explicit
+/// visibility (`pub`) and provenance (`Inline` vs `Sidecar(path)`).
+pub fn parse_formal_meta_item_spanned_with_meta(
+    file_id: zil_base::FileId,
+    source_text: &str,
+    meta: &MetaItem,
+    is_public: bool,
+    origin: FormalOrigin,
 ) -> Option<Result<SpannedFormalDecl, FormalParseError>> {
     let (kind, assume, span) = match meta {
         MetaItem::Formal(f) => (f.kind, false, f.span),
@@ -3110,8 +3594,18 @@ pub fn parse_formal_meta_item_spanned(
             span,
         }));
     };
-    let mut p = FParser::new_spanned(payload, file_id, payload_start, span);
-    Some(p.parse_item_kind(kind, assume, span))
+    let mut p = match FParser::new_spanned(payload, file_id, payload_start, span) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let decl = match p.parse_item_kind(kind, assume, is_public, origin, span) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Err(e) = p.expect_eof() {
+        return Some(Err(e));
+    }
+    Some(Ok(decl))
 }
 
 /// Parses one inline function-body `ast::FormalStmt` (`#assert`, `#invariant`,
@@ -3127,16 +3621,39 @@ pub fn parse_formal_stmt_spanned(
             message: "formal statement span out of source bounds".into(),
             span: stmt.span,
         })?;
-    let mut p = FParser::new_spanned(payload, file_id, payload_start, stmt.span);
-    p.parse_stmt_kind(stmt.kind, &stmt.raw)
+    let mut p = FParser::new_spanned(payload, file_id, payload_start, stmt.span)?;
+    let node = p.parse_stmt_kind(stmt.kind, &stmt.raw)?;
+    p.expect_eof()?;
+    Ok(node)
 }
 
 /// Converts a parsed `MetaItem` (either rich `MetaItem::Formal` or 0.10 anchor
 /// `MetaItem::Spec` / `MetaItem::Proof`) into its canonical `FormalItem` representation
 /// using the module's raw source text when available.
 pub fn meta_item_to_formal_item(meta: &MetaItem, source_text: &str) -> Option<ast::FormalItem> {
+    let (public, origin) = match meta {
+        MetaItem::Formal(f) => (f.public, f.origin.clone()),
+        _ => (false, FormalOrigin::Inline),
+    };
+    meta_item_to_formal_item_with_meta(meta, public, origin, source_text)
+}
+
+/// Converts a parsed `MetaItem` into a canonical `FormalItem` while explicitly attaching
+/// item visibility (`item.public`) and provenance (`FormalOrigin`).
+pub fn meta_item_to_formal_item_with_meta(
+    meta: &MetaItem,
+    public: bool,
+    origin: FormalOrigin,
+    source_text: &str,
+) -> Option<ast::FormalItem> {
     match meta {
-        MetaItem::Formal(f) => Some(f.clone()),
+        MetaItem::Formal(f) => Some(ast::FormalItem {
+            kind: f.kind,
+            raw: f.raw.clone(),
+            public: public || f.public,
+            origin,
+            span: f.span,
+        }),
         MetaItem::Spec {
             name,
             assume,
@@ -3152,6 +3669,8 @@ pub fn meta_item_to_formal_item(meta: &MetaItem, source_text: &str) -> Option<as
                 Some(ast::FormalItem {
                     kind: ast::FormalItemKind::Axiom,
                     raw: format!("\"external #spec assume\" {n}() {body_raw}"),
+                    public,
+                    origin,
                     span: *span,
                 })
             } else {
@@ -3162,6 +3681,8 @@ pub fn meta_item_to_formal_item(meta: &MetaItem, source_text: &str) -> Option<as
                 Some(ast::FormalItem {
                     kind: ast::FormalItemKind::Spec,
                     raw,
+                    public,
+                    origin,
                     span: *span,
                 })
             }
@@ -3178,6 +3699,8 @@ pub fn meta_item_to_formal_item(meta: &MetaItem, source_text: &str) -> Option<as
             Some(ast::FormalItem {
                 kind: ast::FormalItemKind::Proof,
                 raw,
+                public,
+                origin,
                 span: *span,
             })
         }
@@ -3206,7 +3729,8 @@ fn render_token_tree(tree: &ast::TokenTree) -> String {
     out
 }
 
-/// Parses a `.zilp` proof sidecar file into its `FormalItem` declarations.
+/// Parses a `.zilp` proof sidecar file into its `FormalItem` declarations,
+/// preserving `public` visibility and `FormalOrigin::Sidecar(source.path)`.
 /// Sidecar files MUST contain only formal items (never runtime functions/structs/externs/axioms
 /// — orphan/axiom restriction is enforced by `zil-prove`).
 pub fn parse_zilp_source(
@@ -3216,10 +3740,16 @@ pub fn parse_zilp_source(
     if !parsed.is_ok() {
         return Err(parsed.diagnostics);
     }
+    let sidecar_origin = FormalOrigin::Sidecar(source.path.clone());
     let mut out = Vec::new();
     for item in parsed.module.items {
         if let ItemKind::Meta(meta) = &item.kind
-            && let Some(f) = meta_item_to_formal_item(meta, &source.text)
+            && let Some(f) = meta_item_to_formal_item_with_meta(
+                meta,
+                item.public,
+                sidecar_origin.clone(),
+                &source.text,
+            )
         {
             out.push(f);
             continue;
@@ -3235,7 +3765,8 @@ pub fn parse_zilp_source(
 }
 
 /// Parses a `.zilp` proof sidecar file directly into spanned formal declarations
-/// with exact UTF-8 byte spans in `source.file_id`.
+/// with exact UTF-8 byte spans in `source.file_id`, preserving `public` visibility
+/// and `FormalOrigin::Sidecar(source.path)`.
 pub fn parse_zilp_source_spanned(
     source: &zil_base::SourceUnit,
 ) -> Result<Vec<SpannedFormalDecl>, Vec<zil_base::Diagnostic>> {
@@ -3243,10 +3774,17 @@ pub fn parse_zilp_source_spanned(
     if !parsed.is_ok() {
         return Err(parsed.diagnostics);
     }
+    let sidecar_origin = FormalOrigin::Sidecar(source.path.clone());
     let mut out = Vec::new();
     for item in parsed.module.items {
         if let ItemKind::Meta(meta) = &item.kind
-            && let Some(res) = parse_formal_meta_item_spanned(source.file_id, &source.text, meta)
+            && let Some(res) = parse_formal_meta_item_spanned_with_meta(
+                source.file_id,
+                &source.text,
+                meta,
+                item.public,
+                sidecar_origin.clone(),
+            )
         {
             match res {
                 Ok(decl) => {

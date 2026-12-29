@@ -51,7 +51,7 @@ fn decoded_path(uri: &Uri) -> Result<String, String> {
     Ok(path.into_owned())
 }
 
-fn file_path(uri: &Uri) -> Result<String, String> {
+pub(super) fn file_path(uri: &Uri) -> Result<String, String> {
     let path = decoded_path(uri)?;
     zil_driver::normalize_input_path(std::path::Path::new(&path))
         .into_os_string()

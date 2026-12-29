@@ -145,6 +145,7 @@ impl<'a> UnifiedExecutor<'a> {
     ) {
         let mut touched_regions: BTreeSet<zil_ir::body::Region> = BTreeSet::new();
         let mut has_raw_ptr = false;
+        let mut havoced_any = false;
 
         for (ai, a) in args.iter().enumerate() {
             if !self.operand_is_mutable_arg(a) {
@@ -177,6 +178,7 @@ impl<'a> UnifiedExecutor<'a> {
                         Self::invalidate_slot_caches(st, (root, None));
                     }
                 }
+                havoced_any = true;
                 continue;
             }
             if let Some(&(root, Some(fi))) = st.env.ref_alias.get(&arg_loc) {
@@ -191,6 +193,7 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 st.env.havoc_field(root, fi);
                 Self::invalidate_slot_caches(st, (root, Some(fi)));
+                havoced_any = true;
                 continue;
             }
             let root = st
@@ -235,6 +238,7 @@ impl<'a> UnifiedExecutor<'a> {
                         }
                         st.env.havoc_field(root, fi);
                         Self::invalidate_slot_caches(st, (root, Some(fi)));
+                        havoced_any = true;
                     }
                 } else {
                     if let Some(ty) = arg_ty {
@@ -255,6 +259,7 @@ impl<'a> UnifiedExecutor<'a> {
                     for fi in keys {
                         st.env.havoc_field(root, fi);
                         Self::invalidate_slot_caches(st, (root, Some(fi)));
+                        havoced_any = true;
                     }
                 }
             } else {
@@ -273,28 +278,15 @@ impl<'a> UnifiedExecutor<'a> {
                     st.env.fresh_sym_for_local(arg_loc);
                     Self::invalidate_slot_caches(st, (arg_loc, None));
                 }
+                havoced_any = true;
             }
         }
 
-        // Any other `ScopePtr` local in the same region as a written/passed `ScopePtr` (or any
-        // `ScopePtr` when a `RawPtr` was passed) may be aliased and mutated by the callee.
+        // Any other `ScopePtr` local (even with a DIFFERENT scope region parameter `@a` vs `@b`,
+        // since callers may instantiate both to the same scope/object!) may be aliased and mutated.
         if !touched_regions.is_empty() || has_raw_ptr {
             let scope_locals: Vec<Local> = st.env.local_is_scope_ptr.iter().copied().collect();
             for sl in scope_locals {
-                let matches_region = has_raw_ptr
-                    || self
-                        .func
-                        .body
-                        .locals
-                        .get(sl.index())
-                        .and_then(|d| self.ir.tys.get(d.ty))
-                        .is_some_and(|k| match k {
-                            TyKind::ScopePtr { region, .. } => touched_regions.contains(region),
-                            _ => false,
-                        });
-                if !matches_region {
-                    continue;
-                }
                 if st.env.local_adt.contains_key(&sl) {
                     let keys: Vec<FieldIdx> = st
                         .env
@@ -305,12 +297,43 @@ impl<'a> UnifiedExecutor<'a> {
                     for fi in keys {
                         st.env.havoc_field(sl, fi);
                         Self::invalidate_slot_caches(st, (sl, Some(fi)));
+                        havoced_any = true;
                     }
                 } else {
                     st.env.fresh_sym_for_local(sl);
                     Self::invalidate_slot_caches(st, (sl, None));
+                    havoced_any = true;
                 }
             }
+        }
+        // Havoc non-private `Cell`/`SyncCell` slots when any mutable/interior-ptr arg was passed.
+        let any_cell_arg =
+            args.iter().any(|a| {
+                let (Operand::Copy(p) | Operand::Move(p)) = a else {
+                    return false;
+                };
+                let PlaceRoot::Local(al) = p.root else {
+                    return false;
+                };
+                self.func.body.locals.get(al.index()).is_some_and(|d| {
+                    crate::verify::cell_inner_ty_info(&self.ir.tys, d.ty).is_some()
+                }) || self.operand_is_mutable_arg(a)
+            });
+        if any_cell_arg {
+            let slots: Vec<(Local, Option<FieldIdx>)> = st
+                .env
+                .cell_val
+                .keys()
+                .copied()
+                .filter(|s| !(st.env.cell_is_private_fresh.contains(&s.0) && s.1.is_none()))
+                .collect();
+            for s in slots {
+                st.env.havoc_cell_slot(s);
+                havoced_any = true;
+            }
+        }
+        if havoced_any {
+            st.env.over_approximated = true;
         }
     }
 
@@ -324,17 +347,28 @@ impl<'a> UnifiedExecutor<'a> {
                 st.env.havoc_all_fields_of(dl);
             }
             Self::invalidate_slot_caches(st, (dl, None));
+            let is_unit = self
+                .func
+                .body
+                .locals
+                .get(dl.index())
+                .is_some_and(|ld| matches!(self.ir.tys.get(ld.ty), Some(TyKind::Unit)));
+            if !is_unit {
+                st.env.over_approximated = true;
+            }
         } else if let PlaceRoot::Local(base) = dest.root {
             if crate::verify::place_has_index(dest) {
                 if let Some((root, opt_fi)) = st.env.havoc_place_container(dest) {
                     Self::invalidate_slot_caches(st, (root, opt_fi));
                 }
+                st.env.over_approximated = true;
                 return;
             }
             if let Some(fi) = first_field_proj(dest) {
                 let root = st.env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
                 st.env.havoc_field(root, fi);
                 Self::invalidate_slot_caches(st, (root, Some(fi)));
+                st.env.over_approximated = true;
             } else if dest
                 .projections
                 .iter()
@@ -360,11 +394,54 @@ impl<'a> UnifiedExecutor<'a> {
                         Self::invalidate_slot_caches(st, (root, None));
                     }
                 }
+                st.env.over_approximated = true;
             }
         }
     }
 
     pub(super) fn apply_suspend_havoc(&self, st: &mut SymbolicState) {
+        let empty = BTreeMap::new();
+        let mut pre_evals: Vec<(&FormalExpr, String)> = Vec::new();
+        for sexpr in &self.work.stable_exprs {
+            if let FormalExpr::Field { base, name: fname } = sexpr
+                && let FormalExpr::Ident(ty_name) = base.as_ref()
+            {
+                let is_real_adt = (0..self.ir.tys.adt_count()).any(|i| {
+                    let adt = self.ir.tys.adt(zil_ir::body::AdtId(i as u32));
+                    let short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                    (adt.name == *ty_name || short == ty_name)
+                        && adt
+                            .variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| f.name == *fname))
+                });
+                if is_real_adt {
+                    continue;
+                }
+            }
+            let cur_snap = st.env.clone();
+            let mut fctx = FormalEvalCtx {
+                cur: &cur_snap,
+                entry: &self.entry_env,
+                func: Some(self.func),
+                ir: Some(self.ir),
+                extra: &empty,
+                contrib_deltas: None,
+                declared: &mut st.env.declared,
+                bound_vars: BTreeMap::new(),
+                qvar_counter: 0,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: false,
+            };
+            if let Ok(logic) = fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
+                pre_evals.push((sexpr, logic.emit_smt_for_width(self.opts.pointer_width)));
+            }
+        }
+
         let (havoced_fields, havoced_locals) =
             st.env
                 .advance_heap_version_at_suspend(self.func, self.ir, &self.work.explicit_stables);
@@ -373,6 +450,42 @@ impl<'a> UnifiedExecutor<'a> {
         }
         for loc in havoced_locals {
             Self::invalidate_slot_caches(st, (loc, None));
+        }
+
+        for (sexpr, pre_smt) in pre_evals {
+            let cur_snap = st.env.clone();
+            let mut fctx = FormalEvalCtx {
+                cur: &cur_snap,
+                entry: &self.entry_env,
+                func: Some(self.func),
+                ir: Some(self.ir),
+                extra: &empty,
+                contrib_deltas: None,
+                declared: &mut st.env.declared,
+                bound_vars: BTreeMap::new(),
+                qvar_counter: 0,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: false,
+            };
+            if let Ok(post_logic) = fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
+                let post_smt = post_logic.emit_smt_for_width(self.opts.pointer_width);
+                if post_smt != pre_smt {
+                    let model_dom_env = crate::domain::domain_env_for_models(
+                        &self.spec.models,
+                        self.opts.pointer_width,
+                    );
+                    let dom = crate::domain::domain_of_definition(&post_logic, &model_dom_env);
+                    if !crate::domain::is_trivially_true(&dom) {
+                        st.facts
+                            .push(dom.emit_smt_for_width(self.opts.pointer_width));
+                    }
+                    st.facts.push(format!("(= {post_smt} {pre_smt})"));
+                }
+            }
         }
     }
 
@@ -412,31 +525,10 @@ impl<'a> UnifiedExecutor<'a> {
         if (concl.contains("result") || hyps.iter().any(|h| h.contains("result")))
             && !st.env.declared.contains_key("result")
         {
-            let ret_sort = if matches!(self.ir.tys.get(self.func.sig.result), Some(TyKind::Bool)) {
-                "Bool"
-            } else {
-                "Int"
-            };
+            let ret_sort = crate::verify::smt_sort_for_ir_ty(&self.ir.tys, self.func.sig.result);
             decls.push(format!("(declare-const result {ret_sort})"));
         }
-        let uses_quant = concl.contains("(forall ")
-            || concl.contains("(exists ")
-            || hyps
-                .iter()
-                .any(|h| h.contains("(forall ") || h.contains("(exists "));
-        let uses_seq = concl.contains("seq.")
-            || hyps.iter().any(|h| h.contains("seq."))
-            || decls.iter().any(|d| d.contains("(Seq Int)"));
-        let uses_mul = concl.contains("(* ") || hyps.iter().any(|h| h.contains("(* "));
-        let logic = if uses_quant {
-            "ALL"
-        } else if uses_seq {
-            "QF_SLIA"
-        } else if uses_mul {
-            "QF_NIA"
-        } else {
-            "QF_LIA"
-        };
+        let logic = crate::passive_ssa::select_smt_logic(&decls, &hyps, &concl);
         SmtVc {
             name: format!("{name}_{}", self.vc_counter),
             logic: logic.to_owned(),
@@ -484,6 +576,12 @@ impl<'a> UnifiedExecutor<'a> {
         allow_vacuous: bool,
         sub_clauses: Vec<LocalizedSubClause>,
     ) {
+        if let Some(reason) = &st.env.unsupported_rvalue_reason {
+            self.unsupported_obs
+                .entry(ob_key.to_owned())
+                .or_insert_with(|| reason.clone());
+            return;
+        }
         let goal_key = ProofGoalKey {
             owner_def: self.func.name.clone(),
             program_point: vc_label.to_owned(),
@@ -505,6 +603,7 @@ impl<'a> UnifiedExecutor<'a> {
             vc,
             goal_key,
             sub_clauses,
+            over_approximated: st.env.over_approximated,
         });
     }
 
@@ -553,7 +652,60 @@ impl<'a> UnifiedExecutor<'a> {
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        ctx.lower_and_emit(expr)
+        ctx.lower_and_emit_with_models_and_lets(
+            expr,
+            &self.spec.models,
+            &self.work.spec_let_bindings,
+        )
+    }
+
+    /// Lowers `expr` to `LogicExpr`, computes its pre-simplification Domain of Definition `D(e)`
+    /// (Appendix §3.3), and emits SMT for `e` conjoined with `D(e)` whenever `D(e)` is non-trivial.
+    pub(super) fn eval_in_state_with_domain(
+        &self,
+        expr: &FormalExpr,
+        st: &mut SymbolicState,
+        extra: &BTreeMap<String, String>,
+        contrib_deltas: Option<&BTreeMap<(Local, FieldIdx), String>>,
+    ) -> Result<String, ExprError> {
+        let mut full_extra = extra.clone();
+        for mb in &self.work.model_bindings {
+            let total_sym = mb.transform.slice_sym(&mb.src_key, "0", "total");
+            st.env
+                .declared
+                .entry(total_sym.clone())
+                .or_insert_with(|| "(Seq Int)".to_owned());
+            full_extra.entry(mb.var_name.clone()).or_insert(total_sym);
+        }
+        let cur_snapshot = st.env.clone();
+        let mut ctx = FormalEvalCtx {
+            cur: &cur_snapshot,
+            entry: &self.entry_env,
+            func: Some(self.func),
+            ir: Some(self.ir),
+            extra: &full_extra,
+            contrib_deltas,
+            declared: &mut st.env.declared,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        let logic = ctx.lower_to_logic_with_models_and_lets(
+            expr,
+            &self.spec.models,
+            &self.work.spec_let_bindings,
+        )?;
+        let model_dom_env =
+            crate::domain::domain_env_for_models(&self.spec.models, self.opts.pointer_width);
+        let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
+        let val_smt = logic.emit_smt_for_width(self.opts.pointer_width);
+        if crate::domain::is_trivially_true(&dom) {
+            Ok(val_smt)
+        } else {
+            let dom_smt = dom.emit_smt_for_width(self.opts.pointer_width);
+            Ok(format!("(and {dom_smt} {val_smt})"))
+        }
     }
 
     /// Builds the unified `extra` map for protocol `proto_idx` at live state `st`!
@@ -627,7 +779,7 @@ impl<'a> UnifiedExecutor<'a> {
         let empty = BTreeMap::new();
         for chk in checks {
             self.visited_inline_obs.insert(chk.obligation.clone());
-            match self.eval_in_state(&chk.expr, st, &empty, None) {
+            match self.eval_in_state_with_domain(&chk.expr, st, &empty, None) {
                 Ok(concl) => {
                     self.push_vc(
                         &chk.obligation,
@@ -646,7 +798,9 @@ impl<'a> UnifiedExecutor<'a> {
         }
     }
 
-    /// Checks a checked-arithmetic instruction at `(bi, ii)` against live `st` when `no_trap` is active!
+    /// Checks a checked-arithmetic / checked-convert instruction at `(bi, ii)` against live `st`
+    /// (for BOTH local AND non-local destinations!) when `no_trap` is active, and returns the
+    /// normal-execution guard `G` so callers split `R ∧ G` on the normal edge EVEN without `no_trap`!
     pub(super) fn check_arith_no_trap_inst(
         &mut self,
         bi: usize,
@@ -654,81 +808,15 @@ impl<'a> UnifiedExecutor<'a> {
         dest: &zil_ir::body::Place,
         rvalue: &Rvalue,
         st: &SymbolicState,
-    ) {
+    ) -> Option<String> {
+        let (tag, obligation_expr) = st
+            .env
+            .rvalue_normal_guard(dest, rvalue, self.func, self.ir)?;
         if !self.work.check_no_trap || self.failed_trap_sites.contains(&(bi, ii)) {
-            return;
+            return Some(obligation_expr);
         }
-        if !st.env.is_int_place(dest) {
-            return;
-        }
-        let int_ty = st.env.int_ty_for_place(dest);
-        let (min_b, max_b) = st.env.int_bounds_for_place(dest);
-        let (tag, obligation_expr) = match rvalue {
-            Rvalue::Binary { op, lhs, rhs }
-                if matches!(
-                    op,
-                    BinOp::Add
-                        | BinOp::Sub
-                        | BinOp::Mul
-                        | BinOp::Div
-                        | BinOp::Rem
-                        | BinOp::Shl
-                        | BinOp::Shr
-                ) =>
-            {
-                let l_smt = st.env.operand_smt(lhs);
-                let r_smt = st.env.operand_smt(rhs);
-                let is_signed = int_ty.is_none_or(IntTy::signed);
-                let pw = normalize_pointer_width(st.pointer_width);
-                let width = int_ty.map_or(pw, |t| t.bits(pw));
-                let expr = match op {
-                    BinOp::Add => format!(
-                        "(and (<= {min_b} (+ {l_smt} {r_smt})) (<= (+ {l_smt} {r_smt}) {max_b}))"
-                    ),
-                    BinOp::Sub => format!(
-                        "(and (<= {min_b} (- {l_smt} {r_smt})) (<= (- {l_smt} {r_smt}) {max_b}))"
-                    ),
-                    BinOp::Mul => format!(
-                        "(and (<= {min_b} (* {l_smt} {r_smt})) (<= (* {l_smt} {r_smt}) {max_b}))"
-                    ),
-                    BinOp::Div => {
-                        if is_signed {
-                            format!(
-                                "(and (not (= {r_smt} 0)) (not (and (= {l_smt} {min_b}) (= {r_smt} (- 1)))))"
-                            )
-                        } else {
-                            format!("(not (= {r_smt} 0))")
-                        }
-                    }
-                    BinOp::Rem => format!("(not (= {r_smt} 0))"),
-                    BinOp::Shl | BinOp::Shr => format!("(and (<= 0 {r_smt}) (< {r_smt} {width}))"),
-                    _ => unreachable!(),
-                };
-                (format!("{op:?}"), expr)
-            }
-            Rvalue::Unary {
-                op: UnOp::Neg,
-                operand,
-            } if int_ty.is_none_or(IntTy::signed) => {
-                let x_smt = st.env.operand_smt(operand);
-                ("Neg".to_owned(), format!("(not (= {x_smt} {min_b}))"))
-            }
-            Rvalue::Convert { operand, .. } => {
-                let src_ty = st.env.int_ty_for_operand(operand);
-                if src_ty != int_ty && src_ty.is_some() {
-                    let x_smt = st.env.operand_smt(operand);
-                    (
-                        "Convert".to_owned(),
-                        format!("(and (<= {min_b} {x_smt}) (<= {x_smt} {max_b}))"),
-                    )
-                } else {
-                    return;
-                }
-            }
-            _ => return,
-        };
         let ob = format!("no_trap::{}::bb{bi}_i{ii}_{tag}", self.func.name);
-        let vc = self.make_vc(ob.clone(), st, &[], obligation_expr, true);
+        let vc = self.make_vc(ob.clone(), st, &[], obligation_expr.clone(), true);
         let (res, origin, goal_key) = self.check_vc_cached(
             &vc,
             format!("bb{bi}::i{ii}"),
@@ -748,11 +836,223 @@ impl<'a> UnifiedExecutor<'a> {
             res,
             origin,
             goal_key,
+            over_approximated: st.env.over_approximated,
+        });
+        Some(obligation_expr)
+    }
+
+    /// Verifies `R => (cond == expected)` at `Terminator::Assert` when `no_trap` is active.
+    pub(super) fn check_assert_no_trap(
+        &mut self,
+        bi: usize,
+        cond: &Operand,
+        expected: bool,
+        st: &SymbolicState,
+    ) {
+        let site_idx = self.func.body.blocks[bi].instructions.len();
+        if !self.work.check_no_trap || self.failed_trap_sites.contains(&(bi, site_idx)) {
+            return;
+        }
+        let c = st.env.operand_smt(cond);
+        let guard = if expected { c } else { format!("(not {c})") };
+        let ob = format!("no_trap::{}::bb{bi}_assert", self.func.name);
+        let vc = self.make_vc(ob.clone(), st, &[], guard, true);
+        let (res, origin, goal_key) = self.check_vc_cached(
+            &vc,
+            format!("bb{bi}::assert"),
+            "no_trap::Assert",
+            vc.name.clone(),
+            st.phase,
+        );
+        if !res.is_proved(self.opts.strict) {
+            self.failed_trap_sites.insert((bi, site_idx));
+        }
+        self.checked_trap_sites.insert((bi, site_idx));
+        self.immediate_results.push(ImmediateVcResult {
+            obligation_key: ob.clone(),
+            clause_id: ob,
+            phase: "no-trap-arith",
+            vc,
+            res,
+            origin,
+            goal_key,
+            over_approximated: st.env.over_approximated,
         });
     }
 
+    /// Verifies that an explicit `Terminator::Trap(_)` is unreachable (`R => false`) under `no_trap`.
+    pub(super) fn check_trap_no_trap(&mut self, bi: usize, st: &SymbolicState) {
+        let site_idx = self.func.body.blocks[bi].instructions.len();
+        if !self.work.check_no_trap || self.failed_trap_sites.contains(&(bi, site_idx)) {
+            return;
+        }
+        let ob = format!("no_trap::{}::bb{bi}_trap", self.func.name);
+        let vc = self.make_vc(ob.clone(), st, &[], "false".to_owned(), true);
+        let (res, origin, goal_key) = self.check_vc_cached(
+            &vc,
+            format!("bb{bi}::trap"),
+            "no_trap::Trap",
+            vc.name.clone(),
+            st.phase,
+        );
+        if !res.is_proved(self.opts.strict) {
+            self.failed_trap_sites.insert((bi, site_idx));
+        }
+        self.checked_trap_sites.insert((bi, site_idx));
+        self.immediate_results.push(ImmediateVcResult {
+            obligation_key: ob.clone(),
+            clause_id: ob,
+            phase: "no-trap-arith",
+            vc,
+            res,
+            origin,
+            goal_key,
+            over_approximated: st.env.over_approximated,
+        });
+    }
+
+    /// Checks a non-inlined call site under `no_trap`: a callee that may trap (and lacks a proved
+    /// `no_trap` summary) MUST fail caller's `no_trap` whenever the call site is reachable!
+    pub(super) fn check_call_no_trap(
+        &mut self,
+        bi: usize,
+        callee: &Callee,
+        spec: &SpecModule,
+        st: &SymbolicState,
+    ) {
+        let site_idx = self.func.body.blocks[bi].instructions.len();
+        if !self.work.check_no_trap || self.failed_trap_sites.contains(&(bi, site_idx)) {
+            return;
+        }
+        let (may_trap, label) = match callee {
+            Callee::Direct(fid) => {
+                let safe = crate::passive_ssa::fn_is_transitively_trap_free(
+                    self.ir,
+                    fid.index(),
+                    spec,
+                    self.opts.pointer_width,
+                    &mut BTreeSet::new(),
+                );
+                let cname = self
+                    .ir
+                    .functions
+                    .get(fid.index())
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("unknown");
+                (!safe, format!("call_{cname}"))
+            }
+            Callee::Intrinsic(op) => (
+                crate::passive_ssa::intrinsic_may_trap_under_no_trap(*op),
+                format!("intrinsic_{op:?}"),
+            ),
+            Callee::Foreign(_)
+            | Callee::Indirect(_)
+            | Callee::DynSlot { .. }
+            | Callee::Closure { .. } => (true, "indirect_call".to_owned()),
+        };
+        if !may_trap {
+            return;
+        }
+        let ob = format!("no_trap::{}::bb{bi}_{label}", self.func.name);
+        let vc = self.make_vc(ob.clone(), st, &[], "false".to_owned(), true);
+        let (res, origin, goal_key) = self.check_vc_cached(
+            &vc,
+            format!("bb{bi}::{label}"),
+            format!("no_trap::{label}"),
+            vc.name.clone(),
+            st.phase,
+        );
+        if !res.is_proved(self.opts.strict) {
+            self.failed_trap_sites.insert((bi, site_idx));
+        }
+        self.checked_trap_sites.insert((bi, site_idx));
+        self.immediate_results.push(ImmediateVcResult {
+            obligation_key: ob.clone(),
+            clause_id: ob,
+            phase: "no-trap-arith",
+            vc,
+            res,
+            origin,
+            goal_key,
+            over_approximated: st.env.over_approximated,
+        });
+    }
+
+    /// Checks Step 1 (`Reach^-(s) => D(O, s)`) for every `stable O` expression at a reachable
+    /// suspension point BEFORE applying suspend havoc!
+    pub(super) fn check_stable_yield_pre(&mut self, point_label: &str, st: &mut SymbolicState) {
+        if self.work.stable_exprs.is_empty() {
+            return;
+        }
+        let empty = BTreeMap::new();
+        for (sidx, sexpr) in self.work.stable_exprs.iter().enumerate() {
+            if let FormalExpr::Field { base, name: fname } = sexpr
+                && let FormalExpr::Ident(ty_name) = base.as_ref()
+            {
+                let is_real_adt = (0..self.ir.tys.adt_count()).any(|i| {
+                    let adt = self.ir.tys.adt(zil_ir::body::AdtId(i as u32));
+                    let short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                    (adt.name == *ty_name || short == ty_name)
+                        && adt
+                            .variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| f.name == *fname))
+                });
+                if is_real_adt {
+                    continue;
+                }
+            }
+            let cur_snap = st.env.clone();
+            let mut fctx = FormalEvalCtx {
+                cur: &cur_snap,
+                entry: &self.entry_env,
+                func: Some(self.func),
+                ir: Some(self.ir),
+                extra: &empty,
+                contrib_deltas: None,
+                declared: &mut st.env.declared,
+                bound_vars: BTreeMap::new(),
+                qvar_counter: 0,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: false,
+            };
+            let ob = format!(
+                "stable_yield_pre::{}::s{sidx}_{point_label}",
+                self.func.name
+            );
+            match fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
+                Ok(logic) => {
+                    let model_dom_env = crate::domain::domain_env_for_models(
+                        &self.spec.models,
+                        self.opts.pointer_width,
+                    );
+                    let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
+                    if !crate::domain::is_trivially_true(&dom) {
+                        let dom_smt = dom.emit_smt_for_width(self.opts.pointer_width);
+                        self.push_vc(
+                            &ob,
+                            "domain-stability",
+                            &format!("yield_pre_{point_label}_s{sidx}"),
+                            st,
+                            &[],
+                            dom_smt,
+                            true,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.record_expr_err(ob, err);
+                }
+            }
+        }
+    }
+
     /// Runs cleanup CFG paths on a cancel edge with `is_cancelled() == true`, updating live
-    /// `SymbolicState` (fields, locals, and cleanup-phase `after` handlers!).
+    /// `SymbolicState` (fields, locals, `no_trap` checks, and cleanup-phase `after` handlers!).
     pub(super) fn run_cleanup_cfg_paths(
         &mut self,
         start_bb: usize,
@@ -773,14 +1073,36 @@ impl<'a> UnifiedExecutor<'a> {
                 exits.push(cst);
                 continue;
             };
-            for inst in &blk.instructions {
-                if let InstructionKind::Assign { dest, value } = &inst.kind {
-                    cst.env.step_assign(dest, value);
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                match &inst.kind {
+                    InstructionKind::Assign { dest, value } => {
+                        if let Some(guard) =
+                            self.check_arith_no_trap_inst(bi, ii, dest, value, &cst)
+                        {
+                            cst.facts.push(guard);
+                        }
+                        cst.env.step_assign_with_ir(dest, value, Some(self.ir));
+                        cst.facts.extend(std::mem::take(&mut cst.env.pending_facts));
+                    }
+                    InstructionKind::Replace { place, value, old } => {
+                        cst.env.step_replace(place, value, *old);
+                        cst.facts.extend(std::mem::take(&mut cst.env.pending_facts));
+                    }
+                    InstructionKind::Swap { left, right } => {
+                        cst.env.step_swap(left, right);
+                        cst.facts.extend(std::mem::take(&mut cst.env.pending_facts));
+                    }
+                    _ => {}
                 }
             }
             match &blk.terminator {
-                Terminator::Return { .. } | Terminator::Unreachable | Terminator::Trap(_) => {
+                Terminator::Return { .. } | Terminator::Trap(zil_ir::body::TrapKind::Cancel) => {
                     exits.push(cst);
+                }
+                Terminator::Unreachable => {}
+                Terminator::Trap(_) => {
+                    self.check_trap_no_trap(bi, &cst);
+                    // Non-cancel cleanup trap (panic/overflow/bounds) NEVER delivers as a normal or clean cancel exit!
                 }
                 Terminator::Goto { target } => {
                     stack.push((target.index(), cst, visited));
@@ -791,6 +1113,7 @@ impl<'a> UnifiedExecutor<'a> {
                     target,
                     ..
                 } => {
+                    self.check_assert_no_trap(bi, cond, *expected, &cst);
                     let c = cst.env.operand_smt(cond);
                     cst.facts
                         .push(if *expected { c } else { format!("(not {c})") });
@@ -1096,7 +1419,7 @@ impl<'a> UnifiedExecutor<'a> {
             };
             for (ob, ce) in &self.work.ensures_cancel {
                 let deltas_opt = expr_has_contribution(ce).then_some(&contrib_deltas);
-                match self.eval_in_state(ce, &mut exit_st, &base_extra, deltas_opt) {
+                match self.eval_in_state_with_domain(ce, &mut exit_st, &base_extra, deltas_opt) {
                     Ok(concl) => {
                         self.push_vc(
                             ob,
@@ -1123,7 +1446,7 @@ impl<'a> UnifiedExecutor<'a> {
             let mut extra = BTreeMap::new();
             extra.insert("result".to_owned(), ret_smt.to_owned());
             for (ob, ens) in &self.work.ensures {
-                match self.eval_in_state(ens, st, &extra, None) {
+                match self.eval_in_state_with_domain(ens, st, &extra, None) {
                     Ok(concl) => {
                         self.push_vc(
                             ob,

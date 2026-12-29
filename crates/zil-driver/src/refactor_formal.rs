@@ -885,8 +885,14 @@ impl<'a> FormalBinder<'a> {
         if let Some((b, ty)) = self.program_vars.get(name) {
             return (b.clone(), ty.clone());
         }
-        // 4. Fallback to extra bindings inside `old(...)`.
-        if let Some((_, b, ty)) = self.extra_vars.iter().rev().find(|(n, _, _)| n == name) {
+        // 4. Fallback to extra bindings inside `old(...)` — NEVER resolve the implicit
+        //    return value `result` inside `old(...)` (Appendix §3.3).
+        if let Some((_, b, ty)) = self
+            .extra_vars
+            .iter()
+            .rev()
+            .find(|(n, b, _)| n == name && !matches!(b, FormalBinding::ImplicitResult { .. }))
+        {
             return (b.clone(), ty.clone());
         }
         // 5. Module-level constants, type/module namespace anchors, formal items, and `Seq`.
@@ -1160,6 +1166,10 @@ impl<'a> FormalBinder<'a> {
                 ValueTypeInfo::from_adt(None, elem_adt)
             }
             SpannedFormalExpr::Unary { expr: inner, .. } => self.walk_expr(inner),
+            SpannedFormalExpr::Cast { expr: inner, ty } => {
+                self.walk_expr(inner);
+                self.resolve_type_text(ty)
+            }
             SpannedFormalExpr::Deref(inner) => self.walk_expr(inner),
             SpannedFormalExpr::Binary { lhs, rhs, .. } => {
                 self.walk_expr(lhs);
@@ -1657,9 +1667,11 @@ impl<'a> FormalBinder<'a> {
             SpannedFormalClause::Requires(e)
             | SpannedFormalClause::Invariant(e)
             | SpannedFormalClause::Decreases(e)
-            | SpannedFormalClause::Stable(e) => {
+            | SpannedFormalClause::Stable(e)
+            | SpannedFormalClause::Modifies(e) => {
                 self.walk_expr(e);
             }
+            SpannedFormalClause::Terminates => {}
             SpannedFormalClause::Ensures(e) => {
                 let saved = self.extra_vars.len();
                 self.extra_vars.push((

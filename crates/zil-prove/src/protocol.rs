@@ -261,6 +261,17 @@ fn resolve_scope_field_from_place(
     ptr_alias: &BTreeMap<Local, Local>,
     field_alias: &BTreeMap<Local, (Local, FieldIdx)>,
 ) -> Option<(String, String, Option<String>, String)> {
+    if let PlaceRoot::Capture(cidx) = place.root {
+        let cap_ty = *func.body.captures.get(cidx as usize)?;
+        let fi = first_field_proj(place)?;
+        let TyKind::ScopePtr { region, .. } = ir.tys.get(cap_ty)? else {
+            return None;
+        };
+        let reg = format_ir_region(*region);
+        let fname = field_name_for_adt_idx(ir, cap_ty, fi).unwrap_or_else(|| format!("f{}", fi.0));
+        let adt_name = peel_adt_id(&ir.tys, cap_ty).map(|id| ir.tys.adt(id).name.clone());
+        return Some((reg, format!("cap{cidx}"), adt_name, fname));
+    }
     let PlaceRoot::Local(loc) = place.root else {
         return None;
     };
@@ -1245,7 +1256,7 @@ fn infer_ident_sort_from_expr(
             if matches!(expr.as_ref(), FormalExpr::Ident(s) if s == ident) {
                 return Some(match op {
                     FormalUnOp::Not => "Bool",
-                    FormalUnOp::Neg => "Int",
+                    FormalUnOp::Neg | FormalUnOp::WrappingNeg | FormalUnOp::BitNot => "Int",
                 });
             }
             infer_ident_sort_from_expr(expr, ident, known_sorts)
@@ -1267,6 +1278,14 @@ fn infer_ident_sort_from_expr(
                     | FormalBinOp::Mul
                     | FormalBinOp::Div
                     | FormalBinOp::Mod
+                    | FormalBinOp::WrappingAdd
+                    | FormalBinOp::WrappingSub
+                    | FormalBinOp::WrappingMul
+                    | FormalBinOp::BitAnd
+                    | FormalBinOp::BitOr
+                    | FormalBinOp::BitXor
+                    | FormalBinOp::Shl
+                    | FormalBinOp::Shr
                     | FormalBinOp::Lt
                     | FormalBinOp::Le
                     | FormalBinOp::Gt
@@ -1803,6 +1822,1373 @@ pub(crate) fn audit_protocol_spec_clauses_with_cache(
         }
     }
     checked
+}
+
+// ============================================================================
+// Part 3: Closed-Host `stable O` Yield-Boundary Verification & Mutual-Induction SCC
+// ============================================================================
+
+/// One `stable O` obligation registered on a function work-item for closed-host verification.
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedHostStableInput {
+    pub fn_idx: usize,
+    pub block_id: usize,
+    pub stable_idx: usize,
+    pub expr: FormalExpr,
+    pub scope_label: String,
+    pub requires: Vec<FormalExpr>,
+    pub yield_pre_failed: bool,
+}
+
+/// Summary of closed-host `stable O` verification across all `serial @w` / `go { ... }` hosts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClosedHostStableReport {
+    /// `(fn_idx, block_id, stable_idx)` obligations completely discharged by closed-host proof.
+    pub proved_stables: BTreeSet<(usize, usize, usize)>,
+    /// `(fn_idx, block_id, stable_idx, scope_label, reason)` obligations refuted in a closed host.
+    pub failed_stables: Vec<(usize, usize, usize, String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StableSubKind {
+    WholeField,
+    VecIndexConst(String),
+    VecLen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StableTarget {
+    AdtField {
+        adt_id: zil_ir::body::AdtId,
+        field_idx: FieldIdx,
+        sub: StableSubKind,
+    },
+    DirectVec {
+        sub: StableSubKind,
+    },
+    Cell,
+    Opaque,
+}
+
+#[derive(Clone, Debug)]
+struct SpawnedTask {
+    #[allow(dead_code)]
+    entry_fi: usize,
+    reachable_fns: BTreeSet<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ClosedHost {
+    host_fi: usize,
+    tasks: Vec<SpawnedTask>,
+}
+
+/// Discovers closed concurrent hosts (`GoSpawn` sites) and each spawned task's transitive
+/// direct-call closure in `ir`.
+fn discover_closed_hosts(ir: &IrModule) -> Vec<ClosedHost> {
+    let mut closure_to_fn: BTreeMap<zil_ir::body::ClosureId, usize> = BTreeMap::new();
+    for (fi, f) in ir.functions.iter().enumerate() {
+        if let Some(cid) = f.body.closure {
+            closure_to_fn.insert(cid, fi);
+        }
+    }
+
+    let mut hosts = Vec::new();
+    for (host_fi, host_fn) in ir.functions.iter().enumerate() {
+        if host_fn.name.starts_with("std.") {
+            continue;
+        }
+        let mut spawned_entries: Vec<usize> = Vec::new();
+        for blk in &host_fn.body.blocks {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(zil_ir::body::IntrinsicOp::GoSpawn),
+                args,
+                ..
+            } = &blk.terminator
+                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(1)
+                && let PlaceRoot::Local(cloc) = p.root
+                && let Some(ld) = host_fn.body.locals.get(cloc.index())
+                && let Some(TyKind::Closure { def, .. }) = ir.tys.get(ld.ty)
+                && let Some(&cfi) = closure_to_fn.get(def)
+            {
+                spawned_entries.push(cfi);
+            }
+        }
+        if spawned_entries.is_empty() {
+            continue;
+        }
+        let mut tasks = Vec::with_capacity(spawned_entries.len());
+        for entry_fi in spawned_entries {
+            let mut reachable_fns = BTreeSet::new();
+            let mut work = VecDeque::new();
+            reachable_fns.insert(entry_fi);
+            work.push_back(entry_fi);
+            while let Some(fi) = work.pop_front() {
+                let Some(f) = ir.functions.get(fi) else {
+                    continue;
+                };
+                for blk in &f.body.blocks {
+                    if let Terminator::Call {
+                        callee: Callee::Direct(sub_fid),
+                        ..
+                    } = &blk.terminator
+                    {
+                        let sidx = sub_fid.index();
+                        if let Some(sf) = ir.functions.get(sidx)
+                            && !sf.name.starts_with("std.")
+                            && reachable_fns.insert(sidx)
+                        {
+                            work.push_back(sidx);
+                        }
+                    }
+                }
+            }
+            tasks.push(SpawnedTask {
+                entry_fi,
+                reachable_fns,
+            });
+        }
+        hosts.push(ClosedHost { host_fi, tasks });
+    }
+    hosts
+}
+
+fn find_field_idx_on_adt(
+    ir: &IrModule,
+    adt_id: zil_ir::body::AdtId,
+    field_name: &str,
+) -> Option<FieldIdx> {
+    ir.tys
+        .adt(adt_id)
+        .variants
+        .first()?
+        .fields
+        .iter()
+        .position(|f| f.name == field_name)
+        .map(|i| FieldIdx(i as u32))
+}
+
+fn unwrap_stable_sub(expr: &FormalExpr) -> (&FormalExpr, StableSubKind) {
+    match expr {
+        FormalExpr::Index { base, index } => {
+            if let FormalExpr::Int(k) = index.as_ref() {
+                (base.as_ref(), StableSubKind::VecIndexConst(k.to_string()))
+            } else {
+                (base.as_ref(), StableSubKind::VecIndexConst("0".to_owned()))
+            }
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method == "len" && args.is_empty() => (receiver.as_ref(), StableSubKind::VecLen),
+        FormalExpr::Deref(inner) | FormalExpr::Old(inner) => unwrap_stable_sub(inner),
+        other => (other, StableSubKind::WholeField),
+    }
+}
+
+fn resolve_stable_target(owner_fn: &Function, ir: &IrModule, expr: &FormalExpr) -> StableTarget {
+    let (core, sub) = unwrap_stable_sub(expr);
+    match core {
+        FormalExpr::Field { base, name: fname } => {
+            let base_name = match base.as_ref() {
+                FormalExpr::Ident(s) => Some(s.as_str()),
+                FormalExpr::Deref(inner) => match inner.as_ref() {
+                    FormalExpr::Ident(s) => Some(s.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(bname) = base_name {
+                // 1. Parameter/local lookup on `owner_fn`.
+                if let Some(ld) = owner_fn
+                    .body
+                    .locals
+                    .iter()
+                    .find(|l| l.name.as_deref() == Some(bname))
+                    && let Some(adt_id) = peel_adt_id(&ir.tys, ld.ty)
+                    && let Some(fi) = find_field_idx_on_adt(ir, adt_id, fname)
+                {
+                    return StableTarget::AdtField {
+                        adt_id,
+                        field_idx: fi,
+                        sub,
+                    };
+                }
+                // 2. Type-level ADT scope `TypeName.field`.
+                for i in 0..ir.tys.adt_count() {
+                    let adt_id = zil_ir::body::AdtId(i as u32);
+                    let adt = ir.tys.adt(adt_id);
+                    let short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                    if (adt.name == bname || short == bname)
+                        && let Some(fi) = find_field_idx_on_adt(ir, adt_id, fname)
+                    {
+                        return StableTarget::AdtField {
+                            adt_id,
+                            field_idx: fi,
+                            sub,
+                        };
+                    }
+                }
+            }
+            StableTarget::Opaque
+        }
+        FormalExpr::Ident(bname) => {
+            if let Some(ld) = owner_fn
+                .body
+                .locals
+                .iter()
+                .find(|l| l.name.as_deref() == Some(bname.as_str()))
+            {
+                if crate::verify::cell_inner_ty_info(&ir.tys, ld.ty).is_some() {
+                    return StableTarget::Cell;
+                }
+                let inner_ty = match ir.tys.get(ld.ty) {
+                    Some(TyKind::ScopePtr { pointee, .. } | TyKind::Ref { pointee, .. }) => {
+                        *pointee
+                    }
+                    _ => ld.ty,
+                };
+                if matches!(
+                    ir.tys.get(inner_ty),
+                    Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                ) {
+                    return StableTarget::DirectVec { sub };
+                }
+            }
+            StableTarget::Opaque
+        }
+        _ => StableTarget::Opaque,
+    }
+}
+
+fn is_vec_ty(ir: &IrModule, ty: zil_ir::body::TyId) -> bool {
+    let inner = match ir.tys.get(ty) {
+        Some(TyKind::ScopePtr { pointee, .. } | TyKind::Ref { pointee, .. }) => *pointee,
+        _ => ty,
+    };
+    matches!(
+        ir.tys.get(inner),
+        Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+    )
+}
+
+/// Initializes a `SymEnv` for a peer function `pf` including synthetic locals for `pf.body.captures`
+/// (at indices `pf.body.locals.len() + cidx`) so inline `go { s.v = 9; yield_now(); }` closures
+/// are executed identically to named functions!
+fn init_peer_env_with_captures(pf: &Function, ir: &IrModule, pw: u32) -> (SymEnv, usize) {
+    let mut env = SymEnv::from_function_with_width(pf, ir, pw);
+    let cap_base = pf.body.locals.len();
+    for (ci, &cap_ty) in pf.body.captures.iter().enumerate() {
+        let vloc = Local::from_index(cap_base + ci);
+        let cname = format!("cap{ci}");
+        if matches!(ir.tys.get(cap_ty), Some(TyKind::ScopePtr { .. })) {
+            env.local_is_scope_ptr.insert(vloc);
+        }
+        if let Some(adt_id) = peel_adt_id(&ir.tys, cap_ty) {
+            env.local_adt.insert(vloc, adt_id);
+            let adt = ir.tys.adt(adt_id);
+            if let Some(var) = adt.variants.first() {
+                for (fi, fdef) in var.fields.iter().enumerate() {
+                    let fidx = FieldIdx(fi as u32);
+                    let fsort = crate::verify::smt_sort_for_ir_ty(&ir.tys, fdef.ty);
+                    let fsym = env.alloc_sym(fsort, format!("{cname}_{}", fdef.name));
+                    if let Some(TyKind::Int(ity)) = ir.tys.get(fdef.ty) {
+                        env.field_int_ty.insert((vloc, fidx), *ity);
+                        env.sym_bounds
+                            .insert(fsym.clone(), crate::verify::int_ty_bounds(*ity, pw));
+                    }
+                    env.field_expr.insert((vloc, fidx), fsym);
+                }
+            }
+        } else if is_vec_ty(ir, cap_ty) {
+            let sym = env.alloc_sym("(Seq Int)", format!("{cname}_seq"));
+            env.local_is_seq.insert(vloc);
+            env.local_expr.insert(vloc, sym);
+        } else if let Some((sort, ity_opt, fty_opt)) =
+            crate::verify::cell_inner_ty_info(&ir.tys, cap_ty)
+        {
+            let sym = env.alloc_sym(sort, format!("{cname}_cell"));
+            if let Some(ity) = ity_opt {
+                env.cell_inner_int_ty.insert((vloc, None), ity);
+                env.sym_bounds
+                    .insert(sym.clone(), crate::verify::int_ty_bounds(ity, pw));
+            }
+            if let Some(fty) = fty_opt {
+                env.cell_inner_float_ty.insert((vloc, None), fty);
+            }
+            env.cell_val.insert((vloc, None), sym);
+            env.cell_inner_sort.insert((vloc, None), sort.to_owned());
+        } else {
+            let sort = crate::verify::smt_sort_for_ir_ty(&ir.tys, cap_ty);
+            let sym = env.alloc_sym(sort, cname);
+            env.local_expr.insert(vloc, sym);
+        }
+    }
+    (env, cap_base)
+}
+
+fn rewrite_capture_place(place: &Place, cap_base: usize) -> Place {
+    match place.root {
+        PlaceRoot::Capture(cidx) => Place {
+            root: PlaceRoot::Local(Local::from_index(cap_base + cidx as usize)),
+            projections: place.projections.clone(),
+        },
+        PlaceRoot::Local(_) => place.clone(),
+    }
+}
+
+fn rewrite_capture_operand(op: &Operand, cap_base: usize) -> Operand {
+    match op {
+        Operand::Copy(p) => Operand::Copy(rewrite_capture_place(p, cap_base)),
+        Operand::Move(p) => Operand::Move(rewrite_capture_place(p, cap_base)),
+        Operand::Const(c) => Operand::Const(*c),
+        Operand::Pooled(c) => Operand::Pooled(*c),
+    }
+}
+
+fn rewrite_capture_rvalue(rv: &Rvalue, cap_base: usize) -> Rvalue {
+    match rv {
+        Rvalue::Use(op) => Rvalue::Use(rewrite_capture_operand(op, cap_base)),
+        Rvalue::Ref {
+            region,
+            mutability,
+            place,
+        } => Rvalue::Ref {
+            region: *region,
+            mutability: *mutability,
+            place: rewrite_capture_place(place, cap_base),
+        },
+        Rvalue::AddrOf { write, place } => Rvalue::AddrOf {
+            write: *write,
+            place: rewrite_capture_place(place, cap_base),
+        },
+        Rvalue::Unary { op, operand } => Rvalue::Unary {
+            op: *op,
+            operand: rewrite_capture_operand(operand, cap_base),
+        },
+        Rvalue::Binary { op, lhs, rhs } => Rvalue::Binary {
+            op: *op,
+            lhs: rewrite_capture_operand(lhs, cap_base),
+            rhs: rewrite_capture_operand(rhs, cap_base),
+        },
+        Rvalue::Convert { operand, to } => Rvalue::Convert {
+            operand: rewrite_capture_operand(operand, cap_base),
+            to: *to,
+        },
+        Rvalue::Len(p) => Rvalue::Len(rewrite_capture_place(p, cap_base)),
+        Rvalue::Discriminant(p) => Rvalue::Discriminant(rewrite_capture_place(p, cap_base)),
+        other => other.clone(),
+    }
+}
+
+/// One yield-free atomic segment outcome of a peer function:
+/// starts either at function entry OR right after a suspension point, and ends either at a
+/// suspension point (yield boundary!) OR at function `Return`.
+struct PeerSegmentOutcome {
+    peer_fn_name: String,
+    end_label: String,
+    pre_env: SymEnv,
+    post_env: SymEnv,
+    facts: Vec<String>,
+    /// ADT fields read in branch conditions (`Switch`/`Assert`) along this segment (for SCC deps).
+    branch_read_adt_fields: BTreeSet<(zil_ir::body::AdtId, FieldIdx)>,
+    /// True if this segment invoked an opaque callback (`DynSlot`/`Indirect`/`Foreign`/`Closure`)
+    /// passing a `ScopePtr` / `&mut` / `Cell` matching a specific ADT (or `None` for any).
+    opaque_callback_adts: BTreeSet<Option<zil_ir::body::AdtId>>,
+    /// True if this segment ran any opaque callback with a mutable/Cell/Vec argument.
+    opaque_callback_any_vec_or_cell: bool,
+}
+
+fn callee_suspends(callee: &Callee, may_suspend_fns: &BTreeSet<usize>) -> bool {
+    match callee {
+        Callee::Intrinsic(
+            zil_ir::body::IntrinsicOp::YieldNow
+            | zil_ir::body::IntrinsicOp::TaskScopeWait
+            | zil_ir::body::IntrinsicOp::TaskScopeCancelWait
+            | zil_ir::body::IntrinsicOp::TaskWait
+            | zil_ir::body::IntrinsicOp::TaskCancel
+            | zil_ir::body::IntrinsicOp::SelectRace
+            | zil_ir::body::IntrinsicOp::TryJoin
+            | zil_ir::body::IntrinsicOp::AsyncBlocking
+            | zil_ir::body::IntrinsicOp::AsyncSleepUntil
+            | zil_ir::body::IntrinsicOp::AsyncWaitI32
+            | zil_ir::body::IntrinsicOp::AsyncWaitI64
+            | zil_ir::body::IntrinsicOp::AsyncWaitTaskScope
+            | zil_ir::body::IntrinsicOp::AsyncIoWait,
+        ) => true,
+        Callee::Direct(fid) => may_suspend_fns.contains(&fid.index()),
+        _ => false,
+    }
+}
+
+/// Extracts EVERY yield-to-yield atomic segment of `pf`, stopping at every suspension point
+/// (never hiding `1 -> 9; yield_now(); 9 -> 1` behind start==end!).
+fn extract_yield_segments(
+    pf: &Function,
+    ir: &IrModule,
+    may_suspend_fns: &BTreeSet<usize>,
+    pw: u32,
+) -> Vec<PeerSegmentOutcome> {
+    let mut start_points: Vec<(usize, usize)> = Vec::new();
+    if !pf.body.blocks.is_empty() {
+        start_points.push((0, 0));
+    }
+    for (bi, blk) in pf.body.blocks.iter().enumerate() {
+        for (ii, inst) in blk.instructions.iter().enumerate() {
+            if inst.kind.effects().contains(Effect::Suspend) {
+                start_points.push((bi, ii + 1));
+            }
+        }
+        if let Terminator::Call { callee, target, .. } = &blk.terminator
+            && (blk.terminator.effects().contains(Effect::Suspend)
+                || callee_suspends(callee, may_suspend_fns))
+        {
+            start_points.push((target.index(), 0));
+        }
+    }
+    start_points.sort();
+    start_points.dedup();
+
+    let mut outcomes = Vec::new();
+    for (s_bb, s_ii) in start_points {
+        let (init_env, cap_base) = init_peer_env_with_captures(pf, ir, pw);
+        let pre_env = init_env.clone();
+
+        #[derive(Clone)]
+        struct SegFrame {
+            bi: usize,
+            start_ii: usize,
+            env: SymEnv,
+            facts: Vec<String>,
+            visited: BTreeSet<usize>,
+            local_read_adt_fields: BTreeMap<Local, BTreeSet<(zil_ir::body::AdtId, FieldIdx)>>,
+            branch_read_adt_fields: BTreeSet<(zil_ir::body::AdtId, FieldIdx)>,
+            opaque_callback_adts: BTreeSet<Option<zil_ir::body::AdtId>>,
+            opaque_callback_any_vec_or_cell: bool,
+        }
+
+        let mut stack = vec![SegFrame {
+            bi: s_bb,
+            start_ii: s_ii,
+            env: init_env,
+            facts: Vec::new(),
+            visited: BTreeSet::new(),
+            local_read_adt_fields: BTreeMap::new(),
+            branch_read_adt_fields: BTreeSet::new(),
+            opaque_callback_adts: BTreeSet::new(),
+            opaque_callback_any_vec_or_cell: false,
+        }];
+        let mut steps = 0usize;
+        while let Some(mut fr) = stack.pop() {
+            steps += 1;
+            if steps > 64 || fr.bi >= pf.body.blocks.len() {
+                continue;
+            }
+            if fr.start_ii == 0 && !fr.visited.insert(fr.bi) {
+                // Back-edge inside yield-free loop: emit segment snapshot at loop boundary.
+                outcomes.push(PeerSegmentOutcome {
+                    peer_fn_name: pf.name.clone(),
+                    end_label: format!("seg_bb{s_bb}_i{s_ii}_to_loop_bb{}", fr.bi),
+                    pre_env: pre_env.clone(),
+                    post_env: fr.env,
+                    facts: fr.facts,
+                    branch_read_adt_fields: fr.branch_read_adt_fields,
+                    opaque_callback_adts: fr.opaque_callback_adts,
+                    opaque_callback_any_vec_or_cell: fr.opaque_callback_any_vec_or_cell,
+                });
+                continue;
+            }
+            let blk = &pf.body.blocks[fr.bi];
+            let mut hit_inst_suspend = false;
+            for (ii, inst) in blk.instructions.iter().enumerate().skip(fr.start_ii) {
+                match &inst.kind {
+                    InstructionKind::Assign { dest, value } => {
+                        let d_rw = rewrite_capture_place(dest, cap_base);
+                        let v_rw = rewrite_capture_rvalue(value, cap_base);
+                        // Track which ADT fields flow into `dest` local (for branch-dep detection).
+                        if let Some(dl) = d_rw.as_local() {
+                            let mut deps = BTreeSet::new();
+                            let mut collect_op = |op: &Operand| {
+                                if let Operand::Copy(p) | Operand::Move(p) = op
+                                    && let PlaceRoot::Local(bl) = p.root
+                                {
+                                    let root =
+                                        fr.env.ref_alias.get(&bl).map(|(r, _)| *r).unwrap_or(bl);
+                                    if let Some(fi) = first_field_proj(p)
+                                        && let Some(&adt_id) = fr.env.local_adt.get(&root)
+                                    {
+                                        deps.insert((adt_id, fi));
+                                    } else if let Some(prev) = fr.local_read_adt_fields.get(&bl) {
+                                        deps.extend(prev.iter().copied());
+                                    }
+                                }
+                            };
+                            match &v_rw {
+                                Rvalue::Use(op)
+                                | Rvalue::Unary { operand: op, .. }
+                                | Rvalue::Convert { operand: op, .. } => collect_op(op),
+                                Rvalue::Binary { lhs, rhs, .. } => {
+                                    collect_op(lhs);
+                                    collect_op(rhs);
+                                }
+                                _ => {}
+                            }
+                            if !deps.is_empty() {
+                                fr.local_read_adt_fields.insert(dl, deps);
+                            }
+                        }
+                        if let Some((_tag, guard)) =
+                            fr.env.rvalue_normal_guard(&d_rw, &v_rw, pf, ir)
+                        {
+                            fr.facts.push(guard);
+                        }
+                        fr.env.step_assign_with_ir(&d_rw, &v_rw, Some(ir));
+                        fr.facts.extend(std::mem::take(&mut fr.env.pending_facts));
+                    }
+                    InstructionKind::Replace { place, value, old } => {
+                        let p_rw = rewrite_capture_place(place, cap_base);
+                        let v_rw = rewrite_capture_operand(value, cap_base);
+                        fr.env.step_replace(&p_rw, &v_rw, *old);
+                        fr.facts.extend(std::mem::take(&mut fr.env.pending_facts));
+                    }
+                    InstructionKind::Swap { left, right } => {
+                        let l_rw = rewrite_capture_place(left, cap_base);
+                        let r_rw = rewrite_capture_place(right, cap_base);
+                        fr.env.step_swap(&l_rw, &r_rw);
+                        fr.facts.extend(std::mem::take(&mut fr.env.pending_facts));
+                    }
+                    _ => {}
+                }
+                if inst.kind.effects().contains(Effect::Suspend) {
+                    outcomes.push(PeerSegmentOutcome {
+                        peer_fn_name: pf.name.clone(),
+                        end_label: format!("seg_bb{s_bb}_i{s_ii}_yield_bb{}_i{ii}", fr.bi),
+                        pre_env: pre_env.clone(),
+                        post_env: fr.env.clone(),
+                        facts: fr.facts.clone(),
+                        branch_read_adt_fields: fr.branch_read_adt_fields.clone(),
+                        opaque_callback_adts: fr.opaque_callback_adts.clone(),
+                        opaque_callback_any_vec_or_cell: fr.opaque_callback_any_vec_or_cell,
+                    });
+                    hit_inst_suspend = true;
+                    break;
+                }
+            }
+            if hit_inst_suspend {
+                continue;
+            }
+            match &blk.terminator {
+                Terminator::Return { .. } => {
+                    outcomes.push(PeerSegmentOutcome {
+                        peer_fn_name: pf.name.clone(),
+                        end_label: format!("seg_bb{s_bb}_i{s_ii}_ret_bb{}", fr.bi),
+                        pre_env: pre_env.clone(),
+                        post_env: fr.env,
+                        facts: fr.facts,
+                        branch_read_adt_fields: fr.branch_read_adt_fields,
+                        opaque_callback_adts: fr.opaque_callback_adts,
+                        opaque_callback_any_vec_or_cell: fr.opaque_callback_any_vec_or_cell,
+                    });
+                }
+                Terminator::Goto { target } => {
+                    fr.bi = target.index();
+                    fr.start_ii = 0;
+                    stack.push(fr);
+                }
+                Terminator::Assert {
+                    cond,
+                    expected,
+                    target,
+                    ..
+                } => {
+                    let c_rw = rewrite_capture_operand(cond, cap_base);
+                    if let Operand::Copy(p) | Operand::Move(p) = &c_rw
+                        && let Some(cl) = p.as_local()
+                        && let Some(deps) = fr.local_read_adt_fields.get(&cl)
+                    {
+                        fr.branch_read_adt_fields.extend(deps.iter().copied());
+                    }
+                    let c_smt = fr.env.operand_smt(&c_rw);
+                    fr.facts.push(if *expected {
+                        c_smt
+                    } else {
+                        format!("(not {c_smt})")
+                    });
+                    fr.bi = target.index();
+                    fr.start_ii = 0;
+                    stack.push(fr);
+                }
+                Terminator::Switch {
+                    discr,
+                    arms,
+                    otherwise,
+                } => {
+                    let d_rw = rewrite_capture_operand(discr, cap_base);
+                    if let Operand::Copy(p) | Operand::Move(p) = &d_rw
+                        && let Some(dl) = p.as_local()
+                        && let Some(deps) = fr.local_read_adt_fields.get(&dl)
+                    {
+                        fr.branch_read_adt_fields.extend(deps.iter().copied());
+                    }
+                    let d_smt = fr.env.operand_smt(&d_rw);
+                    let is_bool = fr.env.is_bool_operand(&d_rw);
+                    for (val, tgt) in arms {
+                        let mut bfr = fr.clone();
+                        if is_bool {
+                            bfr.facts.push(if *val != 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            bfr.facts.push(format!("(= {d_smt} {val})"));
+                        }
+                        bfr.bi = tgt.index();
+                        bfr.start_ii = 0;
+                        stack.push(bfr);
+                    }
+                    let mut efr = fr;
+                    for (val, _) in arms {
+                        if is_bool {
+                            efr.facts.push(if *val == 0 {
+                                d_smt.clone()
+                            } else {
+                                format!("(not {d_smt})")
+                            });
+                        } else {
+                            efr.facts.push(format!("(not (= {d_smt} {val}))"));
+                        }
+                    }
+                    efr.bi = otherwise.index();
+                    efr.start_ii = 0;
+                    stack.push(efr);
+                }
+                Terminator::Call {
+                    callee,
+                    args,
+                    dest,
+                    target,
+                    ..
+                } => {
+                    let args_rw: Vec<Operand> = args
+                        .iter()
+                        .map(|a| rewrite_capture_operand(a, cap_base))
+                        .collect();
+                    let dest_rw = rewrite_capture_place(dest, cap_base);
+                    let is_opaque_cb = matches!(
+                        callee,
+                        Callee::DynSlot { .. }
+                            | Callee::Indirect(_)
+                            | Callee::Foreign(_)
+                            | Callee::Closure { .. }
+                    );
+                    let is_susp = blk.terminator.effects().contains(Effect::Suspend)
+                        || callee_suspends(callee, may_suspend_fns);
+                    if is_susp {
+                        // Emit segment outcome RIGHT AT the suspension boundary!
+                        outcomes.push(PeerSegmentOutcome {
+                            peer_fn_name: pf.name.clone(),
+                            end_label: format!("seg_bb{s_bb}_i{s_ii}_yield_bb{}", fr.bi),
+                            pre_env: pre_env.clone(),
+                            post_env: fr.env.clone(),
+                            facts: fr.facts.clone(),
+                            branch_read_adt_fields: fr.branch_read_adt_fields.clone(),
+                            opaque_callback_adts: fr.opaque_callback_adts.clone(),
+                            opaque_callback_any_vec_or_cell: fr.opaque_callback_any_vec_or_cell,
+                        });
+                        if is_opaque_cb {
+                            // A resumable opaque callback ALSO runs arbitrary callee code over its
+                            // arguments/captures and MUST NOT silently bypass preservation!
+                            let mut cb_adts = fr.opaque_callback_adts.clone();
+                            let mut cb_vec_cell = fr.opaque_callback_any_vec_or_cell;
+                            let mut any_arg_adt = false;
+                            for a in &args_rw {
+                                if let Operand::Copy(p) | Operand::Move(p) = a
+                                    && let PlaceRoot::Local(al) = p.root
+                                {
+                                    let root =
+                                        fr.env.ref_alias.get(&al).map(|(r, _)| *r).unwrap_or(al);
+                                    if let Some(&adt_id) = fr.env.local_adt.get(&root) {
+                                        cb_adts.insert(Some(adt_id));
+                                        fr.env.havoc_all_fields_of(root);
+                                        any_arg_adt = true;
+                                    } else if fr.env.local_is_seq.contains(&root) {
+                                        cb_vec_cell = true;
+                                        fr.env.fresh_sym_for_local(root);
+                                    } else if fr.env.cell_val.contains_key(&(root, None)) {
+                                        cb_vec_cell = true;
+                                        fr.env.havoc_cell_slot((root, None));
+                                    }
+                                }
+                            }
+                            if !any_arg_adt && !cb_vec_cell {
+                                cb_adts.insert(None);
+                                cb_vec_cell = true;
+                            }
+                            outcomes.push(PeerSegmentOutcome {
+                                peer_fn_name: pf.name.clone(),
+                                end_label: format!("seg_bb{s_bb}_i{s_ii}_opaque_cb_bb{}", fr.bi),
+                                pre_env: pre_env.clone(),
+                                post_env: fr.env,
+                                facts: fr.facts,
+                                branch_read_adt_fields: fr.branch_read_adt_fields,
+                                opaque_callback_adts: cb_adts,
+                                opaque_callback_any_vec_or_cell: cb_vec_cell,
+                            });
+                        }
+                        continue;
+                    }
+                    match callee {
+                        Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecPush) => {
+                            if let (Some(a0), Some(a1)) = (args_rw.first(), args_rw.get(1))
+                                && let Some(slot) = fr.env.resolve_vec_slot(a0)
+                                && let Some(cur_s) = fr.env.read_vec_slot(slot)
+                            {
+                                let val_s = fr.env.operand_smt(a1);
+                                fr.env.write_vec_slot(
+                                    slot,
+                                    format!("(seq.++ {cur_s} (seq.unit {val_s}))"),
+                                );
+                            }
+                        }
+                        Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecTruncate) => {
+                            if let (Some(a0), Some(a1)) = (args_rw.first(), args_rw.get(1))
+                                && let Some(slot) = fr.env.resolve_vec_slot(a0)
+                                && let Some(cur_s) = fr.env.read_vec_slot(slot)
+                            {
+                                let new_len = fr.env.operand_smt(a1);
+                                let trunc_s = format!(
+                                    "(ite (<= {new_len} 0) (as seq.empty (Seq Int)) (ite (< {new_len} (seq.len {cur_s})) (seq.extract {cur_s} 0 {new_len}) {cur_s}))"
+                                );
+                                fr.env.write_vec_slot(slot, trunc_s);
+                            }
+                        }
+                        Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecPop) => {
+                            if let Some(a0) = args_rw.first()
+                                && let Some(slot) = fr.env.resolve_vec_slot(a0)
+                            {
+                                match slot {
+                                    (r, Some(fi)) => {
+                                        fr.env.havoc_field(r, fi);
+                                    }
+                                    (r, None) => {
+                                        fr.env.fresh_sym_for_local(r);
+                                    }
+                                }
+                            }
+                        }
+                        Callee::Intrinsic(op)
+                            if fr.env.step_cell_intrinsic(*op, &args_rw, &dest_rw) => {}
+                        Callee::Intrinsic(_) => {
+                            if let Some(dl) = dest_rw.as_local() {
+                                fr.env.fresh_sym_for_local(dl);
+                            }
+                        }
+                        Callee::Direct(_) => {
+                            // Direct callees in `peer_task.reachable_fns` have their own segments
+                            // audited independently! Only fresh-havoc `dest` here.
+                            if let Some(dl) = dest_rw.as_local() {
+                                fr.env.fresh_sym_for_local(dl);
+                            }
+                        }
+                        Callee::DynSlot { .. }
+                        | Callee::Indirect(_)
+                        | Callee::Foreign(_)
+                        | Callee::Closure { .. } => {
+                            // Opaque callback! Record which ADT / Vec / Cell arguments could be mutated
+                            // and havoc ALL matching fields/slots!
+                            let mut any_arg_adt = false;
+                            for a in &args_rw {
+                                if let Operand::Copy(p) | Operand::Move(p) = a
+                                    && let PlaceRoot::Local(al) = p.root
+                                {
+                                    let root =
+                                        fr.env.ref_alias.get(&al).map(|(r, _)| *r).unwrap_or(al);
+                                    if let Some(&adt_id) = fr.env.local_adt.get(&root) {
+                                        fr.opaque_callback_adts.insert(Some(adt_id));
+                                        fr.env.havoc_all_fields_of(root);
+                                        any_arg_adt = true;
+                                    } else if fr.env.local_is_seq.contains(&root) {
+                                        fr.opaque_callback_any_vec_or_cell = true;
+                                        fr.env.fresh_sym_for_local(root);
+                                    } else if fr.env.cell_val.contains_key(&(root, None)) {
+                                        fr.opaque_callback_any_vec_or_cell = true;
+                                        fr.env.havoc_cell_slot((root, None));
+                                    }
+                                }
+                            }
+                            if !any_arg_adt && !fr.opaque_callback_any_vec_or_cell {
+                                // Closure/dyn callback without visible ADT args may capture arbitrary scope pointers!
+                                fr.opaque_callback_adts.insert(None);
+                                fr.opaque_callback_any_vec_or_cell = true;
+                            }
+                            if let Some(dl) = dest_rw.as_local() {
+                                fr.env.fresh_sym_for_local(dl);
+                            }
+                        }
+                    }
+                    fr.bi = target.index();
+                    fr.start_ii = 0;
+                    stack.push(fr);
+                }
+                Terminator::Trap(_) | Terminator::Unreachable => {}
+            }
+        }
+    }
+    outcomes
+}
+
+/// Evaluates `(domain_smt, value_smt)` of `target` on matching local `loc` in `env`.
+fn eval_target_on_local(
+    target: &StableTarget,
+    env: &SymEnv,
+    loc: Local,
+) -> Option<(Option<String>, String)> {
+    match target {
+        StableTarget::AdtField { field_idx, sub, .. } => {
+            let fv = env.field_expr.get(&(loc, *field_idx))?.clone();
+            match sub {
+                StableSubKind::WholeField => Some((None, fv)),
+                StableSubKind::VecIndexConst(k) => Some((
+                    Some(format!("(and (<= 0 {k}) (< {k} (seq.len {fv})))")),
+                    format!("(seq.nth {fv} {k})"),
+                )),
+                StableSubKind::VecLen => Some((None, format!("(seq.len {fv})"))),
+            }
+        }
+        StableTarget::DirectVec { sub } => {
+            let lv = env.local_expr.get(&loc)?.clone();
+            match sub {
+                StableSubKind::WholeField => Some((None, lv)),
+                StableSubKind::VecIndexConst(k) => Some((
+                    Some(format!("(and (<= 0 {k}) (< {k} (seq.len {lv})))")),
+                    format!("(seq.nth {lv} {k})"),
+                )),
+                StableSubKind::VecLen => Some((None, format!("(seq.len {lv})"))),
+            }
+        }
+        StableTarget::Cell => {
+            let cv = env.cell_val.get(&(loc, None))?.clone();
+            Some((None, cv))
+        }
+        StableTarget::Opaque => None,
+    }
+}
+
+fn matching_locals_for_target(target: &StableTarget, env: &SymEnv) -> Vec<Local> {
+    match target {
+        StableTarget::AdtField { adt_id, .. } => env
+            .local_adt
+            .iter()
+            .filter_map(|(&l, &aid)| (aid == *adt_id).then_some(l))
+            .collect(),
+        StableTarget::DirectVec { .. } => env
+            .local_is_seq
+            .iter()
+            .copied()
+            .filter(|l| env.local_is_scope_ptr.contains(l))
+            .collect(),
+        StableTarget::Cell => env
+            .cell_val
+            .keys()
+            .filter_map(|(l, fi)| fi.is_none().then_some(*l))
+            .collect(),
+        StableTarget::Opaque => Vec::new(),
+    }
+}
+
+/// Extracts simple constant/relational guards on `target` from `owner_fn`'s `requires` clauses
+/// (e.g., `requires s.a == 1` -> guard predicate expressed over a placeholder symbol `val_sym`).
+fn extract_target_guard_on_sym(
+    owner_fn: &Function,
+    ir: &IrModule,
+    target: &StableTarget,
+    requires: &[FormalExpr],
+    target_sym: &str,
+    pw: u32,
+) -> Vec<String> {
+    let StableTarget::AdtField {
+        adt_id, field_idx, ..
+    } = target
+    else {
+        return Vec::new();
+    };
+    let Some(fname) = ir
+        .tys
+        .adt(*adt_id)
+        .variants
+        .first()
+        .and_then(|v| v.fields.get(field_idx.0 as usize))
+        .map(|f| f.name.as_str())
+    else {
+        return Vec::new();
+    };
+    // Build a minimal SymEnv for `owner_fn` where the matching param's field maps to `target_sym`!
+    let mut env = SymEnv::from_function_with_width(owner_fn, ir, pw);
+    let mut param_names_for_adt = BTreeSet::new();
+    for (i, ld) in owner_fn
+        .body
+        .locals
+        .iter()
+        .take(owner_fn.body.param_count as usize)
+        .enumerate()
+    {
+        let loc = Local::from_index(i);
+        if env.local_adt.get(&loc) == Some(adt_id) {
+            env.field_expr
+                .insert((loc, *field_idx), target_sym.to_owned());
+            if let Some(n) = &ld.name {
+                param_names_for_adt.insert(n.as_str());
+            }
+        }
+    }
+    let mut guards = Vec::new();
+    let empty_extra = BTreeMap::new();
+    for req in requires {
+        // Only lift `requires` clauses that mention `<param>.<fname>` and NO other free fields.
+        let mentions_target = formal_expr_mentions_field(req, &param_names_for_adt, fname);
+        if !mentions_target {
+            continue;
+        }
+        let mut decls = env.declared.clone();
+        let mut fctx = FormalEvalCtx {
+            cur: &env,
+            entry: &env,
+            func: Some(owner_fn),
+            ir: Some(ir),
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut decls,
+            bound_vars: BTreeMap::new(),
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: false,
+        };
+        if let Ok(smt) = fctx.lower_and_emit(req)
+            && smt.contains(target_sym)
+        {
+            guards.push(smt);
+        }
+    }
+    guards
+}
+
+fn formal_expr_mentions_field(e: &FormalExpr, bases: &BTreeSet<&str>, fname: &str) -> bool {
+    match e {
+        FormalExpr::Field { base, name } => {
+            if name == fname
+                && let FormalExpr::Ident(b) = base.as_ref()
+                && bases.contains(b.as_str())
+            {
+                return true;
+            }
+            formal_expr_mentions_field(base, bases, fname)
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            formal_expr_mentions_field(lhs, bases, fname)
+                || formal_expr_mentions_field(rhs, bases, fname)
+        }
+        FormalExpr::Unary { expr, .. } | FormalExpr::Deref(expr) | FormalExpr::Old(expr) => {
+            formal_expr_mentions_field(expr, bases, fname)
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            formal_expr_mentions_field(cond, bases, fname)
+                || formal_expr_mentions_field(then_br, bases, fname)
+                || formal_expr_mentions_field(else_br, bases, fname)
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a single `PeerSegmentOutcome` preserves `target` under optional active
+/// invariant hypotheses `active_guards` (mapping `(adt_id, field_idx) -> Vec<guard_builder>`).
+#[allow(clippy::too_many_arguments)]
+fn check_segment_preserves_target(
+    seg: &PeerSegmentOutcome,
+    target: &StableTarget,
+    extra_guard_hyps: &[String],
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<(), String> {
+    // 1. Opaque callbacks that may mutate `target` ALWAYS refute preservation!
+    match target {
+        StableTarget::AdtField { adt_id, .. } => {
+            if seg.opaque_callback_adts.contains(&None)
+                || seg.opaque_callback_adts.contains(&Some(*adt_id))
+            {
+                return Err(format!(
+                    "peer `{}` invokes opaque callback that may mutate target at `{}`",
+                    seg.peer_fn_name, seg.end_label
+                ));
+            }
+        }
+        StableTarget::DirectVec { .. } | StableTarget::Cell => {
+            if seg.opaque_callback_any_vec_or_cell {
+                return Err(format!(
+                    "peer `{}` invokes opaque callback that may mutate Vec/Cell at `{}`",
+                    seg.peer_fn_name, seg.end_label
+                ));
+            }
+        }
+        StableTarget::Opaque => {
+            return Err(format!(
+                "opaque `stable` target cannot be proved preserved across peer `{}`",
+                seg.peer_fn_name
+            ));
+        }
+    }
+
+    let locs = matching_locals_for_target(target, &seg.pre_env);
+    for loc in locs {
+        let Some((pre_dom, pre_val)) = eval_target_on_local(target, &seg.pre_env, loc) else {
+            continue;
+        };
+        let Some((post_dom, post_val)) = eval_target_on_local(target, &seg.post_env, loc) else {
+            continue;
+        };
+        if pre_val == post_val && pre_dom == post_dom {
+            continue;
+        }
+        let mut hyps = seg.post_env.type_domain_hyps();
+        hyps.extend(seg.facts.iter().cloned());
+        if let Some(pd) = &pre_dom {
+            hyps.push(pd.clone());
+        }
+        hyps.extend(extra_guard_hyps.iter().cloned());
+        let eq = format!("(= {post_val} {pre_val})");
+        let concl = match post_dom {
+            Some(pd) => format!("(and {pd} {eq})"),
+            None => eq,
+        };
+        let decls = seg.post_env.declarations();
+        let logic = crate::passive_ssa::select_smt_logic(&decls, &hyps, &concl);
+        let vc = SmtVc {
+            name: format!("stable_env::{}::{}", seg.peer_fn_name, seg.end_label),
+            logic: logic.to_owned(),
+            declarations: decls,
+            hypotheses: hyps,
+            conclusion: concl,
+            allow_vacuous: true,
+        };
+        let _ = pw;
+        let res = crate::smt::check_vc(&vc, solver, strict);
+        if !res.is_proved(strict) {
+            return Err(format!(
+                "peer `{}` violates `stable` preservation at yield/exit `{}` (`post={post_val}` vs `pre={pre_val}`)",
+                seg.peer_fn_name, seg.end_label
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tarjan's strongly connected components algorithm returning SCCs in **reverse topological order**
+/// (dependency roots / leaves come FIRST!).
+fn tarjan_scc(n: usize, adj: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        adj: &'a [BTreeSet<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &w in &st.adj[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(comp);
+        }
+    }
+
+    let mut st = State {
+        adj,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
+}
+
+/// Verifies all `stable O` obligations participating in closed hosts (`serial @w` / `go { ... }`)
+/// using yield-to-yield atomic segment preservation AND Tarjan mutual-induction SCCs (Items 10 & 16).
+pub(crate) fn verify_closed_host_stables(
+    ir: &IrModule,
+    stable_inputs: &[ClosedHostStableInput],
+    may_suspend_fns: &BTreeSet<usize>,
+    solver: SmtSolver,
+    strict: bool,
+    pointer_width: u32,
+) -> ClosedHostStableReport {
+    let pw = normalize_pointer_width(pointer_width);
+    let mut report = ClosedHostStableReport::default();
+    if stable_inputs.is_empty() {
+        return report;
+    }
+
+    let hosts = discover_closed_hosts(ir);
+    if hosts.is_empty() {
+        return report;
+    }
+
+    // Cache extracted yield segments per IR function index.
+    let mut seg_cache: BTreeMap<usize, Vec<PeerSegmentOutcome>> = BTreeMap::new();
+
+    for host in &hosts {
+        let _ = host.host_fi;
+        // Collect all stable obligations owned by any task in this closed host.
+        struct HostOb<'a> {
+            input: &'a ClosedHostStableInput,
+            owner_task_idx: usize,
+            target: StableTarget,
+        }
+        let mut host_obs: Vec<HostOb<'_>> = Vec::new();
+        for inp in stable_inputs {
+            for (tidx, task) in host.tasks.iter().enumerate() {
+                if task.reachable_fns.contains(&inp.fn_idx) {
+                    let owner_fn = &ir.functions[inp.fn_idx];
+                    let target = resolve_stable_target(owner_fn, ir, &inp.expr);
+                    host_obs.push(HostOb {
+                        input: inp,
+                        owner_task_idx: tidx,
+                        target,
+                    });
+                }
+            }
+        }
+        if host_obs.is_empty() {
+            continue;
+        }
+
+        // Pre-extract yield segments for all functions reachable from all tasks in this host.
+        let mut all_host_fns = BTreeSet::new();
+        for task in &host.tasks {
+            all_host_fns.extend(task.reachable_fns.iter().copied());
+        }
+        for &fi in &all_host_fns {
+            seg_cache.entry(fi).or_insert_with(|| {
+                extract_yield_segments(&ir.functions[fi], ir, may_suspend_fns, pw)
+            });
+        }
+
+        // Build directed dependency graph `adj[i]` (`O_i -> O_j` when a peer segment of `O_i`
+        // branches on `O_j`'s ADT field before possibly mutating `O_i`!).
+        let n = host_obs.len();
+        let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for (i, ob_i) in host_obs.iter().enumerate() {
+            for (tidx, task) in host.tasks.iter().enumerate() {
+                if tidx == ob_i.owner_task_idx {
+                    continue;
+                }
+                for &pfi in &task.reachable_fns {
+                    let Some(segs) = seg_cache.get(&pfi) else {
+                        continue;
+                    };
+                    for seg in segs {
+                        // Only add dependency edges when this segment does NOT trivially preserve
+                        // `ob_i` unconditionally, AND reads `ob_j`'s ADT field in a branch guard!
+                        if seg.branch_read_adt_fields.is_empty() {
+                            continue;
+                        }
+                        if check_segment_preserves_target(
+                            seg,
+                            &ob_i.target,
+                            &[],
+                            solver,
+                            strict,
+                            pw,
+                        )
+                        .is_ok()
+                        {
+                            continue;
+                        }
+                        for (j, ob_j) in host_obs.iter().enumerate() {
+                            if i == j {
+                                continue;
+                            }
+                            if let StableTarget::AdtField {
+                                adt_id, field_idx, ..
+                            } = &ob_j.target
+                                && seg.branch_read_adt_fields.contains(&(*adt_id, *field_idx))
+                            {
+                                adj[i].insert(j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute Tarjan SCCs in reverse topological order (roots/leaves FIRST!).
+        let sccs = tarjan_scc(n, &adj);
+        let mut ob_proved = vec![false; n];
+        let mut ob_fail_reason: Vec<Option<String>> = vec![None; n];
+
+        for comp in sccs {
+            // 1. Check if any external dependency outside `comp` already failed.
+            let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
+            let mut dep_failed_reason: Option<String> = None;
+            for &u in &comp {
+                if host_obs[u].input.yield_pre_failed {
+                    dep_failed_reason = Some(format!(
+                        "Step 1 yield-pre domain `D({})` failed in `{}`",
+                        host_obs[u].input.scope_label, ir.functions[host_obs[u].input.fn_idx].name
+                    ));
+                    break;
+                }
+                for &v in &adj[u] {
+                    if !comp_set.contains(&v) && !ob_proved[v] {
+                        dep_failed_reason = Some(format!(
+                            "dependency `stable {}` in `{}` failed: {}",
+                            host_obs[v].input.scope_label,
+                            ir.functions[host_obs[v].input.fn_idx].name,
+                            ob_fail_reason[v].as_deref().unwrap_or("unproved")
+                        ));
+                        break;
+                    }
+                }
+                if dep_failed_reason.is_some() {
+                    break;
+                }
+            }
+            if let Some(reason) = dep_failed_reason {
+                for &u in &comp {
+                    ob_fail_reason[u] = Some(reason.clone());
+                }
+                continue;
+            }
+
+            // 2. Verify ALL members of `comp` JOINTLY assuming all guards of `comp ∪ proved_deps`!
+            let active_guard_indices: Vec<usize> = comp
+                .iter()
+                .copied()
+                .chain((0..n).filter(|&k| ob_proved[k] && !comp_set.contains(&k)))
+                .collect();
+
+            let mut scc_failure: Option<String> = None;
+            'scc_check: for &u in &comp {
+                let ob_u = &host_obs[u];
+                for (tidx, task) in host.tasks.iter().enumerate() {
+                    if tidx == ob_u.owner_task_idx {
+                        continue;
+                    }
+                    for &pfi in &task.reachable_fns {
+                        let Some(segs) = seg_cache.get(&pfi) else {
+                            continue;
+                        };
+                        for seg in segs {
+                            // Build extra invariant guard hypotheses on `seg.pre_env` from all
+                            // active SCC members + already-proved dependencies!
+                            let mut extra_hyps = Vec::new();
+                            for &gidx in &active_guard_indices {
+                                let ob_g = &host_obs[gidx];
+                                let g_owner_fn = &ir.functions[ob_g.input.fn_idx];
+                                for loc in matching_locals_for_target(&ob_g.target, &seg.pre_env) {
+                                    if let Some((_, g_sym)) =
+                                        eval_target_on_local(&ob_g.target, &seg.pre_env, loc)
+                                    {
+                                        extra_hyps.extend(extract_target_guard_on_sym(
+                                            g_owner_fn,
+                                            ir,
+                                            &ob_g.target,
+                                            &ob_g.input.requires,
+                                            &g_sym,
+                                            pw,
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Err(err) = check_segment_preserves_target(
+                                seg,
+                                &ob_u.target,
+                                &extra_hyps,
+                                solver,
+                                strict,
+                                pw,
+                            ) {
+                                scc_failure = Some(if comp.len() > 1 {
+                                    format!(
+                                        "mutual-induction SCC (size {}) invalidated: {err}",
+                                        comp.len()
+                                    )
+                                } else {
+                                    err
+                                });
+                                break 'scc_check;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = scc_failure {
+                // Invalidate ENTIRE mutual SCC while leaving independent SCCs untouched!
+                for &u in &comp {
+                    ob_fail_reason[u] = Some(reason.clone());
+                }
+            } else {
+                for &u in &comp {
+                    ob_proved[u] = true;
+                }
+            }
+        }
+
+        for (i, ob) in host_obs.iter().enumerate() {
+            let key = (ob.input.fn_idx, ob.input.block_id, ob.input.stable_idx);
+            if ob_proved[i] {
+                report.proved_stables.insert(key);
+            } else {
+                let reason = ob_fail_reason[i]
+                    .clone()
+                    .unwrap_or_else(|| "closed-host `stable` preservation failed".to_owned());
+                report.failed_stables.push((
+                    ob.input.fn_idx,
+                    ob.input.block_id,
+                    ob.input.stable_idx,
+                    ob.input.scope_label.clone(),
+                    reason,
+                ));
+            }
+        }
+    }
+
+    report
 }
 
 #[cfg(test)]

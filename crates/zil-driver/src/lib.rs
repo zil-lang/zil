@@ -35,8 +35,8 @@ use input_view::{InputConsistencyError, RecordedInputView, RecordedObservations}
 pub use project_manifest::ProjectManifest;
 #[cfg(feature = "formal")]
 pub use prove::{
-    ProveCliOptions, ProveReport, prove_path, prove_source, prove_verified,
-    prove_verified_with_cache,
+    ProveCliOptions, ProveReport, prove_input_view, prove_input_view_report, prove_path,
+    prove_source, prove_verified, prove_verified_with_cache,
 };
 #[cfg(feature = "ide")]
 pub use refactor::{
@@ -113,9 +113,13 @@ pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout}
 pub use zil_db::CancellationToken;
 #[cfg(feature = "formal")]
 pub use zil_prove::{
-    FailureKind, ObligationStatus, ProofOrigin, ProofReuseStats, ProveMetrics, ProveModuleInput,
-    ProveOptions, ProveVerdict, ProvedModule, SessionProofCache, SmtSolver, StabilityAssumption,
-    TrustLedger, VerificationLevel,
+    BlockVisibility, CandidateEvidence, CandidateReleaseView, CompatJustification, CompatVerdict,
+    FailureKind, ObligationStatus, ProofOrigin, ProofPolicy, ProofReuseStats, ProveMetrics,
+    ProveModuleInput, ProveOptions, ProveVerdict, ProvedModule, PublicContractSummary,
+    RELEASE_BASELINE_SCHEMA_VERSION, ReleaseBaseline, ReleaseReconciliation, ReleaseViolationKind,
+    RequiredObligation, SessionProofCache, SmtSolver, StabilityAssumption, TrustLedger,
+    VerificationLevel, check_public_compatibility, parse_proof_policy, reconcile_release_set,
+    reconcile_release_set_with_reviewed_baseline, render_prove_cli_json, verify_baseline_unchanged,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -885,16 +889,38 @@ impl CompilationSession {
     /// formal verification (`zil prove`) on a filesystem `.zil` entrypoint.
     #[cfg(feature = "formal")]
     pub fn prove_path(&mut self, path: &Path, options: &ProveCliOptions) -> ProveReport {
+        self.prove_input_view(path, &FsInputView, options)
+    }
+
+    /// Runs Layer-1 + Layer-2 incremental formal verification exclusively through `input`
+    /// (reading `.zil` entry/imports AND sibling `.zilp` sidecars — including unsaved editor
+    /// overlays and deleted sidecars — from the same immutable snapshot) while reusing this
+    /// session's Layer-1 and Layer-2 proof caches.
+    #[cfg(feature = "formal")]
+    pub fn prove_input_view(
+        &mut self,
+        entry_path: &Path,
+        input: &dyn InputView,
+        options: &ProveCliOptions,
+    ) -> ProveReport {
         let telemetry = zil_base::telemetry::InvocationScope::begin();
         let start = Instant::now();
         let mut compile_opts = options.compile.clone();
         compile_opts.stop_after = Stage::Verify;
-        let mod_name = path
+        let mut prove_cli = options.clone();
+        if let Some(tok) = &prove_cli.prove.cancellation {
+            compile_opts.cancellation = tok.clone();
+        } else {
+            prove_cli.prove.cancellation = Some(compile_opts.cancellation.clone());
+        }
+        prove_cli.compile = compile_opts.clone();
+        let mod_name = entry_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("main")
             .to_owned();
-        let mut res = match self.prepare_verified_path(path, &compile_opts, true) {
+        let mut res = match self.prepare_verified_input_view(entry_path, input, &compile_opts, true)
+        {
             FrontendResult::Stopped(report) => ProveReport {
                 proved: None,
                 diagnostics: report.diagnostics,
@@ -902,12 +928,14 @@ impl CompilationSession {
                 status: report.status,
                 seconds: start.elapsed().as_secs_f64(),
                 sidecar_files: Vec::new(),
+                observed_inputs: BTreeMap::new(),
                 verification_runs: report.verification_runs,
                 prover_calls: report.prover_calls,
                 external_solver_invocations: report.external_solver_invocations,
             },
             FrontendResult::Ready { program, report } => {
-                let mut res = self.prove_verified(&mod_name, &program, None, options);
+                let mut res =
+                    self.prove_verified_with_input(&mod_name, &program, None, &prove_cli, input);
                 res.verification_runs = report.verification_runs;
                 res.seconds = start.elapsed().as_secs_f64();
                 res
@@ -953,6 +981,7 @@ impl CompilationSession {
                 status: report.status,
                 seconds: start.elapsed().as_secs_f64(),
                 sidecar_files: Vec::new(),
+                observed_inputs: BTreeMap::new(),
                 verification_runs: report.verification_runs,
                 prover_calls: report.prover_calls,
                 external_solver_invocations: report.external_solver_invocations,
@@ -983,22 +1012,39 @@ impl CompilationSession {
         inline_sidecar: Option<&str>,
         options: &ProveCliOptions,
     ) -> ProveReport {
+        self.prove_verified_with_input(module_name, program, inline_sidecar, options, &FsInputView)
+    }
+
+    #[cfg(feature = "formal")]
+    fn prove_verified_with_input(
+        &mut self,
+        module_name: &str,
+        program: &VerifiedProgram,
+        inline_sidecar: Option<&str>,
+        options: &ProveCliOptions,
+        input: &dyn InputView,
+    ) -> ProveReport {
+        let max_bytes = options.compile.limits.max_source_bytes;
         let report = if let Some(dir) = &options.proof_cache_dir {
             let layered = prove::DiskProofReuseCache::new(Some(Arc::clone(&self.proof_cache)), dir);
-            prove_verified_with_cache(
+            prove::prove_verified_with_cache_and_input(
                 module_name,
                 program,
                 inline_sidecar,
                 &options.prove,
                 Some(&layered),
+                input,
+                max_bytes,
             )
         } else {
-            prove_verified_with_cache(
+            prove::prove_verified_with_cache_and_input(
                 module_name,
                 program,
                 inline_sidecar,
                 &options.prove,
                 Some(&*self.proof_cache),
+                input,
+                max_bytes,
             )
         };
 
@@ -1199,6 +1245,79 @@ impl CompilationSession {
             options,
             retain_sources,
             &mut |_| {},
+        )
+    }
+
+    /// Runs the shared Layer-1 verified frontend reading entry and all transitive imports
+    /// exclusively through `input: &dyn InputView`.
+    #[cfg(feature = "formal")]
+    pub(crate) fn prepare_verified_input_view(
+        &mut self,
+        path: &Path,
+        input: &dyn InputView,
+        options: &CompileOptions,
+        retain_sources: bool,
+    ) -> FrontendResult {
+        let telemetry = zil_base::telemetry::InvocationScope::begin();
+        let canon = input.canonicalize(path);
+        let entry_src = match input.read_file(&canon, options.limits.max_source_bytes) {
+            Ok(src) => src,
+            Err(err) => {
+                let diag = err.into_diagnostic(&canon);
+                let counts = telemetry.elapsed();
+                return FrontendResult::Stopped(CompileReport {
+                    status: diag.category,
+                    phase: diag.phase,
+                    diagnostics: vec![diag],
+                    warnings: Vec::new(),
+                    artifacts: BTreeMap::new(),
+                    input_fingerprint: Fingerprint::ZERO,
+                    seconds: 0.0,
+                    cache_hit: false,
+                    commands: Vec::new(),
+                    native_codegen: None,
+                    disk_cache: DiskCacheStatus::Disabled,
+                    query_events: Vec::new(),
+                    verification_runs: 0,
+                    verification_attempts: 0,
+                    candidate_rejections: 0,
+                    deployment_checks: 0,
+                    full_fallback_rebuilds: 0,
+                    prover_calls: counts.prover_calls,
+                    external_solver_invocations: counts.external_solver_invocations,
+                    reused_typeck_fns: 0,
+                    total_typeck_fns: 0,
+                    reused_cert_fns: 0,
+                    incremental_reuse: zil_typeck::IncrementalReuseStats::default(),
+                    fallback_reason: None,
+                    source_files: BTreeMap::from([(
+                        FileId(0),
+                        canon.to_string_lossy().into_owned(),
+                    )]),
+                    source_snapshots: BTreeMap::new(),
+                    async_capacity_report: None,
+                });
+            }
+        };
+        let entry = SourceUnit::new(
+            FileId(0),
+            ModuleId(0),
+            canon.to_string_lossy().into_owned(),
+            entry_src.text.as_ref().to_owned(),
+        );
+        let entry_dir = canon
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.prepare_verified_with_input(
+            &entry,
+            Some(&entry_dir),
+            options,
+            retain_sources,
+            &mut |_| {},
+            input,
+            None,
+            None,
         )
     }
 

@@ -1,4 +1,5 @@
 //! Single-file push diagnostics. Only the serial event loop owns editor state and stdout.
+mod formal;
 mod lookup;
 mod protocol;
 mod scheduler;
@@ -32,6 +33,8 @@ enum Event {
     FastNavigation(Arc<Query>, Answer),
     FastFallback(Arc<Query>),
     SnapshotPublished,
+    #[cfg_attr(not(feature = "formal"), allow(dead_code))]
+    FormalDone(Box<formal::FormalReply>),
     Input(Message),
     Done(Box<Reply>),
     End(io::Result<()>),
@@ -207,6 +210,7 @@ fn serve_with_snapshots(
     trace: bool,
     send: &mut SendMessage,
 ) -> io::Result<ExitCode> {
+    let formal_tx = event_tx.clone();
     let mut fast_worker = match event_tx {
         Some(tx) => Some(spawn_fast_query_worker(Arc::clone(&snapshots), tx, trace)?),
         None => None,
@@ -215,6 +219,7 @@ fn serve_with_snapshots(
         completion,
         &events,
         fast_worker.as_ref().map(|(tx, _)| tx),
+        formal_tx.as_ref(),
         jobs,
         snapshots,
         trace,
@@ -233,10 +238,12 @@ fn serve_with_snapshots(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_event_loop(
     completion: Option<completion::Provider>,
     events: &Receiver<Event>,
     fast_tx: Option<&mpsc::Sender<FastWork>>,
+    formal_tx: Option<&SyncSender<Event>>,
     jobs: SyncSender<Work>,
     snapshots: Arc<lookup::SharedSnapshots>,
     trace: bool,
@@ -248,6 +255,7 @@ fn serve_event_loop(
     };
     let mut state = State::New;
     let mut pending = Pending::default();
+    let mut formal = formal::FormalManager::new();
     let mut nav_active: Option<Arc<Query>> = None;
     let mut fast_inflight: Vec<Arc<Query>> = Vec::new();
     let mut fast_needs_driver: Vec<Arc<Query>> = Vec::new();
@@ -339,6 +347,12 @@ fn serve_event_loop(
             }
             Event::Input(Message::Request(req))
                 if state == State::Running
+                    && formal::FormalManager::is_formal_method(&req.method) =>
+            {
+                formal.handle_request(&client, req, formal_tx, trace, send)?;
+            }
+            Event::Input(Message::Request(req))
+                if state == State::Running
                     && matches!(
                         req.method.as_str(),
                         "textDocument/definition"
@@ -363,6 +377,7 @@ fn serve_event_loop(
             Event::Input(Message::Request(req)) => {
                 if req.method == "shutdown" {
                     pending.clear(ErrorCode::RequestCanceled, send)?;
+                    formal.shutdown(send)?;
                     fast_needs_driver.clear();
                 }
                 let resp = request(&mut client, &mut state, req);
@@ -375,6 +390,7 @@ fn serve_event_loop(
             Event::Input(Message::Notification(note)) => match note.method.as_str() {
                 "exit" => {
                     client.scheduler.cancel();
+                    let _ = formal.shutdown(send);
                     return Ok(if state == State::Shutdown {
                         ExitCode::SUCCESS
                     } else {
@@ -391,7 +407,9 @@ fn serve_event_loop(
                     protocol::log(send, message)?;
                 }
                 "$/cancelRequest" if state == State::Running => {
-                    if let Some(r) = pending.cancel(note) {
+                    if let Some(r) = formal.cancel(&note) {
+                        send(r.into())?;
+                    } else if let Some(r) = pending.cancel(note) {
                         send(r.into())?;
                     }
                     fast_needs_driver.retain(|q| !q.cancel.is_cancelled());
@@ -426,6 +444,7 @@ fn serve_event_loop(
                         let after_rev = client.scheduler.workspace.revision();
                         let after_cfg = client.scheduler.workspace.configuration();
                         pending.clear(ErrorCode::ContentModified, send)?;
+                        formal.on_workspace_changed(&client);
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
                         "reverify_disk_drift"
@@ -463,6 +482,7 @@ fn serve_event_loop(
                     let after_cfg = client.scheduler.workspace.configuration();
                     if before_rev != after_rev || !Arc::ptr_eq(&before_cfg, &after_cfg) {
                         pending.clear(ErrorCode::ContentModified, send)?;
+                        formal.on_workspace_changed(&client);
                         fast_needs_driver.clear();
                         snapshots.advance(after_rev, after_cfg);
                     }
@@ -477,10 +497,15 @@ fn serve_event_loop(
                     send(r.into())?;
                 }
             }
+            Event::FormalDone(reply) if state == State::Running => {
+                formal.finish(&client, *reply, send)?;
+            }
+            Event::FormalDone(_) => {}
             Event::Done(reply) if state == State::Running => client.finish(*reply, send)?,
             Event::Done(_) | Event::Input(Message::Response(_)) => {}
             Event::End(result) => {
                 client.scheduler.cancel();
+                let _ = formal.shutdown(send);
                 result?;
                 return Ok(ExitCode::FAILURE);
             }

@@ -20,7 +20,9 @@ use zil_driver::{
 };
 #[cfg(feature = "formal")]
 use zil_driver::{
-    ObligationStatus, ProveCliOptions, ProveVerdict, SmtSolver, VerificationLevel, prove_path,
+    CandidateReleaseView, ObligationStatus, ProveCliOptions, ProveVerdict, ReleaseBaseline,
+    SmtSolver, VerificationLevel, parse_proof_policy, prove_path, reconcile_release_set,
+    render_prove_cli_json,
 };
 
 // The executable owns the default policy; library callers choose explicitly.
@@ -33,7 +35,7 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --diagnostic-format FMT  Diagnostic output: human|short|json|compact-json (default: human)\n  --color MODE             Color policy: auto|always|never (default: auto)\n  --max-diagnostics N      Maximum diagnostics to display before truncating\n  --context-lines N        Source lines of context around each diagnostic span (default: 1)\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--policy auto|bounded|smt|lean|strict-hybrid|strict-lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--release-baseline PATH] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --diagnostic-format FMT  Diagnostic output: human|short|json|compact-json (default: human)\n  --color MODE             Color policy: auto|always|never (default: auto)\n  --max-diagnostics N      Maximum diagnostics to display before truncating\n  --context-lines N        Source lines of context around each diagnostic span (default: 1)\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --release-baseline PATH   Immutable release baseline manifest for B ⊆ C reconciliation\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
 
 struct DiagCliFlags {
@@ -1241,6 +1243,7 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
     let mut opts = ProveCliOptions::default();
     WorkProfile::default().apply(&mut opts.compile.limits);
     let mut target: Option<PathBuf> = None;
+    let mut release_baseline_path: Option<PathBuf> = None;
     let mut solver_explicit = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -1254,6 +1257,25 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
             }
             "--allow-empty-no-done" => {
                 opts.prove.require_empty_catalog_done = false;
+            }
+            "--policy" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage(
+                        "--policy requires auto|bounded|smt|lean|strict-hybrid|strict-lean",
+                        json,
+                    );
+                };
+                let Some(policy) = parse_proof_policy(val) else {
+                    return usage(
+                        "unknown --policy; expected auto|bounded|smt|lean|strict-hybrid|strict-lean",
+                        json,
+                    );
+                };
+                opts.prove.policy = Some(policy);
+                if policy.is_strict() && !solver_explicit {
+                    opts.prove.solver = SmtSolver::Cvc5;
+                }
             }
             "--mode" => {
                 i += 1;
@@ -1305,6 +1327,13 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 };
                 opts.proof_cache_dir = Some(PathBuf::from(val));
             }
+            "--release-baseline" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--release-baseline requires a manifest file path", json);
+                };
+                release_baseline_path = Some(PathBuf::from(val));
+            }
             other if other.starts_with('-') => {
                 return usage(&format!("unknown option for zil prove: {other}"), json);
             }
@@ -1322,31 +1351,149 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
         return usage("zil prove requires a .zil file path", json);
     };
 
+    let release_baseline = if let Some(baseline_path) = &release_baseline_path {
+        let source_path_str = baseline_path.display().to_string();
+        let raw_bytes = match std::fs::read(baseline_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let diag = Diagnostic::error(
+                    Phase::Driver,
+                    "E-PROVE-BASELINE-IO",
+                    None,
+                    format!("cannot read release baseline {source_path_str}: {e}"),
+                );
+                if json {
+                    println!(
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
+                        diag.to_json()
+                    );
+                } else {
+                    eprintln!("error[{}]: {}", diag.code, diag.message);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        let file_sha256 = Fingerprint::of(&raw_bytes).to_hex();
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let diag = Diagnostic::error(
+                    Phase::Driver,
+                    "E-PROVE-BASELINE-PARSE",
+                    None,
+                    format!("invalid UTF-8 in release baseline {source_path_str}: {e}"),
+                );
+                if json {
+                    println!(
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
+                        json_string(&file_sha256),
+                        diag.to_json()
+                    );
+                } else {
+                    eprintln!("error[{}]: {}", diag.code, diag.message);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        let baseline = match ReleaseBaseline::from_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                let diag = Diagnostic::error(
+                    Phase::Driver,
+                    "E-PROVE-BASELINE-PARSE",
+                    None,
+                    format!("invalid release baseline {source_path_str}: {e}"),
+                );
+                if json {
+                    println!(
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
+                        json_string(&file_sha256),
+                        diag.to_json()
+                    );
+                } else {
+                    eprintln!("error[{}]: {}", diag.code, diag.message);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(v) = baseline.verify_integrity() {
+            let diag = Diagnostic::error(
+                Phase::Driver,
+                "E-PROVE-BASELINE-INTEGRITY",
+                None,
+                format!(
+                    "release baseline integrity check failed for {source_path_str}: {}",
+                    v.to_json()
+                ),
+            );
+            if json {
+                println!(
+                    "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"violation\":{},\"diagnostics\":[{}]}}",
+                    json_string(&source_path_str),
+                    json_string(&file_sha256),
+                    v.to_json(),
+                    diag.to_json()
+                );
+            } else {
+                eprintln!("error[{}]: {}", diag.code, diag.message);
+            }
+            return ExitCode::from(1);
+        }
+        Some((baseline, source_path_str, file_sha256))
+    } else {
+        None
+    };
+
     let report = prove_path(&path, &opts);
     let telemetry = zil_base::telemetry::InvocationCounts {
         prover_calls: report.prover_calls,
         external_solver_invocations: report.external_solver_invocations,
     };
     if let Some(proved) = &report.proved {
+        let use_policy_verdict = opts.prove.policy.is_some();
+        let verdict = if use_policy_verdict {
+            proved.policy_verdict()
+        } else {
+            proved.verdict()
+        };
+        let target_pw = u32::from(opts.compile.target.pointer_width);
+        let pw = if target_pw != 0 {
+            target_pw
+        } else {
+            opts.prove.pointer_width
+        };
+        let reconciliation = release_baseline
+            .as_ref()
+            .map(|(baseline, src_path, file_sha256)| {
+                let candidate = CandidateReleaseView::from_proved_module(proved, pw);
+                let mut rec = reconcile_release_set(baseline, &candidate, true);
+                rec.baseline_source_path = Some(src_path.clone());
+                rec.baseline_sha256 = Some(file_sha256.clone());
+                rec
+            });
+
         if json {
             println!(
                 "{}",
-                proved.trust_ledger.to_json_with_telemetry(
-                    &proved.metrics,
-                    proved.level,
-                    proved.strict,
+                render_prove_cli_json(
+                    proved,
                     Some(report.verification_runs),
                     Some(telemetry),
+                    use_policy_verdict,
+                    reconciliation.as_ref(),
                 )
             );
         } else {
             let l = &proved.trust_ledger;
             let m = &proved.metrics;
             let r = &proved.reuse_stats;
-            let verdict = proved.verdict();
             println!(
-                "zil prove [{} | strict={}]: {}",
+                "zil prove [{} | policy={} | strict={}]: {}",
                 proved.level.as_str(),
+                proved.policy.as_str(),
                 proved.strict,
                 verdict.as_str()
             );
@@ -1413,6 +1560,21 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                     r.revoked_obligations,
                 );
             }
+            if let Some(rec) = &reconciliation {
+                println!(
+                    "  ReleaseReconciliation [{} | source={} | sha256={}]: authorized={} satisfied={}/{} violations={}",
+                    rec.baseline_id,
+                    rec.baseline_source_path.as_deref().unwrap_or("<in-memory>"),
+                    rec.baseline_sha256.as_deref().unwrap_or("<none>"),
+                    rec.authorized,
+                    rec.satisfied_ids.len(),
+                    rec.required_count,
+                    rec.violations.len()
+                );
+                for v in &rec.violations {
+                    eprintln!("  [RELEASE-BLOCK] {}: {}", v.kind_name(), v.to_json());
+                }
+            }
             println!("  BackendTrust: {}", l.compiler_backend_trust);
             if !report.sidecar_files.is_empty() {
                 let paths: Vec<String> = report
@@ -1458,9 +1620,21 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 }
             }
         }
-        return match proved.verdict() {
-            ProveVerdict::Proved | ProveVerdict::BoundedPass => ExitCode::SUCCESS,
-            ProveVerdict::Incomplete | ProveVerdict::Failed => ExitCode::from(1),
+        if reconciliation.as_ref().is_some_and(|r| !r.authorized) {
+            return ExitCode::from(1);
+        }
+        return match verdict {
+            ProveVerdict::Proved
+            | ProveVerdict::ProvedWithAssumptions
+            | ProveVerdict::BoundedPass => ExitCode::SUCCESS,
+            ProveVerdict::NoGoals
+            | ProveVerdict::Incomplete
+            | ProveVerdict::Refuted
+            | ProveVerdict::CandidateCounterexample
+            | ProveVerdict::SpecError
+            | ProveVerdict::Cancelled
+            | ProveVerdict::Stale
+            | ProveVerdict::Failed => ExitCode::from(1),
         };
     }
 

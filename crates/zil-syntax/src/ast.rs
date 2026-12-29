@@ -1100,10 +1100,20 @@ impl FormalItemKind {
     }
 }
 
+/// Provenance of a formal declaration (inline in `.zil` source vs `.zilp` sidecar file).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FormalOrigin {
+    #[default]
+    Inline,
+    Sidecar(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormalItem {
     pub kind: FormalItemKind,
     pub raw: String,
+    pub public: bool,
+    pub origin: FormalOrigin,
     pub span: Span,
 }
 

@@ -135,10 +135,17 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
             tys.get(body.result),
             Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)
         );
+        let result_ok_option_ty = match tys.get(body.result) {
+            Some(TyKind::ErrorUnion { ok, .. }) if matches!(tys.get(*ok), Some(TyKind::Adt { adt, .. }) if tys.is_option_adt(*adt)) => {
+                Some(*ok)
+            }
+            _ => None,
+        };
         let n = body.blocks.len();
         let preds = body.predecessors();
-        // Forward must-analysis: locals that definitely hold an `Err` (for `T!E`) or
-        // `Option.None` (for `T?`) of `body.result` along every path reaching a point.
+        // Forward must-analysis: locals that definitely hold an `Err` (for `T!E`),
+        // `Option.None` (for `T?`), or `.ok(Option.None)` (for `T?!E`) of `body.result`
+        // along every path reaching a point.
         let mut fail_in: Vec<Option<std::collections::HashSet<zil_ir::body::Local>>> =
             vec![None; n];
         let mut fail_out: Vec<Option<std::collections::HashSet<zil_ir::body::Local>>> =
@@ -158,10 +165,24 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                         match &inst.kind {
                             InstructionKind::Assign { dest, value } => {
                                 if let Some(l) = dest.as_local() {
+                                    let l_ty = body.locals[l.index()].ty;
                                     let is_fail = match value {
                                         Rvalue::ErrorUnion { ok: false, .. }
-                                            if result_is_error_union
-                                                && body.locals[l.index()].ty == body.result =>
+                                            if result_is_error_union && l_ty == body.result =>
+                                        {
+                                            true
+                                        }
+                                        Rvalue::ErrorUnion {
+                                            ok: true,
+                                            value: Operand::Move(src) | Operand::Copy(src),
+                                            ..
+                                        } if result_ok_option_ty.is_some()
+                                            && l_ty == body.result
+                                            && src.as_local().is_some_and(|s| {
+                                                Some(body.locals[s.index()].ty)
+                                                    == result_ok_option_ty
+                                                    && cur.contains(&s)
+                                            }) =>
                                         {
                                             true
                                         }
@@ -173,9 +194,9 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                                                     ..
                                                 },
                                             ..
-                                        } if result_is_option
-                                            && tys.is_option_adt(*adt)
-                                            && body.locals[l.index()].ty == body.result =>
+                                        } if tys.is_option_adt(*adt)
+                                            && ((result_is_option && l_ty == body.result)
+                                                || Some(l_ty) == result_ok_option_ty) =>
                                         {
                                             true
                                         }
@@ -282,9 +303,9 @@ pub(crate) fn check_linear_abandon_paths(module: &Module) -> Result<(), CheckErr
                 return false;
             };
             match value {
-                Operand::Move(p) | Operand::Copy(p) => {
-                    p.as_local().is_some_and(|l| out.contains(&l))
-                }
+                Operand::Move(p) | Operand::Copy(p) => p
+                    .as_local()
+                    .is_some_and(|l| body.locals[l.index()].ty == body.result && out.contains(&l)),
                 Operand::Const(_) | Operand::Pooled(_) => false,
             }
         };

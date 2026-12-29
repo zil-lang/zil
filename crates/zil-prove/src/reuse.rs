@@ -27,7 +27,7 @@
 //!      target `pointer_width`.
 
 use crate::lean_comparator::{LeanProofReceipt, live_lean_version};
-use crate::ledger::ObligationStatus;
+use crate::ledger::{ObligationStatus, ProofPolicy};
 use crate::protocol::{
     collect_host_written_scopes, compute_may_suspend_fns, extract_domain_read_footprint,
 };
@@ -61,7 +61,9 @@ pub const PROOF_CACHE_ABI_VERSION: u32 = 1;
 /// Proof kernel & semantic Alethe/Lean checker version; bumped when verification rules change.
 pub const PROOF_KERNEL_VERSION: u32 = 1;
 /// SMT / Typed Logic IR encoder version; bumped when VC encoding semantics change.
-pub const PROOF_ENCODER_VERSION: u32 = 1;
+pub const PROOF_ENCODER_VERSION: u32 = 6;
+/// Formal language / specification semantic version; bumped whenever proof semantics change.
+pub const PROOF_SEMANTIC_VERSION: u32 = 6;
 
 const WIRE_MAGIC: &[u8; 12] = b"ZILP_CACHE\0\0";
 const WIRE_TAG_ALETHE: u8 = 1;
@@ -162,6 +164,7 @@ impl ProofCacheKey {
         let mut b = FingerprintBuilder::new();
         fp_write_str(&mut b, "zil.prove.cache_key.v1");
         fp_write_u32(&mut b, PROOF_CACHE_ABI_VERSION);
+        fp_write_u32(&mut b, PROOF_SEMANTIC_VERSION);
         fp_write_str(&mut b, &goal.owner_def);
         fp_write_str(&mut b, &goal.program_point);
         fp_write_str(&mut b, &goal.obligation_kind);
@@ -184,6 +187,31 @@ impl ProofCacheKey {
         fp_write_fp(&mut b, base.0);
         fp_write_str(&mut b, ctx.solver.name());
         fp_write_bool(&mut b, ctx.strict);
+        Self(b.digest())
+    }
+
+    /// Derives a complete v3 content key binding [`ProofPolicy`], optional `#spec` `block_id`,
+    /// pointer width, bound proposition + dependency slice fingerprint, kernel/encoder/semantic
+    /// versions, and strictness — NEVER packing unrelated workspace files into the key.
+    pub fn from_goal_context_and_policy(
+        goal: &ProofGoalKey,
+        ctx: &ProofValueContext,
+        policy: ProofPolicy,
+        block_id: Option<usize>,
+    ) -> Self {
+        let base = Self::from_goal_and_context(goal, ctx);
+        let mut b = FingerprintBuilder::new();
+        fp_write_str(&mut b, "zil.prove.cache_key.v3");
+        fp_write_fp(&mut b, base.0);
+        fp_write_str(&mut b, policy.as_str());
+        fp_write_bool(&mut b, ctx.strict || policy.is_strict());
+        match block_id {
+            Some(id) => {
+                b.update(&[1]);
+                b.update(&(id as u64).to_le_bytes());
+            }
+            None => b.update(&[0]),
+        }
         Self(b.digest())
     }
 }
@@ -225,11 +253,27 @@ pub enum CachedProofArtifact {
         solver_version: String,
         vacuity: VacuityStatus,
     },
-    /// Independently re-verifiable external Lean 4 proof receipt.
+    /// External Lean 4 proof receipt.
+    ///
+    /// Soundness rule: same-process [`SessionProofCache`] may replay receipts produced by this
+    /// process's own live `lean` execution, whereas untrusted cross-process disk caches MUST
+    /// NEVER trust a persisted receipt's `exit_code` / `used_axioms` without re-invoking the
+    /// live `lean` binary.
     LeanExternal {
         receipt: LeanProofReceipt,
         lean_version: String,
     },
+}
+
+impl CachedProofArtifact {
+    /// Returns `true` ONLY for artifacts that contain a self-contained proof object checked
+    /// step-by-step in-process against the live VC (i.e. `AletheProof`).
+    ///
+    /// Returns `false` for `SmtTrusted` (never persisted) AND `LeanExternal` (cross-process
+    /// disk receipts cannot be trusted on `exit_code`/digest alone without re-running `lean`).
+    pub const fn is_disk_replayable_without_live_recheck(&self) -> bool {
+        matches!(self, Self::AletheProof { .. })
+    }
 }
 
 /// Error returned by the deterministic cross-process replay wire codec.
@@ -1288,6 +1332,8 @@ pub fn compute_law_dependency_slice(
             law.proof.clone()
         },
         body_expr: None,
+        is_public: law.is_public,
+        origin: law.origin.clone(),
         span: law.span,
     };
     let mut slice =
@@ -2698,6 +2744,103 @@ pub fn fp_ir_fn_body(func: &Function, ir: &IrModule) -> Fingerprint {
     b.digest()
 }
 
+/// Deterministic, span-free, nominal-id-independent, and **alpha-invariant** structural Body IR
+/// fingerprint for contract semantic dependency closure.
+///
+/// Identical to [`fp_ir_fn_body`] except local/parameter source names (`ld.name`) are omitted so
+/// benign parameter or local variable renaming inside a helper preserves the exact same
+/// fingerprint while ANY change to signature, concrete type instantiations, checked operations,
+/// conversions, traps, assertions, constants, control flow, or callee identities alters it.
+pub fn fp_ir_fn_semantics_alpha_free(func: &Function, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.fn_semantics_alpha_free.v1");
+    fp_write_fp(&mut b, fp_ir_fn_sig(func, ir));
+    fp_write_u32(&mut b, func.body.param_count);
+    fp_write_u64(&mut b, func.body.locals.len() as u64);
+    for ld in &func.body.locals {
+        encode_ty(
+            &mut b,
+            ld.ty,
+            ir,
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+        );
+    }
+    fp_write_u64(&mut b, func.body.captures.len() as u64);
+    for &c in &func.body.captures {
+        encode_ty(&mut b, c, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    }
+    fp_write_bool(&mut b, func.body.closure.is_some());
+    if let Some(cid) = func.body.closure {
+        encode_closure_id(&mut b, cid, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    }
+    encode_ty(
+        &mut b,
+        func.body.result,
+        ir,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    );
+    fp_write_u64(&mut b, func.body.param_env.copy_params.len() as u64);
+    for &cp in &func.body.param_env.copy_params {
+        fp_write_bool(&mut b, cp);
+    }
+    fp_write_u64(&mut b, func.body.drop_flags.len() as u64);
+    for df in &func.body.drop_flags {
+        fp_write_u32(&mut b, df.flag.0);
+        encode_place(&mut b, &df.place, ir);
+    }
+    fp_write_u64(&mut b, func.body.blocks.len() as u64);
+    for blk in &func.body.blocks {
+        fp_write_u64(&mut b, blk.instructions.len() as u64);
+        for inst in &blk.instructions {
+            encode_inst_kind(&mut b, &inst.kind, ir);
+        }
+        encode_terminator(&mut b, &blk.terminator, ir);
+    }
+    b.digest()
+}
+
+pub(crate) fn fp_adt_def_structural(adt_id: AdtId, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.adt_def.v1");
+    encode_adt_def(
+        &mut b,
+        adt_id,
+        ir.tys.adt(adt_id),
+        ir,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    );
+    b.digest()
+}
+
+pub(crate) fn fp_foreign_decl_structural(fd: &ForeignDecl, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.foreign_decl.v1");
+    encode_foreign_decl(&mut b, fd, ir);
+    b.digest()
+}
+
+pub(crate) fn fp_dyn_def_structural(did: DynId, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.dyn_def.v1");
+    encode_dyn_id(&mut b, did, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    b.digest()
+}
+
+pub(crate) fn fp_ty_structural_pub(ty: TyId, ir: &IrModule) -> Fingerprint {
+    fp_ty_structural(ty, ir)
+}
+
+pub(crate) fn collect_adts_in_ty_pub(ty: TyId, ir: &IrModule, out: &mut BTreeSet<AdtId>) {
+    collect_adts_in_ty(ty, ir, out, &mut BTreeSet::new());
+}
+
+pub(crate) fn collect_dyns_in_ty_pub(ty: TyId, ir: &IrModule, out: &mut BTreeSet<DynId>) {
+    collect_dyns_in_ty(ty, ir, out, &mut BTreeSet::new());
+}
+
 fn fp_dyn_impl(di: &DynImpl, ir: &IrModule) -> Fingerprint {
     let mut b = FingerprintBuilder::new();
     fp_write_str(&mut b, "zil.dep.ir.dyn_impl.v1");
@@ -3916,7 +4059,7 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
         }
         FormalExpr::Int(v) => {
             fp_write_u32(b, 1);
-            b.update(&v.to_le_bytes());
+            fp_write_str(b, &v.to_string());
         }
         FormalExpr::Str(s) => {
             fp_write_u32(b, 2);
@@ -3938,6 +4081,8 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
                 match op {
                     FormalUnOp::Not => 0,
                     FormalUnOp::Neg => 1,
+                    FormalUnOp::WrappingNeg => 2,
+                    FormalUnOp::BitNot => 3,
                 },
             );
             encode_formal_expr(b, expr);
@@ -3963,10 +4108,23 @@ fn encode_formal_expr(b: &mut FingerprintBuilder, e: &FormalExpr) {
                     FormalBinOp::Or => 13,
                     FormalBinOp::Implies => 14,
                     FormalBinOp::Iff => 15,
+                    FormalBinOp::WrappingAdd => 16,
+                    FormalBinOp::WrappingSub => 17,
+                    FormalBinOp::WrappingMul => 18,
+                    FormalBinOp::BitAnd => 19,
+                    FormalBinOp::BitOr => 20,
+                    FormalBinOp::BitXor => 21,
+                    FormalBinOp::Shl => 22,
+                    FormalBinOp::Shr => 23,
                 },
             );
             encode_formal_expr(b, lhs);
             encode_formal_expr(b, rhs);
+        }
+        FormalExpr::Cast { expr, ty } => {
+            fp_write_u32(b, 20);
+            encode_formal_expr(b, expr);
+            fp_write_str(b, ty);
         }
         FormalExpr::If {
             cond,
@@ -4232,6 +4390,11 @@ fn encode_formal_clause(b: &mut FingerprintBuilder, cl: &FormalClause) {
             fp_write_u32(b, 14);
             fp_write_proof_steps(b, steps);
         }
+        FormalClause::Terminates => fp_write_u32(b, 15),
+        FormalClause::Modifies(e) => {
+            fp_write_u32(b, 16);
+            encode_formal_expr(b, e);
+        }
     }
 }
 
@@ -4334,6 +4497,7 @@ fn collect_expr_names(e: &FormalExpr, out: &mut BTreeSet<String>) {
             }
         }
         FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
         | FormalExpr::Field { base: expr, .. }
         | FormalExpr::Deref(expr)
         | FormalExpr::Old(expr)
@@ -4447,6 +4611,7 @@ fn collect_clause_names(
         | FormalClause::Invariant(e)
         | FormalClause::Decreases(e)
         | FormalClause::Stable(e)
+        | FormalClause::Modifies(e)
         | FormalClause::GhostLet { value: e, .. }
         | FormalClause::GhostVar { value: e, .. } => collect_expr_names(e, expr_refs),
         FormalClause::After(a) => {
@@ -4463,6 +4628,7 @@ fn collect_clause_names(
         FormalClause::NoTrap
         | FormalClause::NoAlloc
         | FormalClause::NoOom
+        | FormalClause::Terminates
         | FormalClause::Reason(_) => {}
     }
 }
@@ -4766,5 +4932,89 @@ mod tests {
             "cross-process hits MUST set in_memory_trusted = false"
         );
         assert!(matches!(art, CachedProofArtifact::AletheProof { .. }));
+    }
+
+    #[test]
+    fn v3_cache_key_binds_policy_block_id_and_rejects_unverified_disk_lean() {
+        let base_ctx = ProofValueContext {
+            canonical_vc_fp: Fingerprint::of(b"vc_v3"),
+            premise_fp: Fingerprint::of(b"prem_v3"),
+            pointer_width: 64,
+            solver: SmtSolver::Cvc5,
+            strict: true,
+            kernel_version: PROOF_KERNEL_VERSION,
+            encoder_version: PROOF_ENCODER_VERSION,
+            dependency_slice_fp: Fingerprint::of(b"slice_v3"),
+        };
+        let goal = sample_goal("fn_math", "ensures_0");
+        let k_smt_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::Smt,
+            Some(0),
+        );
+        let k_strict_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            Some(0),
+        );
+        let k_lean_b0 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictLean,
+            Some(0),
+        );
+        let k_strict_b1 = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            Some(1),
+        );
+        let k_strict_none = ProofCacheKey::from_goal_context_and_policy(
+            &goal,
+            &base_ctx,
+            ProofPolicy::StrictHybrid,
+            None,
+        );
+        assert_ne!(k_smt_b0, k_strict_b0, "policy change must invalidate key");
+        assert_ne!(
+            k_strict_b0, k_lean_b0,
+            "StrictHybrid vs StrictLean must differ"
+        );
+        assert_ne!(
+            k_strict_b0, k_strict_b1,
+            "block_id change must invalidate key"
+        );
+        assert_ne!(
+            k_strict_b0, k_strict_none,
+            "Some(0) vs None block_id must differ"
+        );
+
+        let alethe = CachedProofArtifact::AletheProof {
+            proof_text: "unsat".to_owned(),
+            expected_asserts_fp: Fingerprint::of(b"a"),
+            retried_no_arith_rewrite: false,
+        };
+        let smt_trusted = CachedProofArtifact::SmtTrusted {
+            solver: SmtSolver::Z3,
+            solver_version: "Z3".to_owned(),
+            vacuity: VacuityStatus::Satisfiable,
+        };
+        let lean_ext = CachedProofArtifact::LeanExternal {
+            receipt: LeanProofReceipt {
+                theorem_name: "t".to_owned(),
+                checked_statement: "theorem t : True".to_owned(),
+                checked_defs_fp: "00".to_owned(),
+                checked_file_sha256: "11".to_owned(),
+                used_axioms: Vec::new(),
+                exit_code: 0,
+                executed_lean_binary: true,
+            },
+            lean_version: "Lean 4".to_owned(),
+        };
+        assert!(alethe.is_disk_replayable_without_live_recheck());
+        assert!(!smt_trusted.is_disk_replayable_without_live_recheck());
+        assert!(!lean_ext.is_disk_replayable_without_live_recheck());
     }
 }

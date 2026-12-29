@@ -48,6 +48,10 @@ pub(super) fn subst_formal_expr(
             op: *op,
             expr: Box::new(subst_formal_expr(expr, subst)),
         },
+        FormalExpr::Cast { expr, ty } => FormalExpr::Cast {
+            expr: Box::new(subst_formal_expr(expr, subst)),
+            ty: ty.clone(),
+        },
         FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
             op: *op,
             lhs: Box::new(subst_formal_expr(lhs, subst)),
@@ -169,11 +173,7 @@ pub(super) fn eval_elem_pred_expr(
 ) -> Option<String> {
     match expr {
         FormalExpr::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
-        FormalExpr::Int(v) => Some(if *v < 0 {
-            format!("(- {})", v.unsigned_abs())
-        } else {
-            v.to_string()
-        }),
+        FormalExpr::Int(v) => Some(v.to_smt_str()),
         FormalExpr::Ident(n) if n == elem_var => {
             decls
                 .entry("__elem".to_owned())
@@ -189,32 +189,42 @@ pub(super) fn eval_elem_pred_expr(
         FormalExpr::Deref(inner) => eval_elem_pred_expr(inner, elem_var, entry_env, ir, decls),
         FormalExpr::Unary { op, expr } => {
             let inner = eval_elem_pred_expr(expr, elem_var, entry_env, ir, decls)?;
-            Some(match op {
-                zil_syntax::formal::FormalUnOp::Not => format!("(not {inner})"),
-                zil_syntax::formal::FormalUnOp::Neg => format!("(- {inner})"),
-            })
+            match op {
+                zil_syntax::formal::FormalUnOp::Not => Some(format!("(not {inner})")),
+                zil_syntax::formal::FormalUnOp::Neg => Some(format!("(- {inner})")),
+                zil_syntax::formal::FormalUnOp::WrappingNeg
+                | zil_syntax::formal::FormalUnOp::BitNot => None,
+            }
         }
         FormalExpr::Binary { op, lhs, rhs } => {
             let l = eval_elem_pred_expr(lhs, elem_var, entry_env, ir, decls)?;
             let r = eval_elem_pred_expr(rhs, elem_var, entry_env, ir, decls)?;
-            Some(match op {
-                FormalBinOp::Add => format!("(+ {l} {r})"),
-                FormalBinOp::Sub => format!("(- {l} {r})"),
-                FormalBinOp::Mul => format!("(* {l} {r})"),
-                FormalBinOp::Div => crate::smt::smt_trunc_div(&l, &r),
-                FormalBinOp::Mod => crate::smt::smt_trunc_rem(&l, &r),
-                FormalBinOp::Eq => format!("(= {l} {r})"),
-                FormalBinOp::Ne => format!("(not (= {l} {r}))"),
-                FormalBinOp::Lt => format!("(< {l} {r})"),
-                FormalBinOp::Le => format!("(<= {l} {r})"),
-                FormalBinOp::Gt => format!("(> {l} {r})"),
-                FormalBinOp::Ge => format!("(>= {l} {r})"),
-                FormalBinOp::And => format!("(and {l} {r})"),
-                FormalBinOp::Or => format!("(or {l} {r})"),
-                FormalBinOp::Implies => format!("(=> {l} {r})"),
-                FormalBinOp::Iff => format!("(= {l} {r})"),
-                FormalBinOp::Concat => format!("(seq.++ {l} {r})"),
-            })
+            match op {
+                FormalBinOp::Add => Some(format!("(+ {l} {r})")),
+                FormalBinOp::Sub => Some(format!("(- {l} {r})")),
+                FormalBinOp::Mul => Some(format!("(* {l} {r})")),
+                FormalBinOp::Div => Some(crate::smt::smt_trunc_div(&l, &r)),
+                FormalBinOp::Mod => Some(crate::smt::smt_trunc_rem(&l, &r)),
+                FormalBinOp::Eq => Some(format!("(= {l} {r})")),
+                FormalBinOp::Ne => Some(format!("(not (= {l} {r}))")),
+                FormalBinOp::Lt => Some(format!("(< {l} {r})")),
+                FormalBinOp::Le => Some(format!("(<= {l} {r})")),
+                FormalBinOp::Gt => Some(format!("(> {l} {r})")),
+                FormalBinOp::Ge => Some(format!("(>= {l} {r})")),
+                FormalBinOp::And => Some(format!("(and {l} {r})")),
+                FormalBinOp::Or => Some(format!("(or {l} {r})")),
+                FormalBinOp::Implies => Some(format!("(=> {l} {r})")),
+                FormalBinOp::Iff => Some(format!("(= {l} {r})")),
+                FormalBinOp::Concat => Some(format!("(seq.++ {l} {r})")),
+                FormalBinOp::WrappingAdd
+                | FormalBinOp::WrappingSub
+                | FormalBinOp::WrappingMul
+                | FormalBinOp::BitAnd
+                | FormalBinOp::BitOr
+                | FormalBinOp::BitXor
+                | FormalBinOp::Shl
+                | FormalBinOp::Shr => None,
+            }
         }
         FormalExpr::Call { callee, args }
             if args
@@ -611,5 +621,15 @@ pub(super) fn formal_expr_path_string(e: &FormalExpr) -> Option<String> {
         }
         FormalExpr::Deref(inner) | FormalExpr::Old(inner) => formal_expr_path_string(inner),
         _ => None,
+    }
+}
+
+/// Extracts the underlying scope/field path for any `stable O` expression, including
+/// `xs[0]` -> `xs`, `catalog.items[0]` -> `catalog.items`, `xs.len()` -> `xs`.
+pub(super) fn formal_expr_base_path(e: &FormalExpr) -> Option<String> {
+    match e {
+        FormalExpr::Index { base, .. } => formal_expr_base_path(base),
+        FormalExpr::MethodCall { receiver, .. } => formal_expr_base_path(receiver),
+        other => formal_expr_path_string(other),
     }
 }

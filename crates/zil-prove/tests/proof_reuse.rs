@@ -846,7 +846,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
     let opts = strict_cvc5_opts();
 
     let src_v1 = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x + 1
 }
 
@@ -874,7 +874,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
 
     // Edit unfolded `#model fn bump` body to `x + 2`: `bump_gt` MUST solve fresh, `indep_lem` MUST replay!
     let src_v2 = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x + 2
 }
 
@@ -904,7 +904,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
 
     // Break unfolded `#model fn bump` body to `x - 1`: `bump_gt` MUST FAIL (never falsely replay)!
     let src_bad = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x - 1
 }
 
@@ -1133,8 +1133,8 @@ fn gate5_changing_stable_scope_invalidates_and_rejects() {
     let r1 = prove_module_with_cache("g5", &verified, &ast1, src_ok, &[], &opts, Some(&cache));
     assert_eq!(
         r1.verdict(),
-        ProveVerdict::Proved,
-        "stable reader should pass: {:?}",
+        ProveVerdict::ProvedWithAssumptions,
+        "stable reader relies on unclosed stability assumption -> ProvedWithAssumptions: {:?}",
         r1.trust_ledger.failures
     );
     let reader_slice_1 = r1
@@ -2699,8 +2699,8 @@ extern "C" fn c_check(n: usize) -> i64;
     );
     assert_eq!(
         rf32.verdict(),
-        ProveVerdict::Proved,
-        "extern C usize <= u32::MAX precondition must hold at 32-bit: {:?}",
+        ProveVerdict::ProvedWithAssumptions,
+        "extern C usize <= u32::MAX precondition relies on FFI assumption -> ProvedWithAssumptions: {:?}",
         rf32.trust_ledger.failures
     );
     let rf64 = prove_module_with_cache(
@@ -3410,7 +3410,9 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
             generics: Vec::new(),
             params: vec![("x".to_owned(), "i64".to_owned())],
             return_ty: Some("i64".to_owned()),
-            body: Some(FormalExpr::Int(1)),
+            body: Some(FormalExpr::Int(zil_syntax::formal::FormalInt::from_i64(1))),
+            is_public: false,
+            origin: zil_syntax::formal::FormalOrigin::Inline,
             span: sp,
         }],
         method_specs: Vec::new(),
@@ -3492,7 +3494,8 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
 
     // Editing reachable `trait_contracts` MUST invalidate!
     let mut spec45_tc = spec45_base.clone();
-    spec45_tc.trait_contracts[0].models[0].body = Some(FormalExpr::Int(2));
+    spec45_tc.trait_contracts[0].models[0].body =
+        Some(FormalExpr::Int(zil_syntax::formal::FormalInt::from_i64(2)));
     let tc45 = compute_fn_dependency_slice(
         &dyn_ir.functions[0],
         dyn_ir,

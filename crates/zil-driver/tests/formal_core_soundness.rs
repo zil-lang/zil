@@ -256,7 +256,7 @@ pub fn main() -> i64 { return 0; }
             "suspend_direct_stable",
             src_direct,
             "#spec scan { stable catalog.value\n ensures result == catalog.value }",
-            ProveVerdict::Proved,
+            ProveVerdict::ProvedWithAssumptions,
             true,
         ),
         (
@@ -270,7 +270,7 @@ pub fn main() -> i64 { return 0; }
             "suspend_implicit_stable",
             src_implicit,
             "#spec scan { stable catalog.value\n ensures catalog.value == old(catalog.value) }",
-            ProveVerdict::Proved,
+            ProveVerdict::ProvedWithAssumptions,
             true,
         ),
         (
@@ -284,7 +284,7 @@ pub fn main() -> i64 { return 0; }
             "suspend_post_stable",
             src_post,
             "#spec scan { stable catalog.value\n ensures result == old(catalog.value) }",
-            ProveVerdict::Proved,
+            ProveVerdict::ProvedWithAssumptions,
             true,
         ),
         (
@@ -377,7 +377,10 @@ pub fn main() -> i64 { return 0; }
         ),
         &opts_cvc5_strict(),
     );
-    assert_eq!(rep_stable.verdict(), Some(ProveVerdict::Proved));
+    assert_eq!(
+        rep_stable.verdict(),
+        Some(ProveVerdict::ProvedWithAssumptions)
+    );
 }
 
 #[test]
@@ -692,8 +695,8 @@ pub fn main() -> i64 { return 0; }
     let rep_ax = prove_source("axiom_disclosed", src_ax, None, &opts_cvc5_strict());
     assert_eq!(
         rep_ax.verdict(),
-        Some(ProveVerdict::Proved),
-        "axiom_disclosed failed: diags={:?} failures={:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "axiom_disclosed relies on #axiom -> ProvedWithAssumptions: diags={:?} failures={:?}",
         rep_ax.diagnostics,
         rep_ax.proved.as_ref().map(|p| &p.trust_ledger.failures)
     );
@@ -739,7 +742,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "loop_with_call_cond",
                 clause: "spec_clause::loop_with_call_cond::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -825,7 +828,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "straight_line",
                 clause: "spec_clause::straight_line::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
         let rep2 = prove_source(
@@ -841,7 +844,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "in_loop",
                 clause: "spec_clause::in_loop::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -874,7 +877,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "via_alias",
                 clause: "spec_clause::via_alias::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -941,7 +944,7 @@ pub fn main() -> i64 { return 0; }
             owner: "wait_loop",
             clause: "spec_clause::wait_loop::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 }
@@ -1149,8 +1152,8 @@ pub fn main() -> i64 { return a.call_abs(5); }
     let rep = prove_path(&entry, &opts_z3());
     assert_eq!(
         rep.verdict(),
-        Some(ProveVerdict::Proved),
-        "imported module extern \"C\" #spec must resolve cleanly (not Incomplete): diags={:?} obs={:?}",
+        Some(ProveVerdict::ProvedWithAssumptions),
+        "imported module extern \"C\" #spec relies on FFI assumption -> ProvedWithAssumptions (not Incomplete): diags={:?} obs={:?}",
         rep.diagnostics,
         rep.proved.as_ref().map(|p| &p.trust_ledger.obligations)
     );
@@ -1436,7 +1439,7 @@ pub fn main() -> i64 { return 0; }
             owner: "Holder::clobber_xs",
             clause: "spec_clause::Holder.clobber_xs::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 
@@ -1604,7 +1607,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: FailureKind::CandidateCounterexample,
                 }],
             );
         }
@@ -1646,7 +1649,7 @@ pub fn main() -> i64 { return 0; }
             owner: "Holder2::check_xs",
             clause: "spec_clause::Holder2.check_xs::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 
@@ -1766,11 +1769,17 @@ pub fn loop_indexed_ref_call(a: [i64; 2], n: i64) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        for fn_name in [
-            "mutate_struct_elem",
-            "distinct_struct_elem_fields",
-            "borrow_struct_elem_field",
-            "loop_indexed_ref_call",
+        for (fn_name, expected_kind) in [
+            ("mutate_struct_elem", FailureKind::Counterexample),
+            ("distinct_struct_elem_fields", FailureKind::Counterexample),
+            (
+                "borrow_struct_elem_field",
+                FailureKind::CandidateCounterexample,
+            ),
+            (
+                "loop_indexed_ref_call",
+                FailureKind::CandidateCounterexample,
+            ),
         ] {
             let rep = prove_source(
                 fn_name,
@@ -1786,7 +1795,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: expected_kind,
                 }],
             );
         }
@@ -1836,10 +1845,16 @@ pub fn loop_wrapped_scope_ptr<@r>(c: Cell2@r, n: i64) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        for fn_name in [
-            "two_scope_ptrs_callee",
-            "two_scope_ptrs_direct",
-            "loop_wrapped_scope_ptr",
+        for (fn_name, expected_kind) in [
+            (
+                "two_scope_ptrs_callee",
+                FailureKind::CandidateCounterexample,
+            ),
+            ("two_scope_ptrs_direct", FailureKind::Counterexample),
+            (
+                "loop_wrapped_scope_ptr",
+                FailureKind::CandidateCounterexample,
+            ),
         ] {
             let rep = prove_source(
                 fn_name,
@@ -1855,7 +1870,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: expected_kind,
                 }],
             );
         }
@@ -1930,8 +1945,202 @@ pub fn main() -> i64 { return 0; }
                 owner,
                 clause,
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
+}
+
+#[test]
+fn wave_f_a_per_block_spec_isolation_closes_minimal_counterexample() {
+    // Minimal counterexample from v3 specification:
+    // Block 0 (`pub #spec probe { no_trap }`) MUST NOT inherit Block 1's private `.zilp`
+    // precondition `requires x < 2147483647`!
+    let src = r#"
+pub fn probe(x: i32) -> i32 {
+    return x + 1;
+}
+pub #spec probe {
+    no_trap
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let sidecar = r#"
+#spec probe {
+    requires x < 2147483647
+    ensures result == result
+}
+"#;
+    let rep = prove_source(
+        "minimal_counterexample_block_isolation",
+        src,
+        Some(sidecar),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep.verdict(),
+        Some(ProveVerdict::Failed),
+        "pub #spec probe {{ no_trap }} MUST FAIL at x = i32::MAX despite private .zilp requires!"
+    );
+    let proved = rep.proved.as_ref().expect("proved module");
+    assert_eq!(
+        proved.policy_verdict(),
+        ProveVerdict::Refuted,
+        "policy_verdict must report Refuted for concrete overflow counterexample"
+    );
+    // Block 0's `no_trap` obligation MUST be Failed, while Block 1's `ensures_0` is verified!
+    assert!(
+        proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "spec_clause::probe::b0::no_trap"
+                && o.status == ObligationStatus::Failed),
+        "expected Failed obligation `spec_clause::probe::b0::no_trap`, got: {:?}",
+        proved.trust_ledger.obligations
+    );
+    assert!(
+        proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "spec_clause::probe::b1::ensures_0"
+                && o.status == ObligationStatus::ProvedSmtTrusted),
+        "expected independent proved `spec_clause::probe::b1::ensures_0`, got: {:?}",
+        proved.trust_ledger.obligations
+    );
+}
+
+#[test]
+fn wave_f_a_bare_requires_old_result_domain_of_definition_stable_and_nogoals() {
+    // 1. Bare `requires` block with no commitment MUST fail with SpecOrInputError / SpecError!
+    let src_id = "pub fn f(x: i64) -> i64 { return x; }\npub fn main() -> i64 { return 0; }\n";
+    let rep_bare = prove_source(
+        "bare_requires_spec_error",
+        src_id,
+        Some("#spec f { requires x > 0 }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_bare.verdict(), Some(ProveVerdict::Failed));
+    let p_bare = rep_bare.proved.as_ref().expect("proved module");
+    assert_eq!(p_bare.policy_verdict(), ProveVerdict::SpecError);
+    assert!(
+        p_bare
+            .trust_ledger
+            .failures
+            .iter()
+            .any(|f| f.kind == FailureKind::SpecOrInputError),
+        "bare requires must emit SpecOrInputError: {:?}",
+        p_bare.trust_ledger.failures
+    );
+
+    // 2. `old(result)` without entry param named `result` MUST fail with SpecOrInputError;
+    //    when an entry param IS named `result`, `old(result)` binds to that entry parameter!
+    let rep_bad_old = prove_source(
+        "old_result_without_param",
+        src_id,
+        Some("#spec f { ensures old(result) == x }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_bad_old.verdict(), Some(ProveVerdict::Failed));
+    let p_bad_old = rep_bad_old.proved.as_ref().expect("proved module");
+    assert_eq!(p_bad_old.policy_verdict(), ProveVerdict::SpecError);
+
+    let src_param_named_result =
+        "pub fn f(result: i64) -> i64 { return result; }\npub fn main() -> i64 { return 0; }\n";
+    let rep_ok_old = prove_source(
+        "old_result_with_param",
+        src_param_named_result,
+        Some("#spec f { ensures result == old(result) }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_ok_old.verdict(),
+        Some(ProveVerdict::Proved),
+        "old(result) with entry param named `result` should prove: {:?}",
+        rep_ok_old.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    // 3. Pre-simplification Domain of Definition D(e):
+    //    - `x % 0 == x` MUST FAIL (`D = (0 != 0) = false`)
+    //    - `x / 0 == x / 0` MUST FAIL (`D = (0 != 0) = false`)
+    //    - `false ==> x / 0 == 1` MUST PROVE (`D = true`)
+    //    - `requires x / 0 == 0; ensures true` MUST FAIL (`D(requires)` not proved)
+    let rep_mod0 = prove_source(
+        "domain_mod0_fails",
+        src_id,
+        Some("#spec f { ensures x % 0 == x }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_mod0.verdict(), Some(ProveVerdict::Failed));
+
+    let rep_div0_refl = prove_source(
+        "domain_div0_refl_fails",
+        src_id,
+        Some("#spec f { ensures x / 0 == x / 0 }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_div0_refl.verdict(), Some(ProveVerdict::Failed));
+
+    let rep_short_circuit = prove_source(
+        "domain_short_circuit_proves",
+        src_id,
+        Some("#spec f { ensures false ==> x / 0 == 1 }"),
+        &opts_z3(),
+    );
+    assert_eq!(
+        rep_short_circuit.verdict(),
+        Some(ProveVerdict::Proved),
+        "false ==> x / 0 == 1 has D(e) == true and must prove: {:?}",
+        rep_short_circuit
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+
+    let rep_req_dom = prove_source(
+        "domain_requires_div0_fails",
+        src_id,
+        Some("#spec f { requires x / 0 == 0\n ensures true }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_req_dom.verdict(), Some(ProveVerdict::Failed));
+    assert_eq!(
+        rep_req_dom.proved.as_ref().unwrap().policy_verdict(),
+        ProveVerdict::SpecError
+    );
+
+    // 4. `stable missing[0]` MUST fail at binding stage with SpecOrInputError!
+    let rep_bad_stable = prove_source(
+        "stable_missing_index_fails",
+        src_id,
+        Some("#spec f { stable missing[0]\n ensures result == x }"),
+        &opts_z3(),
+    );
+    assert_eq!(rep_bad_stable.verdict(), Some(ProveVerdict::Failed));
+    assert_eq!(
+        rep_bad_stable.proved.as_ref().unwrap().policy_verdict(),
+        ProveVerdict::SpecError
+    );
+
+    // 5. Module with 0 obligations MUST return `NoGoals` (NEVER `Proved`)!
+    let rep_empty = prove_source("zero_obligations_nogoals", src_id, None, &opts_z3());
+    assert_eq!(
+        rep_empty.verdict(),
+        Some(ProveVerdict::NoGoals),
+        "module with 0 obligations must return NoGoals, not Proved"
+    );
+
+    // 6. Cooperative `CancellationToken` returns `Cancelled`!
+    let mut cancelled_opts = opts_z3();
+    let tok = zil_driver::CancellationToken::new();
+    tok.cancel();
+    cancelled_opts.prove.cancellation = Some(tok);
+    let rep_cancel = prove_source(
+        "cancelled_token_verdict",
+        src_id,
+        Some("#spec f { ensures result == x }"),
+        &cancelled_opts,
+    );
+    assert_eq!(rep_cancel.verdict(), Some(ProveVerdict::Cancelled));
 }
