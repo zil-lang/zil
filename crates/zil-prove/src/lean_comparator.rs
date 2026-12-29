@@ -283,7 +283,11 @@ fn try_render_lean_type(
         .strip_prefix("Seq<")
         .and_then(|s| s.strip_suffix('>'))
         .or_else(|| t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')))
-        .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .or_else(|| {
+            t.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .filter(|inner| !inner.contains(';'))
+        })
     {
         let (inner_lean, _) = try_render_lean_type(inner, pw, allow_custom_ident)?;
         let wrapped = if inner_lean.contains(' ') {
@@ -1285,6 +1289,7 @@ pub fn export_lean_module_with_width(
             &lemma.requires,
             &lemma.ensures,
             &spec.models,
+            None,
             pw,
         )?;
         let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures, &model_param_ranges);
@@ -1922,6 +1927,8 @@ pub fn export_lean_module_for_strict(
     let model_param_ranges = build_model_param_ranges(&valid_models, pw);
     let mut used_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
+    let ir_mod = verified.map(VerifiedModule::module);
+
     // 1. Export `#lemma`s
     for lemma in &spec.lemmas {
         let root_ob = format!("lemma::{}", lemma.name);
@@ -1957,6 +1964,7 @@ pub fn export_lean_module_for_strict(
             &lemma.requires,
             &lemma.ensures,
             &valid_models,
+            ir_mod,
             pw,
         ) {
             result.skipped_unsupported.push((root_ob, reason));
@@ -2017,6 +2025,7 @@ pub fn export_lean_module_for_strict(
             &[],
             std::slice::from_ref(&law.prop),
             &valid_models,
+            ir_mod,
             pw,
         ) {
             result.skipped_unsupported.push((root_ob, reason));
@@ -2048,7 +2057,6 @@ pub fn export_lean_module_for_strict(
     }
 
     // 3. Export supported pure loop-free Body-IR `#spec` clauses (`ensures` & `no_trap`)
-    let ir_mod = verified.map(VerifiedModule::module);
     for sp in &spec.specs {
         let target_display = sp.target.join(".");
         let mut requires: Vec<FormalExpr> = Vec::new();
@@ -2271,6 +2279,7 @@ pub fn export_lean_module_for_strict(
                 &requires,
                 std::slice::from_ref(&combined_goal),
                 &valid_models,
+                Some(ir),
                 pw,
             ) {
                 result.skipped_unsupported.push((root_ob, reason));
