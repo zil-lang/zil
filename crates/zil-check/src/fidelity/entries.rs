@@ -314,16 +314,16 @@ fn classify_wasm_abi(
         return None;
     }
     let ret_ast = ast_fn.return_type.as_ref()?;
+    let runtime_params: Vec<&ast::Param> = ast_fn.params.iter().filter(|p| !p.ghost).collect();
     let n = func.sig.params.len();
-    if ast_fn.params.len() != n {
+    if runtime_params.len() != n {
         return None;
     }
 
     // scalar-v1: 0..=4 i32 -> i32
     if n <= 4
         && func.sig.params.iter().all(|&t| ir_is_i32(module, t))
-        && ast_fn
-            .params
+        && runtime_params
             .iter()
             .all(|p| ast_is_named_prim(&p.ty, "i32"))
         && ir_is_i32(module, func.sig.result)
@@ -337,7 +337,7 @@ fn classify_wasm_abi(
     // bytes-v1: ([u8]^) -> bool
     if n == 1
         && ir_is_readonly_u8_slice(module, func.sig.params[0])
-        && ast_is_readonly_u8_slice(&ast_fn.params[0].ty)
+        && ast_is_readonly_u8_slice(&runtime_params[0].ty)
         && ir_is_bool(module, func.sig.result)
         && ast_is_named_prim(ret_ast, "bool")
     {
@@ -440,9 +440,10 @@ pub fn verify_fidelity_and_entries(
                 reason: "top-level source map claimed non-normal function role",
             });
         }
+        let runtime_param_count = ast_entry.func.params.iter().filter(|p| !p.ghost).count();
         if ast_entry.func.generics.is_empty()
             && ir_fn.sig.region_params == 0
-            && ir_fn.sig.params.len() != ast_entry.func.params.len()
+            && ir_fn.sig.params.len() != runtime_param_count
         {
             return Err(FidelityError {
                 function: fn_id,
