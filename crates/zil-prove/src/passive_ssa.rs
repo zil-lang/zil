@@ -1181,6 +1181,7 @@ fn eval_formal_with_domain(
     extra: &BTreeMap<String, String>,
     declared: &mut BTreeMap<String, String>,
     pointer_width: u32,
+    domain_env: &crate::domain::DomainEnv,
 ) -> Result<String, ExprError> {
     let mut ctx = FormalEvalCtx {
         cur: cur_env,
@@ -1196,7 +1197,7 @@ fn eval_formal_with_domain(
         allow_uninterpreted_calls: false,
     };
     let logic = ctx.lower_to_logic(expr)?;
-    let dom = crate::domain::domain_of_definition(&logic, &crate::domain::DomainEnv::default());
+    let dom = crate::domain::domain_of_definition(&logic, domain_env);
     let val_smt = logic.emit_smt_for_width(pointer_width);
     if crate::domain::is_trivially_true(&dom) {
         Ok(val_smt)
@@ -1257,10 +1258,9 @@ fn check_stable_yield_pre_domains(
         );
         match fctx.lower_to_logic(sexpr) {
             Ok(logic) => {
-                let dom = crate::domain::domain_of_definition(
-                    &logic,
-                    &crate::domain::DomainEnv::default(),
-                );
+                let model_dom_env =
+                    crate::domain::domain_env_for_models(&input.spec.models, input.pointer_width);
+                let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
                 if !crate::domain::is_trivially_true(&dom) {
                     let dom_smt = dom.emit_smt_for_width(input.pointer_width);
                     let concl = if cur_reach == "true" {
@@ -1366,10 +1366,9 @@ fn apply_suspend_with_stable_exprs(
         if let Ok(post_logic) = fctx.lower_to_logic(sexpr) {
             let post_smt = post_logic.emit_smt_for_width(input.pointer_width);
             if post_smt != pre_smt {
-                let dom = crate::domain::domain_of_definition(
-                    &post_logic,
-                    &crate::domain::DomainEnv::default(),
-                );
+                let model_dom_env =
+                    crate::domain::domain_env_for_models(&input.spec.models, input.pointer_width);
+                let dom = crate::domain::domain_of_definition(&post_logic, &model_dom_env);
                 let eq = format!("(= {post_smt} {pre_smt})");
                 let preserved = if crate::domain::is_trivially_true(&dom) {
                     eq
@@ -1620,6 +1619,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                     return;
                 };
                 let empty = BTreeMap::new();
+                let model_dom_env = crate::domain::domain_env_for_models(&input.spec.models, pw);
                 for chk in checks {
                     visited_inline_obs.insert(chk.obligation.clone());
                     match eval_formal_with_domain(
@@ -1631,6 +1631,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         &empty,
                         &mut ctx.declared,
                         pw,
+                        &model_dom_env,
                     ) {
                         Ok(concl_raw) => {
                             let concl = if cur_reach == "true" {
@@ -2443,6 +2444,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                     continue;
                 }
             }
+            let model_dom_env = crate::domain::domain_env_for_models(&input.spec.models, pw);
             match eval_formal_with_domain(
                 ens,
                 &exit_env,
@@ -2452,6 +2454,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 &extra,
                 &mut ctx.declared,
                 pw,
+                &model_dom_env,
             ) {
                 Ok(concl_raw) => {
                     let concl = if reach_exit == "true" {

@@ -442,10 +442,11 @@ impl<'a> UnifiedExecutor<'a> {
             if let Ok(post_logic) = fctx.lower_to_logic(sexpr) {
                 let post_smt = post_logic.emit_smt_for_width(self.opts.pointer_width);
                 if post_smt != pre_smt {
-                    let dom = crate::domain::domain_of_definition(
-                        &post_logic,
-                        &crate::domain::DomainEnv::default(),
+                    let model_dom_env = crate::domain::domain_env_for_models(
+                        &self.spec.models,
+                        self.opts.pointer_width,
                     );
+                    let dom = crate::domain::domain_of_definition(&post_logic, &model_dom_env);
                     if !crate::domain::is_trivially_true(&dom) {
                         st.facts
                             .push(dom.emit_smt_for_width(self.opts.pointer_width));
@@ -649,7 +650,9 @@ impl<'a> UnifiedExecutor<'a> {
             allow_uninterpreted_calls: false,
         };
         let logic = ctx.lower_to_logic(expr)?;
-        let dom = crate::domain::domain_of_definition(&logic, &crate::domain::DomainEnv::default());
+        let model_dom_env =
+            crate::domain::domain_env_for_models(&self.spec.models, self.opts.pointer_width);
+        let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
         let val_smt = logic.emit_smt_for_width(self.opts.pointer_width);
         if crate::domain::is_trivially_true(&dom) {
             Ok(val_smt)
@@ -973,10 +976,11 @@ impl<'a> UnifiedExecutor<'a> {
             );
             match fctx.lower_to_logic(sexpr) {
                 Ok(logic) => {
-                    let dom = crate::domain::domain_of_definition(
-                        &logic,
-                        &crate::domain::DomainEnv::default(),
+                    let model_dom_env = crate::domain::domain_env_for_models(
+                        &self.spec.models,
+                        self.opts.pointer_width,
                     );
+                    let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
                     if !crate::domain::is_trivially_true(&dom) {
                         let dom_smt = dom.emit_smt_for_width(self.opts.pointer_width);
                         self.push_vc(

@@ -1481,3 +1481,59 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boss_r2_p0_1_float_narrow_overflow_must_be_refuted_and_block_release() {
+    let dir = temp_dir("boss-r2-p0-1-f32-rel");
+    let opts = strict_hybrid_cli_opts();
+
+    let safe_src = r#"pub fn probe() -> i32 {
+    let y = f32(1.5f64);
+    return 7;
+}
+
+pub #spec probe {
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return probe();
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "probe_safe.zil", safe_src, "r2-p0-1-f32-v1");
+
+    // Boss's exact Round-2 P0-1 counterexample: `f32(1.0e40f64)` traps at runtime!
+    // Both StrictHybrid proof AND fixed-baseline release gate MUST reject it.
+    let trap_src = r#"pub fn probe() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7;
+}
+
+pub #spec probe {
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return probe();
+}
+"#;
+    let trap_path = dir.join("probe_trap.zil");
+    write_file(&trap_path, trap_src);
+    let rep_trap = prove_path(&trap_path, &opts);
+    assert_eq!(
+        rep_trap.policy_verdict(),
+        Some(ProveVerdict::Refuted),
+        "Boss P0-1 `f32(1.0e40f64)` MUST be Refuted under StrictHybrid, got {:?}",
+        rep_trap.policy_verdict()
+    );
+    let view_trap = CandidateReleaseView::from_proved_module(rep_trap.proved.as_ref().unwrap(), 64);
+    let rec_trap = reconcile_release_set(&baseline, &view_trap, true);
+    assert!(
+        !rec_trap.authorized,
+        "Boss P0-1 `f32(1.0e40f64)` MUST NEVER be authorized by fixed release baseline!"
+    );
+    assert_eq!(rec_trap.local_verdict, ProveVerdict::Refuted);
+
+    let _ = fs::remove_dir_all(&dir);
+}

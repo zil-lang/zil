@@ -2650,10 +2650,8 @@ pub fn verify_module_unified_spec_with_cache(
                 };
                 match ctx.lower_to_logic(req) {
                     Ok(logic_req) => {
-                        let dom = crate::domain::domain_of_definition(
-                            &logic_req,
-                            &crate::domain::DomainEnv::default(),
-                        );
+                        let model_dom_env = crate::domain::domain_env_for_models(&spec.models, pw);
+                        let dom = crate::domain::domain_of_definition(&logic_req, &model_dom_env);
                         if !crate::domain::is_trivially_true(&dom) {
                             let dom_smt = dom.emit_smt_for_width(pw);
                             let mut hyps = init_st.env.type_domain_hyps();
@@ -2786,10 +2784,10 @@ pub fn verify_module_unified_spec_with_cache(
                 match ctx.lower_to_logic(sexpr) {
                     Ok(logic_stable) => {
                         if !fn_may_suspend {
-                            let dom = crate::domain::domain_of_definition(
-                                &logic_stable,
-                                &crate::domain::DomainEnv::default(),
-                            );
+                            let model_dom_env =
+                                crate::domain::domain_env_for_models(&spec.models, pw);
+                            let dom =
+                                crate::domain::domain_of_definition(&logic_stable, &model_dom_env);
                             if !crate::domain::is_trivially_true(&dom) {
                                 let dom_smt = dom.emit_smt_for_width(pw);
                                 let mut hyps = init_st.env.type_domain_hyps();
