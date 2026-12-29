@@ -198,6 +198,24 @@ struct ProtocolBinding {
     guard_cb_params: BTreeSet<Local>,
 }
 
+/// Declaration-ordered entry-phase `#spec` clauses (`requires`, `let`/`ghost let`, `ghost var`).
+enum EntrySpecClause {
+    Requires {
+        req_idx: usize,
+        expr: FormalExpr,
+    },
+    GhostLet {
+        let_idx: usize,
+        name: String,
+        value: FormalExpr,
+    },
+    GhostVar {
+        var_idx: usize,
+        name: String,
+        value: FormalExpr,
+    },
+}
+
 /// Isolated obligations for ONE `#spec` block (or inline-only / bounded-only work item)
 /// on a Body-IR `Function` (`FuncId`), verified in its own independent symbolic pass (v3).
 #[derive(Default)]
@@ -205,11 +223,13 @@ struct FnWorkItem {
     block_id: Option<usize>,
     is_multi_block: bool,
     requires: Vec<FormalExpr>,
+    entry_clauses: Vec<EntrySpecClause>,
     ensures: Vec<(String, FormalExpr)>, // (obligation_name, expr)
     ensures_cancel: Vec<(String, FormalExpr)>,
     stable_exprs: Vec<FormalExpr>,
     explicit_stables: Vec<String>,
     spec_let_exprs: BTreeMap<String, FormalExpr>,
+    spec_let_bindings: BTreeMap<String, crate::expr::SpecLetBinding>,
     model_bindings: Vec<SpecModelBinding>,
     protocols: Vec<ProtocolBinding>,
     inline_records: Vec<(String, FnFormalStmtRecord, &'static str)>,
@@ -1236,177 +1256,108 @@ impl<'a> UnifiedExecutor<'a> {
                             && let Some(dl) = dest.as_local()
                             && cf.body.param_count as usize == args.len()
                         {
-                            if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first()
-                                && let Some(root) = st.env.resolve_struct_base(p)
-                                && st.env.local_adt.contains_key(&root)
-                            {
-                                let rest_args: Vec<String> =
-                                    args.iter().skip(1).map(|a| st.env.operand_smt(a)).collect();
-                                let cur_snap = st.env.clone();
-                                if let Ok(inlined) = crate::expr::inline_pure_method_guarded(
+                            let cur_snap = st.env.clone();
+                            let inline_args: Vec<crate::expr::InlineArg<'_>> = args
+                                .iter()
+                                .map(|a| crate::expr::resolve_operand_inline_arg(&cur_snap, a))
+                                .collect();
+                            if let Ok(inlined) = crate::expr::inline_pure_call_guarded(
+                                self.ir,
+                                cf,
+                                &inline_args,
+                                self.opts.pointer_width,
+                                &mut st.env.declared,
+                            ) {
+                                if inlined.normal_guard_smt != "true" {
+                                    let site_idx = blk.instructions.len() + 1;
+                                    if self.work.check_no_trap
+                                        && !self.failed_trap_sites.contains(&(bi, site_idx))
+                                    {
+                                        let ob = format!(
+                                            "no_trap::{}::bb{bi}_callee_{}_guard",
+                                            self.func.name, cf.name
+                                        );
+                                        let vc = self.make_vc(
+                                            ob.clone(),
+                                            &st,
+                                            &[],
+                                            inlined.normal_guard_smt.clone(),
+                                            true,
+                                        );
+                                        let (res, origin, goal_key) = self.check_vc_cached(
+                                            &vc,
+                                            format!("bb{bi}::callee_guard"),
+                                            "no_trap::callee_guard".to_owned(),
+                                            vc.name.clone(),
+                                            st.phase,
+                                        );
+                                        if !res.is_proved(self.opts.strict) {
+                                            self.failed_trap_sites.insert((bi, site_idx));
+                                        }
+                                        self.checked_trap_sites.insert((bi, site_idx));
+                                        self.immediate_results.push(ImmediateVcResult {
+                                            obligation_key: ob.clone(),
+                                            clause_id: ob,
+                                            phase: "no-trap-arith",
+                                            vc,
+                                            res,
+                                            origin,
+                                            goal_key,
+                                            over_approximated: st.env.over_approximated,
+                                        });
+                                    }
+                                    st.facts.push(inlined.normal_guard_smt);
+                                }
+                                st.env.local_expr.insert(dl, inlined.value_smt);
+                                handled = true;
+                            } else if let Some(inlined) =
+                                crate::passive_ssa::inline_pure_callee_recursive(
                                     self.ir,
                                     cf,
                                     &cur_snap,
-                                    root,
-                                    &rest_args,
+                                    args,
+                                    self.opts.pointer_width,
+                                    0,
                                     &mut st.env.declared,
-                                ) {
-                                    if inlined.normal_guard_smt != "true" {
-                                        let site_idx = blk.instructions.len() + 1;
-                                        if self.work.check_no_trap
-                                            && !self.failed_trap_sites.contains(&(bi, site_idx))
-                                        {
-                                            let ob = format!(
-                                                "no_trap::{}::bb{bi}_callee_{}_guard",
-                                                self.func.name, cf.name
-                                            );
-                                            let vc = self.make_vc(
-                                                ob.clone(),
-                                                &st,
-                                                &[],
-                                                inlined.normal_guard_smt.clone(),
-                                                true,
-                                            );
-                                            let (res, origin, goal_key) = self.check_vc_cached(
-                                                &vc,
-                                                format!("bb{bi}::callee_guard"),
-                                                "no_trap::callee_guard".to_owned(),
-                                                vc.name.clone(),
-                                                st.phase,
-                                            );
-                                            if !res.is_proved(self.opts.strict) {
-                                                self.failed_trap_sites.insert((bi, site_idx));
-                                            }
-                                            self.checked_trap_sites.insert((bi, site_idx));
-                                            self.immediate_results.push(ImmediateVcResult {
-                                                obligation_key: ob.clone(),
-                                                clause_id: ob,
-                                                phase: "no-trap-arith",
-                                                vc,
-                                                res,
-                                                origin,
-                                                goal_key,
-                                                over_approximated: st.env.over_approximated,
-                                            });
-                                        }
-                                        st.facts.push(inlined.normal_guard_smt);
-                                    }
-                                    st.env.local_expr.insert(dl, inlined.value_smt);
-                                    handled = true;
-                                }
-                            } else {
-                                let cur_snap = st.env.clone();
-                                if let Some(inlined) =
-                                    crate::passive_ssa::inline_pure_callee_recursive(
-                                        self.ir,
-                                        cf,
-                                        &cur_snap,
-                                        args,
-                                        self.opts.pointer_width,
-                                        0,
-                                        &mut st.env.declared,
-                                    )
-                                {
-                                    for (gi, (gtag, gsmt)) in inlined.trap_guards.iter().enumerate()
+                                )
+                            {
+                                for (gi, (gtag, gsmt)) in inlined.trap_guards.iter().enumerate() {
+                                    let site_idx = blk.instructions.len() + 1 + gi;
+                                    if self.work.check_no_trap
+                                        && !self.failed_trap_sites.contains(&(bi, site_idx))
                                     {
-                                        let site_idx = blk.instructions.len() + 1 + gi;
-                                        if self.work.check_no_trap
-                                            && !self.failed_trap_sites.contains(&(bi, site_idx))
-                                        {
-                                            let ob = format!(
-                                                "no_trap::{}::bb{bi}_callee_{}_{gtag}",
-                                                self.func.name, cf.name
-                                            );
-                                            let vc = self.make_vc(
-                                                ob.clone(),
-                                                &st,
-                                                &[],
-                                                gsmt.clone(),
-                                                true,
-                                            );
-                                            let (res, origin, goal_key) = self.check_vc_cached(
-                                                &vc,
-                                                format!("bb{bi}::callee_{gtag}"),
-                                                format!("no_trap::callee_{gtag}"),
-                                                vc.name.clone(),
-                                                st.phase,
-                                            );
-                                            if !res.is_proved(self.opts.strict) {
-                                                self.failed_trap_sites.insert((bi, site_idx));
-                                            }
-                                            self.checked_trap_sites.insert((bi, site_idx));
-                                            self.immediate_results.push(ImmediateVcResult {
-                                                obligation_key: ob.clone(),
-                                                clause_id: ob,
-                                                phase: "no-trap-arith",
-                                                vc,
-                                                res,
-                                                origin,
-                                                goal_key,
-                                                over_approximated: st.env.over_approximated,
-                                            });
+                                        let ob = format!(
+                                            "no_trap::{}::bb{bi}_callee_{}_{gtag}",
+                                            self.func.name, cf.name
+                                        );
+                                        let vc =
+                                            self.make_vc(ob.clone(), &st, &[], gsmt.clone(), true);
+                                        let (res, origin, goal_key) = self.check_vc_cached(
+                                            &vc,
+                                            format!("bb{bi}::callee_{gtag}"),
+                                            format!("no_trap::callee_{gtag}"),
+                                            vc.name.clone(),
+                                            st.phase,
+                                        );
+                                        if !res.is_proved(self.opts.strict) {
+                                            self.failed_trap_sites.insert((bi, site_idx));
                                         }
-                                        st.facts.push(gsmt.clone());
+                                        self.checked_trap_sites.insert((bi, site_idx));
+                                        self.immediate_results.push(ImmediateVcResult {
+                                            obligation_key: ob.clone(),
+                                            clause_id: ob,
+                                            phase: "no-trap-arith",
+                                            vc,
+                                            res,
+                                            origin,
+                                            goal_key,
+                                            over_approximated: st.env.over_approximated,
+                                        });
                                     }
-                                    st.env.local_expr.insert(dl, inlined.ret_smt);
-                                    handled = true;
-                                } else {
-                                    let all_args: Vec<String> =
-                                        args.iter().map(|a| st.env.operand_smt(a)).collect();
-                                    if let Ok(inlined) =
-                                        crate::expr::inline_pure_fn_guarded_for_width(
-                                            self.ir,
-                                            cf,
-                                            &all_args,
-                                            None,
-                                            self.opts.pointer_width,
-                                            &mut st.env.declared,
-                                        )
-                                    {
-                                        if inlined.normal_guard_smt != "true" {
-                                            let site_idx = blk.instructions.len() + 1;
-                                            if self.work.check_no_trap
-                                                && !self.failed_trap_sites.contains(&(bi, site_idx))
-                                            {
-                                                let ob = format!(
-                                                    "no_trap::{}::bb{bi}_callee_{}_guard",
-                                                    self.func.name, cf.name
-                                                );
-                                                let vc = self.make_vc(
-                                                    ob.clone(),
-                                                    &st,
-                                                    &[],
-                                                    inlined.normal_guard_smt.clone(),
-                                                    true,
-                                                );
-                                                let (res, origin, goal_key) = self.check_vc_cached(
-                                                    &vc,
-                                                    format!("bb{bi}::callee_guard"),
-                                                    "no_trap::callee_guard".to_owned(),
-                                                    vc.name.clone(),
-                                                    st.phase,
-                                                );
-                                                if !res.is_proved(self.opts.strict) {
-                                                    self.failed_trap_sites.insert((bi, site_idx));
-                                                }
-                                                self.checked_trap_sites.insert((bi, site_idx));
-                                                self.immediate_results.push(ImmediateVcResult {
-                                                    obligation_key: ob.clone(),
-                                                    clause_id: ob,
-                                                    phase: "no-trap-arith",
-                                                    vc,
-                                                    res,
-                                                    origin,
-                                                    goal_key,
-                                                    over_approximated: st.env.over_approximated,
-                                                });
-                                            }
-                                            st.facts.push(inlined.normal_guard_smt);
-                                        }
-                                        st.env.local_expr.insert(dl, inlined.value_smt);
-                                        handled = true;
-                                    }
+                                    st.facts.push(gsmt.clone());
                                 }
+                                st.env.local_expr.insert(dl, inlined.ret_smt);
+                                handled = true;
                             }
                         }
                         if !handled {
@@ -1772,12 +1723,22 @@ pub fn verify_module_unified_spec_with_cache(
         let mut has_no_trap = false;
         let mut explicit_stables = Vec::new();
         let mut domain_footprint_stables = Vec::new();
+        let mut req_idx = 0usize;
+        let mut let_idx = 0usize;
+        let mut var_idx = 0usize;
         let mut ensures_idx = 0usize;
         let mut cancel_idx = 0usize;
 
         for cl in &sp.clauses {
             match cl {
-                FormalClause::Requires(e) => work.requires.push(e.clone()),
+                FormalClause::Requires(e) => {
+                    work.requires.push(e.clone());
+                    work.entry_clauses.push(EntrySpecClause::Requires {
+                        req_idx,
+                        expr: e.clone(),
+                    });
+                    req_idx += 1;
+                }
                 FormalClause::Ensures(e) => {
                     work.ensures.push((
                         spec_clause_key(spec, sp, &format!("ensures_{ensures_idx}")),
@@ -1810,6 +1771,12 @@ pub fn verify_module_unified_spec_with_cache(
                 }
                 FormalClause::GhostLet { name, value } => {
                     work.spec_let_exprs.insert(name.clone(), value.clone());
+                    work.entry_clauses.push(EntrySpecClause::GhostLet {
+                        let_idx,
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                    let_idx += 1;
                     let inner = match value {
                         FormalExpr::Old(e) => e.as_ref(),
                         other => other,
@@ -1828,6 +1795,14 @@ pub fn verify_module_unified_spec_with_cache(
                             transform: tr,
                         });
                     }
+                }
+                FormalClause::GhostVar { name, value } => {
+                    work.entry_clauses.push(EntrySpecClause::GhostVar {
+                        var_idx,
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                    var_idx += 1;
                 }
                 _ => {}
             }
@@ -2437,7 +2412,7 @@ pub fn verify_module_unified_spec_with_cache(
 
     // 4. Execute THE ONE unified `UnifiedExecutor` independently PER ISOLATED WORK ITEM!
     let mut closed_host_stable_inputs: Vec<crate::protocol::ClosedHostStableInput> = Vec::new();
-    for (fi, work) in &work_items {
+    for (fi, work) in &mut work_items {
         if opts
             .cancellation
             .as_ref()
@@ -2600,13 +2575,13 @@ pub fn verify_module_unified_spec_with_cache(
             owner_slice.dependency_slice_fp = zil_base::Fingerprint::of(&h);
         }
 
-        // Helper closure to fail EVERY obligation belonging to this isolated block and record
-        // corresponding `ObservedProofGoal` entries with `owner_slice` for incremental reuse!
+        // Helper closure to fail or mark unsupported EVERY obligation belonging to this isolated
+        // block and record corresponding `ObservedProofGoal` entries for incremental reuse!
         let fail_all_block_obligations = |ledger: &mut TrustLedger,
                                           observed_goals: &mut Vec<ObservedProofGoal>,
                                           status: ObligationStatus,
                                           phase: &str,
-                                          kind: FailureKind,
+                                          kind: Option<FailureKind>,
                                           msg: &str| {
             let mut push_obs = |ob: &str, block_id: Option<usize>| {
                 ledger.record_obligation_with_block(
@@ -2617,16 +2592,18 @@ pub fn verify_module_unified_spec_with_cache(
                     None,
                     block_id,
                 );
-                ledger.failures.push(FailureRecord {
-                    obligation: ob.to_owned(),
-                    owner: Some(func.name.clone()),
-                    clause: Some(ob.to_owned()),
-                    path_id: Some("entry".to_owned()),
-                    phase: phase.to_owned(),
-                    kind,
-                    reason: msg.to_owned(),
-                    counterexample: None,
-                });
+                if let Some(fk) = kind {
+                    ledger.failures.push(FailureRecord {
+                        obligation: ob.to_owned(),
+                        owner: Some(func.name.clone()),
+                        clause: Some(ob.to_owned()),
+                        path_id: Some("entry".to_owned()),
+                        phase: phase.to_owned(),
+                        kind: fk,
+                        reason: msg.to_owned(),
+                        counterexample: None,
+                    });
+                }
                 observed_goals.push(ObservedProofGoal {
                     owner_def: owner_slice.owner_def.clone(),
                     goal_key: ProofGoalKey {
@@ -2644,28 +2621,38 @@ pub fn verify_module_unified_spec_with_cache(
                     origin: ProofOrigin::Fresh,
                 });
             };
+            let mut pushed_any = false;
             if !work.uses_unsafe_or_ffi {
                 for (ob, _) in &work.ensures {
+                    pushed_any = true;
                     push_obs(ob, work.block_id);
                 }
             }
             for (ob, _) in &work.ensures_cancel {
+                pushed_any = true;
                 push_obs(ob, work.block_id);
             }
             for ob in &work.no_trap_obs {
+                pushed_any = true;
                 push_obs(ob, work.block_id);
             }
             for pb in &work.protocols {
+                pushed_any = true;
                 push_obs(&pb.sat_obligation, work.block_id);
             }
             for ob in &expected_inline_obs {
+                pushed_any = true;
                 push_obs(ob, None);
+            }
+            if !pushed_any {
+                let fallback_ob = format!("spec_clause::{}::entry", func.name);
+                push_obs(&fallback_ob, work.block_id);
             }
         };
 
         // Build THE ONE isolated entry `SymbolicState` for this block:
-        // initializes `SymEnv`, ONLY this block's `#spec` `requires`, and this block's protocol ghosts!
-        let entry_env = SymEnv::from_function_with_width(func, ir, pw);
+        // initializes `SymEnv`, ONLY this block's `#spec` `requires`/`let`, and this block's protocol ghosts!
+        let mut entry_env = SymEnv::from_function_with_width(func, ir, pw);
         let mut param_names = BTreeMap::new();
         for (i, ld) in func
             .body
@@ -2706,120 +2693,380 @@ pub fn verify_module_unified_spec_with_cache(
             seq_len_eqs: Vec::new(),
         };
 
-        // Encode EVERY `#spec` `requires` left-to-right, proving pre-simplification `D(P_k)`
-        // under `type_domain ∧ P_1 ∧ ... ∧ P_{k-1}` BEFORE assuming `P_k` (Appendix §3.3)!
-        let mut req_encode_err: Option<ExprError> = None;
-        let mut req_domain_err: Option<String> = None;
+        // Evaluate EVERY `#spec` entry clause (`requires`, `let`/`ghost let`, `ghost var`)
+        // strictly in declaration order, checking name resolution, types, and pre-simplification
+        // Domain of Definition `D(e)` under `type_domain ∧ preceding requires` (Appendix §3.3)!
+        let mut spec_let_bindings: BTreeMap<String, crate::expr::SpecLetBinding> = BTreeMap::new();
+        let mut entry_abort: Option<(ObligationStatus, &'static str, Option<FailureKind>, String)> =
+            None;
         let encode_reqs = !work.uses_unsafe_or_ffi
             || !work.protocols.is_empty()
             || !expected_inline_obs.is_empty();
         let empty_extra = BTreeMap::new();
+        let model_dom_env = crate::domain::domain_env_for_models(&spec.models, pw);
         if encode_reqs {
-            for (req_idx, req) in work.requires.iter().enumerate() {
-                let cur_snap = init_st.env.clone();
-                let mut ctx = FormalEvalCtx {
-                    cur: &cur_snap,
-                    entry: &entry_env,
-                    func: Some(func),
-                    ir: Some(ir),
-                    extra: &empty_extra,
-                    contrib_deltas: None,
-                    declared: &mut init_st.env.declared,
-                    bound_vars: BTreeMap::new(),
-                    qvar_counter: 0,
-                    allow_standalone_idents: false,
-                    allow_uninterpreted_calls: false,
-                };
-                match ctx.lower_to_logic_with_models(req, &spec.models) {
-                    Ok(logic_req) => {
-                        let model_dom_env = crate::domain::domain_env_for_models(&spec.models, pw);
-                        let dom = crate::domain::domain_of_definition(&logic_req, &model_dom_env);
-                        if !crate::domain::is_trivially_true(&dom) {
-                            let dom_smt = dom.emit_smt_for_width(pw);
-                            let mut hyps = init_st.env.type_domain_hyps();
-                            hyps.extend(init_st.facts.iter().cloned());
-                            let decls = init_st.env.declarations();
-                            let dom_logic =
-                                crate::passive_ssa::select_smt_logic(&decls, &hyps, &dom_smt);
-                            let dom_vc = SmtVc {
-                                name: format!(
-                                    "{}::requires_{req_idx}_domain",
-                                    owner_slice.owner_def
-                                ),
-                                logic: dom_logic.to_owned(),
-                                declarations: decls,
-                                hypotheses: hyps,
-                                conclusion: dom_smt,
-                                allow_vacuous: false,
-                            };
-                            let dom_goal = ProofGoalKey {
-                                owner_def: owner_slice.owner_def.clone(),
-                                program_point: format!("requires_{req_idx}"),
-                                obligation_kind: "requires_domain".to_owned(),
-                                path_id: "entry".to_owned(),
-                                exit_phase: "entry".to_owned(),
-                            };
-                            let (dom_res, _) = check_vc_with_cache(
-                                &dom_vc,
-                                &dom_goal,
-                                owner_slice.dependency_slice_fp,
-                                pw,
-                                opts.solver,
-                                opts.strict,
-                                cache,
-                                Some(reuse_stats),
-                            );
-                            if !dom_res.is_proved(opts.strict) {
-                                req_domain_err = Some(format!(
-                                    "domain of definition `D(requires)` not proved for `requires` #{req_idx} in `{}`",
-                                    func.name
+            for clause in &work.entry_clauses {
+                match clause {
+                    EntrySpecClause::Requires { req_idx, expr: req } => {
+                        let cur_snap = init_st.env.clone();
+                        let mut ctx = FormalEvalCtx {
+                            cur: &cur_snap,
+                            entry: &entry_env,
+                            func: Some(func),
+                            ir: Some(ir),
+                            extra: &empty_extra,
+                            contrib_deltas: None,
+                            declared: &mut init_st.env.declared,
+                            bound_vars: BTreeMap::new(),
+                            qvar_counter: 0,
+                            allow_standalone_idents: false,
+                            allow_uninterpreted_calls: false,
+                        };
+                        match ctx.lower_to_logic_with_models_and_lets(
+                            req,
+                            &spec.models,
+                            &spec_let_bindings,
+                        ) {
+                            Ok(logic_req) => {
+                                let dom =
+                                    crate::domain::domain_of_definition(&logic_req, &model_dom_env);
+                                if !crate::domain::is_trivially_true(&dom) {
+                                    let dom_smt = dom.emit_smt_for_width(pw);
+                                    let mut hyps = init_st.env.type_domain_hyps();
+                                    hyps.extend(init_st.facts.iter().cloned());
+                                    let decls = init_st.env.declarations();
+                                    let dom_logic = crate::passive_ssa::select_smt_logic(
+                                        &decls, &hyps, &dom_smt,
+                                    );
+                                    let dom_vc = SmtVc {
+                                        name: format!(
+                                            "{}::requires_{req_idx}_domain",
+                                            owner_slice.owner_def
+                                        ),
+                                        logic: dom_logic.to_owned(),
+                                        declarations: decls,
+                                        hypotheses: hyps,
+                                        conclusion: dom_smt,
+                                        allow_vacuous: false,
+                                    };
+                                    let dom_goal = ProofGoalKey {
+                                        owner_def: owner_slice.owner_def.clone(),
+                                        program_point: format!("requires_{req_idx}"),
+                                        obligation_kind: "requires_domain".to_owned(),
+                                        path_id: "entry".to_owned(),
+                                        exit_phase: "entry".to_owned(),
+                                    };
+                                    let (dom_res, _) = check_vc_with_cache(
+                                        &dom_vc,
+                                        &dom_goal,
+                                        owner_slice.dependency_slice_fp,
+                                        pw,
+                                        opts.solver,
+                                        opts.strict,
+                                        cache,
+                                        Some(reuse_stats),
+                                    );
+                                    if !dom_res.is_proved(opts.strict) {
+                                        entry_abort = Some((
+                                            ObligationStatus::Failed,
+                                            "domain-check",
+                                            Some(FailureKind::SpecOrInputError),
+                                            format!(
+                                                "domain of definition `D(requires)` not proved for `requires` #{req_idx} in `{}`",
+                                                func.name
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                }
+                                let r_smt = logic_req.emit_smt_for_width(pw);
+                                init_st.facts.push(r_smt);
+                            }
+                            Err(ExprError::NameOrType(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Failed,
+                                    "typed-logic-ir",
+                                    Some(FailureKind::SpecOrInputError),
+                                    format!(
+                                        "invalid `requires` expression in `{}`: {m}",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                            Err(ExprError::Unsupported(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Unsupported,
+                                    "spec-verify",
+                                    None,
+                                    format!(
+                                        "unsupported `requires` expression in `{}`: {m}",
+                                        func.name
+                                    ),
                                 ));
                                 break;
                             }
                         }
-                        let r_smt = logic_req.emit_smt_for_width(pw);
-                        init_st.facts.push(r_smt);
                     }
-                    Err(err) => {
-                        req_encode_err = Some(err);
-                        break;
+                    EntrySpecClause::GhostLet {
+                        let_idx,
+                        name,
+                        value,
+                    } => {
+                        if let Some(mb) = work.model_bindings.iter().find(|m| m.var_name == *name) {
+                            let total_sym = mb.transform.slice_sym(&mb.src_key, "0", "total");
+                            init_st
+                                .env
+                                .declared
+                                .entry(total_sym.clone())
+                                .or_insert_with(|| "(Seq Int)".to_owned());
+                            spec_let_bindings.insert(
+                                name.clone(),
+                                crate::expr::SpecLetBinding {
+                                    smt: total_sym,
+                                    ty: crate::expr::LogicTy::Seq(Box::new(
+                                        crate::expr::LogicTy::Int(crate::expr::IntWidth::MathInt),
+                                    )),
+                                    origin_expr: None,
+                                },
+                            );
+                            continue;
+                        }
+                        let cur_snap = init_st.env.clone();
+                        let mut ctx = FormalEvalCtx {
+                            cur: &cur_snap,
+                            entry: &entry_env,
+                            func: Some(func),
+                            ir: Some(ir),
+                            extra: &empty_extra,
+                            contrib_deltas: None,
+                            declared: &mut init_st.env.declared,
+                            bound_vars: BTreeMap::new(),
+                            qvar_counter: 0,
+                            allow_standalone_idents: false,
+                            allow_uninterpreted_calls: false,
+                        };
+                        match ctx.lower_to_logic_with_models_and_lets(
+                            value,
+                            &spec.models,
+                            &spec_let_bindings,
+                        ) {
+                            Ok(logic_val) => {
+                                let dom =
+                                    crate::domain::domain_of_definition(&logic_val, &model_dom_env);
+                                if !crate::domain::is_trivially_true(&dom) {
+                                    let dom_smt = dom.emit_smt_for_width(pw);
+                                    let mut hyps = init_st.env.type_domain_hyps();
+                                    hyps.extend(init_st.facts.iter().cloned());
+                                    let decls = init_st.env.declarations();
+                                    let dom_logic = crate::passive_ssa::select_smt_logic(
+                                        &decls, &hyps, &dom_smt,
+                                    );
+                                    let dom_vc = SmtVc {
+                                        name: format!(
+                                            "{}::let_{let_idx}_{name}_domain",
+                                            owner_slice.owner_def
+                                        ),
+                                        logic: dom_logic.to_owned(),
+                                        declarations: decls,
+                                        hypotheses: hyps,
+                                        conclusion: dom_smt,
+                                        allow_vacuous: false,
+                                    };
+                                    let dom_goal = ProofGoalKey {
+                                        owner_def: owner_slice.owner_def.clone(),
+                                        program_point: format!("let_{let_idx}_{name}"),
+                                        obligation_kind: "let_domain".to_owned(),
+                                        path_id: "entry".to_owned(),
+                                        exit_phase: "entry".to_owned(),
+                                    };
+                                    let (dom_res, _) = check_vc_with_cache(
+                                        &dom_vc,
+                                        &dom_goal,
+                                        owner_slice.dependency_slice_fp,
+                                        pw,
+                                        opts.solver,
+                                        opts.strict,
+                                        cache,
+                                        Some(reuse_stats),
+                                    );
+                                    if !dom_res.is_proved(opts.strict) {
+                                        entry_abort = Some((
+                                            ObligationStatus::Failed,
+                                            "domain-check",
+                                            Some(FailureKind::SpecOrInputError),
+                                            format!(
+                                                "domain of definition `D(let {name})` not proved for `#spec` `let` #{let_idx} in `{}`",
+                                                func.name
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                }
+                                let val_smt = logic_val.emit_smt_for_width(pw);
+                                let mut peeled = value;
+                                while let FormalExpr::Deref(inner) | FormalExpr::Old(inner) = peeled
+                                {
+                                    peeled = inner;
+                                }
+                                let origin_expr = matches!(
+                                    peeled,
+                                    FormalExpr::Ident(_) | FormalExpr::Field { .. }
+                                )
+                                .then(|| value.clone());
+                                spec_let_bindings.insert(
+                                    name.clone(),
+                                    crate::expr::SpecLetBinding {
+                                        smt: val_smt,
+                                        ty: logic_val.ty(),
+                                        origin_expr,
+                                    },
+                                );
+                            }
+                            Err(ExprError::NameOrType(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Failed,
+                                    "typed-logic-ir",
+                                    Some(FailureKind::SpecOrInputError),
+                                    format!(
+                                        "invalid `#spec` `let {name}` expression in `{}`: {m}",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                            Err(ExprError::Unsupported(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Unsupported,
+                                    "spec-verify",
+                                    None,
+                                    format!(
+                                        "unsupported `#spec` `let {name}` expression in `{}`: {m}",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    EntrySpecClause::GhostVar {
+                        var_idx,
+                        name,
+                        value,
+                    } => {
+                        let cur_snap = init_st.env.clone();
+                        let mut ctx = FormalEvalCtx {
+                            cur: &cur_snap,
+                            entry: &entry_env,
+                            func: Some(func),
+                            ir: Some(ir),
+                            extra: &empty_extra,
+                            contrib_deltas: None,
+                            declared: &mut init_st.env.declared,
+                            bound_vars: BTreeMap::new(),
+                            qvar_counter: 0,
+                            allow_standalone_idents: false,
+                            allow_uninterpreted_calls: false,
+                        };
+                        match ctx.lower_to_logic_with_models_and_lets(
+                            value,
+                            &spec.models,
+                            &spec_let_bindings,
+                        ) {
+                            Ok(logic_val) => {
+                                let dom =
+                                    crate::domain::domain_of_definition(&logic_val, &model_dom_env);
+                                if !crate::domain::is_trivially_true(&dom) {
+                                    let dom_smt = dom.emit_smt_for_width(pw);
+                                    let mut hyps = init_st.env.type_domain_hyps();
+                                    hyps.extend(init_st.facts.iter().cloned());
+                                    let decls = init_st.env.declarations();
+                                    let dom_logic = crate::passive_ssa::select_smt_logic(
+                                        &decls, &hyps, &dom_smt,
+                                    );
+                                    let dom_vc = SmtVc {
+                                        name: format!(
+                                            "{}::ghost_var_{var_idx}_{name}_domain",
+                                            owner_slice.owner_def
+                                        ),
+                                        logic: dom_logic.to_owned(),
+                                        declarations: decls,
+                                        hypotheses: hyps,
+                                        conclusion: dom_smt,
+                                        allow_vacuous: false,
+                                    };
+                                    let dom_goal = ProofGoalKey {
+                                        owner_def: owner_slice.owner_def.clone(),
+                                        program_point: format!("ghost_var_{var_idx}_{name}"),
+                                        obligation_kind: "ghost_var_domain".to_owned(),
+                                        path_id: "entry".to_owned(),
+                                        exit_phase: "entry".to_owned(),
+                                    };
+                                    let (dom_res, _) = check_vc_with_cache(
+                                        &dom_vc,
+                                        &dom_goal,
+                                        owner_slice.dependency_slice_fp,
+                                        pw,
+                                        opts.solver,
+                                        opts.strict,
+                                        cache,
+                                        Some(reuse_stats),
+                                    );
+                                    if !dom_res.is_proved(opts.strict) {
+                                        entry_abort = Some((
+                                            ObligationStatus::Failed,
+                                            "domain-check",
+                                            Some(FailureKind::SpecOrInputError),
+                                            format!(
+                                                "domain of definition `D(ghost var {name})` not proved for `#spec` `ghost var` #{var_idx} in `{}`",
+                                                func.name
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                }
+                                entry_abort = Some((
+                                    ObligationStatus::Unsupported,
+                                    "spec-verify",
+                                    None,
+                                    format!(
+                                        "mutable `ghost var {name}` is not supported in ordinary `#spec` for `{}` (use immutable `let` / `ghost let` or `#protocol`)",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                            Err(ExprError::NameOrType(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Failed,
+                                    "typed-logic-ir",
+                                    Some(FailureKind::SpecOrInputError),
+                                    format!(
+                                        "invalid `#spec` `ghost var {name}` expression in `{}`: {m}",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                            Err(ExprError::Unsupported(m)) => {
+                                entry_abort = Some((
+                                    ObligationStatus::Unsupported,
+                                    "spec-verify",
+                                    None,
+                                    format!(
+                                        "unsupported `#spec` `ghost var {name}` expression in `{}`: {m}",
+                                        func.name
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
-        if let Some(err) = req_encode_err {
-            let (status, phase, label) = match &err {
-                ExprError::NameOrType(_) => (
-                    ObligationStatus::Failed,
-                    "typed-logic-ir",
-                    "invalid `requires` expression",
-                ),
-                ExprError::Unsupported(_) => (
-                    ObligationStatus::Unsupported,
-                    "spec-verify",
-                    "unsupported `requires` expression",
-                ),
-            };
-            let msg = format!("{label} in `{}`: {}", func.name, err.message());
-            fail_all_block_obligations(
-                ledger,
-                observed_goals,
-                status,
-                phase,
-                FailureKind::SpecOrInputError,
-                &msg,
-            );
-            continue;
-        }
-        if let Some(msg) = req_domain_err {
-            fail_all_block_obligations(
-                ledger,
-                observed_goals,
-                ObligationStatus::Failed,
-                "domain-check",
-                FailureKind::SpecOrInputError,
-                &msg,
-            );
+        if let Some((status, phase, kind, msg)) = entry_abort {
+            fail_all_block_obligations(ledger, observed_goals, status, phase, kind, &msg);
             continue;
         }
 
@@ -2863,11 +3110,13 @@ pub fn verify_module_unified_spec_with_cache(
                     allow_standalone_idents: false,
                     allow_uninterpreted_calls: false,
                 };
-                match ctx.lower_to_logic_with_models(sexpr, &spec.models) {
+                match ctx.lower_to_logic_with_models_and_lets(
+                    sexpr,
+                    &spec.models,
+                    &spec_let_bindings,
+                ) {
                     Ok(logic_stable) => {
                         if !fn_may_suspend {
-                            let model_dom_env =
-                                crate::domain::domain_env_for_models(&spec.models, pw);
                             let dom =
                                 crate::domain::domain_of_definition(&logic_stable, &model_dom_env);
                             if !crate::domain::is_trivially_true(&dom) {
@@ -2931,7 +3180,7 @@ pub fn verify_module_unified_spec_with_cache(
                     observed_goals,
                     ObligationStatus::Failed,
                     "typed-logic-ir",
-                    FailureKind::SpecOrInputError,
+                    Some(FailureKind::SpecOrInputError),
                     &msg,
                 );
                 continue;
@@ -2980,12 +3229,20 @@ pub fn verify_module_unified_spec_with_cache(
                     observed_goals,
                     ObligationStatus::Failed,
                     opts.level.as_str(),
-                    FailureKind::VacuousPremise,
+                    Some(FailureKind::VacuousPremise),
                     &reason,
                 );
                 continue;
             }
         }
+
+        for (k, v) in &init_st.env.declared {
+            entry_env
+                .declared
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        work.spec_let_bindings = spec_let_bindings;
 
         let use_passive_ssa = natural_loops.is_empty()
             && work.protocols.is_empty()
@@ -3031,6 +3288,7 @@ pub fn verify_module_unified_spec_with_cache(
                 spec,
                 entry_env: &entry_env,
                 entry_facts: &init_st.facts,
+                spec_lets: &work.spec_let_bindings,
                 ensures: &work.ensures,
                 stable_exprs: &work.stable_exprs,
                 explicit_stables: &work.explicit_stables,
@@ -3500,7 +3758,7 @@ pub fn verify_module_unified_spec_with_cache(
             merge_status(ob, ObligationStatus::Failed);
         }
 
-        // Record genuinely unsupported constructs cleanly (fail-closed!).
+        // Record genuinely unsupported constructs cleanly (fail-closed -> `Incomplete`, NEVER `SpecError`!).
         for (ob, reason) in &exec_unsupported_obs {
             if exec_failed_expr_obs.contains_key(ob) {
                 continue;
@@ -3512,16 +3770,6 @@ pub fn verify_module_unified_spec_with_cache(
                 reason.clone(),
                 None,
             );
-            ledger.failures.push(FailureRecord {
-                obligation: ob.clone(),
-                owner: Some(func.name.clone()),
-                clause: Some(ob.clone()),
-                path_id: None,
-                phase: "unified-verify".to_owned(),
-                kind: FailureKind::SpecOrInputError,
-                reason: reason.clone(),
-                counterexample: None,
-            });
             merge_status(ob, ObligationStatus::Unsupported);
         }
 

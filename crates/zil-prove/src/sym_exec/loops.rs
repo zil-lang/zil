@@ -665,6 +665,33 @@ impl<'a> UnifiedExecutor<'a> {
         (w_locals, w_fields)
     }
 
+    pub(super) fn blocks_have_unmodeled_mutable_call(&self, blocks: &BTreeSet<usize>) -> bool {
+        for &bi in blocks {
+            if let Terminator::Call { callee, args, .. } = &self.func.body.blocks[bi].terminator {
+                if matches!(
+                    callee,
+                    Callee::Intrinsic(
+                        IntrinsicOp::VecPush
+                            | IntrinsicOp::VecTryPush
+                            | IntrinsicOp::VecPop
+                            | IntrinsicOp::VecTruncate
+                            | IntrinsicOp::VecLen
+                            | IntrinsicOp::VecBorrow {
+                                mutability: zil_ir::body::Mutability::Shared
+                            }
+                            | IntrinsicOp::AsyncIsCancelled
+                    )
+                ) {
+                    continue;
+                }
+                if args.iter().any(|a| self.operand_is_mutable_arg(a)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn block_is_pure_trap_sink(&self, mut bb: usize) -> bool {
         for _ in 0..4 {
             let Some(blk) = self.func.body.blocks.get(bb) else {
@@ -1717,6 +1744,11 @@ impl<'a> UnifiedExecutor<'a> {
             w_cycle_locals.insert(loc);
             w_all_locals.insert(loc);
         }
+        let hdr_has_unmodeled_mut_call = self.blocks_have_unmodeled_mutable_call(&header_set);
+        let cycle_has_unmodeled_mut_call = hdr_has_unmodeled_mut_call
+            || self.blocks_have_unmodeled_mutable_call(&cycle_body_blocks);
+        let all_has_unmodeled_mut_call = cycle_has_unmodeled_mut_call
+            || self.blocks_have_unmodeled_mutable_call(&all_body_blocks);
 
         let mut loop_alias_env = st.env.clone();
         for _ in 0..3 {
@@ -2002,6 +2034,7 @@ impl<'a> UnifiedExecutor<'a> {
                 pos_sym_opt = Some(pos_sym);
             }
 
+            let mut havoced_cycle_state = false;
             let mut inv_local_framed: Vec<(Local, String)> = Vec::new();
             for &ml in &w_cycle_locals {
                 if Some(ml) == cursor_loc {
@@ -2012,6 +2045,7 @@ impl<'a> UnifiedExecutor<'a> {
                     inv_local_framed.push((ml, ev));
                 } else {
                     inv_st.env.fresh_sym_for_local(ml);
+                    havoced_cycle_state = true;
                     inv_st.len_of_slot.remove(&ml);
                     inv_st.borrowed_elem.remove(&ml);
                     inv_st.cancel_check_locals.remove(&ml);
@@ -2025,6 +2059,7 @@ impl<'a> UnifiedExecutor<'a> {
             let mut idempotent_fields: Vec<(Local, FieldIdx, String, String)> = Vec::new();
             for &(root, fi) in &w_cycle_fields {
                 let fsym = inv_st.env.havoc_field(root, fi);
+                havoced_cycle_state = true;
                 if use_cursor_lb
                     && let Some(pos_s) = &pos_sym_opt
                     && let Some((cv, c_entry)) = cand_idempotent_fields.get(&(root, fi)).cloned()
@@ -2034,6 +2069,9 @@ impl<'a> UnifiedExecutor<'a> {
                         .push(format!("(=> (> {pos_s} {c_entry}) (= {fsym} {cv}))"));
                     idempotent_fields.push((root, fi, cv, c_entry));
                 }
+            }
+            if cycle_has_unmodeled_mut_call && havoced_cycle_state {
+                inv_st.env.over_approximated = true;
             }
 
             // Evaluate the header condition ON THE HAVOCED `inv_st`!
@@ -2238,6 +2276,10 @@ impl<'a> UnifiedExecutor<'a> {
             }
             for &(r, fi) in &w_all_fields {
                 havoc_exit.env.havoc_field(r, fi);
+            }
+            if all_has_unmodeled_mut_call && (!w_all_locals.is_empty() || !w_all_fields.is_empty())
+            {
+                havoc_exit.env.over_approximated = true;
             }
             if let Some(exit_cond) =
                 self.eval_header_cond(&header_blocks, body_start, &mut havoc_exit, false)

@@ -145,6 +145,7 @@ impl<'a> UnifiedExecutor<'a> {
     ) {
         let mut touched_regions: BTreeSet<zil_ir::body::Region> = BTreeSet::new();
         let mut has_raw_ptr = false;
+        let mut havoced_any = false;
 
         for (ai, a) in args.iter().enumerate() {
             if !self.operand_is_mutable_arg(a) {
@@ -177,6 +178,7 @@ impl<'a> UnifiedExecutor<'a> {
                         Self::invalidate_slot_caches(st, (root, None));
                     }
                 }
+                havoced_any = true;
                 continue;
             }
             if let Some(&(root, Some(fi))) = st.env.ref_alias.get(&arg_loc) {
@@ -191,6 +193,7 @@ impl<'a> UnifiedExecutor<'a> {
                 }
                 st.env.havoc_field(root, fi);
                 Self::invalidate_slot_caches(st, (root, Some(fi)));
+                havoced_any = true;
                 continue;
             }
             let root = st
@@ -235,6 +238,7 @@ impl<'a> UnifiedExecutor<'a> {
                         }
                         st.env.havoc_field(root, fi);
                         Self::invalidate_slot_caches(st, (root, Some(fi)));
+                        havoced_any = true;
                     }
                 } else {
                     if let Some(ty) = arg_ty {
@@ -255,6 +259,7 @@ impl<'a> UnifiedExecutor<'a> {
                     for fi in keys {
                         st.env.havoc_field(root, fi);
                         Self::invalidate_slot_caches(st, (root, Some(fi)));
+                        havoced_any = true;
                     }
                 }
             } else {
@@ -273,6 +278,7 @@ impl<'a> UnifiedExecutor<'a> {
                     st.env.fresh_sym_for_local(arg_loc);
                     Self::invalidate_slot_caches(st, (arg_loc, None));
                 }
+                havoced_any = true;
             }
         }
 
@@ -291,10 +297,12 @@ impl<'a> UnifiedExecutor<'a> {
                     for fi in keys {
                         st.env.havoc_field(sl, fi);
                         Self::invalidate_slot_caches(st, (sl, Some(fi)));
+                        havoced_any = true;
                     }
                 } else {
                     st.env.fresh_sym_for_local(sl);
                     Self::invalidate_slot_caches(st, (sl, None));
+                    havoced_any = true;
                 }
             }
         }
@@ -321,7 +329,11 @@ impl<'a> UnifiedExecutor<'a> {
                 .collect();
             for s in slots {
                 st.env.havoc_cell_slot(s);
+                havoced_any = true;
             }
+        }
+        if havoced_any {
+            st.env.over_approximated = true;
         }
     }
 
@@ -335,17 +347,28 @@ impl<'a> UnifiedExecutor<'a> {
                 st.env.havoc_all_fields_of(dl);
             }
             Self::invalidate_slot_caches(st, (dl, None));
+            let is_unit = self
+                .func
+                .body
+                .locals
+                .get(dl.index())
+                .is_some_and(|ld| matches!(self.ir.tys.get(ld.ty), Some(TyKind::Unit)));
+            if !is_unit {
+                st.env.over_approximated = true;
+            }
         } else if let PlaceRoot::Local(base) = dest.root {
             if crate::verify::place_has_index(dest) {
                 if let Some((root, opt_fi)) = st.env.havoc_place_container(dest) {
                     Self::invalidate_slot_caches(st, (root, opt_fi));
                 }
+                st.env.over_approximated = true;
                 return;
             }
             if let Some(fi) = first_field_proj(dest) {
                 let root = st.env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
                 st.env.havoc_field(root, fi);
                 Self::invalidate_slot_caches(st, (root, Some(fi)));
+                st.env.over_approximated = true;
             } else if dest
                 .projections
                 .iter()
@@ -371,6 +394,7 @@ impl<'a> UnifiedExecutor<'a> {
                         Self::invalidate_slot_caches(st, (root, None));
                     }
                 }
+                st.env.over_approximated = true;
             }
         }
     }
@@ -409,7 +433,11 @@ impl<'a> UnifiedExecutor<'a> {
                 allow_standalone_idents: false,
                 allow_uninterpreted_calls: false,
             };
-            if let Ok(logic) = fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
+            if let Ok(logic) = fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
                 pre_evals.push((sexpr, logic.emit_smt_for_width(self.opts.pointer_width)));
             }
         }
@@ -439,7 +467,11 @@ impl<'a> UnifiedExecutor<'a> {
                 allow_standalone_idents: false,
                 allow_uninterpreted_calls: false,
             };
-            if let Ok(post_logic) = fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
+            if let Ok(post_logic) = fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
                 let post_smt = post_logic.emit_smt_for_width(self.opts.pointer_width);
                 if post_smt != pre_smt {
                     let model_dom_env = crate::domain::domain_env_for_models(
@@ -544,6 +576,12 @@ impl<'a> UnifiedExecutor<'a> {
         allow_vacuous: bool,
         sub_clauses: Vec<LocalizedSubClause>,
     ) {
+        if let Some(reason) = &st.env.unsupported_rvalue_reason {
+            self.unsupported_obs
+                .entry(ob_key.to_owned())
+                .or_insert_with(|| reason.clone());
+            return;
+        }
         let goal_key = ProofGoalKey {
             owner_def: self.func.name.clone(),
             program_point: vc_label.to_owned(),
@@ -614,7 +652,11 @@ impl<'a> UnifiedExecutor<'a> {
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        ctx.lower_and_emit_with_models(expr, &self.spec.models)
+        ctx.lower_and_emit_with_models_and_lets(
+            expr,
+            &self.spec.models,
+            &self.work.spec_let_bindings,
+        )
     }
 
     /// Lowers `expr` to `LogicExpr`, computes its pre-simplification Domain of Definition `D(e)`
@@ -649,7 +691,11 @@ impl<'a> UnifiedExecutor<'a> {
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        let logic = ctx.lower_to_logic_with_models(expr, &self.spec.models)?;
+        let logic = ctx.lower_to_logic_with_models_and_lets(
+            expr,
+            &self.spec.models,
+            &self.work.spec_let_bindings,
+        )?;
         let model_dom_env =
             crate::domain::domain_env_for_models(&self.spec.models, self.opts.pointer_width);
         let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
@@ -974,7 +1020,11 @@ impl<'a> UnifiedExecutor<'a> {
                 "stable_yield_pre::{}::s{sidx}_{point_label}",
                 self.func.name
             );
-            match fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
+            match fctx.lower_to_logic_with_models_and_lets(
+                sexpr,
+                &self.spec.models,
+                &self.work.spec_let_bindings,
+            ) {
                 Ok(logic) => {
                     let model_dom_env = crate::domain::domain_env_for_models(
                         &self.spec.models,

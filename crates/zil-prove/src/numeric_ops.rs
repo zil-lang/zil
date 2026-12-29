@@ -156,6 +156,20 @@ pub fn parse_smt_ieee_float_const(s: &str) -> Option<FloatValue> {
     {
         return parse_smt_ieee_float_const(neg_inner).map(FloatValue::negate);
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("((_ to_fp 8 24) RNE (to_real ")
+        .and_then(|r| r.strip_suffix("))"))
+        && let Some(iv) = parse_smt_int_const(rest)
+    {
+        return Some(FloatValue::F32((iv as f32).to_bits()));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("((_ to_fp 11 53) RNE (to_real ")
+        .and_then(|r| r.strip_suffix("))"))
+        && let Some(iv) = parse_smt_int_const(rest)
+    {
+        return Some(FloatValue::F64((iv as f64).to_bits()));
+    }
     let inner = trimmed.strip_prefix("(fp ")?.strip_suffix(')')?.trim();
     let mut parts = inner.split_whitespace();
     let sign_s = parts.next()?.strip_prefix("#b")?;
@@ -175,6 +189,43 @@ pub fn parse_smt_ieee_float_const(s: &str) -> Option<FloatValue> {
         (11, 52) => {
             let bits = (sign << 63) | (exp << 52) | sig;
             Some(FloatValue::F64(bits))
+        }
+        _ => None,
+    }
+}
+
+/// Exact C/LLVM `fmodf` semantics (truncating quotient toward zero, NOT IEEE-754 `remainder`!).
+/// Examples: `7.0 % 4.0 = 3.0`, `-7.0 % 4.0 = -3.0`, `7.0 % -4.0 = 3.0`, `-7.0 % -4.0 = -3.0`,
+/// `+0.0 % 1.0 = +0.0`, `-0.0 % 1.0 = -0.0`, `x % 0.0 = NaN`, `±inf % y = NaN`.
+pub fn eval_float_fmod_f32(a: f32, b: f32) -> f32 {
+    a % b
+}
+
+/// Exact C/LLVM `fmod` semantics (truncating quotient toward zero, NOT IEEE-754 `remainder`!).
+pub fn eval_float_fmod_f64(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+/// Evaluates concrete IEEE-754 `fmod` (`%`) on two concrete SMT-LIB2 float literals of matching
+/// width, returning the exact IEEE-754 `(fp #bS #bE #bM)` literal. Returns `None` if either
+/// operand is symbolic or widths differ so callers fail closed rather than emitting `(fp.rem ...)`.
+pub fn eval_smt_float_fmod_const(lhs_smt: &str, rhs_smt: &str) -> Option<String> {
+    let lv = parse_smt_ieee_float_const(lhs_smt)?;
+    let rv = parse_smt_ieee_float_const(rhs_smt)?;
+    match (lv, rv) {
+        (FloatValue::F32(lb), FloatValue::F32(rb)) => {
+            let res = eval_float_fmod_f32(f32::from_bits(lb), f32::from_bits(rb));
+            Some(format_ieee_float_bits(
+                FloatTy::F32,
+                u128::from(res.to_bits()),
+            ))
+        }
+        (FloatValue::F64(lb), FloatValue::F64(rb)) => {
+            let res = eval_float_fmod_f64(f64::from_bits(lb), f64::from_bits(rb));
+            Some(format_ieee_float_bits(
+                FloatTy::F64,
+                u128::from(res.to_bits()),
+            ))
         }
         _ => None,
     }
@@ -1015,5 +1066,49 @@ mod tests {
             encode_int_bitwise_or_shift_smt(BinOp::BitAnd, IntTy::I32, 64, "p_a", "p_b"),
             None
         );
+    }
+
+    #[test]
+    fn exact_float_fmod_semantics() {
+        // C/LLVM fmod (truncating toward zero), NOT IEEE-754 remainder (round-to-nearest-even).
+        assert_eq!(eval_float_fmod_f64(7.0, 4.0), 3.0);
+        assert_eq!(eval_float_fmod_f64(-7.0, 4.0), -3.0);
+        assert_eq!(eval_float_fmod_f64(7.0, -4.0), 3.0);
+        assert_eq!(eval_float_fmod_f64(-7.0, -4.0), -3.0);
+        assert_eq!(eval_float_fmod_f64(5.0, 4.0), 1.0);
+        assert_eq!(eval_float_fmod_f32(7.0, 4.0), 3.0);
+        assert_eq!(eval_float_fmod_f32(-7.0, 4.0), -3.0);
+
+        // Signed zeros & NaN edge cases.
+        let pos_zero = eval_float_fmod_f64(0.0, 1.0);
+        assert!(pos_zero == 0.0 && pos_zero.is_sign_positive());
+        let neg_zero = eval_float_fmod_f64(-0.0, 1.0);
+        assert!(neg_zero == 0.0 && neg_zero.is_sign_negative());
+        assert!(eval_float_fmod_f64(7.0, 0.0).is_nan());
+        assert!(eval_float_fmod_f64(f64::INFINITY, 1.0).is_nan());
+        assert!(eval_float_fmod_f64(f64::NAN, 1.0).is_nan());
+
+        // SMT constant folding round-trip.
+        let s7 = format_ieee_float_bits(FloatTy::F64, u128::from(7.0f64.to_bits()));
+        let s4 = format_ieee_float_bits(FloatTy::F64, u128::from(4.0f64.to_bits()));
+        let s3 = format_ieee_float_bits(FloatTy::F64, u128::from(3.0f64.to_bits()));
+        let folded = eval_smt_float_fmod_const(&s7, &s4).expect("concrete f64 fmod");
+        assert_eq!(folded, s3);
+        assert_eq!(eval_float_to_int_const(&folded, IntTy::I32, 64), Some(3));
+
+        // Negated literal & to_fp cast literal.
+        let neg7 = format!("(fp.neg {s7})");
+        let folded_neg = eval_smt_float_fmod_const(&neg7, &s4).expect("concrete -7 % 4");
+        assert_eq!(
+            eval_float_to_int_const(&folded_neg, IntTy::I32, 64),
+            Some(-3)
+        );
+        let cast7 = "((_ to_fp 11 53) RNE (to_real 7))";
+        let cast4 = "((_ to_fp 11 53) RNE (to_real 4))";
+        assert_eq!(eval_smt_float_fmod_const(cast7, cast4), Some(s3));
+
+        // Symbolic operand must return None (fail closed!).
+        assert_eq!(eval_smt_float_fmod_const("v0", &s4), None);
+        assert_eq!(eval_smt_float_fmod_const(&s7, "v1"), None);
     }
 }

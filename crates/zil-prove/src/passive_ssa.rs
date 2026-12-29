@@ -130,6 +130,7 @@ pub(crate) struct PassiveSsaInput<'a> {
     pub spec: &'a SpecModule,
     pub entry_env: &'a SymEnv,
     pub entry_facts: &'a [String],
+    pub spec_lets: &'a BTreeMap<String, crate::expr::SpecLetBinding>,
     pub ensures: &'a [(String, FormalExpr)],
     pub stable_exprs: &'a [FormalExpr],
     pub explicit_stables: &'a [String],
@@ -522,27 +523,55 @@ pub(crate) fn inline_pure_callee_recursive(
         }
     }
 
-    let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, pointer_width);
-    // Avoid symbol collisions with caller's declared namespace.
-    cenv.counter = caller_env.counter.max(cenv.counter) + 1;
+    let start_counter = caller_env
+        .counter
+        .max(crate::verify::next_free_v_counter(&caller_env.declared))
+        .max(crate::verify::next_free_v_counter(out_declared));
+    let mut cenv =
+        SymEnv::from_function_with_start_counter(callee_fn, ir, pointer_width, start_counter);
     cenv.declared.extend(caller_env.declared.clone());
 
     for (idx, arg) in args.iter().enumerate() {
         let param_loc = Local::from_index(idx);
         let arg_smt = caller_env.operand_smt(arg);
-        cenv.local_expr.insert(param_loc, arg_smt);
-        // If parameter is a struct/ref-to-struct, map caller's live field values directly!
-        if let Operand::Copy(p) | Operand::Move(p) = arg
-            && let Some(caller_root) = caller_env.resolve_struct_base(p)
-            && caller_env.local_adt.contains_key(&caller_root)
-            && cenv.local_adt.contains_key(&param_loc)
-        {
-            for ((loc, fname), &caller_fi) in &caller_env.adt_field_names {
-                if *loc == caller_root
-                    && let Some(val) = caller_env.field_expr.get(&(caller_root, caller_fi))
-                    && let Some(&callee_fi) = cenv.adt_field_names.get(&(param_loc, fname.clone()))
+        cenv.local_expr.insert(param_loc, arg_smt.clone());
+        // If parameter is a struct/ref-to-struct, map caller's live field values directly,
+        // or fail closed (`return None`) if exact field mapping is unavailable!
+        if let Some(&callee_adt) = cenv.local_adt.get(&param_loc) {
+            let fields = ir
+                .tys
+                .adt(callee_adt)
+                .variants
+                .first()
+                .map(|v| v.fields.as_slice())
+                .unwrap_or(&[]);
+            if !fields.is_empty() {
+                if let Operand::Copy(p) | Operand::Move(p) = arg
+                    && let Some(caller_root) = caller_env.resolve_struct_base(p)
+                    && caller_env.local_adt.contains_key(&caller_root)
                 {
-                    cenv.field_expr.insert((param_loc, callee_fi), val.clone());
+                    for (fi_idx, f) in fields.iter().enumerate() {
+                        let callee_fi = FieldIdx(fi_idx as u32);
+                        let &caller_fi = caller_env
+                            .adt_field_names
+                            .get(&(caller_root, f.name.clone()))?;
+                        let val = caller_env.field_expr.get(&(caller_root, caller_fi))?;
+                        cenv.field_expr.insert((param_loc, callee_fi), val.clone());
+                    }
+                } else if let Operand::Copy(p) | Operand::Move(p) = arg
+                    && !crate::verify::place_has_index(p)
+                    && !crate::verify::field_projs_before_index(p).is_empty()
+                {
+                    for (fi_idx, f) in fields.iter().enumerate() {
+                        let callee_fi = FieldIdx(fi_idx as u32);
+                        let proj = crate::verify::injective_field_proj_sym(&arg_smt, &f.name);
+                        let sort = crate::verify::smt_sort_for_ir_ty(&ir.tys, f.ty).to_owned();
+                        cenv.field_expr.insert((param_loc, callee_fi), proj.clone());
+                        cenv.declared.entry(proj.clone()).or_insert(sort.clone());
+                        out_declared.entry(proj).or_insert(sort);
+                    }
+                } else {
+                    return None;
                 }
             }
         }
@@ -1027,6 +1056,9 @@ fn merge_incoming_edges(
 
     let mut merged = incoming[0].env.clone();
     merged.over_approximated = incoming.iter().any(|e| e.env.over_approximated);
+    merged.unsupported_rvalue_reason = incoming
+        .iter()
+        .find_map(|e| e.env.unsupported_rvalue_reason.clone());
     ctx.sync_to_env(&mut merged);
 
     // 1. Merge `local_expr` ONLY where values differ across incoming edges.
@@ -1179,6 +1211,7 @@ fn eval_formal_with_domain(
     func: &Function,
     ir: &IrModule,
     extra: &BTreeMap<String, String>,
+    spec_lets: &BTreeMap<String, crate::expr::SpecLetBinding>,
     declared: &mut BTreeMap<String, String>,
     pointer_width: u32,
     domain_env: &crate::domain::DomainEnv,
@@ -1197,7 +1230,7 @@ fn eval_formal_with_domain(
         allow_standalone_idents: false,
         allow_uninterpreted_calls: false,
     };
-    let logic = ctx.lower_to_logic_with_models(expr, models)?;
+    let logic = ctx.lower_to_logic_with_models_and_lets(expr, models, spec_lets)?;
     let dom = crate::domain::domain_of_definition(&logic, domain_env);
     let val_smt = logic.emit_smt_for_width(pointer_width);
     if crate::domain::is_trivially_true(&dom) {
@@ -1257,7 +1290,7 @@ fn check_stable_yield_pre_domains(
             "stable_yield_pre::{}::s{sidx}_{point_label}",
             input.func.name
         );
-        match fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
+        match fctx.lower_to_logic_with_models_and_lets(sexpr, &input.spec.models, input.spec_lets) {
             Ok(logic) => {
                 let model_dom_env =
                     crate::domain::domain_env_for_models(&input.spec.models, input.pointer_width);
@@ -1334,7 +1367,9 @@ fn apply_suspend_with_stable_exprs(
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        if let Ok(logic) = fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
+        if let Ok(logic) =
+            fctx.lower_to_logic_with_models_and_lets(sexpr, &input.spec.models, input.spec_lets)
+        {
             pre_evals.push((sexpr, logic.emit_smt_for_width(input.pointer_width)));
         }
     }
@@ -1364,7 +1399,9 @@ fn apply_suspend_with_stable_exprs(
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        if let Ok(post_logic) = fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
+        if let Ok(post_logic) =
+            fctx.lower_to_logic_with_models_and_lets(sexpr, &input.spec.models, input.spec_lets)
+        {
             let post_smt = post_logic.emit_smt_for_width(input.pointer_width);
             if post_smt != pre_smt {
                 let model_dom_env =
@@ -1416,6 +1453,7 @@ fn havoc_mutable_call_args_passive(
 ) {
     let mut touched_any_scope = false;
     let mut touched_any_cell = false;
+    let mut havoced_any = false;
     for (ai, a) in args.iter().enumerate() {
         let (Operand::Copy(p) | Operand::Move(p)) = a else {
             continue;
@@ -1445,6 +1483,7 @@ fn havoc_mutable_call_args_passive(
             if let Some(slot) = env.resolve_cell_slot(a) {
                 env.havoc_cell_slot(slot);
                 env.havoc_aliased_cells(slot);
+                havoced_any = true;
             }
         }
         if matches!(
@@ -1467,11 +1506,13 @@ fn havoc_mutable_call_args_passive(
                     len_of_slot.retain(|_, s| *s != (root, None));
                 }
             }
+            havoced_any = true;
             continue;
         }
         if let Some(&(root, Some(fi))) = env.ref_alias.get(&arg_loc) {
             env.havoc_field(root, fi);
             len_of_slot.retain(|_, s| *s != (root, Some(fi)));
+            havoced_any = true;
             continue;
         }
         let root = env
@@ -1489,15 +1530,18 @@ fn havoc_mutable_call_args_passive(
                 for fi in written {
                     env.havoc_field(root, fi);
                     len_of_slot.retain(|_, s| *s != (root, Some(fi)));
+                    havoced_any = true;
                 }
             } else {
                 env.havoc_all_fields_of(root);
                 len_of_slot.retain(|_, (r, _)| *r != root);
+                havoced_any = true;
             }
         } else {
             env.fresh_sym_for_local(root);
             env.len_cache.remove(&root);
             len_of_slot.retain(|_, s| *s != (root, None));
+            havoced_any = true;
         }
     }
     if touched_any_scope {
@@ -1511,6 +1555,7 @@ fn havoc_mutable_call_args_passive(
                 env.len_cache.remove(&sl);
                 len_of_slot.retain(|_, s| *s != (sl, None));
             }
+            havoced_any = true;
         }
     }
     if touched_any_cell {
@@ -1522,7 +1567,11 @@ fn havoc_mutable_call_args_passive(
             .collect();
         for s in slots {
             env.havoc_cell_slot(s);
+            havoced_any = true;
         }
+    }
+    if havoced_any {
+        env.over_approximated = true;
     }
 }
 
@@ -1623,6 +1672,12 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 let model_dom_env = crate::domain::domain_env_for_models(&input.spec.models, pw);
                 for chk in checks {
                     visited_inline_obs.insert(chk.obligation.clone());
+                    if let Some(reason) = &cur_env.unsupported_rvalue_reason {
+                        unsupported_obs
+                            .entry(chk.obligation.clone())
+                            .or_insert_with(|| reason.clone());
+                        continue;
+                    }
                     match eval_formal_with_domain(
                         &chk.expr,
                         cur_env,
@@ -1630,6 +1685,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         input.func,
                         input.ir,
                         &empty,
+                        input.spec_lets,
                         &mut ctx.declared,
                         pw,
                         &model_dom_env,
@@ -2204,8 +2260,16 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                 {
                                     cur_env.havoc_all_fields_of(dl);
                                 }
+                                let is_unit =
+                                    input.func.body.locals.get(dl.index()).is_some_and(|ld| {
+                                        matches!(input.ir.tys.get(ld.ty), Some(TyKind::Unit))
+                                    });
+                                if !is_unit {
+                                    cur_env.over_approximated = true;
+                                }
                             } else if crate::verify::place_has_index(dest) {
                                 cur_env.havoc_place_container(dest);
+                                cur_env.over_approximated = true;
                             } else if let PlaceRoot::Local(base) = dest.root
                                 && let Some(fi) = crate::verify::first_field_proj_before_index(dest)
                             {
@@ -2216,6 +2280,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                     .unwrap_or(base);
                                 cur_env.havoc_field(root, fi);
                                 cur_env.havoc_aliased_scope_ptrs(root, Some(fi));
+                                cur_env.over_approximated = true;
                             }
                         }
                     }
@@ -2247,6 +2312,13 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         );
                         if let Some(dl) = dest.as_local() {
                             cur_env.fresh_sym_for_local(dl);
+                            let is_unit =
+                                input.func.body.locals.get(dl.index()).is_some_and(|ld| {
+                                    matches!(input.ir.tys.get(ld.ty), Some(TyKind::Unit))
+                                });
+                            if !is_unit {
+                                cur_env.over_approximated = true;
+                            }
                         }
                     }
                     Callee::Foreign(_)
@@ -2279,6 +2351,13 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         );
                         if let Some(dl) = dest.as_local() {
                             cur_env.fresh_sym_for_local(dl);
+                            let is_unit =
+                                input.func.body.locals.get(dl.index()).is_some_and(|ld| {
+                                    matches!(input.ir.tys.get(ld.ty), Some(TyKind::Unit))
+                                });
+                            if !is_unit {
+                                cur_env.over_approximated = true;
+                            }
                         }
                     }
                 }
@@ -2403,48 +2482,53 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
         }
         ctx_hyps.extend(ctx.defs.iter().cloned());
         for (ei, (ob, ens)) in input.ensures.iter().enumerate() {
-            match try_find_spec_exists_witness(
-                ens,
-                &exit_env,
-                input.entry_env,
-                input.func,
-                input.ir,
-                &ret_smt,
-                &reach_exit,
-                &ctx.declared,
-                &ctx_hyps,
-                format!("{}::spec_ensures_exists_dom_{ei}", input.func.name),
-                pw,
-                &input.spec.models,
-            ) {
-                Ok(Some(witness)) => {
-                    let premise_check_vc = if witness.domain_vc.is_none() && !ctx_hyps.is_empty() {
-                        Some(ctx.build_vc(
-                            format!("{}::spec_ensures_exists_premise_{ei}", input.func.name),
-                            "true".to_owned(),
-                            Some(ret_sort),
-                            false,
-                        ))
-                    } else {
-                        None
-                    };
-                    kernel_exists_witnesses.push(PassiveExistsWitness {
-                        obligation_key: ob.clone(),
-                        clause_id: ob.clone(),
-                        program_point: format!("exit::ensures_{ei}"),
-                        witness,
-                        premise_check_vc,
-                    });
-                    continue;
-                }
-                Ok(None) => {}
-                Err(ExprError::NameOrType(msg)) => {
-                    failed_expr_obs.entry(ob.clone()).or_insert(msg);
-                    continue;
-                }
-                Err(ExprError::Unsupported(msg)) => {
-                    unsupported_obs.entry(ob.clone()).or_insert(msg);
-                    continue;
+            if exit_env.unsupported_rvalue_reason.is_none() {
+                match try_find_spec_exists_witness(
+                    ens,
+                    &exit_env,
+                    input.entry_env,
+                    input.func,
+                    input.ir,
+                    &ret_smt,
+                    &reach_exit,
+                    &ctx.declared,
+                    &ctx_hyps,
+                    format!("{}::spec_ensures_exists_dom_{ei}", input.func.name),
+                    pw,
+                    &input.spec.models,
+                    input.spec_lets,
+                ) {
+                    Ok(Some(witness)) => {
+                        let premise_check_vc = if witness.domain_vc.is_none()
+                            && !ctx_hyps.is_empty()
+                        {
+                            Some(ctx.build_vc(
+                                format!("{}::spec_ensures_exists_premise_{ei}", input.func.name),
+                                "true".to_owned(),
+                                Some(ret_sort),
+                                false,
+                            ))
+                        } else {
+                            None
+                        };
+                        kernel_exists_witnesses.push(PassiveExistsWitness {
+                            obligation_key: ob.clone(),
+                            clause_id: ob.clone(),
+                            program_point: format!("exit::ensures_{ei}"),
+                            witness,
+                            premise_check_vc,
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(ExprError::NameOrType(msg)) => {
+                        failed_expr_obs.entry(ob.clone()).or_insert(msg);
+                        continue;
+                    }
+                    Err(ExprError::Unsupported(msg)) => {
+                        unsupported_obs.entry(ob.clone()).or_insert(msg);
+                        continue;
+                    }
                 }
             }
             let model_dom_env = crate::domain::domain_env_for_models(&input.spec.models, pw);
@@ -2455,12 +2539,19 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 input.func,
                 input.ir,
                 &extra,
+                input.spec_lets,
                 &mut ctx.declared,
                 pw,
                 &model_dom_env,
                 &input.spec.models,
             ) {
                 Ok(concl_raw) => {
+                    if let Some(reason) = &exit_env.unsupported_rvalue_reason {
+                        unsupported_obs
+                            .entry(ob.clone())
+                            .or_insert_with(|| reason.clone());
+                        continue;
+                    }
                     let concl = if reach_exit == "true" {
                         concl_raw
                     } else {

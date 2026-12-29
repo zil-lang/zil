@@ -555,6 +555,10 @@ pub(crate) struct SymEnv {
     /// over-approximated to a fresh havoc symbol, so SAT models become `CandidateCounterexample`
     /// rather than false concrete `Refuted` verdicts.
     pub(crate) over_approximated: bool,
+    /// Set to `Some(reason)` when an operation has no sound SMT encoding (e.g., symbolic
+    /// floating-point `%` `fmod`), so obligations fail closed as `Unsupported` (`Incomplete`)
+    /// instead of emitting an unsound or unconstrained encoding.
+    pub(crate) unsupported_rvalue_reason: Option<String>,
 }
 
 impl Default for SymEnv {
@@ -604,8 +608,24 @@ impl Default for SymEnv {
             counter: 0,
             pointer_width: 64,
             over_approximated: false,
+            unsupported_rvalue_reason: None,
         }
     }
+}
+
+/// Computes the smallest `v<N>` counter strictly greater than every `v<K>` symbol in `declared`.
+pub(crate) fn next_free_v_counter(declared: &BTreeMap<String, String>) -> u32 {
+    let mut next = 0u32;
+    for k in declared.keys() {
+        if let Some(rest) = k.strip_prefix('v')
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = rest.parse::<u32>()
+        {
+            next = next.max(n.saturating_add(1));
+        }
+    }
+    next
 }
 
 impl SymEnv {
@@ -633,10 +653,22 @@ impl SymEnv {
         ir: &IrModule,
         pointer_width: u32,
     ) -> Self {
+        Self::from_function_with_start_counter(func, ir, pointer_width, 0)
+    }
+
+    /// Initializes a `SymEnv` for `func` starting its fresh-symbol counter at `start_counter`
+    /// so inlined callees can NEVER allocate `v<N>` symbols colliding with caller locals/fields.
+    pub(crate) fn from_function_with_start_counter(
+        func: &Function,
+        ir: &IrModule,
+        pointer_width: u32,
+        start_counter: u32,
+    ) -> Self {
         let tys = &ir.tys;
         let pw = crate::reuse::normalize_pointer_width(pointer_width);
         let mut env = Self {
             pointer_width: pw,
+            counter: start_counter,
             ..Self::default()
         };
         // Cache every ADT's field names once so nested field projection reads/writes work anywhere.
@@ -1585,7 +1617,22 @@ impl SymEnv {
                     || self.float_ty_for_operand(rhs).is_some()
                     || self.float_ty_for_place_in_ir(dest, func, ir).is_some();
                 if is_float {
-                    // Float binary arithmetic does not trap in IEEE-754.
+                    // Float binary arithmetic does not trap in IEEE-754, EXCEPT symbolic float `%`
+                    // (`fmod`) has no sound SMT-LIB2 encoding (`fp.rem` is IEEE remainder, not fmod)
+                    // and must fail closed as Unsupported when not concretely foldable.
+                    if *op == BinOp::Rem {
+                        let l_smt = self.operand_smt(lhs);
+                        let r_smt = self.operand_smt(rhs);
+                        if crate::numeric_ops::eval_smt_float_fmod_const(&l_smt, &r_smt).is_none() {
+                            return RvalueTrapCheck::Unsupported(
+                                "FloatRem".to_owned(),
+                                format!(
+                                    "symbolic floating-point remainder `%` (`fmod`) in `{}` is not supported in SMT encoding",
+                                    func.name
+                                ),
+                            );
+                        }
+                    }
                     None
                 } else {
                     let int_ty = dest_int_ty
@@ -2419,6 +2466,24 @@ impl SymEnv {
                         self.field_expr.insert((d, fi), v);
                     }
                 }
+            } else if !place_has_index(p)
+                && !field_projs_before_index(p).is_empty()
+                && let Some(&dst_adt) = self.local_adt.get(&d)
+                && let Some(im) = ir
+                && let Some(v) = im.tys.adt(dst_adt).variants.first()
+            {
+                let parent_smt = self.operand_smt(&Operand::Copy(p.clone()));
+                for (fi_idx, f) in v.fields.iter().enumerate() {
+                    let fidx = FieldIdx(fi_idx as u32);
+                    let proj = injective_field_proj_sym(&parent_smt, &f.name);
+                    let fsort = smt_sort_for_ir_ty(&im.tys, f.ty).to_owned();
+                    self.declared.entry(proj.clone()).or_insert(fsort);
+                    if let Some(TyKind::Int(ity)) = im.tys.get(f.ty) {
+                        let b = int_ty_bounds(*ity, self.pointer_width);
+                        self.sym_bounds.insert(proj.clone(), b);
+                    }
+                    self.field_expr.insert((d, fidx), proj);
+                }
             } else {
                 self.havoc_all_fields_of(d);
             }
@@ -2520,10 +2585,17 @@ impl SymEnv {
     }
 
     fn eval_operand_with_sort(&mut self, op: &Operand, fallback_sort: &str) -> String {
-        if let Operand::Copy(p) | Operand::Move(p) = op
-            && place_has_field_after_index(p)
-        {
-            return self.alloc_sym(fallback_sort, "elem_field");
+        if let Operand::Copy(p) | Operand::Move(p) = op {
+            if place_has_field_after_index(p) {
+                return self.alloc_sym(fallback_sort, "elem_field");
+            }
+            let sym = self.operand_smt(op);
+            if sym.starts_with("fp_") && !place_has_index(p) {
+                self.declared
+                    .entry(sym.clone())
+                    .or_insert_with(|| fallback_sort.to_owned());
+            }
+            return sym;
         }
         self.operand_smt(op)
     }
@@ -2740,7 +2812,20 @@ impl SymEnv {
                         BinOp::Sub => format!("(fp.sub RNE {l} {r})"),
                         BinOp::Mul => format!("(fp.mul RNE {l} {r})"),
                         BinOp::Div => format!("(fp.div RNE {l} {r})"),
-                        BinOp::Rem => format!("(fp.rem {l} {r})"),
+                        BinOp::Rem => {
+                            if let Some(fmod_smt) =
+                                crate::numeric_ops::eval_smt_float_fmod_const(&l, &r)
+                            {
+                                fmod_smt
+                            } else {
+                                self.over_approximated = true;
+                                self.unsupported_rvalue_reason.get_or_insert_with(|| {
+                                    "symbolic floating-point remainder `%` (`fmod`) is not supported in SMT encoding"
+                                        .to_owned()
+                                });
+                                self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "fmod_unsup")
+                            }
+                        }
                         BinOp::Eq => format!("(fp.eq {l} {r})"),
                         BinOp::Ne => format!("(not (fp.eq {l} {r}))"),
                         BinOp::Lt => format!("(fp.lt {l} {r})"),
@@ -3304,6 +3389,7 @@ pub(crate) fn try_find_spec_exists_witness(
     vc_name: String,
     pointer_width: u32,
     models: &[zil_syntax::formal::ModelFnDecl],
+    spec_lets: &BTreeMap<String, crate::expr::SpecLetBinding>,
 ) -> Result<Option<ConstructiveExistsWitness>, crate::expr::ExprError> {
     use crate::domain::{domain_env_for_models, domain_of_definition, is_trivially_true};
     use crate::expr::{FormalEvalCtx, LogicExpr, LogicTy};
@@ -3336,7 +3422,7 @@ pub(crate) fn try_find_spec_exists_witness(
         allow_standalone_idents: false,
         allow_uninterpreted_calls: false,
     };
-    let logic = fctx.lower_to_logic_with_models(ens, models)?;
+    let logic = fctx.lower_to_logic_with_models_and_lets(ens, models, spec_lets)?;
     let LogicExpr::Quant {
         kind: FormalQuant::Exists,
         var_sym,

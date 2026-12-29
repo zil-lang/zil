@@ -742,7 +742,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "loop_with_call_cond",
                 clause: "spec_clause::loop_with_call_cond::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -828,7 +828,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "straight_line",
                 clause: "spec_clause::straight_line::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
         let rep2 = prove_source(
@@ -844,7 +844,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "in_loop",
                 clause: "spec_clause::in_loop::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -877,7 +877,7 @@ pub fn main() -> i64 { return 0; }
                 owner: "via_alias",
                 clause: "spec_clause::via_alias::ensures_0",
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }
@@ -944,7 +944,7 @@ pub fn main() -> i64 { return 0; }
             owner: "wait_loop",
             clause: "spec_clause::wait_loop::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 }
@@ -1439,7 +1439,7 @@ pub fn main() -> i64 { return 0; }
             owner: "Holder::clobber_xs",
             clause: "spec_clause::Holder.clobber_xs::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 
@@ -1607,7 +1607,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: FailureKind::CandidateCounterexample,
                 }],
             );
         }
@@ -1649,7 +1649,7 @@ pub fn main() -> i64 { return 0; }
             owner: "Holder2::check_xs",
             clause: "spec_clause::Holder2.check_xs::ensures_0",
             phase: "L3-smt",
-            kind: FailureKind::Counterexample,
+            kind: FailureKind::CandidateCounterexample,
         }],
     );
 
@@ -1769,11 +1769,17 @@ pub fn loop_indexed_ref_call(a: [i64; 2], n: i64) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        for fn_name in [
-            "mutate_struct_elem",
-            "distinct_struct_elem_fields",
-            "borrow_struct_elem_field",
-            "loop_indexed_ref_call",
+        for (fn_name, expected_kind) in [
+            ("mutate_struct_elem", FailureKind::Counterexample),
+            ("distinct_struct_elem_fields", FailureKind::Counterexample),
+            (
+                "borrow_struct_elem_field",
+                FailureKind::CandidateCounterexample,
+            ),
+            (
+                "loop_indexed_ref_call",
+                FailureKind::CandidateCounterexample,
+            ),
         ] {
             let rep = prove_source(
                 fn_name,
@@ -1789,7 +1795,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: expected_kind,
                 }],
             );
         }
@@ -1839,10 +1845,16 @@ pub fn loop_wrapped_scope_ptr<@r>(c: Cell2@r, n: i64) -> i64 {
 pub fn main() -> i64 { return 0; }
 "#;
     for opts in [opts_z3(), opts_cvc5_strict()] {
-        for fn_name in [
-            "two_scope_ptrs_callee",
-            "two_scope_ptrs_direct",
-            "loop_wrapped_scope_ptr",
+        for (fn_name, expected_kind) in [
+            (
+                "two_scope_ptrs_callee",
+                FailureKind::CandidateCounterexample,
+            ),
+            ("two_scope_ptrs_direct", FailureKind::Counterexample),
+            (
+                "loop_wrapped_scope_ptr",
+                FailureKind::CandidateCounterexample,
+            ),
         ] {
             let rep = prove_source(
                 fn_name,
@@ -1858,7 +1870,7 @@ pub fn main() -> i64 { return 0; }
                     owner: fn_name,
                     clause: &clause,
                     phase: "L3-smt",
-                    kind: FailureKind::Counterexample,
+                    kind: expected_kind,
                 }],
             );
         }
@@ -1933,7 +1945,7 @@ pub fn main() -> i64 { return 0; }
                 owner,
                 clause,
                 phase: "L3-smt",
-                kind: FailureKind::Counterexample,
+                kind: FailureKind::CandidateCounterexample,
             }],
         );
     }

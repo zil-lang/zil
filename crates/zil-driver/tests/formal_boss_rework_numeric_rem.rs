@@ -2160,3 +2160,738 @@ pub fn main() -> i64 { return 0; }
         }
     }
 }
+
+#[test]
+fn boss_10d_p0_1_struct_arg_field_mapping_and_boxed_nested_array_types() {
+    // 1. Boss Counterexample 1: `val(b) != 0` constrains `b.v`, NOT `a.v`!
+    //    `7 / a.v` under `no_trap` MUST be Refuted (NEVER Proved)!
+    let src_ce1 = r#"
+pub struct S { pub v: i32 }
+pub fn val(x: S^) -> i32 { return x.v; }
+pub fn f(a: S^, b: S^) -> i32 { return 7i32 / a.v; }
+pub #spec f { requires val(b) != 0 no_trap }
+pub fn main() -> i64 { return 0; }
+"#;
+    // 2. Boss Counterexample 2: `a.v != b.v` MUST refute `val(a) == val(b)` and prove `val(a) != val(b)`!
+    let src_ce2_bad = r#"
+pub struct S { pub v: i32 }
+pub fn val(x: S^) -> i32 { return x.v; }
+pub fn f(a: S^, b: S^) -> i32 { return a.v; }
+pub #spec f { requires a.v != b.v ensures val(a) == val(b) }
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_ce2_ok = r#"
+pub struct S { pub v: i32 }
+pub fn val(x: S^) -> i32 { return x.v; }
+pub fn f(a: S^, b: S^) -> i32 { return a.v; }
+pub #spec f { requires a.v != b.v ensures val(a) != val(b) && val(a) == val(a) }
+pub fn main() -> i64 { return 0; }
+"#;
+    // 3. Parameter swap + methods taking non-receiver struct args + callee div/overflow guards!
+    let src_methods_and_swap = r#"
+pub struct S { pub v: i32 }
+pub fn sub_pair(x: S^, y: S^) -> i32 { return x.v - y.v; }
+pub fn plus_one(x: S^) -> i32 { return x.v + 1i32; }
+impl S {
+    pub fn diff(self^, other: S^) -> i32 { return self.v - other.v; }
+    pub fn div_by(self^, other: S^) -> i32 { return self.v / other.v; }
+}
+pub fn f_swap_ok(a: S^, b: S^) -> i32 { return a.v; }
+pub #spec f_swap_ok {
+    requires a.v == 10 && b.v == 3
+    ensures sub_pair(a, b) == 7 && sub_pair(b, a) == -7 && a.diff(b) == 7 && b.diff(a) == -7
+}
+pub fn f_method_bad(a: S^, b: S^) -> i32 { return a.v; }
+pub #spec f_method_bad {
+    requires a.v != b.v && a.v > -1000 && a.v < 1000 && b.v > -1000 && b.v < 1000
+    ensures a.diff(b) == 0
+}
+pub fn f_method_div0(a: S^, b: S^) -> i32 { return a.v; }
+pub #spec f_method_div0 {
+    requires a.v == 10
+    ensures a.div_by(b) == a.div_by(b)
+}
+pub fn f_callee_ovf_bad(a: S^, b: S^) -> i32 { return b.v; }
+pub #spec f_callee_ovf_bad {
+    requires a.v == 2147483647 && b.v == 0
+    ensures plus_one(a) > 0
+}
+pub fn f_callee_ovf_ok(a: S^, b: S^) -> i32 { return b.v; }
+pub #spec f_callee_ovf_ok {
+    requires a.v == 2147483647 && b.v == 0
+    ensures plus_one(b) == 1
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    // 4. Nested structs (`Outer { inner: Inner { v: i32 } }`) + `old(...)` observation!
+    let src_nested_and_old = r#"
+pub struct Inner { pub v: i32 }
+pub struct Outer { pub inner: Inner }
+impl Inner {
+    pub fn val(self^) -> i32 { return self.v; }
+}
+pub fn val_inner(x: Inner^) -> i32 { return x.v; }
+pub fn val_outer(x: Outer^) -> i32 { return x.inner.v; }
+pub fn f_nested_ok(a: Outer^, b: Outer^) -> i32 { return a.inner.v; }
+pub #spec f_nested_ok {
+    requires a.inner.v != b.inner.v
+    ensures val_outer(a) == a.inner.v
+    ensures val_outer(a) != val_outer(b)
+    ensures val_inner(a.inner) == a.inner.v
+    ensures val_inner(a.inner) != val_inner(b.inner)
+    ensures a.inner.val() == a.inner.v
+}
+pub fn f_nested_bad(a: Outer^, b: Outer^) -> i32 { return a.inner.v; }
+pub #spec f_nested_bad {
+    requires a.inner.v != b.inner.v
+    ensures val_outer(a) == val_outer(b)
+}
+pub struct Counter { pub v: i32 }
+pub fn read_counter(c: Counter^) -> i32 { return c.v; }
+pub fn inc_counter(c: Counter~) -> i32 {
+    c.v = c.v + 1i32;
+    return c.v;
+}
+pub #spec inc_counter {
+    requires c.v < 100
+    ensures read_counter(c) == read_counter(old(c)) + 1
+}
+pub fn inc_counter_bad(c: Counter~) -> i32 {
+    c.v = c.v + 1i32;
+    return c.v;
+}
+pub #spec inc_counter_bad {
+    requires c.v < 100
+    ensures read_counter(c) == read_counter(old(c))
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    // 5. Fail-closed on untracked struct-returning call argument!
+    let src_untracked_struct_arg = r#"
+pub struct S { pub v: i32 }
+pub fn make_s(x: i32) -> S { return S { v: x }; }
+pub fn val(x: S) -> i32 { return x.v; }
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ensures val(make_s(x)) == x }
+pub fn main() -> i64 { return 0; }
+"#;
+
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        // Refuted cases
+        for (name, src) in [
+            ("ce1_div0_val_b", src_ce1),
+            ("ce2_val_a_eq_val_b", src_ce2_bad),
+        ] {
+            let rep = prove_source(&format!("boss_10d_p0_1_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "{name} ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+
+        // Proved case (ce2_ok)
+        let rep_ok = prove_source(
+            &format!("boss_10d_p0_1_ce2_ok_{tag}"),
+            src_ce2_ok,
+            None,
+            &opts,
+        );
+        let p_ok = rep_ok
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("ce2_ok/{tag} diags={:?}", rep_ok.diagnostics));
+        assert_eq!(
+            p_ok.policy_verdict(),
+            ProveVerdict::Proved,
+            "ce2_ok ({tag}) MUST Prove! obs={:?} failures={:?}",
+            p_ok.trust_ledger.obligations,
+            p_ok.trust_ledger.failures
+        );
+
+        // Multi-fn checks in src_methods_and_swap
+        let rep_m = prove_source(
+            &format!("boss_10d_p0_1_methods_{tag}"),
+            src_methods_and_swap,
+            None,
+            &opts,
+        );
+        let p_m = rep_m
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("methods/{tag} diags={:?}", rep_m.diagnostics));
+        for proved_fn in ["f_swap_ok", "f_callee_ovf_ok"] {
+            let obs: Vec<_> = p_m
+                .trust_ledger
+                .obligations
+                .iter()
+                .filter(|o| o.name.contains(proved_fn))
+                .collect();
+            assert!(!obs.is_empty(), "expected obligations for {proved_fn}");
+            assert!(
+                obs.iter()
+                    .all(|o| o.status.satisfies_unbounded(opts.prove.strict)),
+                "{proved_fn} ({tag}) MUST prove! obs={obs:?} failures={:?}",
+                p_m.trust_ledger.failures
+            );
+        }
+        for refuted_fn in ["f_method_bad", "f_method_div0", "f_callee_ovf_bad"] {
+            assert!(
+                p_m.trust_ledger.failures.iter().any(|f| {
+                    f.owner.as_deref() == Some(refuted_fn) && f.kind == FailureKind::Counterexample
+                }),
+                "{refuted_fn} ({tag}) MUST be refuted with Counterexample! failures={:?}",
+                p_m.trust_ledger.failures
+            );
+        }
+
+        // Nested structs + old(...)
+        let rep_n = prove_source(
+            &format!("boss_10d_p0_1_nested_{tag}"),
+            src_nested_and_old,
+            None,
+            &opts,
+        );
+        let p_n = rep_n
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("nested/{tag} diags={:?}", rep_n.diagnostics));
+        for proved_fn in ["f_nested_ok", "inc_counter"] {
+            let obs: Vec<_> = p_n
+                .trust_ledger
+                .obligations
+                .iter()
+                .filter(|o| o.name.contains(&format!("::{proved_fn}::")))
+                .collect();
+            assert!(!obs.is_empty(), "expected obligations for {proved_fn}");
+            assert!(
+                obs.iter()
+                    .all(|o| o.status.satisfies_unbounded(opts.prove.strict)),
+                "{proved_fn} ({tag}) MUST prove! obs={obs:?} failures={:?}",
+                p_n.trust_ledger.failures
+            );
+        }
+        for refuted_fn in ["f_nested_bad", "inc_counter_bad"] {
+            assert!(
+                p_n.trust_ledger.failures.iter().any(|f| {
+                    f.owner.as_deref() == Some(refuted_fn) && f.kind == FailureKind::Counterexample
+                }),
+                "{refuted_fn} ({tag}) MUST be refuted with Counterexample! failures={:?}",
+                p_n.trust_ledger.failures
+            );
+        }
+
+        // Fail-closed on untracked struct arg -> Incomplete (NEVER Proved!)
+        let rep_u = prove_source(
+            &format!("boss_10d_p0_1_untracked_{tag}"),
+            src_untracked_struct_arg,
+            None,
+            &opts,
+        );
+        let p_u = rep_u
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("untracked/{tag} diags={:?}", rep_u.diagnostics));
+        assert_eq!(
+            p_u.policy_verdict(),
+            ProveVerdict::Incomplete,
+            "untracked struct arg ({tag}) MUST fail closed as Incomplete! obs={:?} failures={:?}",
+            p_u.trust_ledger.obligations,
+            p_u.trust_ledger.failures
+        );
+    }
+
+    // 6. Boss P0-B cases: `Boxed<i32>` -> `Boxed<bool>` and `[[i32; 2]; 1]` -> `[[i32; 3]; 1]`
+    //    on BOTH free functions AND methods MUST be `SpecError`, while matching types MUST `Proved`!
+    let p0b_err_cases: &[(&str, &str)] = &[
+        (
+            "boxed_free_fn_mismatch",
+            r#"
+pub struct Boxed<T> { pub item: T }
+pub fn k(b: Boxed<bool>) -> i32 { return 7i32; }
+pub fn f(b: Boxed<i32>) -> i32 { return 7i32; }
+pub #spec f { ensures k(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "boxed_method_mismatch",
+            r#"
+pub struct Boxed<T> { pub item: T }
+pub struct Host { pub v: i32 }
+impl Host {
+    pub fn m(self^, b: Boxed<bool>) -> i32 { return 7i32; }
+}
+pub fn f(h: Host^, b: Boxed<i32>) -> i32 { return 7i32; }
+pub #spec f { ensures h.m(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_free_fn_mismatch",
+            r#"
+pub fn k(a: [[i32; 3]; 1]) -> i32 { return 7i32; }
+pub fn f(a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_method_mismatch",
+            r#"
+pub struct Host { pub v: i32 }
+impl Host {
+    pub fn m(self^, a: [[i32; 3]; 1]) -> i32 { return 7i32; }
+}
+pub fn f(h: Host^, a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+pub #spec f { ensures h.m(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+    let p0b_ok_cases: &[(&str, &str)] = &[
+        (
+            "boxed_free_fn_match",
+            r#"
+pub struct Boxed<T> { pub item: T }
+pub fn k(b: Boxed<i32>) -> i32 { return 7i32; }
+pub fn f(b: Boxed<i32>) -> i32 { return 7i32; }
+pub #spec f { ensures k(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "boxed_method_match",
+            r#"
+pub struct Boxed<T> { pub item: T }
+pub struct Host { pub v: i32 }
+impl Host {
+    pub fn m(self^, b: Boxed<i32>) -> i32 { return 7i32; }
+}
+pub fn f(h: Host^, b: Boxed<i32>) -> i32 { return 7i32; }
+pub #spec f { ensures h.m(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_free_fn_match",
+            r#"
+pub fn k(a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+pub fn f(a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_method_match",
+            r#"
+pub struct Host { pub v: i32 }
+impl Host {
+    pub fn m(self^, a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+}
+pub fn f(h: Host^, a: [[i32; 2]; 1]) -> i32 { return 7i32; }
+pub #spec f { ensures h.m(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        for (name, src) in p0b_err_cases {
+            let rep = prove_source(&format!("boss_10d_p0b_err_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::SpecError,
+                "{name} ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+        for (name, src) in p0b_ok_cases {
+            let rep = prove_source(&format!("boss_10d_p0b_ok_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn boss_10d_p0_3_spec_local_let_ghost_let_and_ghost_var_scoping() {
+    let spec_error_cases: &[(&str, &str)] = &[
+        (
+            "let_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { let t = missing ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_div_zero",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { let t = 1 / 0 ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_ill_typed",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { let t = 1 + true ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_let_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ghost let t = missing ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_var_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ghost var t = missing ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_var_ill_typed",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ghost var t = 1 + true ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    let ghost_var_unsupported = r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ghost var t = x ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#;
+
+    let proved_cases: &[(&str, &str)] = &[
+        (
+            "let_basic",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { let t = x ensures result == t }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_let_basic",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ghost let t = x ensures result == t }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_chaining_and_requires",
+            r#"
+pub fn f(x: i32) -> i32 { return x + 1i32; }
+pub #spec f {
+    requires x >= 0 && x < 100
+    let a = x
+    let b = a + 1
+    requires b > 0
+    ensures result == b
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_shadowing_and_quantifier",
+            r#"
+pub fn f(x: i32) -> i32 { return x + 1i32; }
+pub #spec f {
+    requires x >= 0 && x < 100
+    let t = x
+    let t = t + 1
+    ensures result == t
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_old_and_domain_guarded",
+            r#"
+pub struct S { pub v: i32 }
+pub fn bump(s: S~, d: i32) -> i32 {
+    s.v = s.v + 1i32;
+    return s.v;
+}
+pub #spec bump {
+    requires s.v < 100 && d != 0
+    let before = old(s.v)
+    let q = 10 / d
+    ensures result == before + 1 && q == 10 / d
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        for (name, src) in spec_error_cases {
+            let rep = prove_source(&format!("boss_10d_p0_3_err_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::SpecError,
+                "{name} ({tag}) MUST be SpecError (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+
+        let rep_gv = prove_source(
+            &format!("boss_10d_p0_3_gv_unsup_{tag}"),
+            ghost_var_unsupported,
+            None,
+            &opts,
+        );
+        let p_gv = rep_gv
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("gv_unsup/{tag} diags={:?}", rep_gv.diagnostics));
+        assert!(
+            matches!(
+                p_gv.policy_verdict(),
+                ProveVerdict::Incomplete | ProveVerdict::SpecError
+            ),
+            "well-typed `ghost var t = x` ({tag}) MUST NOT be Proved (expected Incomplete/SpecError)! got={:?} obs={:?}",
+            p_gv.policy_verdict(),
+            p_gv.trust_ledger.obligations
+        );
+
+        for (name, src) in proved_cases {
+            let rep = prove_source(&format!("boss_10d_p0_3_ok_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn boss_10d_p1_1_float_rem_fmod_semantics_and_symbolic_fail_closed() {
+    let src_concrete_f64 = r#"
+pub fn f_pos() -> i32 { let r = 7.0f64 % 4.0f64; return i32(r) + 10i32; }
+pub fn f_neg() -> i32 { let r = (-7.0f64) % 4.0f64; return i32(r); }
+pub fn f_pos_neg() -> i32 { let r = 7.0f64 % (-4.0f64); return i32(r); }
+pub fn f_neg_neg() -> i32 { let r = (-7.0f64) % (-4.0f64); return i32(r); }
+pub fn f_five() -> i32 { let r = 5.0f64 % 4.0f64; return i32(r); }
+pub fn f_f32_pos() -> i32 { let r = 7.0f32 % 4.0f32; return i32(r) + 10i32; }
+pub fn f_f32_neg() -> i32 { let r = (-7.0f32) % 4.0f32; return i32(r); }
+pub fn f_zero() -> i32 { let r = 0.0f64 % 1.0f64; return i32(r); }
+pub fn f_neg_zero() -> i32 { let r = (-0.0f64) % 1.0f64; return i32(r); }
+pub fn f_div_zero() -> i32 { let r = 7.0f64 % 0.0f64; return i32(r); }
+pub fn f_sym(x: f64) -> i32 { let r = x % 4.0f64; return i32(r) + 10i32; }
+pub fn main() -> i64 { return 0; }
+"#;
+
+    let proved_specs: &[(&str, &str)] = &[
+        ("f_pos_13", "#spec f_pos { ensures result == 13 }"),
+        ("f_neg_m3", "#spec f_neg { ensures result == -3 }"),
+        ("f_pos_neg_3", "#spec f_pos_neg { ensures result == 3 }"),
+        ("f_neg_neg_m3", "#spec f_neg_neg { ensures result == -3 }"),
+        ("f_five_1", "#spec f_five { ensures result == 1 }"),
+        ("f_f32_pos_13", "#spec f_f32_pos { ensures result == 13 }"),
+        ("f_f32_neg_m3", "#spec f_f32_neg { ensures result == -3 }"),
+        ("f_zero_0", "#spec f_zero { ensures result == 0 }"),
+        ("f_neg_zero_0", "#spec f_neg_zero { ensures result == 0 }"),
+    ];
+    let refuted_specs: &[(&str, &str)] = &[
+        ("f_pos_wrong_9", "#spec f_pos { ensures result == 9 }"),
+        ("f_neg_wrong_1", "#spec f_neg { ensures result == 1 }"),
+        ("f_f32_wrong_9", "#spec f_f32_pos { ensures result == 9 }"),
+        ("f_div_zero_notrap", "#spec f_div_zero { no_trap }"),
+    ];
+    let symbolic_incomplete_specs: &[(&str, &str)] = &[
+        ("f_sym_wrong_9", "#spec f_sym { ensures result == 9 }"),
+        ("f_sym_claim_13", "#spec f_sym { ensures result == 13 }"),
+        (
+            "f_sym_in_spec",
+            "#spec f_sym { ensures (x % (4 :> f64)) == (3 :> f64) }",
+        ),
+    ];
+
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        for (name, spec) in proved_specs {
+            let rep = prove_source(
+                &format!("boss_10d_p1_1_ok_{name}_{tag}"),
+                src_concrete_f64,
+                Some(spec),
+                &opts,
+            );
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove with exact fmod semantics! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+        for (name, spec) in refuted_specs {
+            let rep = prove_source(
+                &format!("boss_10d_p1_1_ref_{name}_{tag}"),
+                src_concrete_f64,
+                Some(spec),
+                &opts,
+            );
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "{name} ({tag}) MUST be Refuted (NOT Proved via IEEE fp.rem)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+        for (name, spec) in symbolic_incomplete_specs {
+            let rep = prove_source(
+                &format!("boss_10d_p1_1_sym_{name}_{tag}"),
+                src_concrete_f64,
+                Some(spec),
+                &opts,
+            );
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Incomplete,
+                "symbolic float `%` `{name}` ({tag}) MUST fail closed as Incomplete (NEVER Proved/Refuted)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}
+
+#[test]
+fn boss_10d_p1_2_mutable_havoc_candidate_counterexample() {
+    let src_havoc = r#"
+pub struct S { pub v: i32 }
+fn set(p: S~) { p.v = 7i32; }
+pub fn f(s: S~) -> i32 {
+    set(s);
+    return s.v;
+}
+pub #spec f { ensures result == 7 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_direct = r#"
+pub struct S { pub v: i32 }
+pub fn direct_set(s: S~) -> i32 {
+    s.v = 7i32;
+    return s.v;
+}
+pub #spec direct_set { ensures result == 7 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let src_genuine_bug = r#"
+pub fn bad_inc(x: i32) -> i32 { return x + 1i32; }
+pub #spec bad_inc { requires x < 100 ensures result == x }
+pub fn main() -> i64 { return 0; }
+"#;
+
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep_h = prove_source(
+            &format!("boss_10d_p1_2_havoc_{tag}"),
+            src_havoc,
+            None,
+            &opts,
+        );
+        let p_h = rep_h
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("havoc/{tag} diags={:?}", rep_h.diagnostics));
+        assert_eq!(
+            p_h.policy_verdict(),
+            ProveVerdict::CandidateCounterexample,
+            "mutable havoc `set(s); return s.v` ({tag}) MUST be CandidateCounterexample (NEVER Refuted)! obs={:?} failures={:?}",
+            p_h.trust_ledger.obligations,
+            p_h.trust_ledger.failures
+        );
+
+        let rep_d = prove_source(
+            &format!("boss_10d_p1_2_direct_{tag}"),
+            src_direct,
+            None,
+            &opts,
+        );
+        let p_d = rep_d
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("direct/{tag} diags={:?}", rep_d.diagnostics));
+        assert_eq!(
+            p_d.policy_verdict(),
+            ProveVerdict::Proved,
+            "direct `s.v = 7; return s.v` ({tag}) MUST Prove! obs={:?} failures={:?}",
+            p_d.trust_ledger.obligations,
+            p_d.trust_ledger.failures
+        );
+
+        let rep_b = prove_source(
+            &format!("boss_10d_p1_2_bug_{tag}"),
+            src_genuine_bug,
+            None,
+            &opts,
+        );
+        let p_b = rep_b
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("bug/{tag} diags={:?}", rep_b.diagnostics));
+        assert_eq!(
+            p_b.policy_verdict(),
+            ProveVerdict::Refuted,
+            "genuine bug without havoc ({tag}) MUST remain Refuted (NOT CandidateCounterexample)! obs={:?} failures={:?}",
+            p_b.trust_ledger.obligations,
+            p_b.trust_ledger.failures
+        );
+    }
+}

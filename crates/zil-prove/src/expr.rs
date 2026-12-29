@@ -752,7 +752,8 @@ impl LogicExpr {
                         FormalBinOp::Sub => format!("(fp.sub RNE {l} {r})"),
                         FormalBinOp::Mul => format!("(fp.mul RNE {l} {r})"),
                         FormalBinOp::Div => format!("(fp.div RNE {l} {r})"),
-                        FormalBinOp::Mod => format!("(fp.rem {l} {r})"),
+                        FormalBinOp::Mod => crate::numeric_ops::eval_smt_float_fmod_const(&l, &r)
+                            .unwrap_or_else(|| "__unsupported_float_fmod".to_owned()),
                         FormalBinOp::Eq => format!("(fp.eq {l} {r})"),
                         FormalBinOp::Ne => format!("(not (fp.eq {l} {r}))"),
                         FormalBinOp::Lt => format!("(fp.lt {l} {r})"),
@@ -1858,6 +1859,15 @@ pub(crate) fn isolated_uf_sym(callee: &str, arity: usize) -> String {
     out
 }
 
+/// Typed `#spec`-local `let` / `ghost let` binding resolved in declaration order.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecLetBinding {
+    pub smt: String,
+    pub ty: LogicTy,
+    /// Original RHS expression when it denotes a live place/struct alias (`let t = a;` or `let t = o.inner;`).
+    pub origin_expr: Option<FormalExpr>,
+}
+
 /// Unified typed formal expression resolver & emitter bound to a live program-point `SymEnv`,
 /// entry snapshot `entry`, optional `IrModule` / `Function` for exact type checking, pure
 /// helper inlining, and per-place `contribution(...)` deltas, plus optional extra bindings
@@ -1940,8 +1950,20 @@ impl<'a> FormalEvalCtx<'a> {
         expr: &FormalExpr,
         models: &[ModelFnDecl],
     ) -> Result<LogicExpr, ExprError> {
+        let empty_lets = BTreeMap::new();
+        self.lower_to_logic_with_models_and_lets(expr, models, &empty_lets)
+    }
+
+    /// Lowers `expr` into the unsimplified Typed Logic IR ([`LogicExpr`]) with both `#model fn`
+    /// definitions and typed `#spec`-local `let` bindings in scope.
+    pub fn lower_to_logic_with_models_and_lets(
+        &mut self,
+        expr: &FormalExpr,
+        models: &[ModelFnDecl],
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
+    ) -> Result<LogicExpr, ExprError> {
         let mut visiting_models = BTreeSet::new();
-        self.lower_inner_with_models(expr, false, models, &mut visiting_models)
+        self.lower_inner_with_models(expr, false, models, spec_lets, &mut visiting_models)
     }
 
     /// Lowers `expr` into the Typed Logic IR ([`LogicExpr`]) and emits capture-free SMT-LIB.
@@ -1955,7 +1977,18 @@ impl<'a> FormalEvalCtx<'a> {
         expr: &FormalExpr,
         models: &[ModelFnDecl],
     ) -> Result<String, ExprError> {
-        let logic = self.lower_to_logic_with_models(expr, models)?;
+        let empty_lets = BTreeMap::new();
+        self.lower_and_emit_with_models_and_lets(expr, models, &empty_lets)
+    }
+
+    /// Lowers `expr` with `#model fn` definitions and `#spec`-local `let` bindings and emits SMT-LIB.
+    pub fn lower_and_emit_with_models_and_lets(
+        &mut self,
+        expr: &FormalExpr,
+        models: &[ModelFnDecl],
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
+    ) -> Result<String, ExprError> {
+        let logic = self.lower_to_logic_with_models_and_lets(expr, models, spec_lets)?;
         Ok(logic.emit_smt_for_width(self.cur.pointer_width))
     }
 
@@ -1968,6 +2001,7 @@ impl<'a> FormalEvalCtx<'a> {
         expr: &FormalExpr,
         use_entry: bool,
         models: &[ModelFnDecl],
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
         visiting_models: &mut BTreeSet<String>,
     ) -> Result<LogicExpr, ExprError> {
         let env = if use_entry { self.entry } else { self.cur };
@@ -1981,8 +2015,13 @@ impl<'a> FormalEvalCtx<'a> {
                 let mut items = Vec::with_capacity(xs.len());
                 let mut elem_ty: Option<LogicTy> = None;
                 for (i, x) in xs.iter().enumerate() {
-                    let lowered =
-                        self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
+                    let lowered = self.lower_inner_with_models(
+                        x,
+                        use_entry,
+                        models,
+                        spec_lets,
+                        visiting_models,
+                    )?;
                     let t = lowered.ty();
                     elem_ty = Some(match elem_ty {
                         None => t,
@@ -2005,9 +2044,16 @@ impl<'a> FormalEvalCtx<'a> {
                         ty: ty.clone(),
                     });
                 }
-                // 2. Explicit extra bindings outside `old(...)` (protocol params, ghost vars,
-                //    `after` args/ret, postcondition `result`, `cancelled`/`inactive`/`rejected`,
-                //    `#spec` `let` bindings).
+                // 2. Typed `#spec`-local `let` / `ghost let` bindings outside `old(...)` shadow
+                //    function parameters/locals of the same name while preserving exact `LogicTy`.
+                if !use_entry && let Some(lb) = spec_lets.get(name) {
+                    return Ok(LogicExpr::Term {
+                        smt: lb.smt.clone(),
+                        ty: lb.ty.clone(),
+                    });
+                }
+                // 2b. Explicit extra bindings outside `old(...)` (protocol params, ghost vars,
+                //     `after` args/ret, postcondition `result`, `cancelled`/`inactive`/`rejected`).
                 if !use_entry && let Some(v) = self.extra.get(name) {
                     let ty = self.infer_extra_ty(name, v, env);
                     return Ok(LogicExpr::Term { smt: v.clone(), ty });
@@ -2038,7 +2084,13 @@ impl<'a> FormalEvalCtx<'a> {
                         "`old(result)` is invalid in `{scope}`: implicit return value `result` does not exist at function entry (and no entry parameter is named `result`)"
                     )));
                 }
-                // 4b. Non-return `extra` bindings inside `old(...)` (e.g. protocol params / ghost lets).
+                // 4b. Non-return `#spec`-local `let` and `extra` bindings inside `old(...)`.
+                if let Some(lb) = spec_lets.get(name) {
+                    return Ok(LogicExpr::Term {
+                        smt: lb.smt.clone(),
+                        ty: lb.ty.clone(),
+                    });
+                }
                 if let Some(v) = self.extra.get(name) {
                     let ty = self.infer_extra_ty(name, v, env);
                     return Ok(LogicExpr::Term { smt: v.clone(), ty });
@@ -2079,15 +2131,21 @@ impl<'a> FormalEvalCtx<'a> {
                 )))
             }
             FormalExpr::Deref(inner) => {
-                self.lower_inner_with_models(inner, use_entry, models, visiting_models)
+                self.lower_inner_with_models(inner, use_entry, models, spec_lets, visiting_models)
             }
             FormalExpr::Old(inner) => {
-                let lowered = self.lower_inner_with_models(inner, true, models, visiting_models)?;
+                let lowered =
+                    self.lower_inner_with_models(inner, true, models, spec_lets, visiting_models)?;
                 Ok(LogicExpr::Old(Box::new(lowered)))
             }
             FormalExpr::Final(inner) => {
-                let lowered =
-                    self.lower_inner_with_models(inner, use_entry, models, visiting_models)?;
+                let lowered = self.lower_inner_with_models(
+                    inner,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let ty = lowered.ty();
                 let s = lowered.emit_smt_for_width(self.cur.pointer_width);
                 Ok(LogicExpr::Term {
@@ -2118,7 +2176,7 @@ impl<'a> FormalEvalCtx<'a> {
                     });
                 }
                 let inner_s = self
-                    .lower_inner_with_models(inner, use_entry, models, visiting_models)?
+                    .lower_inner_with_models(inner, use_entry, models, spec_lets, visiting_models)?
                     .emit_smt_for_width(self.cur.pointer_width);
                 let sym = format!("contrib_{}", sanitize_smt_ident(&inner_s));
                 self.declared
@@ -2131,7 +2189,7 @@ impl<'a> FormalEvalCtx<'a> {
             }
             FormalExpr::Field { base, name } => {
                 if let Some((field_val, field_ty)) =
-                    self.resolve_field_smt_and_ty(base, name, use_entry)
+                    self.resolve_field_smt_and_ty(base, name, use_entry, spec_lets, 0)
                 {
                     return Ok(LogicExpr::Term {
                         smt: field_val,
@@ -2148,6 +2206,8 @@ impl<'a> FormalEvalCtx<'a> {
                 // If `base` resolves to a known Body-IR local with a known ADT, a missing field
                 // is a definite name/type error (NEVER fabricate `obj_bogus : Int`!).
                 if let Some(base_ident) = root_ident_of(base)
+                    && !self.bound_vars.contains_key(base_ident)
+                    && (use_entry || !spec_lets.contains_key(base_ident))
                     && let Some(&loc) = env.name_to_local.get(base_ident)
                 {
                     let root = env.ref_alias.get(&loc).map(|(r, _)| *r).unwrap_or(loc);
@@ -2158,8 +2218,13 @@ impl<'a> FormalEvalCtx<'a> {
                     }
                 }
                 // Allow protocol/model param field projection (`req.gen`) ONLY if `base` itself resolves!
-                let base_logic =
-                    self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
+                let base_logic = self.lower_inner_with_models(
+                    base,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let b = base_logic.emit_smt_for_width(self.cur.pointer_width);
                 if matches!(base_logic, LogicExpr::BoundVar { .. })
                     || self.smt_mentions_bound_qvar(&b)
@@ -2218,8 +2283,13 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Cast { expr, ty } => {
-                let inner =
-                    self.lower_inner_with_models(expr, use_entry, models, visiting_models)?;
+                let inner = self.lower_inner_with_models(
+                    expr,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let target_ty = resolve_formal_ty(ty, self.ir).map_err(ExprError::NameOrType)?;
                 let src_ty = inner.ty();
                 let valid = matches!(
@@ -2240,8 +2310,13 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Unary { op, expr } => {
-                let inner =
-                    self.lower_inner_with_models(expr, use_entry, models, visiting_models)?;
+                let inner = self.lower_inner_with_models(
+                    expr,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let ty = match op {
                     FormalUnOp::Not => {
                         if !inner.ty().is_bool_compat(allow_unk) {
@@ -2280,8 +2355,20 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Binary { op, lhs, rhs } => {
-                let l = self.lower_inner_with_models(lhs, use_entry, models, visiting_models)?;
-                let r = self.lower_inner_with_models(rhs, use_entry, models, visiting_models)?;
+                let l = self.lower_inner_with_models(
+                    lhs,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
+                let r = self.lower_inner_with_models(
+                    rhs,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let lt = l.ty();
                 let rt = r.ty();
                 let res_ty = match op {
@@ -2295,6 +2382,22 @@ impl<'a> FormalEvalCtx<'a> {
                                 return Err(ExprError::NameOrType(format!(
                                     "type mismatch in float arithmetic `{op:?}`: `{fa:?}` vs `{fb:?}`"
                                 )));
+                            }
+                            if *op == FormalBinOp::Mod {
+                                let l_smt = l.emit_smt_for_width(self.cur.pointer_width);
+                                let r_smt = r.emit_smt_for_width(self.cur.pointer_width);
+                                if let Some(fmod_smt) =
+                                    crate::numeric_ops::eval_smt_float_fmod_const(&l_smt, &r_smt)
+                                {
+                                    return Ok(LogicExpr::Term {
+                                        smt: fmod_smt,
+                                        ty: LogicTy::Float(*fa),
+                                    });
+                                }
+                                return Err(ExprError::Unsupported(
+                                    "symbolic floating-point remainder `%` (`fmod`) is not supported in SMT encoding"
+                                        .to_owned(),
+                                ));
                             }
                             LogicTy::Float(*fa)
                         } else if lt.is_int_compat(allow_unk) && rt.is_int_compat(allow_unk) {
@@ -2403,17 +2506,33 @@ impl<'a> FormalEvalCtx<'a> {
                 then_br,
                 else_br,
             } => {
-                let c = self.lower_inner_with_models(cond, use_entry, models, visiting_models)?;
+                let c = self.lower_inner_with_models(
+                    cond,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 if !c.ty().is_bool_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: `if` condition must be `bool`, got `{:?}`",
                         c.ty()
                     )));
                 }
-                let t =
-                    self.lower_inner_with_models(then_br, use_entry, models, visiting_models)?;
-                let e =
-                    self.lower_inner_with_models(else_br, use_entry, models, visiting_models)?;
+                let t = self.lower_inner_with_models(
+                    then_br,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
+                let e = self.lower_inner_with_models(
+                    else_br,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 let ty = unify_if_branch_tys(&t.ty(), &e.ty(), allow_unk)
                     .map_err(ExprError::NameOrType)?;
                 Ok(LogicExpr::If {
@@ -2424,8 +2543,20 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Index { base, index } => {
-                let b = self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
-                let i = self.lower_inner_with_models(index, use_entry, models, visiting_models)?;
+                let b = self.lower_inner_with_models(
+                    base,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
+                let i = self.lower_inner_with_models(
+                    index,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 if !b.ty().is_seq_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: index base must be `Seq`/`Array`, got `{:?}`",
@@ -2441,7 +2572,13 @@ impl<'a> FormalEvalCtx<'a> {
                 Ok(LogicExpr::SeqIndex(Box::new(b), Box::new(i)))
             }
             FormalExpr::Slice { base, start, end } => {
-                let b = self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
+                let b = self.lower_inner_with_models(
+                    base,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                )?;
                 if !b.ty().is_seq_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: slice base must be `Seq`/`Array`, got `{:?}`",
@@ -2450,8 +2587,13 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 let s = match start {
                     Some(x) => {
-                        let lowered =
-                            self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
+                        let lowered = self.lower_inner_with_models(
+                            x,
+                            use_entry,
+                            models,
+                            spec_lets,
+                            visiting_models,
+                        )?;
                         if !lowered.ty().is_int_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch: slice start must be integer, got `{:?}`",
@@ -2464,8 +2606,13 @@ impl<'a> FormalEvalCtx<'a> {
                 };
                 let e = match end {
                     Some(x) => {
-                        let lowered =
-                            self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
+                        let lowered = self.lower_inner_with_models(
+                            x,
+                            use_entry,
+                            models,
+                            spec_lets,
+                            visiting_models,
+                        )?;
                         if !lowered.ty().is_int_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch: slice end must be integer, got `{:?}`",
@@ -2499,6 +2646,7 @@ impl<'a> FormalEvalCtx<'a> {
                             receiver,
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )?;
                         let elem_ty = match r.ty() {
@@ -2516,6 +2664,7 @@ impl<'a> FormalEvalCtx<'a> {
                             receiver,
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )?;
                         Ok(LogicExpr::SeqLen(Box::new(r)))
@@ -2525,12 +2674,14 @@ impl<'a> FormalEvalCtx<'a> {
                             receiver,
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )?;
                         let a = self.lower_inner_with_models(
                             &args[0],
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )?;
                         Ok(LogicExpr::SeqPrefixOf(Box::new(r), Box::new(a)))
@@ -2542,6 +2693,7 @@ impl<'a> FormalEvalCtx<'a> {
                             args,
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )? {
                             return Ok(inlined);
@@ -2562,6 +2714,7 @@ impl<'a> FormalEvalCtx<'a> {
                         callee,
                         args,
                         use_entry,
+                        spec_lets,
                         visiting_models,
                     )?
                 {
@@ -2574,6 +2727,7 @@ impl<'a> FormalEvalCtx<'a> {
                         args,
                         use_entry,
                         models,
+                        spec_lets,
                         visiting_models,
                     )?
                 {
@@ -2606,6 +2760,7 @@ impl<'a> FormalEvalCtx<'a> {
                             a,
                             use_entry,
                             models,
+                            spec_lets,
                             visiting_models,
                         )?);
                     }
@@ -2633,8 +2788,13 @@ impl<'a> FormalEvalCtx<'a> {
                 let prev = self
                     .bound_vars
                     .insert(var.clone(), (var_sym.clone(), var_ty.clone()));
-                let body_res =
-                    self.lower_inner_with_models(body, use_entry, models, visiting_models);
+                let body_res = self.lower_inner_with_models(
+                    body,
+                    use_entry,
+                    models,
+                    spec_lets,
+                    visiting_models,
+                );
                 match prev {
                     Some(old_b) => {
                         self.bound_vars.insert(var.clone(), old_b);
@@ -2692,12 +2852,29 @@ impl<'a> FormalEvalCtx<'a> {
         base: &FormalExpr,
         field: &str,
         use_entry: bool,
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
+        depth: usize,
     ) -> Option<(String, LogicTy)> {
+        if depth > 8 {
+            return None;
+        }
         let env = if use_entry { self.entry } else { self.cur };
         match base {
             FormalExpr::Ident(base_name) => {
                 // Bound quantifier variables shadow outer program locals with the same name!
                 if self.bound_vars.contains_key(base_name) {
+                    return None;
+                }
+                if !use_entry && let Some(lb) = spec_lets.get(base_name) {
+                    if let Some(orig) = &lb.origin_expr {
+                        return self.resolve_field_smt_and_ty(
+                            orig,
+                            field,
+                            use_entry,
+                            spec_lets,
+                            depth + 1,
+                        );
+                    }
                     return None;
                 }
                 let &loc = env.name_to_local.get(base_name)?;
@@ -2714,8 +2891,12 @@ impl<'a> FormalEvalCtx<'a> {
                 };
                 Some((smt, ty))
             }
-            FormalExpr::Deref(inner) => self.resolve_field_smt_and_ty(inner, field, use_entry),
-            FormalExpr::Old(inner) => self.resolve_field_smt_and_ty(inner, field, true),
+            FormalExpr::Deref(inner) => {
+                self.resolve_field_smt_and_ty(inner, field, use_entry, spec_lets, depth + 1)
+            }
+            FormalExpr::Old(inner) => {
+                self.resolve_field_smt_and_ty(inner, field, true, spec_lets, depth + 1)
+            }
             _ => None,
         }
     }
@@ -2726,6 +2907,7 @@ impl<'a> FormalEvalCtx<'a> {
         callee: &str,
         args: &[FormalExpr],
         use_entry: bool,
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
         visiting_models: &mut BTreeSet<String>,
     ) -> Result<Option<LogicExpr>, ExprError> {
         let exact: Vec<&ModelFnDecl> = models.iter().filter(|m| m.name == callee).collect();
@@ -2771,7 +2953,8 @@ impl<'a> FormalEvalCtx<'a> {
         let mut param_tys = Vec::with_capacity(args.len());
         let mut guard_parts: Vec<LogicExpr> = Vec::new();
         for (i, (a, (_, pty_str))) in args.iter().zip(model.params.iter()).enumerate() {
-            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            let arg_logic =
+                self.lower_inner_with_models(a, use_entry, models, spec_lets, visiting_models)?;
             let param_ty = resolve_formal_ty(pty_str, self.ir).map_err(ExprError::NameOrType)?;
             check_logic_call_arg_and_guards(
                 &arg_logic,
@@ -2822,6 +3005,7 @@ impl<'a> FormalEvalCtx<'a> {
             ..SymEnv::default()
         };
         let empty_extra = BTreeMap::new();
+        let empty_lets = BTreeMap::new();
         let body_res = {
             let mut model_ctx = FormalEvalCtx {
                 cur: &empty_env,
@@ -2836,7 +3020,13 @@ impl<'a> FormalEvalCtx<'a> {
                 allow_standalone_idents: false,
                 allow_uninterpreted_calls: false,
             };
-            let res = model_ctx.lower_inner_with_models(body_expr, false, models, visiting_models);
+            let res = model_ctx.lower_inner_with_models(
+                body_expr,
+                false,
+                models,
+                &empty_lets,
+                visiting_models,
+            );
             self.qvar_counter = model_ctx.qvar_counter;
             res
         };
@@ -2867,6 +3057,7 @@ impl<'a> FormalEvalCtx<'a> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_inline_pure_method(
         &mut self,
         receiver: &FormalExpr,
@@ -2874,42 +3065,15 @@ impl<'a> FormalEvalCtx<'a> {
         args: &[FormalExpr],
         use_entry: bool,
         models: &[ModelFnDecl],
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
         visiting_models: &mut BTreeSet<String>,
     ) -> Result<Option<LogicExpr>, ExprError> {
         let Some(ir) = self.ir else {
             return Ok(None);
         };
-        let mut recv_expr = receiver;
-        let mut recv_use_entry = use_entry;
-        loop {
-            match recv_expr {
-                FormalExpr::Deref(inner) => recv_expr = inner,
-                FormalExpr::Old(inner) => {
-                    recv_use_entry = true;
-                    recv_expr = inner;
-                }
-                _ => break,
-            }
-        }
-        let recv_env = if recv_use_entry { self.entry } else { self.cur };
-        let mut live_root_loc: Option<Local> = None;
-        let recv_ty = if let FormalExpr::Ident(recv_name) = recv_expr
-            && !self.bound_vars.contains_key(recv_name)
-            && let Some(&recv_loc) = recv_env.name_to_local.get(recv_name)
-        {
-            let root = recv_env
-                .ref_alias
-                .get(&recv_loc)
-                .map(|(r, _)| *r)
-                .unwrap_or(recv_loc);
-            if recv_env.local_adt.contains_key(&root) {
-                live_root_loc = Some(root);
-            }
-            self.local_logic_ty(root)
-        } else {
-            self.lower_inner_with_models(receiver, use_entry, models, visiting_models)?
-                .ty()
-        };
+        let recv_logic =
+            self.lower_inner_with_models(receiver, use_entry, models, spec_lets, visiting_models)?;
+        let recv_ty = recv_logic.ty();
         let LogicTy::Adt { name: adt_name, .. } = &recv_ty else {
             return Ok(None);
         };
@@ -2990,10 +3154,10 @@ impl<'a> FormalEvalCtx<'a> {
         }
         let pw = self.cur.pointer_width;
         let mut lowered_args = Vec::with_capacity(args.len());
-        let mut arg_smts = Vec::with_capacity(args.len());
         let mut guard_parts: Vec<LogicExpr> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
-            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            let arg_logic =
+                self.lower_inner_with_models(a, use_entry, models, spec_lets, visiting_models)?;
             let param_idx = idx + 1;
             if let Some(param_ty_id) = callee_fn
                 .sig
@@ -3016,24 +3180,36 @@ impl<'a> FormalEvalCtx<'a> {
                         "type mismatch in method call `.{method}(...)` argument #{idx}: {detail}"
                     ))
                 })?;
-                arg_smts.push(arg_logic.emit_smt_for_width(pw));
-            } else {
-                arg_smts.push(arg_logic.emit_smt_for_width(pw));
             }
             lowered_args.push(arg_logic);
         }
-        let Some(root_loc) = live_root_loc else {
-            return Ok(None);
-        };
+        let mut inline_args = Vec::with_capacity(args.len() + 1);
+        inline_args.push(resolve_formal_inline_arg(
+            self.cur,
+            self.entry,
+            self.func,
+            &self.bound_vars,
+            receiver,
+            &recv_logic,
+            use_entry,
+            spec_lets,
+            0,
+        ));
+        for (a, arg_logic) in args.iter().zip(lowered_args.iter()) {
+            inline_args.push(resolve_formal_inline_arg(
+                self.cur,
+                self.entry,
+                self.func,
+                &self.bound_vars,
+                a,
+                arg_logic,
+                use_entry,
+                spec_lets,
+                0,
+            ));
+        }
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        match inline_pure_method_guarded(
-            ir,
-            callee_fn,
-            recv_env,
-            root_loc,
-            &arg_smts,
-            self.declared,
-        ) {
+        match inline_pure_call_guarded(ir, callee_fn, &inline_args, pw, self.declared) {
             Ok(inlined) => {
                 if inlined.normal_guard_smt == "false" {
                     guard_parts.push(LogicExpr::Bool(false));
@@ -3063,6 +3239,7 @@ impl<'a> FormalEvalCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_inline_pure_free_fn(
         &mut self,
         ir: &IrModule,
@@ -3070,6 +3247,7 @@ impl<'a> FormalEvalCtx<'a> {
         args: &[FormalExpr],
         use_entry: bool,
         models: &[ModelFnDecl],
+        spec_lets: &BTreeMap<String, SpecLetBinding>,
         visiting_models: &mut BTreeSet<String>,
     ) -> Result<Option<LogicExpr>, ExprError> {
         let exact: Vec<&Function> = ir.functions.iter().filter(|f| f.name == callee).collect();
@@ -3102,10 +3280,10 @@ impl<'a> FormalEvalCtx<'a> {
         let allow_unk = self.allow_standalone_idents;
         let pw = self.cur.pointer_width;
         let mut lowered_args = Vec::with_capacity(args.len());
-        let mut arg_smts = Vec::with_capacity(args.len());
         let mut guard_parts: Vec<LogicExpr> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
-            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            let arg_logic =
+                self.lower_inner_with_models(a, use_entry, models, spec_lets, visiting_models)?;
             if let Some(param_ty_id) = callee_fn
                 .sig
                 .params
@@ -3127,14 +3305,28 @@ impl<'a> FormalEvalCtx<'a> {
                         "type mismatch in call to `{callee}` argument #{idx}: {detail}"
                     ))
                 })?;
-                arg_smts.push(arg_logic.emit_smt_for_width(pw));
-            } else {
-                arg_smts.push(arg_logic.emit_smt_for_width(pw));
             }
             lowered_args.push(arg_logic);
         }
+        let inline_args: Vec<InlineArg<'_>> = args
+            .iter()
+            .zip(lowered_args.iter())
+            .map(|(a, arg_logic)| {
+                resolve_formal_inline_arg(
+                    self.cur,
+                    self.entry,
+                    self.func,
+                    &self.bound_vars,
+                    a,
+                    arg_logic,
+                    use_entry,
+                    spec_lets,
+                    0,
+                )
+            })
+            .collect();
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        match inline_pure_fn_guarded_for_width(ir, callee_fn, &arg_smts, None, pw, self.declared) {
+        match inline_pure_call_guarded(ir, callee_fn, &inline_args, pw, self.declared) {
             Ok(inlined) => {
                 if inlined.normal_guard_smt == "false" {
                     guard_parts.push(LogicExpr::Bool(false));
@@ -3536,35 +3728,409 @@ pub(crate) struct GuardedInlineVal {
     pub normal_guard_smt: String,
 }
 
-/// Pure, loop-free Body-IR method evaluator producing BOTH its symbolic return SMT expression
-/// AND its exact normal-execution guard (`GuardedInlineVal`). Fails closed (`Err`) on loops,
-/// side effects, calls, over-approximated rvalues, or unsupported trapping operations.
-pub(crate) fn inline_pure_method_guarded(
-    ir: &IrModule,
-    callee_fn: &Function,
-    caller_env: &SymEnv,
-    receiver_root: Local,
-    arg_smts: &[String],
-    out_declared: &mut BTreeMap<String, String>,
-) -> Result<GuardedInlineVal, ExprError> {
-    let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, caller_env.pointer_width);
-    // Map `self` (Local(0)) fields in `callee_fn` directly to `caller_env`'s live field values!
-    for ((loc, fname), &caller_fi) in &caller_env.adt_field_names {
-        if *loc == receiver_root
-            && let Some(val) = caller_env.field_expr.get(&(receiver_root, caller_fi))
-            && let Some(&callee_fi) = cenv.adt_field_names.get(&(Local(0), fname.clone()))
-        {
-            cenv.field_expr.insert((Local(0), callee_fi), val.clone());
+/// Caller-side argument binding passed into pure Body-IR inlining.
+/// Preserves exact caller place/field/cell/length identity so struct and reference parameters
+/// map to the caller's exact object instead of unmapped callee-local `v0`/`v1` symbols.
+#[derive(Clone, Debug)]
+pub(crate) enum InlineArg<'a> {
+    Scalar(String),
+    Place {
+        env: &'a SymEnv,
+        base_smt: String,
+        root_local: Option<Local>,
+        field_chain_base_smt: Option<String>,
+    },
+    SyntheticAdtPrefix(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_formal_inline_arg<'a>(
+    cur: &'a SymEnv,
+    entry: &'a SymEnv,
+    func: Option<&Function>,
+    bound_vars: &BTreeMap<String, (String, LogicTy)>,
+    expr: &FormalExpr,
+    arg_logic: &LogicExpr,
+    use_entry: bool,
+    spec_lets: &BTreeMap<String, SpecLetBinding>,
+    depth: usize,
+) -> InlineArg<'a> {
+    let pw = cur.pointer_width;
+    let arg_smt = arg_logic.emit_smt_for_width(pw);
+    if depth > 8 {
+        return InlineArg::Scalar(arg_smt);
+    }
+    let mut cur_e = expr;
+    let mut eff_use_entry = use_entry;
+    loop {
+        match cur_e {
+            FormalExpr::Deref(inner) => cur_e = inner,
+            FormalExpr::Old(inner) => {
+                eff_use_entry = true;
+                cur_e = inner;
+            }
+            _ => break,
         }
     }
-    for (idx, a) in arg_smts.iter().enumerate() {
-        cenv.local_expr
-            .insert(Local::from_index(idx + 1), a.clone());
+    let arg_env = if eff_use_entry { entry } else { cur };
+    let mentions_qvar = matches!(arg_logic, LogicExpr::BoundVar { .. })
+        || bound_vars.values().any(|(qsym, _)| {
+            arg_smt == *qsym
+                || arg_smt
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|tok| tok == qsym)
+        });
+    if mentions_qvar {
+        return InlineArg::Scalar(arg_smt);
     }
-    let res = eval_pure_ir_block(ir, callee_fn, 0, cenv, 0, &mut BTreeSet::new())?;
-    for (k, v) in &caller_env.declared {
-        out_declared.entry(k.clone()).or_insert_with(|| v.clone());
+    match cur_e {
+        FormalExpr::Ident(name) => {
+            if bound_vars.contains_key(name) {
+                return InlineArg::Scalar(arg_smt);
+            }
+            if !eff_use_entry && let Some(lb) = spec_lets.get(name) {
+                if let Some(orig) = &lb.origin_expr {
+                    return resolve_formal_inline_arg(
+                        cur,
+                        entry,
+                        func,
+                        bound_vars,
+                        orig,
+                        arg_logic,
+                        eff_use_entry,
+                        spec_lets,
+                        depth + 1,
+                    );
+                }
+                return InlineArg::Scalar(arg_smt);
+            }
+            if let Some(&loc) = arg_env.name_to_local.get(name) {
+                let is_entry_param = func.is_none_or(|f| loc.index() < f.body.param_count as usize);
+                if !eff_use_entry || is_entry_param {
+                    if let Some(&(root, Some(fi))) = arg_env.ref_alias.get(&loc)
+                        && let Some(fsmt) = arg_env.field_expr.get(&(root, fi))
+                    {
+                        return InlineArg::Place {
+                            env: arg_env,
+                            base_smt: fsmt.clone(),
+                            root_local: None,
+                            field_chain_base_smt: Some(fsmt.clone()),
+                        };
+                    }
+                    let root = arg_env.ref_alias.get(&loc).map(|(r, _)| *r).unwrap_or(loc);
+                    return InlineArg::Place {
+                        env: arg_env,
+                        base_smt: arg_smt,
+                        root_local: Some(root),
+                        field_chain_base_smt: None,
+                    };
+                }
+            }
+            InlineArg::Scalar(arg_smt)
+        }
+        FormalExpr::Field { .. } => {
+            if matches!(arg_logic.ty(), LogicTy::Adt { .. }) {
+                InlineArg::Place {
+                    env: arg_env,
+                    base_smt: arg_smt.clone(),
+                    root_local: None,
+                    field_chain_base_smt: Some(arg_smt),
+                }
+            } else {
+                InlineArg::Scalar(arg_smt)
+            }
+        }
+        _ => InlineArg::Scalar(arg_smt),
     }
+}
+
+/// Resolves a Body-IR call [`Operand`] into an exact [`InlineArg`] against `env`.
+pub(crate) fn resolve_operand_inline_arg<'a>(
+    env: &'a SymEnv,
+    op: &zil_ir::body::Operand,
+) -> InlineArg<'a> {
+    let base_smt = env.operand_smt(op);
+    if let zil_ir::body::Operand::Copy(p) | zil_ir::body::Operand::Move(p) = op
+        && let zil_ir::body::PlaceRoot::Local(base) = p.root
+        && !crate::verify::place_has_index(p)
+    {
+        let field_chain = crate::verify::field_projs_before_index(p);
+        if !field_chain.is_empty() {
+            return InlineArg::Place {
+                env,
+                base_smt: base_smt.clone(),
+                root_local: None,
+                field_chain_base_smt: Some(base_smt),
+            };
+        }
+        if let Some(&(root, Some(fi))) = env.ref_alias.get(&base) {
+            let fsmt = env.field_expr.get(&(root, fi)).cloned().unwrap_or(base_smt);
+            return InlineArg::Place {
+                env,
+                base_smt: fsmt.clone(),
+                root_local: None,
+                field_chain_base_smt: Some(fsmt),
+            };
+        }
+        let root = env.ref_alias.get(&base).map(|(r, _)| *r).unwrap_or(base);
+        return InlineArg::Place {
+            env,
+            base_smt,
+            root_local: Some(root),
+            field_chain_base_smt: None,
+        };
+    }
+    InlineArg::Scalar(base_smt)
+}
+
+fn export_referenced_declarations(
+    smt_a: &str,
+    smt_b: &str,
+    source_decls: &BTreeMap<String, String>,
+    out_declared: &mut BTreeMap<String, String>,
+) {
+    for smt in [smt_a, smt_b] {
+        for tok in smt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if !tok.is_empty()
+                && let Some(sort) = source_decls.get(tok)
+            {
+                out_declared
+                    .entry(tok.to_owned())
+                    .or_insert_with(|| sort.clone());
+            }
+        }
+    }
+}
+
+/// Unified pure, loop-free Body-IR function/method evaluator with exact struct/reference/nested-field
+/// parameter mapping and collision-free callee symbol allocation.
+/// Fails closed (`Err(ExprError::Unsupported)`) whenever any struct/reference/cell parameter cannot
+/// be resolved to an exact caller object with complete field mapping.
+pub(crate) fn inline_pure_call_guarded(
+    ir: &IrModule,
+    callee_fn: &Function,
+    args: &[InlineArg<'_>],
+    pointer_width: u32,
+    out_declared: &mut BTreeMap<String, String>,
+) -> Result<GuardedInlineVal, ExprError> {
+    if args.len() != callee_fn.body.param_count as usize {
+        return Err(ExprError::Unsupported(format!(
+            "pure inlining of `{}` argument count mismatch: expected {}, got {}",
+            callee_fn.name,
+            callee_fn.body.param_count,
+            args.len()
+        )));
+    }
+    let mut start_counter = crate::verify::next_free_v_counter(out_declared);
+    for arg in args {
+        if let InlineArg::Place { env, .. } = arg {
+            start_counter = start_counter
+                .max(env.counter)
+                .max(crate::verify::next_free_v_counter(&env.declared));
+        }
+    }
+    let mut cenv =
+        SymEnv::from_function_with_start_counter(callee_fn, ir, pointer_width, start_counter);
+    let mut caller_decls: BTreeMap<String, String> = BTreeMap::new();
+
+    for (param_idx, arg) in args.iter().enumerate() {
+        let param_loc = Local::from_index(param_idx);
+        let Some(param_decl) = callee_fn.body.locals.get(param_idx) else {
+            return Err(ExprError::Unsupported(format!(
+                "pure inlining of `{}` missing local declaration for parameter #{param_idx}",
+                callee_fn.name
+            )));
+        };
+        let param_ty = param_decl.ty;
+        let param_adt_fields = cenv.local_adt.get(&param_loc).copied().map(|adt_id| {
+            let fields = ir
+                .tys
+                .adt(adt_id)
+                .variants
+                .first()
+                .map(|v| v.fields.as_slice())
+                .unwrap_or(&[]);
+            (adt_id, fields)
+        });
+        let param_is_cell = crate::verify::cell_inner_ty_info(&ir.tys, param_ty).is_some();
+
+        if let Some((_callee_adt, fields)) = param_adt_fields {
+            match arg {
+                InlineArg::Place {
+                    env: caller_env,
+                    base_smt,
+                    root_local: Some(root),
+                    ..
+                } if caller_env.local_adt.contains_key(root) => {
+                    cenv.local_expr.insert(param_loc, base_smt.clone());
+                    if let Some(b) = caller_env.sym_bounds.get(base_smt) {
+                        cenv.sym_bounds.insert(base_smt.clone(), b.clone());
+                    }
+                    if let Some(len) = caller_env.len_cache.get(root) {
+                        cenv.len_cache.insert(param_loc, len.clone());
+                    }
+                    if let Some(&alen) = caller_env.local_array_len.get(root) {
+                        cenv.local_array_len.insert(param_loc, alen);
+                    }
+                    if let Some(cv) = caller_env.cell_val.get(&(*root, None)) {
+                        cenv.cell_val.insert((param_loc, None), cv.clone());
+                    }
+                    for (k, v) in &caller_env.declared {
+                        caller_decls.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    for (fi, f) in fields.iter().enumerate() {
+                        let callee_fi = FieldIdx(fi as u32);
+                        let Some(&caller_fi) =
+                            caller_env.adt_field_names.get(&(*root, f.name.clone()))
+                        else {
+                            return Err(ExprError::Unsupported(format!(
+                                "cannot inline `{}`: missing caller field `{}` for struct/ref argument #{param_idx}",
+                                callee_fn.name, f.name
+                            )));
+                        };
+                        let Some(val) = caller_env.field_expr.get(&(*root, caller_fi)) else {
+                            return Err(ExprError::Unsupported(format!(
+                                "cannot inline `{}`: untracked caller field `{}` for struct/ref argument #{param_idx}",
+                                callee_fn.name, f.name
+                            )));
+                        };
+                        cenv.field_expr.insert((param_loc, callee_fi), val.clone());
+                        if let Some(b) = caller_env.sym_bounds.get(val) {
+                            cenv.sym_bounds.insert(val.clone(), b.clone());
+                        }
+                        if let Some(&alen) = caller_env.field_array_len.get(&(*root, caller_fi)) {
+                            cenv.field_array_len.insert((param_loc, callee_fi), alen);
+                        }
+                        if let Some(cv) = caller_env.cell_val.get(&(*root, Some(caller_fi))) {
+                            cenv.cell_val
+                                .insert((param_loc, Some(callee_fi)), cv.clone());
+                        }
+                    }
+                }
+                InlineArg::Place {
+                    env: caller_env,
+                    base_smt,
+                    root_local: None,
+                    field_chain_base_smt: Some(parent_smt),
+                } => {
+                    cenv.local_expr.insert(param_loc, base_smt.clone());
+                    for (k, v) in &caller_env.declared {
+                        caller_decls.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    for (fi, f) in fields.iter().enumerate() {
+                        if crate::verify::cell_inner_ty_info(&ir.tys, f.ty).is_some() {
+                            return Err(ExprError::Unsupported(format!(
+                                "cannot inline `{}`: nested interior-mutable field `{}` on projected argument #{param_idx}",
+                                callee_fn.name, f.name
+                            )));
+                        }
+                        let callee_fi = FieldIdx(fi as u32);
+                        let proj_sym = crate::verify::injective_field_proj_sym(parent_smt, &f.name);
+                        let sort = crate::verify::smt_sort_for_ir_ty(&ir.tys, f.ty).to_owned();
+                        cenv.field_expr
+                            .insert((param_loc, callee_fi), proj_sym.clone());
+                        cenv.declared
+                            .entry(proj_sym.clone())
+                            .or_insert(sort.clone());
+                        caller_decls.entry(proj_sym.clone()).or_insert(sort);
+                        if let Some(TyKind::Int(ity)) = ir.tys.get(f.ty) {
+                            let b = crate::verify::int_ty_bounds(*ity, pointer_width);
+                            cenv.sym_bounds.insert(proj_sym, b);
+                        }
+                    }
+                }
+                InlineArg::SyntheticAdtPrefix(prefix) => {
+                    for (fi, f) in fields.iter().enumerate() {
+                        let callee_fi = FieldIdx(fi as u32);
+                        let sym = format!("{prefix}_{}", sanitize_smt_ident(&f.name));
+                        let sort = crate::verify::smt_sort_for_ir_ty(&ir.tys, f.ty).to_owned();
+                        cenv.field_expr.insert((param_loc, callee_fi), sym.clone());
+                        cenv.declared.entry(sym.clone()).or_insert(sort.clone());
+                        out_declared.entry(sym).or_insert(sort);
+                    }
+                }
+                InlineArg::Scalar(s) if fields.is_empty() => {
+                    cenv.local_expr.insert(param_loc, s.clone());
+                }
+                _ => {
+                    return Err(ExprError::Unsupported(format!(
+                        "cannot inline `{}`: struct/reference argument #{param_idx} cannot be resolved to an exact caller object with tracked fields",
+                        callee_fn.name
+                    )));
+                }
+            }
+        } else if param_is_cell {
+            match arg {
+                InlineArg::Place {
+                    env: caller_env,
+                    base_smt,
+                    root_local: Some(root),
+                    ..
+                } if caller_env.cell_val.contains_key(&(*root, None)) => {
+                    cenv.local_expr.insert(param_loc, base_smt.clone());
+                    let cv = caller_env.cell_val[&(*root, None)].clone();
+                    cenv.cell_val.insert((param_loc, None), cv);
+                    for (k, v) in &caller_env.declared {
+                        caller_decls.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                _ => {
+                    return Err(ExprError::Unsupported(format!(
+                        "cannot inline `{}`: Cell/SyncCell argument #{param_idx} cannot be resolved to a tracked caller cell",
+                        callee_fn.name
+                    )));
+                }
+            }
+        } else {
+            match arg {
+                InlineArg::Scalar(s) => {
+                    cenv.local_expr.insert(param_loc, s.clone());
+                }
+                InlineArg::Place {
+                    env: caller_env,
+                    base_smt,
+                    root_local,
+                    ..
+                } => {
+                    cenv.local_expr.insert(param_loc, base_smt.clone());
+                    if let Some(b) = caller_env.sym_bounds.get(base_smt) {
+                        cenv.sym_bounds.insert(base_smt.clone(), b.clone());
+                    }
+                    if let Some(root) = root_local {
+                        if let Some(len) = caller_env.len_cache.get(root) {
+                            cenv.len_cache.insert(param_loc, len.clone());
+                        }
+                        if let Some(&alen) = caller_env.local_array_len.get(root) {
+                            cenv.local_array_len.insert(param_loc, alen);
+                        }
+                    }
+                    for (k, v) in &caller_env.declared {
+                        caller_decls.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                InlineArg::SyntheticAdtPrefix(prefix) => {
+                    cenv.local_expr.insert(param_loc, prefix.clone());
+                }
+            }
+        }
+    }
+
+    let mut collected_decls = caller_decls;
+    let res = eval_pure_ir_block(
+        ir,
+        callee_fn,
+        0,
+        cenv,
+        0,
+        &mut BTreeSet::new(),
+        &mut collected_decls,
+    )?;
+    export_referenced_declarations(
+        &res.value_smt,
+        &res.normal_guard_smt,
+        &collected_decls,
+        out_declared,
+    );
     Ok(res)
 }
 
@@ -3578,36 +4144,15 @@ pub(crate) fn inline_pure_fn_guarded_for_width(
     pointer_width: u32,
     out_declared: &mut BTreeMap<String, String>,
 ) -> Result<GuardedInlineVal, ExprError> {
-    let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, pointer_width);
-    if let Some(prefix) = elem_param_prefix
-        && let Some(ld0) = callee_fn.body.locals.first()
-        && let Some(adt_id) = peel_adt_id(&ir.tys, ld0.ty)
-        && let Some(v) = ir.tys.adt(adt_id).variants.first()
-    {
-        for (fi, f) in v.fields.iter().enumerate() {
-            let fidx = FieldIdx(fi as u32);
-            let sym = format!("{prefix}_{}", sanitize_smt_ident(&f.name));
-            let sort = if matches!(ir.tys.get(f.ty), Some(TyKind::Bool)) {
-                "Bool"
-            } else {
-                "Int"
-            };
-            cenv.field_expr.insert((Local(0), fidx), sym.clone());
-            out_declared.entry(sym).or_insert_with(|| sort.to_owned());
-        }
+    let mut all_args =
+        Vec::with_capacity(arg_smts.len() + usize::from(elem_param_prefix.is_some()));
+    if let Some(prefix) = elem_param_prefix {
+        all_args.push(InlineArg::SyntheticAdtPrefix(prefix.to_owned()));
     }
-    for (idx, a) in arg_smts.iter().enumerate() {
-        let param_idx = if elem_param_prefix.is_some() {
-            idx + 1
-        } else {
-            idx
-        };
-        if param_idx < callee_fn.body.param_count as usize {
-            cenv.local_expr
-                .insert(Local::from_index(param_idx), a.clone());
-        }
+    for a in arg_smts {
+        all_args.push(InlineArg::Scalar(a.clone()));
     }
-    eval_pure_ir_block(ir, callee_fn, 0, cenv, 0, &mut BTreeSet::new())
+    inline_pure_call_guarded(ir, callee_fn, &all_args, pointer_width, out_declared)
 }
 
 /// Total, loop-free Body-IR function evaluator for callers (`loops.rs`, `model_equiv.rs`) that
@@ -3676,6 +4221,7 @@ fn eval_pure_ir_block(
     mut env: SymEnv,
     depth: usize,
     visiting: &mut BTreeSet<usize>,
+    collected_decls: &mut BTreeMap<String, String>,
 ) -> Result<GuardedInlineVal, ExprError> {
     if depth > 16 || !visiting.insert(bi) {
         return Err(ExprError::Unsupported(format!(
@@ -3788,20 +4334,39 @@ fn eval_pure_ir_block(
             func.name
         )));
     }
+    for (k, v) in &env.declared {
+        collected_decls
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
     let pre_guard = conjoin_smt_guards(&block_guards);
     let res = match &blk.terminator {
-        Terminator::Return { value } => Ok(GuardedInlineVal {
-            value_smt: env.operand_smt(value),
-            normal_guard_smt: pre_guard,
-        }),
-        Terminator::Goto { target } => {
-            eval_pure_ir_block(ir, func, target.index(), env, depth + 1, visiting).map(|sub| {
-                GuardedInlineVal {
-                    value_smt: sub.value_smt,
-                    normal_guard_smt: conjoin_smt_guards(&[pre_guard, sub.normal_guard_smt]),
-                }
+        Terminator::Return { value } => {
+            let value_smt = env.operand_smt(value);
+            if value_smt.starts_with("fp_") {
+                let ret_sort = crate::verify::smt_sort_for_ir_ty(&ir.tys, func.sig.result);
+                collected_decls
+                    .entry(value_smt.clone())
+                    .or_insert_with(|| ret_sort.to_owned());
+            }
+            Ok(GuardedInlineVal {
+                value_smt,
+                normal_guard_smt: pre_guard,
             })
         }
+        Terminator::Goto { target } => eval_pure_ir_block(
+            ir,
+            func,
+            target.index(),
+            env,
+            depth + 1,
+            visiting,
+            collected_decls,
+        )
+        .map(|sub| GuardedInlineVal {
+            value_smt: sub.value_smt,
+            normal_guard_smt: conjoin_smt_guards(&[pre_guard, sub.normal_guard_smt]),
+        }),
         Terminator::Assert {
             cond,
             expected,
@@ -3811,11 +4376,18 @@ fn eval_pure_ir_block(
             let c = env.operand_smt(cond);
             let pass_guard = if *expected { c } else { format!("(not {c})") };
             let combined_pre = conjoin_smt_guards(&[pre_guard, pass_guard]);
-            eval_pure_ir_block(ir, func, target.index(), env, depth + 1, visiting).map(|sub| {
-                GuardedInlineVal {
-                    value_smt: sub.value_smt,
-                    normal_guard_smt: conjoin_smt_guards(&[combined_pre, sub.normal_guard_smt]),
-                }
+            eval_pure_ir_block(
+                ir,
+                func,
+                target.index(),
+                env,
+                depth + 1,
+                visiting,
+                collected_decls,
+            )
+            .map(|sub| GuardedInlineVal {
+                value_smt: sub.value_smt,
+                normal_guard_smt: conjoin_smt_guards(&[combined_pre, sub.normal_guard_smt]),
             })
         }
         Terminator::Switch {
@@ -3832,10 +4404,18 @@ fn eval_pure_ir_block(
                 env.clone(),
                 depth + 1,
                 visiting,
+                collected_decls,
             )?;
             for (val, tgt) in arms.iter().rev() {
-                let br =
-                    eval_pure_ir_block(ir, func, tgt.index(), env.clone(), depth + 1, visiting)?;
+                let br = eval_pure_ir_block(
+                    ir,
+                    func,
+                    tgt.index(),
+                    env.clone(),
+                    depth + 1,
+                    visiting,
+                    collected_decls,
+                )?;
                 let cond = if is_bool {
                     if *val != 0 {
                         d.clone()
