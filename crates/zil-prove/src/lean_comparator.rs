@@ -27,11 +27,12 @@ use crate::reuse::{
 use crate::spec_ir::{SpecModule, spec_clause_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use zil_base::{Fingerprint, FingerprintBuilder};
+use std::time::{Duration, Instant};
+use zil_base::{CancellationToken, Fingerprint, FingerprintBuilder};
 use zil_check::VerifiedModule;
 use zil_ir::body::{
     BinOp as IrBinOp, ConstValue, Function as IrFunction, InstructionKind, IntTy, Local,
@@ -57,6 +58,8 @@ pub struct ExportedLeanTheorem {
     pub transitive_defs_fp: String,
     pub lean_source_sha256: String,
     pub lean_source: String,
+    /// Canonical `model::*` obligation IDs faithfully emitted into this Lean file's definitions.
+    pub exported_model_obligations: Vec<String>,
 }
 
 /// Result of strict per-root Lean 4 export (`#lemma`, `#law`, and supported `#spec` clauses).
@@ -65,6 +68,9 @@ pub struct LeanStrictExport {
     pub exported: Vec<ExportedLeanTheorem>,
     /// Root obligations that could not be exported to Lean 4 (`(root_obligation, reason)`).
     pub skipped_unsupported: Vec<(String, String)>,
+    /// Spec/typing/domain/unsupported-`ghost var` errors detected during Lean export
+    /// (`(obligation_name, reason)` -> recorded as `FailureKind::SpecOrInputError`).
+    pub spec_errors: Vec<(String, String)>,
 }
 
 /// Receipt produced by executing the external Lean 4 verifier (`run_lean_verifier`).
@@ -89,6 +95,8 @@ pub enum ComparatorError {
     DefinitionFingerprintMismatch { expected: String, actual: String },
     ForbiddenAxiom { axiom: String },
     NonZeroExit { exit_code: i32 },
+    Timeout { timeout_ms: u64, detail: String },
+    Cancelled,
     UnverifiedExecution,
     LeanBinaryNotFound { detail: String },
 }
@@ -125,6 +133,13 @@ impl std::fmt::Display for ComparatorError {
                 f,
                 "[Lean Comparator Check 4] external Lean checker exited with status {exit_code}"
             ),
+            ComparatorError::Timeout { timeout_ms, detail } => write!(
+                f,
+                "[Lean Comparator Check 4] external Lean checker timed out after {timeout_ms}ms: {detail}"
+            ),
+            ComparatorError::Cancelled => {
+                write!(f, "[Lean Comparator] external Lean verification cancelled")
+            }
             ComparatorError::UnverifiedExecution => write!(
                 f,
                 "[Lean Comparator Check 4] receipt was not produced by executing the external `lean` binary"
@@ -680,6 +695,571 @@ fn try_render_lean_model(
     ))
 }
 
+fn is_unsigned_lean_param_ty(ty: &str) -> bool {
+    matches!(ty.trim(), "u8" | "u16" | "u32" | "u64" | "usize")
+}
+
+fn is_int_lean_param_ty(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "u8" | "i8"
+            | "u16"
+            | "i16"
+            | "u32"
+            | "i32"
+            | "u64"
+            | "i64"
+            | "usize"
+            | "isize"
+            | "Int"
+            | ""
+    )
+}
+
+fn lean_default_val_for_ret(lean_ret: &str) -> Option<&'static str> {
+    match lean_ret {
+        "Int" => Some("0"),
+        "Bool" => Some("false"),
+        "String" => Some("\"\""),
+        t if t.starts_with("List ") => Some("[]"),
+        _ => None,
+    }
+}
+
+fn expr_is_var_minus_pos_const(e: &FormalExpr, var: &str) -> bool {
+    match e {
+        FormalExpr::Binary {
+            op: FormalBinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            matches!(lhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && formal_extract_const_int(rhs)
+                    .and_then(|v| v.to_signed_wide())
+                    .is_some_and(|k| k >= 1)
+        }
+        FormalExpr::Binary {
+            op: FormalBinOp::Add,
+            lhs,
+            rhs,
+        } => {
+            (matches!(lhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && formal_extract_const_int(rhs)
+                    .and_then(|v| v.to_signed_wide())
+                    .is_some_and(|k| k <= -1))
+                || (matches!(rhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                    && formal_extract_const_int(lhs)
+                        .and_then(|v| v.to_signed_wide())
+                        .is_some_and(|k| k <= -1))
+        }
+        _ => false,
+    }
+}
+
+fn cond_implies_var_positive(
+    cond: &FormalExpr,
+    var: &str,
+    is_unsigned: bool,
+    branch_is_then: bool,
+) -> bool {
+    match cond {
+        FormalExpr::Unary {
+            op: FormalUnOp::Not,
+            expr,
+        } => cond_implies_var_positive(expr, var, is_unsigned, !branch_is_then),
+        FormalExpr::Binary {
+            op: FormalBinOp::And,
+            lhs,
+            rhs,
+        } if branch_is_then => {
+            cond_implies_var_positive(lhs, var, is_unsigned, true)
+                || cond_implies_var_positive(rhs, var, is_unsigned, true)
+        }
+        FormalExpr::Binary {
+            op: FormalBinOp::Or,
+            lhs,
+            rhs,
+        } if !branch_is_then => {
+            cond_implies_var_positive(lhs, var, is_unsigned, false)
+                || cond_implies_var_positive(rhs, var, is_unsigned, false)
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let norm = if matches!(lhs.as_ref(), FormalExpr::Ident(id) if id == var) {
+                formal_extract_const_int(rhs)
+                    .and_then(|v| v.to_signed_wide())
+                    .map(|k| (*op, k))
+            } else if matches!(rhs.as_ref(), FormalExpr::Ident(id) if id == var) {
+                let flipped = match op {
+                    FormalBinOp::Eq => FormalBinOp::Eq,
+                    FormalBinOp::Ne => FormalBinOp::Ne,
+                    FormalBinOp::Lt => FormalBinOp::Gt,
+                    FormalBinOp::Le => FormalBinOp::Ge,
+                    FormalBinOp::Gt => FormalBinOp::Lt,
+                    FormalBinOp::Ge => FormalBinOp::Le,
+                    _ => return false,
+                };
+                formal_extract_const_int(lhs)
+                    .and_then(|v| v.to_signed_wide())
+                    .map(|k| (flipped, k))
+            } else {
+                None
+            };
+            let Some((nop, k)) = norm else {
+                return false;
+            };
+            match nop {
+                FormalBinOp::Eq => !branch_is_then && is_unsigned && k == 0,
+                FormalBinOp::Ne => branch_is_then && is_unsigned && k == 0,
+                FormalBinOp::Le => !branch_is_then && k >= 0,
+                FormalBinOp::Lt => !branch_is_then && k >= 1,
+                FormalBinOp::Gt => branch_is_then && k >= 0,
+                FormalBinOp::Ge => branch_is_then && k >= 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn verify_lean_rec_calls_guarded(
+    e: &FormalExpr,
+    caller_dec_var: &str,
+    caller_is_unsigned: bool,
+    scc_dec_idx: &BTreeMap<String, usize>,
+    var_is_positive: bool,
+) -> bool {
+    match e {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => true,
+        FormalExpr::ListLit(xs) => xs.iter().all(|x| {
+            verify_lean_rec_calls_guarded(
+                x,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            )
+        }),
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr) => verify_lean_rec_calls_guarded(
+            expr,
+            caller_dec_var,
+            caller_is_unsigned,
+            scc_dec_idx,
+            var_is_positive,
+        ),
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            verify_lean_rec_calls_guarded(
+                lhs,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            ) && verify_lean_rec_calls_guarded(
+                rhs,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            )
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let cond_ok = verify_lean_rec_calls_guarded(
+                cond,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            );
+            let then_pos = var_is_positive
+                || cond_implies_var_positive(cond, caller_dec_var, caller_is_unsigned, true);
+            let else_pos = var_is_positive
+                || cond_implies_var_positive(cond, caller_dec_var, caller_is_unsigned, false);
+            cond_ok
+                && verify_lean_rec_calls_guarded(
+                    then_br,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    then_pos,
+                )
+                && verify_lean_rec_calls_guarded(
+                    else_br,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    else_pos,
+                )
+        }
+        FormalExpr::Call { callee, args } => {
+            if let Some(&target_idx) = scc_dec_idx.get(callee) {
+                if !var_is_positive {
+                    return false;
+                }
+                let Some(arg) = args.get(target_idx) else {
+                    return false;
+                };
+                if !expr_is_var_minus_pos_const(arg, caller_dec_var) {
+                    return false;
+                }
+            }
+            args.iter().all(|a| {
+                verify_lean_rec_calls_guarded(
+                    a,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    var_is_positive,
+                )
+            })
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            verify_lean_rec_calls_guarded(
+                receiver,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            ) && args.iter().all(|a| {
+                verify_lean_rec_calls_guarded(
+                    a,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    var_is_positive,
+                )
+            })
+        }
+        // Disallow recursive SCC calls inside lambdas/quantifiers/indexing for Lean termination export.
+        FormalExpr::Lambda { body, .. } | FormalExpr::Quant { body, .. } => {
+            let scc_names: BTreeSet<String> = scc_dec_idx.keys().cloned().collect();
+            let mut nested = BTreeSet::new();
+            crate::kernel::collect_expr_call_deps(body, &scc_names, &mut nested);
+            nested.is_empty()
+        }
+        FormalExpr::Index { base, index } => {
+            verify_lean_rec_calls_guarded(
+                base,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            ) && verify_lean_rec_calls_guarded(
+                index,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            )
+        }
+        FormalExpr::Slice { base, start, end } => {
+            verify_lean_rec_calls_guarded(
+                base,
+                caller_dec_var,
+                caller_is_unsigned,
+                scc_dec_idx,
+                var_is_positive,
+            ) && start.as_ref().is_none_or(|s| {
+                verify_lean_rec_calls_guarded(
+                    s,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    var_is_positive,
+                )
+            }) && end.as_ref().is_none_or(|en| {
+                verify_lean_rec_calls_guarded(
+                    en,
+                    caller_dec_var,
+                    caller_is_unsigned,
+                    scc_dec_idx,
+                    var_is_positive,
+                )
+            })
+        }
+    }
+}
+
+/// Attempts to faithfully render a self-recursive or mutually-recursive `#model` SCC in Lean 4
+/// with `termination_by <p>.toNat` and `decreasing_by omega` (wrapping unsigned parameters with
+/// `if (<p> < 0) then <default> else <body>` so out-of-domain negative `Int`s terminate without
+/// altering semantics on any valid unsigned ZIL input).
+///
+/// Fails closed early (`Err`) if termination cannot be cleanly discharged by Lean 4 `omega`.
+fn try_render_lean_recursive_scc(
+    scc: &[String],
+    model_map: &BTreeMap<String, &ModelFnDecl>,
+    pw: u32,
+    allow_custom_types: bool,
+) -> Result<String, String> {
+    type DecParamCand = (usize, String, bool);
+    // Pick a candidate integer decreasing parameter per SCC member.
+    let mut member_cands: Vec<(&ModelFnDecl, Vec<DecParamCand>)> = Vec::with_capacity(scc.len());
+    for name in scc {
+        let Some(&md) = model_map.get(name) else {
+            return Err(format!("missing `#model {name}` in SCC"));
+        };
+        if md.body.is_none() {
+            return Err(format!("bodyless `#model {name}` in recursive SCC"));
+        }
+        let cands: Vec<DecParamCand> = md
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, ty))| is_int_lean_param_ty(ty))
+            .map(|(i, (pname, ty))| (i, pname.clone(), is_unsigned_lean_param_ty(ty)))
+            .collect();
+        if cands.is_empty() {
+            return Err(format!(
+                "recursive `#model {name}` has no integer decreasing parameter for Lean 4 termination proof"
+            ));
+        }
+        member_cands.push((md, cands));
+    }
+
+    // Try matching decreasing parameter indices (preferring first valid combination; bounded).
+    let mut chosen: Option<Vec<DecParamCand>> = None;
+    let first_choices: Vec<DecParamCand> =
+        member_cands.iter().map(|(_, cs)| cs[0].clone()).collect();
+    let check_choice = |choice: &[DecParamCand]| -> bool {
+        let mut scc_dec_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for ((md, _), (idx, _, _)) in member_cands.iter().zip(choice.iter()) {
+            scc_dec_idx.insert(md.name.clone(), *idx);
+        }
+        member_cands
+            .iter()
+            .zip(choice.iter())
+            .all(|((md, _), (_, dec_var, is_unsigned))| {
+                let Some(body) = &md.body else {
+                    return false;
+                };
+                verify_lean_rec_calls_guarded(body, dec_var, *is_unsigned, &scc_dec_idx, false)
+            })
+    };
+    if check_choice(&first_choices) {
+        chosen = Some(first_choices);
+    } else if member_cands.len() == 1 {
+        for cand in member_cands[0].1.iter().skip(1) {
+            let trial = vec![cand.clone()];
+            if check_choice(&trial) {
+                chosen = Some(trial);
+                break;
+            }
+        }
+    }
+
+    let Some(dec_params) = chosen else {
+        return Err(format!(
+            "recursive `#model` SCC [{}] lacks a Lean-exportable `termination_by <p>.toNat` measure",
+            scc.join(", ")
+        ));
+    };
+
+    let mut rendered_defs: Vec<String> = Vec::with_capacity(scc.len());
+    for ((md, _), (_, dec_var, is_unsigned)) in member_cands.iter().zip(dec_params.iter()) {
+        let body_expr = md.body.as_ref().expect("checked is_some");
+        let mut params = Vec::with_capacity(md.params.len());
+        for (n, ty) in &md.params {
+            let (lean_ty, _) = try_render_lean_type(ty, pw, allow_custom_types)?;
+            params.push(format!("({n} : {lean_ty})"));
+        }
+        let ret = match md.return_ty.as_deref() {
+            Some(rt) => try_render_lean_type(rt, pw, allow_custom_types)?.0,
+            None => "List Int".to_owned(),
+        };
+        let raw_body = if ret == "Bool" {
+            render_lean_bool_expr_with_width(body_expr, pw)
+        } else {
+            render_lean_expr_with_width(body_expr, pw)
+        };
+        let final_body = if *is_unsigned {
+            let Some(default_val) = lean_default_val_for_ret(&ret) else {
+                return Err(format!(
+                    "recursive `#model {}` return type `{ret}` lacks Lean default guard value",
+                    md.name
+                ));
+            };
+            format!("(if ({dec_var} < 0) then {default_val} else {raw_body})")
+        } else {
+            raw_body
+        };
+        rendered_defs.push(format!(
+            "def {} {} : {ret} :=\n  {final_body}\ntermination_by {dec_var}.toNat\ndecreasing_by omega",
+            lean_decl_name(&md.name),
+            params.join(" ")
+        ));
+    }
+
+    if rendered_defs.len() == 1 {
+        Ok(rendered_defs.into_iter().next().expect("len == 1"))
+    } else {
+        Ok(format!("mutual\n{}\nend", rendered_defs.join("\n\n")))
+    }
+}
+
+struct EmittedLeanModels {
+    defs_block: String,
+    simp_lemmas: Vec<String>,
+    allowed_models: BTreeSet<String>,
+    exported_model_obligations: Vec<String>,
+    used_decl_names: BTreeMap<String, String>,
+}
+
+/// Emits `#model` definitions in deterministic Tarjan SCC topological order (callees BEFORE
+/// callers), using Lean 4 `mutual ... end` + `termination_by`/`decreasing_by omega` for
+/// supported recursive/mutually-recursive SCCs and failing closed on unsupported cycles.
+fn emit_lean_models_in_scc_order(
+    models: &[ModelFnDecl],
+    illegal_models: &BTreeSet<String>,
+    pw: u32,
+    allow_custom_types: bool,
+    fail_on_unsupported: bool,
+) -> Result<EmittedLeanModels, String> {
+    let mut candidate_order: Vec<String> = Vec::new();
+    let mut candidate_map: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
+    let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending_decl_names: BTreeMap<String, String> = BTreeMap::new();
+
+    for m in models {
+        if illegal_models.contains(&m.name) || m.body.is_none() {
+            continue;
+        }
+        let lean_name = lean_decl_name(&m.name);
+        if !is_valid_lean_ident(&lean_name) {
+            if fail_on_unsupported {
+                return Err(format!(
+                    "invalid Lean identifier `{lean_name}` derived from `#model {}`",
+                    m.name
+                ));
+            }
+            continue;
+        }
+        if let Some((bad_p, _)) = m.params.iter().find(|(p, _)| !is_valid_lean_ident(p)) {
+            if fail_on_unsupported {
+                return Err(format!(
+                    "invalid Lean parameter identifier `{bad_p}` in `#model {}`",
+                    m.name
+                ));
+            }
+            continue;
+        }
+        if let Some(prev) = pending_decl_names.insert(lean_name.clone(), m.name.clone()) {
+            if fail_on_unsupported {
+                return Err(format!(
+                    "Lean declaration name collision `{lean_name}` between `{prev}` and `{}`",
+                    m.name
+                ));
+            }
+            continue;
+        }
+        if candidate_map.insert(m.name.clone(), m).is_none() {
+            candidate_order.push(m.name.clone());
+        }
+    }
+
+    let candidate_names: BTreeSet<String> = candidate_map.keys().cloned().collect();
+    let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, md) in &candidate_map {
+        let mut deps = BTreeSet::new();
+        if let Some(body) = &md.body {
+            crate::kernel::collect_expr_call_deps(body, &candidate_names, &mut deps);
+        }
+        call_graph.insert(name.clone(), deps);
+    }
+
+    // Tarjan's SCC returns components in reverse topological order: callees BEFORE callers!
+    let sccs = crate::kernel::tarjan_sccs(&candidate_order, &call_graph);
+
+    let mut defs_block = String::new();
+    let mut simp_lemmas: Vec<String> = Vec::new();
+    let mut allowed_models: BTreeSet<String> = BTreeSet::new();
+    let mut exported_model_obligations: Vec<String> = Vec::new();
+
+    for scc in sccs {
+        let scc_set: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
+        // Verify every external `#model` callee referenced by this SCC was already emitted!
+        let missing_dep = scc.iter().any(|name| {
+            call_graph.get(name).is_some_and(|deps| {
+                deps.iter()
+                    .any(|d| !scc_set.contains(d.as_str()) && !allowed_models.contains(d))
+            })
+        });
+        if missing_dep {
+            if fail_on_unsupported {
+                return Err(format!(
+                    "`#model` SCC [{}] depends on an unexported `#model`",
+                    scc.join(", ")
+                ));
+            }
+            continue;
+        }
+
+        // In strict mode, validate every member body against allowed_models ∪ scc_set.
+        if !allow_custom_types {
+            let mut scc_allowed = allowed_models.clone();
+            for n in &scc {
+                scc_allowed.insert(n.clone());
+            }
+            let body_ok = scc.iter().all(|name| {
+                candidate_map
+                    .get(name)
+                    .and_then(|md| md.body.as_ref())
+                    .is_some_and(|b| validate_expr_for_strict_lean(b, pw, &scc_allowed).is_ok())
+            });
+            if !body_ok {
+                continue;
+            }
+        }
+
+        let cyclic = crate::kernel::is_cyclic_scc(&scc, &call_graph);
+        let rendered_res = if cyclic {
+            try_render_lean_recursive_scc(&scc, &candidate_map, pw, allow_custom_types)
+        } else {
+            let md = candidate_map[&scc[0]];
+            try_render_lean_model(md, pw, allow_custom_types)
+        };
+
+        match rendered_res {
+            Ok(rendered) => {
+                defs_block.push_str(&rendered);
+                defs_block.push_str("\n\n");
+                for name in scc {
+                    let lean_name = lean_decl_name(&name);
+                    used_decl_names.insert(lean_name.clone(), name.clone());
+                    allowed_models.insert(name.clone());
+                    exported_model_obligations.push(format!("model::{name}"));
+                    simp_lemmas.push(lean_name);
+                }
+            }
+            Err(reason) => {
+                if fail_on_unsupported {
+                    return Err(reason);
+                }
+            }
+        }
+    }
+
+    Ok(EmittedLeanModels {
+        defs_block,
+        simp_lemmas,
+        allowed_models,
+        exported_model_obligations,
+        used_decl_names,
+    })
+}
+
 fn formal_extract_const_int(e: &FormalExpr) -> Option<FormalInt> {
     match e {
         FormalExpr::Int(v) => Some(v.clone()),
@@ -1030,10 +1610,10 @@ fn collect_lean_exists_witness_tactics(ensures: &[FormalExpr]) -> Vec<String> {
     for w in witnesses {
         if has_dom_conj {
             tactics.push(format!(
-                "(intros; constructor; · ((repeat (first | intro _ | constructor)); all_goals omega); · (intros; exact ⟨{w}, by decide⟩))"
+                "(intros; apply And.intro; · ((repeat (first | intro _ | apply And.intro | apply Iff.intro)); all_goals omega); · (intros; exact ⟨{w}, by decide⟩))"
             ));
             tactics.push(format!(
-                "(intros; constructor; · ((repeat (first | intro _ | constructor)); all_goals omega); · (intros; exact ⟨{w}, by omega⟩))"
+                "(intros; apply And.intro; · ((repeat (first | intro _ | apply And.intro | apply Iff.intro)); all_goals omega); · (intros; exact ⟨{w}, by omega⟩))"
             ));
         } else {
             tactics.push(format!("(intros; exact ⟨{w}, by decide⟩)"));
@@ -1111,6 +1691,7 @@ fn write_exported_lean_file(
     transitive_defs_fp: &str,
     simp_list: &str,
     extra_tactics: &[String],
+    exported_model_obligations: Vec<String>,
     used_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<ExportedLeanTheorem, String> {
     let file_path = out_dir.join(format!("{lean_name}.lean"));
@@ -1121,19 +1702,24 @@ fn write_exported_lean_file(
         ));
     }
     let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
+    let bounded_simp = format!("simp (config := {{ maxSteps := 2000 }}) [{simp_list}]");
     let mut tactic_branches: Vec<String> = vec![
         "rfl".to_owned(),
+        "trivial".to_owned(),
         "decide".to_owned(),
         "(intros; decide)".to_owned(),
         "(intros; omega)".to_owned(),
     ];
     tactic_branches.extend(extra_tactics.iter().cloned());
-    tactic_branches.push("((repeat (first | intro _ | constructor)); all_goals omega)".to_owned());
+    tactic_branches.push(
+        "((repeat (first | intro _ | apply And.intro | apply Iff.intro)); all_goals omega)"
+            .to_owned(),
+    );
     tactic_branches.push(format!(
-        "((repeat (first | intro _ | constructor)); all_goals (first | assumption | rfl | decide | omega | simp [{simp_list}] | (simp [{simp_list}]; omega) | (simp [{simp_list}]; decide)))"
+        "((repeat (first | intro _ | apply And.intro | apply Iff.intro)); all_goals (first | assumption | rfl | trivial | decide | omega | {bounded_simp} | ({bounded_simp}; omega) | ({bounded_simp}; decide)))"
     ));
-    tactic_branches.push(format!("(intros; simp [{simp_list}])"));
-    tactic_branches.push(format!("simp [{simp_list}]"));
+    tactic_branches.push(format!("(intros; {bounded_simp})"));
+    tactic_branches.push(bounded_simp);
     tactic_branches.push("omega".to_owned());
     let tactic_line = format!("first | {}", tactic_branches.join(" | "));
     let lean_source = format!(
@@ -1171,6 +1757,7 @@ fn write_exported_lean_file(
         transitive_defs_fp: transitive_defs_fp.to_owned(),
         lean_source_sha256,
         lean_source,
+        exported_model_obligations,
     })
 }
 
@@ -1213,40 +1800,12 @@ pub fn export_lean_module_with_width(
     })?;
 
     let model_param_ranges = build_model_param_ranges(&spec.models, pw);
-    let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
-    let mut defs_block = String::new();
-    let mut simp_lemmas: Vec<String> = Vec::new();
-    for m in &spec.models {
-        // Never emit bogus `:= []` for bodyless `#model` declarations!
-        if m.body.is_none() {
-            continue;
-        }
-        let lean_name = lean_decl_name(&m.name);
-        if !is_valid_lean_ident(&lean_name) {
-            return Err(format!(
-                "invalid Lean identifier `{lean_name}` derived from `#model {}`",
-                m.name
-            ));
-        }
-        for (p, _) in &m.params {
-            if !is_valid_lean_ident(p) {
-                return Err(format!(
-                    "invalid Lean parameter identifier `{p}` in `#model {}`",
-                    m.name
-                ));
-            }
-        }
-        if let Some(prev) = used_decl_names.insert(lean_name.clone(), m.name.clone()) {
-            return Err(format!(
-                "Lean declaration name collision `{lean_name}` between `{prev}` and `{}`",
-                m.name
-            ));
-        }
-        let rendered_model = try_render_lean_model(m, pw, true)?;
-        defs_block.push_str(&rendered_model);
-        defs_block.push_str("\n\n");
-        simp_lemmas.push(lean_name);
-    }
+    let empty_illegal = BTreeSet::new();
+    let emitted = emit_lean_models_in_scc_order(&spec.models, &empty_illegal, pw, true, true)?;
+    let mut used_decl_names = emitted.used_decl_names;
+    let defs_block = emitted.defs_block;
+    let mut simp_lemmas = emitted.simp_lemmas;
+    let exported_model_obligations = emitted.exported_model_obligations;
     for std_rule in [
         "List.filter_append",
         "List.map_append",
@@ -1313,6 +1872,7 @@ pub fn export_lean_module_with_width(
             &transitive_defs_fp,
             &simp_list,
             &extra_tactics,
+            exported_model_obligations.clone(),
             &mut used_paths,
         )?;
         exported.push(thm);
@@ -1850,6 +2410,121 @@ fn imply_formal(hyps: &[FormalExpr], concl: FormalExpr) -> FormalExpr {
     acc
 }
 
+fn subst_formal_let_map(
+    e: &FormalExpr,
+    bindings: &BTreeMap<String, FormalExpr>,
+    param_names: &BTreeSet<String>,
+) -> FormalExpr {
+    if bindings.is_empty() {
+        return e.clone();
+    }
+    match e {
+        FormalExpr::Ident(id) => bindings.get(id).cloned().unwrap_or_else(|| e.clone()),
+        FormalExpr::Old(inner) => {
+            if let FormalExpr::Ident(id) = inner.as_ref()
+                && !bindings.contains_key(id)
+                && param_names.contains(id)
+            {
+                FormalExpr::Ident(id.clone())
+            } else {
+                FormalExpr::Old(Box::new(subst_formal_let_map(inner, bindings, param_names)))
+            }
+        }
+        FormalExpr::Unary { op, expr } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(subst_formal_let_map(expr, bindings, param_names)),
+        },
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_formal_let_map(lhs, bindings, param_names)),
+            rhs: Box::new(subst_formal_let_map(rhs, bindings, param_names)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(subst_formal_let_map(cond, bindings, param_names)),
+            then_br: Box::new(subst_formal_let_map(then_br, bindings, param_names)),
+            else_br: Box::new(subst_formal_let_map(else_br, bindings, param_names)),
+        },
+        FormalExpr::Call { callee, args } => FormalExpr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_formal_let_map(a, bindings, param_names))
+                .collect(),
+        },
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => FormalExpr::MethodCall {
+            receiver: Box::new(subst_formal_let_map(receiver, bindings, param_names)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_formal_let_map(a, bindings, param_names))
+                .collect(),
+        },
+        FormalExpr::ListLit(xs) => FormalExpr::ListLit(
+            xs.iter()
+                .map(|x| subst_formal_let_map(x, bindings, param_names))
+                .collect(),
+        ),
+        FormalExpr::Field { base, name } => FormalExpr::Field {
+            base: Box::new(subst_formal_let_map(base, bindings, param_names)),
+            name: name.clone(),
+        },
+        FormalExpr::Deref(inner) => {
+            FormalExpr::Deref(Box::new(subst_formal_let_map(inner, bindings, param_names)))
+        }
+        FormalExpr::Cast { expr, ty } => FormalExpr::Cast {
+            expr: Box::new(subst_formal_let_map(expr, bindings, param_names)),
+            ty: ty.clone(),
+        },
+        FormalExpr::Index { base, index } => FormalExpr::Index {
+            base: Box::new(subst_formal_let_map(base, bindings, param_names)),
+            index: Box::new(subst_formal_let_map(index, bindings, param_names)),
+        },
+        FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+            base: Box::new(subst_formal_let_map(base, bindings, param_names)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(subst_formal_let_map(s, bindings, param_names))),
+            end: end
+                .as_ref()
+                .map(|en| Box::new(subst_formal_let_map(en, bindings, param_names))),
+        },
+        FormalExpr::Lambda { params, body } => {
+            let mut inner_bindings = bindings.clone();
+            for p in params {
+                inner_bindings.remove(p);
+            }
+            FormalExpr::Lambda {
+                params: params.clone(),
+                body: Box::new(subst_formal_let_map(body, &inner_bindings, param_names)),
+            }
+        }
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let mut inner_bindings = bindings.clone();
+            inner_bindings.remove(var);
+            FormalExpr::Quant {
+                kind: *kind,
+                var: var.clone(),
+                ty: ty.clone(),
+                body: Box::new(subst_formal_let_map(body, &inner_bindings, param_names)),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 /// Strict per-root Lean 4 exporter (`ProofPolicy::StrictLean` / `ProofPolicy::Lean`):
 /// exports EVERY supported `#lemma`, `#law`, AND pure loop-free Body-IR `#spec` (`ensures` &
 /// `no_trap`) with exact `root_obligation` mapping, excluding illegal/bodyless `#model`s and
@@ -1870,43 +2545,17 @@ pub fn export_lean_module_for_strict(
     })?;
 
     let mut result = LeanStrictExport::default();
-    let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
-    let mut allowed_models: BTreeSet<String> = BTreeSet::new();
-    let mut defs_block = String::new();
-    let mut simp_lemmas: Vec<String> = Vec::new();
 
-    // Validate non-illegal `#model` bodies strictly before exporting any definition to Lean 4.
-    let candidate_models: BTreeSet<String> = spec
-        .models
-        .iter()
-        .filter(|m| !illegal_models.contains(&m.name) && m.body.is_some())
-        .map(|m| m.name.clone())
-        .collect();
-    for m in &spec.models {
-        if illegal_models.contains(&m.name) {
-            continue;
-        }
-        let Some(body_expr) = &m.body else {
-            continue;
-        };
-        let lean_name = lean_decl_name(&m.name);
-        if !is_valid_lean_ident(&lean_name)
-            || !m.params.iter().all(|(p, _)| is_valid_lean_ident(p))
-            || used_decl_names.contains_key(&lean_name)
-        {
-            continue;
-        }
-        if validate_expr_for_strict_lean(body_expr, pw, &candidate_models).is_err() {
-            continue;
-        }
-        if let Ok(rendered) = try_render_lean_model(m, pw, false) {
-            used_decl_names.insert(lean_name.clone(), m.name.clone());
-            allowed_models.insert(m.name.clone());
-            defs_block.push_str(&rendered);
-            defs_block.push_str("\n\n");
-            simp_lemmas.push(lean_name);
-        }
-    }
+    // Emit valid `#model` definitions in Tarjan SCC topological order (callees BEFORE callers),
+    // using Lean 4 `mutual ... end` + `termination_by`/`decreasing_by omega` for supported cycles
+    // and failing closed early on unsupported recursive cycles.
+    let emitted_models =
+        emit_lean_models_in_scc_order(&spec.models, illegal_models, pw, false, false)?;
+    let mut used_decl_names = emitted_models.used_decl_names;
+    let allowed_models = emitted_models.allowed_models;
+    let defs_block = emitted_models.defs_block;
+    let mut simp_lemmas = emitted_models.simp_lemmas;
+    let exported_model_obligations = emitted_models.exported_model_obligations;
     for std_rule in [
         "List.filter_append",
         "List.map_append",
@@ -1993,6 +2642,7 @@ pub fn export_lean_module_for_strict(
                     &transitive_defs_fp,
                     &simp_list,
                     &extra_tactics,
+                    exported_model_obligations.clone(),
                     &mut used_paths,
                 )?;
                 result.exported.push(thm);
@@ -2048,6 +2698,7 @@ pub fn export_lean_module_for_strict(
                     &transitive_defs_fp,
                     &simp_list,
                     &extra_tactics,
+                    exported_model_obligations.clone(),
                     &mut used_paths,
                 )?;
                 result.exported.push(thm);
@@ -2057,22 +2708,92 @@ pub fn export_lean_module_for_strict(
     }
 
     // 3. Export supported pure loop-free Body-IR `#spec` clauses (`ensures` & `no_trap`)
+    //    AND strictly validate spec-local `GhostLet` / reject unsupported `GhostVar` (P0-3)!
     for sp in &spec.specs {
         let target_display = sp.target.join(".");
+        let func_opt = ir_mod.and_then(|ir| {
+            ir.functions.iter().find(|f| {
+                f.name == target_display || sp.target.last().is_some_and(|l| f.name == *l)
+            })
+        });
+
+        // Build full IR parameter typing environment (for validating `let`/`ghost let` even on
+        // non-scalar/looping functions before deciding Lean export eligibility).
+        let mut ir_var_tys: BTreeMap<String, crate::expr::LogicTy> = BTreeMap::new();
+        let mut ir_param_names: BTreeSet<String> = BTreeSet::new();
+        if let (Some(ir), Some(func)) = (ir_mod, func_opt) {
+            for pi in 0..(func.body.param_count as usize) {
+                if let Some(ld) = func.body.locals.get(pi) {
+                    let pname = ld
+                        .name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("_p{pi}"));
+                    ir_param_names.insert(pname.clone());
+                    ir_var_tys.insert(pname, crate::expr::logic_ty_from_ir(ir, ld.ty));
+                }
+            }
+        }
+
         let mut requires: Vec<FormalExpr> = Vec::new();
         let mut ensures_list: Vec<(usize, FormalExpr)> = Vec::new();
         let mut has_no_trap = false;
         let mut ens_idx = 0usize;
+        let mut let_bindings: BTreeMap<String, FormalExpr> = BTreeMap::new();
+        let mut spec_has_fatal_err = false;
         for c in &sp.clauses {
             match c {
-                FormalClause::Requires(r) => requires.push(r.clone()),
+                FormalClause::GhostVar { name, .. } => {
+                    spec_has_fatal_err = true;
+                    result.spec_errors.push((
+                        spec_clause_key(spec, sp, &format!("ghost_var_{name}")),
+                        format!(
+                            "spec-local `ghost var {name}` in `#spec {target_display}` is unsupported (refusing to silently ignore mutable ghost variable)"
+                        ),
+                    ));
+                }
+                FormalClause::GhostLet { name, value } => {
+                    let subst_val = subst_formal_let_map(value, &let_bindings, &ir_param_names);
+                    let let_tag = format!("spec::{target_display}::let::{name}");
+                    match crate::kernel::check_formal_expr_for_lean(
+                        &let_tag,
+                        &ir_var_tys,
+                        &requires,
+                        &subst_val,
+                        &valid_models,
+                        ir_mod,
+                        pw,
+                    ) {
+                        Ok(()) => {
+                            let_bindings.insert(name.clone(), subst_val);
+                        }
+                        Err(reason) => {
+                            spec_has_fatal_err = true;
+                            result.spec_errors.push((
+                                spec_clause_key(spec, sp, &format!("ghost_let_{name}")),
+                                format!(
+                                    "invalid spec-local `let {name}` in `#spec {target_display}`: {reason}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                FormalClause::Requires(r) => {
+                    requires.push(subst_formal_let_map(r, &let_bindings, &ir_param_names));
+                }
                 FormalClause::Ensures(e) => {
-                    ensures_list.push((ens_idx, e.clone()));
+                    ensures_list.push((
+                        ens_idx,
+                        subst_formal_let_map(e, &let_bindings, &ir_param_names),
+                    ));
                     ens_idx += 1;
                 }
                 FormalClause::NoTrap => has_no_trap = true,
                 _ => {}
             }
+        }
+        if spec_has_fatal_err {
+            continue;
         }
         if ensures_list.is_empty() && !has_no_trap {
             continue;
@@ -2094,11 +2815,7 @@ pub fn export_lean_module_for_strict(
             continue;
         };
 
-        let Some(func) = ir
-            .functions
-            .iter()
-            .find(|f| f.name == target_display || sp.target.last().is_some_and(|l| f.name == *l))
-        else {
+        let Some(func) = func_opt else {
             for (ei, _) in &ensures_list {
                 result.skipped_unsupported.push((
                     spec_clause_key(spec, sp, &format!("ensures_{ei}")),
@@ -2240,6 +2957,7 @@ pub fn export_lean_module_for_strict(
                         &transitive_defs_fp,
                         &simp_list,
                         &[],
+                        exported_model_obligations.clone(),
                         &mut used_paths,
                     )?;
                     result.exported.push(thm);
@@ -2312,6 +3030,7 @@ pub fn export_lean_module_for_strict(
                         &transitive_defs_fp,
                         &simp_list,
                         &extra_tactics,
+                        exported_model_obligations.clone(),
                         &mut used_paths,
                     )?;
                     result.exported.push(thm);
@@ -2319,6 +3038,40 @@ pub fn export_lean_module_for_strict(
                 Err(reason) => result.skipped_unsupported.push((root_ob, reason)),
             }
         }
+    }
+
+    // 4. Standalone `#model`-only module support (P0-4 + StrictLean):
+    //    When a module has valid exported `#model` definitions and NO `#lemma`/`#law`/`#spec`,
+    //    emit a lightweight Lean well-formedness file so real `lean` typechecks & proves
+    //    termination of all exported `#model` definitions and promotes `model::*` obligations!
+    if result.exported.is_empty()
+        && result.skipped_unsupported.is_empty()
+        && result.spec_errors.is_empty()
+        && spec.lemmas.is_empty()
+        && spec.laws.is_empty()
+        && spec.specs.is_empty()
+        && !exported_model_obligations.is_empty()
+    {
+        let display_name = format!("model_wf::{}", spec.module_name);
+        let lean_name = lean_decl_name(&display_name);
+        let root_ob = exported_model_obligations[0].clone();
+        let canonical_statement = format!("theorem {lean_name} : True");
+        let expected_lean_type = "True".to_owned();
+        let thm = write_exported_lean_file(
+            out_dir,
+            &display_name,
+            root_ob,
+            &lean_name,
+            canonical_statement,
+            expected_lean_type,
+            &defs_block,
+            &transitive_defs_fp,
+            &simp_list,
+            &[],
+            exported_model_obligations,
+            &mut used_paths,
+        )?;
+        result.exported.push(thm);
     }
 
     Ok(result)
@@ -2549,6 +3302,19 @@ pub fn run_lean_verifier_with_bin_and_cache(
     run_lean_verifier_with_policy_and_cache(exported, bin_override, cache, stats, false)
 }
 
+/// Resolves the per-invocation Lean 4 wall-clock timeout in milliseconds from
+/// `ZIL_LEAN_TIMEOUT_MS` (default `15_000` ms, clamped to `50..=300_000` ms).
+pub fn resolve_lean_timeout_ms() -> u64 {
+    const DEFAULT_MS: u64 = 15_000;
+    const MIN_MS: u64 = 50;
+    const MAX_MS: u64 = 300_000;
+    std::env::var("ZIL_LEAN_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_MS, MAX_MS))
+        .unwrap_or(DEFAULT_MS)
+}
+
 /// Executes or replays an external Lean 4 verifier with explicit live-recheck enforcement.
 /// When `require_live_recheck == true` (e.g. `ProofPolicy::StrictLean`), disk/cached JSON
 /// receipts are NEVER trusted blindly: `lean` is always re-invoked live on the self-contained
@@ -2557,9 +3323,32 @@ pub fn run_lean_verifier_with_policy_and_cache(
     exported: &ExportedLeanTheorem,
     bin_override: Option<&Path>,
     cache: Option<&dyn ProofReuseCache>,
-    mut stats: Option<&mut ProofReuseStats>,
+    stats: Option<&mut ProofReuseStats>,
     require_live_recheck: bool,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    run_lean_verifier_with_policy_cache_and_cancel(
+        exported,
+        bin_override,
+        cache,
+        stats,
+        require_live_recheck,
+        None,
+    )
+}
+
+/// Executes or replays an external Lean 4 verifier with live-recheck enforcement and
+/// cooperative [`CancellationToken`] support.
+pub fn run_lean_verifier_with_policy_cache_and_cancel(
+    exported: &ExportedLeanTheorem,
+    bin_override: Option<&Path>,
+    cache: Option<&dyn ProofReuseCache>,
+    mut stats: Option<&mut ProofReuseStats>,
+    require_live_recheck: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ComparatorError::Cancelled);
+    }
     let lean_ver = match bin_override {
         Some(p) => live_lean_version_for_bin(Some(p)),
         None => live_lean_version().to_owned(),
@@ -2601,7 +3390,8 @@ pub fn run_lean_verifier_with_policy_and_cache(
     if let Some(st) = stats {
         st.lean_fresh_runs += 1;
     }
-    let (receipt, mut rec) = run_lean_verifier_with_bin(exported, bin_override)?;
+    let (receipt, mut rec) =
+        run_lean_verifier_with_bin_timeout_and_cancel(exported, bin_override, None, cancellation)?;
     rec.origin = ProofOrigin::Fresh;
     if lean_ver != "lean-unavailable"
         && let Some(c) = cache
@@ -2628,6 +3418,22 @@ pub fn run_lean_verifier_with_bin(
     exported: &ExportedLeanTheorem,
     bin_override: Option<&Path>,
 ) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    run_lean_verifier_with_bin_timeout_and_cancel(exported, bin_override, None, None)
+}
+
+/// Executes the external Lean 4 verifier with explicit hard wall-clock timeout (defaulting to
+/// [`resolve_lean_timeout_ms`]), cooperative [`CancellationToken`] polling, concurrent pipe
+/// draining (preventing stdout/stderr buffer deadlocks), and guaranteed `kill()` + `wait()`
+/// child-process reaping on timeout or cancellation.
+pub fn run_lean_verifier_with_bin_timeout_and_cancel(
+    exported: &ExportedLeanTheorem,
+    bin_override: Option<&Path>,
+    timeout_ms_override: Option<u64>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(LeanProofReceipt, ProofRecord), ComparatorError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ComparatorError::Cancelled);
+    }
     if !exported.file_path.is_file() {
         return Err(ComparatorError::ExportedFileMissing {
             path: exported.file_path.clone(),
@@ -2652,10 +3458,16 @@ pub fn run_lean_verifier_with_bin(
         })?,
     };
 
+    let effective_timeout_ms = timeout_ms_override.unwrap_or_else(resolve_lean_timeout_ms);
+    let timeout_dur = Duration::from_millis(effective_timeout_ms);
+
     zil_base::telemetry::record_external_solver_invocation();
-    let output = Command::new(&lean_bin)
+    let mut child = Command::new(&lean_bin)
         .arg(&exported.file_path)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 ComparatorError::LeanBinaryNotFound {
@@ -2668,9 +3480,64 @@ pub fn run_lean_verifier_with_bin(
             }
         })?;
 
-    let exit_code = output.status.code().unwrap_or(1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Drain stdout and stderr concurrently on reader threads so pipe buffers can never deadlock.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ComparatorError::Cancelled);
+                }
+                if start.elapsed() >= timeout_dur {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ComparatorError::Timeout {
+                        timeout_ms: effective_timeout_ms,
+                        detail: format!(
+                            "killed `{}` on {}",
+                            lean_bin.display(),
+                            exported.file_path.display()
+                        ),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ComparatorError::LeanBinaryNotFound {
+                    detail: format!("failed waiting on `{}`: {e}", lean_bin.display()),
+                });
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+    let exit_code = status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if stdout.contains("uses 'sorry'")
         || stderr.contains("uses 'sorry'")
         || stdout.contains("uses `sorry`")
@@ -3099,5 +3966,155 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&etmp);
         let _ = fs::remove_dir_all(&ftmp);
+    }
+
+    #[test]
+    fn lean_scc_topological_and_mutual_recursion_export() {
+        // 1. Out-of-order non-recursive models (`caller` declared BEFORE `callee`) must emit `callee` first!
+        let ooo_src = r#"
+#model fn caller(x: i32) -> i32 { callee(x) }
+#model fn callee(x: i32) -> i32 { if x < 1000 { x + 1 } else { 1000 } }
+#lemma eq() {
+    ensures caller(4) == 5
+    #proof { refl }
+}
+"#;
+        let su = SourceUnit::new(FileId(10), ModuleId(10), "ooo.zil", ooo_src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok());
+        let spec = crate::spec_ir::lower_spec_module("ooo", &parsed.module, &[]).expect("lower");
+        let tmp_ooo = test_temp_dir("scc_ooo");
+        let exp_ooo = export_lean_module(&spec, &tmp_ooo).expect("export ooo");
+        assert_eq!(exp_ooo.len(), 1);
+        let src_ooo = &exp_ooo[0].lean_source;
+        let pos_callee = src_ooo.find("def callee").expect("def callee emitted");
+        let pos_caller = src_ooo.find("def caller").expect("def caller emitted");
+        assert!(
+            pos_callee < pos_caller,
+            "callee MUST be emitted before caller in Lean output:\n{src_ooo}"
+        );
+        assert!(
+            exp_ooo[0]
+                .exported_model_obligations
+                .contains(&"model::callee".to_owned())
+                && exp_ooo[0]
+                    .exported_model_obligations
+                    .contains(&"model::caller".to_owned()),
+            "expected model obligations tracked: {:?}",
+            exp_ooo[0].exported_model_obligations
+        );
+        if resolve_lean_binary().is_some() {
+            run_lean_verifier(&exp_ooo[0]).unwrap_or_else(|e| {
+                panic!("real lean failed on out-of-order models: {e}\n{src_ooo}")
+            });
+        }
+
+        // 2. Mutually recursive `even`/`odd` must emit a `mutual ... end` block with `termination_by n.toNat`!
+        let mut_src = r#"
+#model fn even(n: u64) -> bool { if n == 0 { true } else { odd(n - 1) } }
+#model fn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) } }
+#lemma eq() {
+    ensures even(4) == true
+    #proof { refl }
+}
+"#;
+        let msu = SourceUnit::new(FileId(11), ModuleId(11), "mutual.zil", mut_src);
+        let mparsed = zil_syntax::parse(&msu);
+        assert!(mparsed.is_ok());
+        let mspec =
+            crate::spec_ir::lower_spec_module("mutual", &mparsed.module, &[]).expect("lower");
+        let tmp_mut = test_temp_dir("scc_mutual");
+        let exp_mut = export_lean_module(&mspec, &tmp_mut).expect("export mutual");
+        assert_eq!(exp_mut.len(), 1);
+        let src_mut = &exp_mut[0].lean_source;
+        assert!(
+            src_mut.contains("mutual\n")
+                && src_mut.contains("\nend\n")
+                && src_mut.contains("termination_by n.toNat"),
+            "expected Lean `mutual ... end` block with `termination_by n.toNat`:\n{src_mut}"
+        );
+        if resolve_lean_binary().is_some() {
+            let t0 = Instant::now();
+            run_lean_verifier(&exp_mut[0])
+                .unwrap_or_else(|e| panic!("real lean failed on mutual even/odd: {e}\n{src_mut}"));
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "mutual even(4) == true took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_ooo);
+        let _ = fs::remove_dir_all(&tmp_mut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lean_verifier_timeout_and_cancellation_reap_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = "#lemma triv() { ensures 1 + 1 == 2 #proof { refl } }\n";
+        let su = SourceUnit::new(FileId(12), ModuleId(12), "timeout_test.zil", src);
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok());
+        let spec =
+            crate::spec_ir::lower_spec_module("timeout_test", &parsed.module, &[]).expect("lower");
+        let tmp = test_temp_dir("timeout_reap");
+        let exported = export_lean_module(&spec, &tmp).expect("export");
+        let thm = &exported[0];
+
+        // Create a mock slow "lean" script (`exec sleep 30`) so killing the child reaps immediately.
+        let slow_bin = tmp.join("slow_lean.sh");
+        fs::write(&slow_bin, "#!/bin/sh\nexec sleep 30\n").expect("write slow script");
+        let mut perms = fs::metadata(&slow_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&slow_bin, perms).expect("chmod +x");
+
+        // 1. Hard timeout must trigger promptly (~150ms, well under 2s) and reap the child.
+        let t0 = Instant::now();
+        let res =
+            run_lean_verifier_with_bin_timeout_and_cancel(thm, Some(&slow_bin), Some(150), None);
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(
+                res,
+                Err(ComparatorError::Timeout {
+                    timeout_ms: 150,
+                    ..
+                })
+            ),
+            "expected ComparatorError::Timeout, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must kill & reap promptly, took {elapsed:?}"
+        );
+
+        // 2. Cooperative cancellation mid-flight must kill & return Cancelled promptly!
+        let token = CancellationToken::new();
+        let cancel_handle = token.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_handle.cancel();
+        });
+        let t1 = Instant::now();
+        let cres = run_lean_verifier_with_bin_timeout_and_cancel(
+            thm,
+            Some(&slow_bin),
+            Some(10_000),
+            Some(&token),
+        );
+        let celapsed = t1.elapsed();
+        let _ = trigger.join();
+        assert!(
+            matches!(cres, Err(ComparatorError::Cancelled)),
+            "expected ComparatorError::Cancelled, got {cres:?}"
+        );
+        assert!(
+            celapsed < Duration::from_secs(2),
+            "cancellation must kill & reap promptly, took {celapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

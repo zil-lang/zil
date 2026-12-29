@@ -628,10 +628,12 @@ impl TrustLedger {
                 .any(|o| o.status == ObligationStatus::Failed)
         {
             if !self.failures.is_empty()
-                && self
-                    .failures
-                    .iter()
-                    .all(|f| f.kind == FailureKind::ProofCheckRejected)
+                && self.failures.iter().all(|f| {
+                    matches!(
+                        f.kind,
+                        FailureKind::ProofCheckRejected | FailureKind::TruncatedOrUnknown
+                    )
+                })
             {
                 return ProveVerdict::Incomplete;
             }

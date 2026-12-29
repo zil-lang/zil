@@ -2213,3 +2213,466 @@ pub fn main() -> i64 { return 0; }
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ============================================================================
+// Boss 10-Domain Audit Stream 10D-C: P1-2, P1-3, P0-3 (Lean), and P0-4
+// ============================================================================
+
+#[test]
+fn boss_10d_p1_2_inapplicable_proof_method_incomplete_never_refuted() {
+    let opts = opts_strict_hybrid();
+
+    // 1. Boss exact counterexample: `#lemma eq(x: u8) { ensures x <= 255 #proof { refl } }`
+    //    Proposition is TRUE; `refl` simply cannot close it -> MUST be Incomplete (NEVER Refuted!).
+    let refl_inapplicable = r#"
+#lemma eq(x: u8) {
+    ensures x <= 255
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_inc = prove_source("boss_10d_p1_2_refl_u8", refl_inapplicable, None, &opts);
+    let p_inc = rep_inc.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_inc.policy_verdict(),
+        ProveVerdict::Incomplete,
+        "inapplicable `#proof {{ refl }}` on true `x <= 255` MUST be Incomplete (NEVER Refuted!): failures={:?}, obs={:?}",
+        p_inc.trust_ledger.failures,
+        p_inc.trust_ledger.obligations
+    );
+    assert_eq!(
+        rep_inc.verdict(),
+        Some(ProveVerdict::Incomplete),
+        "legacy verdict must also be Incomplete for ProofCheckRejected-only failure"
+    );
+    assert!(
+        p_inc
+            .trust_ledger
+            .failures
+            .iter()
+            .all(|f| f.kind == FailureKind::ProofCheckRejected),
+        "expected ProofCheckRejected failure kind: {:?}",
+        p_inc.trust_ledger.failures
+    );
+
+    // 2. Same proposition with `#proof { smt }` -> Proved!
+    let smt_proved = r#"
+#lemma eq(x: u8) {
+    ensures x <= 255
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_ok = prove_source("boss_10d_p1_2_smt_u8", smt_proved, None, &opts);
+    let p_ok = rep_ok.proved.as_ref().expect("proved");
+    assert_eq!(p_ok.policy_verdict(), ProveVerdict::Proved);
+    assert_eq!(rep_ok.verdict(), Some(ProveVerdict::Proved));
+
+    // 3. Genuine ground falsehood `#lemma bad() { ensures 1 == 2 #proof { refl } }` -> Refuted!
+    let ground_false = r#"
+#lemma bad() {
+    ensures 1 == 2
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_bad = prove_source("boss_10d_p1_2_false_1_eq_2", ground_false, None, &opts);
+    let p_bad = rep_bad.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_bad.policy_verdict(),
+        ProveVerdict::Refuted,
+        "ground false `1 == 2` MUST be Refuted: {:?}",
+        p_bad.trust_ledger.failures
+    );
+    assert_eq!(rep_bad.verdict(), Some(ProveVerdict::Failed));
+}
+
+#[test]
+fn boss_10d_p1_3_lean_mutual_recursion_and_topological_scc_ordering() {
+    let opts_hybrid = opts_strict_hybrid();
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let expected_lean_ok = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+
+    // 1. Boss exact minimal mutual-recursion counterexample (`even`/`odd` + `even(4) == true`).
+    let mutual_src = r#"
+#model fn even(n: u64) -> bool { if n == 0 { true } else { odd(n - 1) } }
+#model fn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) } }
+#lemma eq() {
+    ensures even(4) == true
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_h = prove_source("boss_10d_p1_3_mutual_h", mutual_src, None, &opts_hybrid);
+    assert_eq!(
+        rep_h.verdict(),
+        Some(ProveVerdict::Proved),
+        "mutual even/odd must prove under StrictHybrid: {:?}",
+        rep_h.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let dir_mut = unique_temp_dir("boss_10d_p1_3_mutual_l");
+    let t0 = std::time::Instant::now();
+    let rep_l = prove_source(
+        "boss_10d_p1_3_mutual_l",
+        mutual_src,
+        None,
+        &opts_strict_lean(dir_mut.clone()),
+    );
+    let elapsed = t0.elapsed();
+    let p_l = rep_l.proved.as_ref().expect("proved");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "StrictLean mutual even/odd must finish promptly (<10s), took {elapsed:?}"
+    );
+    assert_eq!(
+        p_l.policy_verdict(),
+        expected_lean_ok,
+        "StrictLean mutual even(4) == true mismatch (lean_available={lean_available}): failures={:?}, obs={:?}",
+        p_l.trust_ledger.failures,
+        p_l.trust_ledger.obligations
+    );
+    assert!(
+        p_l.trust_ledger
+            .failures
+            .iter()
+            .all(|f| !f.reason.contains("Unknown identifier")),
+        "must never emit broken Lean with Unknown identifier: {:?}",
+        p_l.trust_ledger.failures
+    );
+
+    // 2. Out-of-order non-recursive models (`caller` declared BEFORE `callee`) must be
+    //    topologically ordered so StrictLean compiles cleanly and proves!
+    let ooo_src = r#"
+#model fn caller(x: i32) -> i32 { callee(x) }
+#model fn callee(x: i32) -> i32 { if x < 1000 { x + 1 } else { 1000 } }
+#lemma eq() {
+    ensures caller(4) == 5
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_ooo = unique_temp_dir("boss_10d_p1_3_ooo_l");
+    let rep_ooo = prove_source(
+        "boss_10d_p1_3_ooo_l",
+        ooo_src,
+        None,
+        &opts_strict_lean(dir_ooo.clone()),
+    );
+    let p_ooo = rep_ooo.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_ooo.policy_verdict(),
+        expected_lean_ok,
+        "StrictLean out-of-order models mismatch (lean_available={lean_available}): failures={:?}, obs={:?}",
+        p_ooo.trust_ledger.failures,
+        p_ooo.trust_ledger.obligations
+    );
+
+    // 3. Symbolic false claim on mutually recursive model must fail quickly (NEVER hang!).
+    let sym_false_src = r#"
+#model fn even(n: u64) -> bool { if n == 0 { true } else { odd(n - 1) } }
+#model fn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) } }
+#lemma bad_sym(n: u64) {
+    ensures even(n) == true
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_sym = unique_temp_dir("boss_10d_p1_3_sym_false_l");
+    let t_sym = std::time::Instant::now();
+    let rep_sym = prove_source(
+        "boss_10d_p1_3_sym_false_l",
+        sym_false_src,
+        None,
+        &opts_strict_lean(dir_sym.clone()),
+    );
+    assert!(
+        t_sym.elapsed() < std::time::Duration::from_secs(10),
+        "symbolic mutual recursion must NOT hang Lean, took {:?}",
+        t_sym.elapsed()
+    );
+    let p_sym = rep_sym.proved.as_ref().expect("proved");
+    assert_ne!(
+        p_sym.policy_verdict(),
+        ProveVerdict::Proved,
+        "false symbolic `even(n) == true` MUST NOT be Proved!"
+    );
+
+    let _ = fs::remove_dir_all(&dir_mut);
+    let _ = fs::remove_dir_all(&dir_ooo);
+    let _ = fs::remove_dir_all(&dir_sym);
+}
+
+#[test]
+fn boss_10d_p0_3_strict_lean_spec_ghost_let_and_ghost_var_validation() {
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let expected_lean_ok = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+
+    // 1. All 5 Boss counterexamples MUST fail with SpecError under StrictLean (NEVER Proved, 0 Lean receipts)!
+    let bad_cases: &[(&str, &str)] = &[
+        (
+            "let_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    let t = missing
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_div0",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    let t = 1 / 0
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "let_type_err",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    let t = 1 + true
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_let_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    ghost let t = missing
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "ghost_var_missing",
+            r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    ghost var t = missing
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in bad_cases {
+        let dir = unique_temp_dir(&format!("boss_10d_p0_3_bad_{name}"));
+        let rep = prove_source(
+            &format!("boss_10d_p0_3_bad_{name}"),
+            src,
+            None,
+            &opts_strict_lean(dir.clone()),
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::SpecError,
+            "StrictLean `{name}` MUST classify as SpecError (NEVER Proved!): failures={:?}, obs={:?}",
+            p.trust_ledger.failures,
+            p.trust_ledger.obligations
+        );
+        assert!(
+            p.trust_ledger.lean_checked_theorems.is_empty(),
+            "StrictLean `{name}` MUST NOT produce any Lean theorem receipts"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2a. Valid `#spec` with `let t = x` and `ensures result == x` -> Proved under StrictLean!
+    let valid_let_unused_src = r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    let t = x
+    ensures result == x
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_ok0 = unique_temp_dir("boss_10d_p0_3_valid_let_unused");
+    let rep_ok0 = prove_source(
+        "boss_10d_p0_3_valid_let_unused",
+        valid_let_unused_src,
+        None,
+        &opts_strict_lean(dir_ok0.clone()),
+    );
+    let p_ok0 = rep_ok0.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_ok0.policy_verdict(),
+        expected_lean_ok,
+        "StrictLean valid `let t = x; ensures result == x` mismatch (lean_available={lean_available}): failures={:?}, obs={:?}",
+        p_ok0.trust_ledger.failures,
+        p_ok0.trust_ledger.obligations
+    );
+    if lean_available {
+        assert_eq!(rep_ok0.verdict(), Some(ProveVerdict::Proved));
+    }
+
+    // 2b. Valid `#spec` with `let t = x` and `ensures result == t`:
+    //     Lean exporter MUST cleanly validate `t = x`, substitute `t := x` into `ensures`,
+    //     produce zero `lean-export` errors, and discharge the exported theorem with real Lean 4.37.1!
+    let valid_let_src = r#"
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f {
+    let t = x
+    ensures result == t
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_ok = unique_temp_dir("boss_10d_p0_3_valid_let");
+    let rep_ok = prove_source(
+        "boss_10d_p0_3_valid_let",
+        valid_let_src,
+        None,
+        &opts_strict_lean(dir_ok.clone()),
+    );
+    let p_ok = rep_ok.proved.as_ref().expect("proved");
+    assert!(
+        p_ok.trust_ledger
+            .failures
+            .iter()
+            .all(|f| f.phase != "lean-export" && f.phase != "lean4-comparator"),
+        "valid `let t = x; ensures result == t` must have zero Lean errors: {:?}",
+        p_ok.trust_ledger.failures
+    );
+    assert!(
+        p_ok.exported_lean
+            .iter()
+            .any(|t| t.root_obligation.ends_with("ensures_0") && t.lean_source.contains("(x = x)")),
+        "expected Lean theorem with `t` substituted to `x`: {:?}",
+        p_ok.exported_lean
+            .iter()
+            .map(|t| (&t.root_obligation, &t.lean_source))
+            .collect::<Vec<_>>()
+    );
+    if lean_available {
+        assert!(
+            p_ok.trust_ledger
+                .lean_checked_theorems
+                .iter()
+                .any(|r| r.proof_object_checked),
+            "expected proof_object_checked Lean receipt for valid `let t = x; ensures result == t`: obs={:?}",
+            p_ok.trust_ledger.obligations
+        );
+        if p_ok.trust_ledger.failures.is_empty() {
+            assert_eq!(p_ok.policy_verdict(), ProveVerdict::Proved);
+        }
+    }
+    let _ = fs::remove_dir_all(&dir_ok0);
+    let _ = fs::remove_dir_all(&dir_ok);
+}
+
+#[test]
+fn boss_10d_p0_4_model_legality_obligations_hybrid_and_strict_lean() {
+    let opts_hybrid = opts_strict_hybrid();
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+
+    // 1. Standalone valid `pub #model fn id_u8(x: u8) -> u8 { x }` (no lemmas/specs!):
+    //    - StrictHybrid: emits `model::id_u8` as ProvedKernel + kernel_checked_lemmas -> Proved!
+    //    - StrictLean: promotes `model::id_u8` to ProvedLeanExternal -> Proved (when lean available) / Incomplete (when absent)!
+    let standalone_model = r#"
+pub #model fn id_u8(x: u8) -> u8 { x }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_h = prove_source(
+        "boss_10d_p0_4_standalone_h",
+        standalone_model,
+        None,
+        &opts_hybrid,
+    );
+    let p_h = rep_h.proved.as_ref().expect("proved");
+    assert_eq!(p_h.policy_verdict(), ProveVerdict::Proved);
+    assert!(
+        p_h.trust_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "model::id_u8" && o.status == ObligationStatus::ProvedKernel),
+        "expected ProvedKernel `model::id_u8` in StrictHybrid: {:?}",
+        p_h.trust_ledger.obligations
+    );
+    assert!(
+        p_h.trust_ledger
+            .kernel_checked_lemmas
+            .iter()
+            .any(|r| { r.obligation == "model::id_u8" && r.engine == "zil-kernel-model-legality" }),
+        "expected ProofRecord for `model::id_u8`: {:?}",
+        p_h.trust_ledger.kernel_checked_lemmas
+    );
+
+    let dir_l = unique_temp_dir("boss_10d_p0_4_standalone_l");
+    let rep_l = prove_source(
+        "boss_10d_p0_4_standalone_l",
+        standalone_model,
+        None,
+        &opts_strict_lean(dir_l.clone()),
+    );
+    let p_l = rep_l.proved.as_ref().expect("proved");
+    if lean_available {
+        assert_eq!(
+            p_l.policy_verdict(),
+            ProveVerdict::Proved,
+            "standalone valid `#model` must prove under StrictLean: failures={:?}, obs={:?}",
+            p_l.trust_ledger.failures,
+            p_l.trust_ledger.obligations
+        );
+        assert!(
+            p_l.trust_ledger.obligations.iter().any(|o| {
+                o.name == "model::id_u8" && o.status == ObligationStatus::ProvedLeanExternal
+            }),
+            "expected `model::id_u8` promoted to ProvedLeanExternal: {:?}",
+            p_l.trust_ledger.obligations
+        );
+    } else {
+        assert_eq!(p_l.policy_verdict(), ProveVerdict::Incomplete);
+    }
+
+    // 2. Illegal `#model` MUST record `model::bad_u8` as Failed with SpecOrInputError -> SpecError!
+    let bad_model = r#"
+pub #model fn bad_u8(x: u8) -> u8 { 256 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_bad = prove_source("boss_10d_p0_4_bad_model", bad_model, None, &opts_hybrid);
+    let p_bad = rep_bad.proved.as_ref().expect("proved");
+    assert_eq!(p_bad.policy_verdict(), ProveVerdict::SpecError);
+    assert!(
+        p_bad
+            .trust_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "model::bad_u8" && o.status == ObligationStatus::Failed),
+        "expected Failed `model::bad_u8`: {:?}",
+        p_bad.trust_ledger.obligations
+    );
+
+    let _ = fs::remove_dir_all(&dir_l);
+}
