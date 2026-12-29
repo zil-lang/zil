@@ -15,8 +15,8 @@
 
 use crate::reuse::normalize_pointer_width;
 use crate::smt::smt_wrap_int_for_width;
-use zil_base::numeric::{FloatValue, IntegerValue};
-use zil_ir::body::{BinOp, FloatTy, IntTy, UnOp};
+use zil_base::numeric::{FloatFormat, FloatValue, IntegerValue};
+use zil_ir::body::{BinOp, FloatTy, IntTy, TyKind, UnOp};
 use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalUnOp};
 
 /// Exact mathematical range and width metadata for a ZIL machine integer type.
@@ -147,9 +147,16 @@ pub fn format_ieee_float_bits(ty: FloatTy, bits: u128) -> String {
     }
 }
 
-/// Parses an SMT-LIB2 `(fp #bS #bE #bM)` concrete literal back into a [`FloatValue`].
+/// Parses an SMT-LIB2 `(fp #bS #bE #bM)` (or `(fp.neg ...)`) concrete literal back into a [`FloatValue`].
 pub fn parse_smt_ieee_float_const(s: &str) -> Option<FloatValue> {
-    let inner = s.trim().strip_prefix("(fp ")?.strip_suffix(')')?.trim();
+    let trimmed = s.trim();
+    if let Some(neg_inner) = trimmed
+        .strip_prefix("(fp.neg ")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        return parse_smt_ieee_float_const(neg_inner).map(FloatValue::negate);
+    }
+    let inner = trimmed.strip_prefix("(fp ")?.strip_suffix(')')?.trim();
     let mut parts = inner.split_whitespace();
     let sign_s = parts.next()?.strip_prefix("#b")?;
     let exp_s = parts.next()?.strip_prefix("#b")?;
@@ -170,6 +177,36 @@ pub fn parse_smt_ieee_float_const(s: &str) -> Option<FloatValue> {
             Some(FloatValue::F64(bits))
         }
         _ => None,
+    }
+}
+
+/// Exact IEEE-754 `f64` bit pattern (`3.4028235677973366e38`) at which round-to-nearest-even
+/// narrowing `f64 -> f32` overflows to `+inf` (the exact midpoint between `f32::MAX` and `2^128`).
+pub const F64_TO_F32_OVERFLOW_THRESHOLD_BITS: u64 = 0x47ef_ffff_f000_0000;
+
+/// Evaluates a concrete `(fp ...)` `f64` SMT-LIB2 literal narrowed to `f32` via
+/// `zil_base::numeric::FloatValue::convert` (returning `None` when finite input overflows to `±inf`).
+pub fn eval_f64_to_f32_const(operand_smt: &str) -> Option<u32> {
+    let fv = parse_smt_ieee_float_const(operand_smt)?;
+    match fv {
+        FloatValue::F64(_) => match fv.convert(FloatFormat::F32).ok()? {
+            FloatValue::F32(bits) => Some(bits),
+            FloatValue::F64(_) => None,
+        },
+        FloatValue::F32(_) => None,
+    }
+}
+
+/// Evaluates a concrete `(fp ...)` `f32` SMT-LIB2 literal widened to `f64` via
+/// `zil_base::numeric::FloatValue::convert`.
+pub fn eval_f32_to_f64_const(operand_smt: &str) -> Option<u64> {
+    let fv = parse_smt_ieee_float_const(operand_smt)?;
+    match fv {
+        FloatValue::F32(_) => match fv.convert(FloatFormat::F64).ok()? {
+            FloatValue::F64(bits) => Some(bits),
+            FloatValue::F32(_) => None,
+        },
+        FloatValue::F64(_) => None,
     }
 }
 
@@ -424,30 +461,69 @@ impl UnOpNormalGuard {
     }
 }
 
-/// Structured normal-execution guard for checked `Rvalue::Convert` to an integer target.
+/// Tri-state trap classification for `Rvalue::Convert` (fail-closed on unmodeled conversions!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertCheck {
+    /// Provably total conversion that can NEVER trap (same type, `Int -> Float`, `F32 -> F64`,
+    /// or widening `Int -> Int` where `src_range ⊆ dst_range`).
+    NoTrap,
+    /// Checked conversion with an explicit normal-execution guard.
+    Checked(ConvertNormalGuard),
+    /// Conversion source/target not modeled — MUST fail closed as trap risk (`Incomplete` /
+    /// `Unsupported`, NEVER `NoTrap`!).
+    Unsupported,
+}
+
+/// Structured normal-execution guard for checked `Rvalue::Convert`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConvertNormalGuard {
     /// Checked `Float -> Int`: finite, exact mathematical integer (no fractional part),
     /// and within `[min_f, upper_excl_f)`.
     FloatToInt { src: FloatTy, dst: IntRange },
-    /// Checked `Int -> Int` (when source type differs from target type): `min <= x <= max`.
+    /// Checked `Int -> Int` (when source range is not contained in target range): `min <= x <= max`.
     IntToInt { dst: IntRange },
+    /// Checked `F64 -> F32` narrowing: finite `f64` MUST NOT round to `±inf` in `f32`
+    /// (`|x| < f64::from_bits(0x47efffff_f0000000)` when finite; NaN / ±inf preserve category).
+    FloatToFloatNarrow,
 }
 
 impl ConvertNormalGuard {
-    pub fn for_int_target(
-        src_flt: Option<FloatTy>,
-        src_int: Option<IntTy>,
-        dst_int: IntTy,
+    /// Classifies ANY `Rvalue::Convert` from `src_ty` to `dst_ty` at `pointer_width`,
+    /// matching `_zil_design.md` §2.4, `zil-interp/src/arith.rs`, and LLVM codegen
+    /// (`zil-backend-llvm/src/body_emit/place_assign.rs`).
+    pub fn classify(
+        src_ty: Option<&TyKind>,
+        dst_ty: Option<&TyKind>,
         pointer_width: u32,
-    ) -> Option<Self> {
-        let dst = int_range(dst_int, pointer_width);
-        if let Some(src) = src_flt {
-            Some(Self::FloatToInt { src, dst })
-        } else if src_int != Some(dst_int) {
-            Some(Self::IntToInt { dst })
-        } else {
-            None
+    ) -> ConvertCheck {
+        match (src_ty, dst_ty) {
+            (Some(TyKind::Int(a)), Some(TyKind::Int(b))) => {
+                let ra = int_range(*a, pointer_width);
+                let rb = int_range(*b, pointer_width);
+                if a == b || (ra.min >= rb.min && ra.max <= rb.max) {
+                    ConvertCheck::NoTrap
+                } else {
+                    ConvertCheck::Checked(Self::IntToInt { dst: rb })
+                }
+            }
+            (Some(TyKind::Float(src)), Some(TyKind::Int(dst))) => {
+                ConvertCheck::Checked(Self::FloatToInt {
+                    src: *src,
+                    dst: int_range(*dst, pointer_width),
+                })
+            }
+            (Some(TyKind::Int(_)), Some(TyKind::Float(_))) => {
+                // Every ZIL machine integer (up to 64-bit) converts to f32/f64 via `sitofp`/`uitofp`
+                // without ever overflowing to infinity (`2^64 << f32::MAX`).
+                ConvertCheck::NoTrap
+            }
+            (Some(TyKind::Float(a)), Some(TyKind::Float(b))) => match (a, b) {
+                (FloatTy::F32, FloatTy::F32)
+                | (FloatTy::F64, FloatTy::F64)
+                | (FloatTy::F32, FloatTy::F64) => ConvertCheck::NoTrap,
+                (FloatTy::F64, FloatTy::F32) => ConvertCheck::Checked(Self::FloatToFloatNarrow),
+            },
+            _ => ConvertCheck::Unsupported,
         }
     }
 
@@ -457,11 +533,10 @@ impl ConvertNormalGuard {
 
     /// Encodes the conversion normal-execution guard as an SMT-LIB2 boolean formula.
     ///
-    /// For concrete IEEE float literals `(fp #bS #bE #bM)`, evaluates exact integrality and
-    /// range directly via `zil_base::numeric::FloatValue::to_integer` so both `Z3` and
-    /// `cvc5 --strict` + Alethe handle concrete casts (`1.0`, `1.5`, `-1.5`) without FP
-    /// proof-rule gaps. For symbolic floats, emits the exact IEEE-754 `QF_FP` predicate
-    /// `(and (not (fp.isNaN x)) (not (fp.isInfinite x)) (fp.eq x (fp.roundToIntegral RTZ x)) (fp.leq min_f x) (fp.lt x upper_excl_f))`.
+    /// For concrete IEEE float literals `(fp #bS #bE #bM)` (and `(fp.neg ...)`), evaluates exact
+    /// conversion validity directly via `zil_base::numeric::FloatValue` so both `Z3` and
+    /// `cvc5 --strict` + Alethe handle concrete casts (`1.0`, `1.5`, `-1.5`, `1.0e40f64 -> f32`)
+    /// without FP proof-rule gaps. For symbolic floats, emits exact IEEE-754 `QF_FP` predicates.
     pub fn encode_smt(self, operand: &str) -> String {
         match self {
             Self::FloatToInt { src, dst } => {
@@ -483,6 +558,19 @@ impl ConvertNormalGuard {
             Self::IntToInt { dst } => {
                 let (min_b, max_b) = dst.smt_bounds();
                 format!("(and (<= {min_b} {operand}) (<= {operand} {max_b}))")
+            }
+            Self::FloatToFloatNarrow => {
+                if let Some(FloatValue::F64(bits)) = parse_smt_ieee_float_const(operand) {
+                    let valid = FloatValue::F64(bits).convert(FloatFormat::F32).is_ok();
+                    return if valid { "true" } else { "false" }.to_owned();
+                }
+                let thresh = format_ieee_float_bits(
+                    FloatTy::F64,
+                    u128::from(F64_TO_F32_OVERFLOW_THRESHOLD_BITS),
+                );
+                format!(
+                    "(or (fp.isNaN {operand}) (fp.isInfinite {operand}) (fp.lt (fp.abs {operand}) {thresh}))"
+                )
             }
         }
     }
@@ -789,8 +877,13 @@ mod tests {
 
     #[test]
     fn float_to_int_guard_rejects_fractions_and_out_of_range() {
-        let g = ConvertNormalGuard::for_int_target(Some(FloatTy::F64), None, IntTy::I32, 64)
-            .expect("f64 -> i32 guard");
+        let ConvertCheck::Checked(g) = ConvertNormalGuard::classify(
+            Some(&TyKind::Float(FloatTy::F64)),
+            Some(&TyKind::Int(IntTy::I32)),
+            64,
+        ) else {
+            panic!("f64 -> i32 must be Checked");
+        };
         let lit_1_5 = format_ieee_float_bits(FloatTy::F64, u128::from(1.5f64.to_bits()));
         let lit_neg_1_5 = format_ieee_float_bits(FloatTy::F64, u128::from((-1.5f64).to_bits()));
         let lit_1_0 = format_ieee_float_bits(FloatTy::F64, u128::from(1.0f64.to_bits()));
@@ -809,6 +902,92 @@ mod tests {
         assert!(sym.contains("fp.roundToIntegral RTZ p_x"));
         assert!(sym.contains("fp.leq"));
         assert!(sym.contains("fp.lt"));
+    }
+
+    #[test]
+    fn float_to_float_narrow_exact_boundaries_and_classify() {
+        assert_eq!(
+            ConvertNormalGuard::classify(
+                Some(&TyKind::Float(FloatTy::F64)),
+                Some(&TyKind::Float(FloatTy::F32)),
+                64
+            ),
+            ConvertCheck::Checked(ConvertNormalGuard::FloatToFloatNarrow)
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(
+                Some(&TyKind::Float(FloatTy::F32)),
+                Some(&TyKind::Float(FloatTy::F64)),
+                64
+            ),
+            ConvertCheck::NoTrap
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(
+                Some(&TyKind::Int(IntTy::I32)),
+                Some(&TyKind::Float(FloatTy::F32)),
+                64
+            ),
+            ConvertCheck::NoTrap
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(
+                Some(&TyKind::Int(IntTy::I32)),
+                Some(&TyKind::Int(IntTy::I64)),
+                64
+            ),
+            ConvertCheck::NoTrap
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(
+                Some(&TyKind::Int(IntTy::I64)),
+                Some(&TyKind::Int(IntTy::I32)),
+                64
+            ),
+            ConvertCheck::Checked(ConvertNormalGuard::IntToInt {
+                dst: int_range(IntTy::I32, 64)
+            })
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(None, Some(&TyKind::Float(FloatTy::F32)), 64),
+            ConvertCheck::Unsupported
+        );
+        assert_eq!(
+            ConvertNormalGuard::classify(Some(&TyKind::Bool), Some(&TyKind::Int(IntTy::I32)), 64),
+            ConvertCheck::Unsupported
+        );
+
+        let g = ConvertNormalGuard::FloatToFloatNarrow;
+        let lit_1e40 = format_ieee_float_bits(FloatTy::F64, u128::from(1.0e40f64.to_bits()));
+        let lit_neg_1e40 = format!("(fp.neg {lit_1e40})");
+        let lit_thresh =
+            format_ieee_float_bits(FloatTy::F64, u128::from(F64_TO_F32_OVERFLOW_THRESHOLD_BITS));
+        let lit_below_thresh = format_ieee_float_bits(
+            FloatTy::F64,
+            u128::from(F64_TO_F32_OVERFLOW_THRESHOLD_BITS - 1),
+        );
+        let lit_f32_max =
+            format_ieee_float_bits(FloatTy::F64, u128::from(f64::from(f32::MAX).to_bits()));
+        let lit_1_5 = format_ieee_float_bits(FloatTy::F64, u128::from(1.5f64.to_bits()));
+        let lit_inf = format_ieee_float_bits(FloatTy::F64, u128::from(f64::INFINITY.to_bits()));
+        let lit_nan = format_ieee_float_bits(FloatTy::F64, u128::from(f64::NAN.to_bits()));
+
+        assert_eq!(g.encode_smt(&lit_1e40), "false");
+        assert_eq!(g.encode_smt(&lit_neg_1e40), "false");
+        assert_eq!(g.encode_smt(&lit_thresh), "false");
+        assert_eq!(g.encode_smt(&lit_below_thresh), "true");
+        assert_eq!(g.encode_smt(&lit_f32_max), "true");
+        assert_eq!(g.encode_smt(&lit_1_5), "true");
+        assert_eq!(g.encode_smt(&lit_inf), "true");
+        assert_eq!(g.encode_smt(&lit_nan), "true");
+
+        assert_eq!(eval_f64_to_f32_const(&lit_1e40), None);
+        assert_eq!(eval_f64_to_f32_const(&lit_1_5), Some(1.5f32.to_bits()));
+
+        let sym = g.encode_smt("p_x");
+        assert!(sym.contains("(fp.isNaN p_x)"));
+        assert!(sym.contains("(fp.isInfinite p_x)"));
+        assert!(sym.contains("(fp.lt (fp.abs p_x)"));
     }
 
     #[test]

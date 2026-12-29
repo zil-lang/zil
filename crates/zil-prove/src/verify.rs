@@ -1218,6 +1218,39 @@ impl SymEnv {
         }
     }
 
+    pub(crate) fn place_ty_kind_in_ir(
+        &self,
+        p: &Place,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<TyKind> {
+        if let Some(ty_id) = resolve_ir_place_ty(func, p, &ir.tys)
+            && let Some(tk) = ir.tys.get(ty_id)
+        {
+            return Some(tk.clone());
+        }
+        if let Some(ity) = self.int_ty_for_place(p) {
+            return Some(TyKind::Int(ity));
+        }
+        self.float_ty_for_place(p).map(TyKind::Float)
+    }
+
+    pub(crate) fn operand_ty_kind_in_ir(
+        &self,
+        op: &Operand,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<TyKind> {
+        match op {
+            Operand::Const(ConstValue::Int { ty, .. }) => Some(TyKind::Int(*ty)),
+            Operand::Const(ConstValue::Float { ty, .. }) => Some(TyKind::Float(*ty)),
+            Operand::Const(ConstValue::Bool(_)) => Some(TyKind::Bool),
+            Operand::Const(ConstValue::Unit) => Some(TyKind::Unit),
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty_kind_in_ir(p, func, ir),
+            Operand::Pooled(_) => None,
+        }
+    }
+
     pub(crate) fn is_bool_operand(&self, op: &Operand) -> bool {
         match op {
             Operand::Const(ConstValue::Bool(_)) => true,
@@ -1430,19 +1463,66 @@ impl SymEnv {
         }
     }
 
-    /// Computes the normal-execution guard `(tag, guard_smt)` for any checked/risky rvalue
-    /// (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`, signed unary `-`, checked `Convert`, and
-    /// array/slice/Vec `Projection::Index` bounds) on BOTH local AND non-local (`Field`/`Deref`)
-    /// destinations.
-    ///
-    /// On the normal edge we require `R ∧ G`; on the failure edge `R ∧ ¬G` (checked under `no_trap`).
-    pub(crate) fn rvalue_normal_guard(
+    fn place_seq_len_smt(&self, p: &Place, func: &Function, ir: &IrModule) -> Option<String> {
+        let ty = resolve_ir_place_ty(func, p, &ir.tys)?;
+        let mut cur_ty = ty;
+        while let Some(
+            TyKind::Ref { pointee, .. }
+            | TyKind::ScopePtr { pointee, .. }
+            | TyKind::RawPtr { pointee, .. },
+        ) = ir.tys.get(cur_ty)
+        {
+            cur_ty = *pointee;
+        }
+        match ir.tys.get(cur_ty)? {
+            TyKind::Array { length, .. } => Some(length.to_string()),
+            TyKind::Slice(_) | TyKind::Opaque(OpaqueTy::Vec { .. }) => {
+                let PlaceRoot::Local(base) = p.root else {
+                    return None;
+                };
+                if place_has_index(p) {
+                    return None;
+                }
+                let root = self.ref_alias.get(&base).map(|(b, _)| *b).unwrap_or(base);
+                let fields = field_projs_before_index(p);
+                if fields.len() == 1 {
+                    let fi = fields[0].1;
+                    self.field_expr
+                        .get(&(root, fi))
+                        .filter(|_| {
+                            self.field_sort
+                                .get(&(root, fi))
+                                .is_some_and(|s| s == "(Seq Int)")
+                        })
+                        .map(|s| format!("(seq.len {s})"))
+                } else if fields.is_empty() {
+                    if let Some(l) = self.len_cache.get(&root) {
+                        Some(l.clone())
+                    } else if self.local_is_seq.contains(&root) {
+                        self.local_expr.get(&root).map(|s| format!("(seq.len {s})"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Tri-state trap classification for any Body-IR `Assign` (`dest = rvalue`):
+    /// - `NoTrap`: provably total on all inputs (no runtime trap possible).
+    /// - `Checked(tag, guard_smt)`: checked operation with exact normal-execution guard.
+    /// - `Unsupported(tag, reason)`: unmodeled trapping operation — MUST fail closed
+    ///   (`Unsupported` / `Incomplete`, NEVER `NoTrap`!).
+    pub(crate) fn rvalue_trap_check(
         &self,
         dest: &Place,
         rvalue: &Rvalue,
         func: &Function,
         ir: &IrModule,
-    ) -> Option<(String, String)> {
+    ) -> RvalueTrapCheck {
         let mut guards = self.place_index_guards(dest, func, ir);
         match rvalue {
             Rvalue::Use(op)
@@ -1488,63 +1568,139 @@ impl SymEnv {
             Rvalue::FnRef(_) | Rvalue::ForeignFnRef(_) | Rvalue::StaticUtf(_) => {}
         }
 
-        let dest_int_ty = self.int_ty_for_place_in_ir(dest, func, ir);
+        let dest_tk = self.place_ty_kind_in_ir(dest, func, ir);
+        let dest_int_ty = match dest_tk {
+            Some(TyKind::Int(ity)) => Some(ity),
+            _ => self.int_ty_for_place_in_ir(dest, func, ir),
+        };
         let pw = crate::reuse::normalize_pointer_width(self.pointer_width);
         let op_guard: Option<(String, String)> = match rvalue {
             Rvalue::Binary { op, lhs, rhs } => {
-                // Float arithmetic does not trap in IEEE-754.
-                if self.float_ty_for_operand(lhs).is_some()
+                let lhs_tk = self.operand_ty_kind_in_ir(lhs, func, ir);
+                let rhs_tk = self.operand_ty_kind_in_ir(rhs, func, ir);
+                let is_float = matches!(dest_tk, Some(TyKind::Float(_)))
+                    || matches!(lhs_tk, Some(TyKind::Float(_)))
+                    || matches!(rhs_tk, Some(TyKind::Float(_)))
+                    || self.float_ty_for_operand(lhs).is_some()
                     || self.float_ty_for_operand(rhs).is_some()
-                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some()
-                {
+                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some();
+                if is_float {
+                    // Float binary arithmetic does not trap in IEEE-754.
                     None
-                } else if let Some(int_ty) = dest_int_ty
-                    .or_else(|| self.int_ty_for_operand(lhs))
-                    .or_else(|| self.int_ty_for_operand(rhs))
-                    && let Some(guard) =
-                        crate::numeric_ops::BinOpNormalGuard::for_int_binop(*op, int_ty, pw)
-                {
-                    let l_smt = self.operand_smt(lhs);
-                    let r_smt = self.operand_smt(rhs);
-                    Some((guard.tag().to_owned(), guard.encode_smt(&l_smt, &r_smt)))
                 } else {
-                    None
+                    let int_ty = dest_int_ty
+                        .or_else(|| match lhs_tk {
+                            Some(TyKind::Int(i)) => Some(i),
+                            _ => self.int_ty_for_operand(lhs),
+                        })
+                        .or_else(|| match rhs_tk {
+                            Some(TyKind::Int(i)) => Some(i),
+                            _ => self.int_ty_for_operand(rhs),
+                        });
+                    if let Some(int_ty) = int_ty {
+                        crate::numeric_ops::BinOpNormalGuard::for_int_binop(*op, int_ty, pw).map(
+                            |guard| {
+                                let l_smt = self.operand_smt(lhs);
+                                let r_smt = self.operand_smt(rhs);
+                                (guard.tag().to_owned(), guard.encode_smt(&l_smt, &r_smt))
+                            },
+                        )
+                    } else if op.may_trap() {
+                        return RvalueTrapCheck::Unsupported(
+                            format!("{op:?}"),
+                            format!(
+                                "cannot resolve numeric type for trapping binary `{op:?}` in `{}`",
+                                func.name
+                            ),
+                        );
+                    } else {
+                        None
+                    }
                 }
             }
             Rvalue::Unary { op, operand } => {
-                if self.float_ty_for_operand(operand).is_some()
-                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some()
-                {
+                let op_tk = self.operand_ty_kind_in_ir(operand, func, ir);
+                let is_float = matches!(dest_tk, Some(TyKind::Float(_)))
+                    || matches!(op_tk, Some(TyKind::Float(_)))
+                    || self.float_ty_for_operand(operand).is_some()
+                    || self.float_ty_for_place_in_ir(dest, func, ir).is_some();
+                if is_float {
                     None
-                } else if let Some(int_ty) =
-                    dest_int_ty.or_else(|| self.int_ty_for_operand(operand))
-                    && let Some(guard) =
-                        crate::numeric_ops::UnOpNormalGuard::for_int_unop(*op, int_ty, pw)
-                {
-                    let x_smt = self.operand_smt(operand);
-                    Some((guard.tag().to_owned(), guard.encode_smt(&x_smt)))
                 } else {
-                    None
+                    let int_ty = dest_int_ty.or_else(|| match op_tk {
+                        Some(TyKind::Int(i)) => Some(i),
+                        _ => self.int_ty_for_operand(operand),
+                    });
+                    if let Some(int_ty) = int_ty {
+                        crate::numeric_ops::UnOpNormalGuard::for_int_unop(*op, int_ty, pw).map(
+                            |guard| {
+                                let x_smt = self.operand_smt(operand);
+                                (guard.tag().to_owned(), guard.encode_smt(&x_smt))
+                            },
+                        )
+                    } else if matches!(op, UnOp::Neg) {
+                        return RvalueTrapCheck::Unsupported(
+                            "Neg".to_owned(),
+                            format!(
+                                "cannot resolve numeric type for trapping unary `Neg` in `{}`",
+                                func.name
+                            ),
+                        );
+                    } else {
+                        None
+                    }
                 }
             }
             Rvalue::Convert { operand, to } => {
-                let target_int = match ir.tys.get(*to) {
-                    Some(TyKind::Int(ity)) => Some(*ity),
-                    _ => dest_int_ty,
-                };
-                if let Some(dst_ity) = target_int
-                    && let Some(guard) = crate::numeric_ops::ConvertNormalGuard::for_int_target(
-                        self.float_ty_for_operand(operand),
-                        self.int_ty_for_operand(operand),
-                        dst_ity,
-                        pw,
-                    )
-                {
-                    let x_smt = self.operand_smt(operand);
-                    Some((guard.tag().to_owned(), guard.encode_smt(&x_smt)))
-                } else {
-                    None
+                let src_tk = self.operand_ty_kind_in_ir(operand, func, ir);
+                let dst_tk = ir.tys.get(*to).cloned().or(dest_tk);
+                match crate::numeric_ops::ConvertNormalGuard::classify(
+                    src_tk.as_ref(),
+                    dst_tk.as_ref(),
+                    pw,
+                ) {
+                    crate::numeric_ops::ConvertCheck::NoTrap => None,
+                    crate::numeric_ops::ConvertCheck::Checked(guard) => {
+                        let x_smt = self.operand_smt(operand);
+                        Some((guard.tag().to_owned(), guard.encode_smt(&x_smt)))
+                    }
+                    crate::numeric_ops::ConvertCheck::Unsupported => {
+                        return RvalueTrapCheck::Unsupported(
+                            "Convert".to_owned(),
+                            format!(
+                                "unsupported `Rvalue::Convert` ({src_tk:?} -> {dst_tk:?}) in `{}` fails closed",
+                                func.name
+                            ),
+                        );
+                    }
                 }
+            }
+            Rvalue::SliceRef {
+                place, start, end, ..
+            } if start.is_some() || end.is_some() => {
+                let Some(base_len) = self.place_seq_len_smt(place, func, ir) else {
+                    return RvalueTrapCheck::Unsupported(
+                        "SliceBounds".to_owned(),
+                        format!(
+                            "cannot resolve base length for sub-slice bounds check in `{}`",
+                            func.name
+                        ),
+                    );
+                };
+                let start_s = start
+                    .as_ref()
+                    .map(|op| self.operand_smt(op))
+                    .unwrap_or_else(|| "0".to_owned());
+                let end_s = end
+                    .as_ref()
+                    .map(|op| self.operand_smt(op))
+                    .unwrap_or_else(|| base_len.clone());
+                Some((
+                    "SliceBounds".to_owned(),
+                    format!(
+                        "(and (<= 0 {start_s}) (<= {start_s} {end_s}) (<= {end_s} {base_len}))"
+                    ),
+                ))
             }
             _ => None,
         };
@@ -1555,7 +1711,7 @@ impl SymEnv {
             guards.push(oexpr);
         }
         if guards.is_empty() {
-            return None;
+            return RvalueTrapCheck::NoTrap;
         }
         let final_tag = tag.unwrap_or_else(|| "IndexBounds".to_owned());
         let combined = if guards.len() == 1 {
@@ -1563,7 +1719,30 @@ impl SymEnv {
         } else {
             format!("(and {})", guards.join(" "))
         };
-        Some((final_tag, combined))
+        RvalueTrapCheck::Checked(final_tag, combined)
+    }
+
+    /// Computes the normal-execution guard `(tag, guard_smt)` for any checked/risky rvalue
+    /// (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`, signed unary `-`, checked `Convert`, sub-slice
+    /// `SliceRef`, and array/slice/Vec `Projection::Index` bounds) on BOTH local AND non-local
+    /// (`Field`/`Deref`) destinations.
+    ///
+    /// On the normal edge we require `R ∧ G`; on the failure edge `R ∧ ¬G` (checked under `no_trap`).
+    /// Unmodeled / unsupported conversions fail closed via `"__unsupported_formal_expr"`.
+    pub(crate) fn rvalue_normal_guard(
+        &self,
+        dest: &Place,
+        rvalue: &Rvalue,
+        func: &Function,
+        ir: &IrModule,
+    ) -> Option<(String, String)> {
+        match self.rvalue_trap_check(dest, rvalue, func, ir) {
+            RvalueTrapCheck::NoTrap => None,
+            RvalueTrapCheck::Checked(tag, guard) => Some((tag, guard)),
+            RvalueTrapCheck::Unsupported(tag, _) => {
+                Some((tag, "__unsupported_formal_expr".to_owned()))
+            }
+        }
     }
 
     pub(crate) fn operand_smt(&self, op: &Operand) -> String {
@@ -2401,13 +2580,33 @@ impl SymEnv {
                         _ => None,
                     })
                 });
-                let inner = self.eval_operand_with_sort(op, dest_sort);
+                let src_sort = match (src_flt, src_int) {
+                    (Some(fty), _) => float_smt_sort(fty),
+                    (None, Some(_)) => "Int",
+                    _ => dest_sort,
+                };
+                let inner = self.eval_operand_with_sort(op, src_sort);
                 match (src_flt, src_int, dst_flt, dst_int) {
-                    (Some(_), _, Some(FloatTy::F32), _) => {
-                        format!("((_ to_fp 8 24) RNE {inner})")
+                    (Some(a), _, Some(b), _) if a == b => inner,
+                    (Some(FloatTy::F64), _, Some(FloatTy::F32), _) => {
+                        if let Some(bits) = crate::numeric_ops::eval_f64_to_f32_const(&inner) {
+                            crate::numeric_ops::format_ieee_float_bits(
+                                FloatTy::F32,
+                                u128::from(bits),
+                            )
+                        } else {
+                            format!("((_ to_fp 8 24) RNE {inner})")
+                        }
                     }
-                    (Some(_), _, Some(FloatTy::F64), _) => {
-                        format!("((_ to_fp 11 53) RNE {inner})")
+                    (Some(FloatTy::F32), _, Some(FloatTy::F64), _) => {
+                        if let Some(bits) = crate::numeric_ops::eval_f32_to_f64_const(&inner) {
+                            crate::numeric_ops::format_ieee_float_bits(
+                                FloatTy::F64,
+                                u128::from(bits),
+                            )
+                        } else {
+                            format!("((_ to_fp 11 53) RNE {inner})")
+                        }
                     }
                     (None, Some(_), Some(FloatTy::F32), _) => {
                         format!("((_ to_fp 8 24) RNE (to_real {inner}))")
@@ -2431,7 +2630,10 @@ impl SymEnv {
                         // normal edge, so value is preserved on normal continuation!
                         inner
                     }
-                    _ => self.alloc_fresh_dest_sym(dest_local, dst_int, dest_sort, "convert"),
+                    _ => {
+                        self.over_approximated = true;
+                        self.alloc_fresh_dest_sym(dest_local, dst_int, dest_sort, "convert")
+                    }
                 }
             }
             Rvalue::Unary { op, operand } => {
@@ -2467,7 +2669,25 @@ impl SymEnv {
                     }
                     UnOp::Neg => {
                         if is_flt {
-                            format!("(fp.neg {inner})")
+                            if let Some(fv) = crate::numeric_ops::parse_smt_ieee_float_const(&inner)
+                            {
+                                match fv.negate() {
+                                    zil_base::numeric::FloatValue::F32(b) => {
+                                        crate::numeric_ops::format_ieee_float_bits(
+                                            FloatTy::F32,
+                                            u128::from(b),
+                                        )
+                                    }
+                                    zil_base::numeric::FloatValue::F64(b) => {
+                                        crate::numeric_ops::format_ieee_float_bits(
+                                            FloatTy::F64,
+                                            u128::from(b),
+                                        )
+                                    }
+                                }
+                            } else {
+                                format!("(fp.neg {inner})")
+                            }
                         } else {
                             format!("(- {inner})")
                         }
@@ -2739,6 +2959,503 @@ fn sign_extend(ty: IntTy, bits: u128, pointer_width: u32) -> i128 {
             (bits & mask) as i128
         }
     }
+}
+
+/// Tri-state trap classification for Body-IR `Assign` (`dest = rvalue`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RvalueTrapCheck {
+    /// Provably total rvalue with no runtime trap guard.
+    NoTrap,
+    /// Checked rvalue with an explicit normal-execution guard `(tag, guard_smt)`.
+    Checked(String, String),
+    /// Unmodeled / unsupported trapping operation — MUST fail closed (`Unsupported`/`Incomplete`, NEVER `NoTrap`!).
+    Unsupported(String, String),
+}
+
+pub(crate) fn place_has_any_index_proj(place: &Place) -> bool {
+    place
+        .projections
+        .iter()
+        .any(|p| matches!(p, Projection::Index(_) | Projection::ConstIndex(_)))
+}
+
+pub(crate) fn operand_has_any_index_proj(op: &Operand) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_has_any_index_proj(p),
+        Operand::Const(_) | Operand::Pooled(_) => false,
+    }
+}
+
+/// Sound constructive existential witness candidate for a function `#spec ensures` clause
+/// (`ensures exists x: T, body`).
+#[derive(Clone, Debug)]
+pub(crate) struct ConstructiveExistsWitness {
+    /// When pre-simplification `D(body)` is NOT syntactically trivially true, this quantifier-free
+    /// universal VC proves `∀ x ∈ Domain(T). D(body)` and MUST be discharged BEFORE accepting the
+    /// witness (so a witness can NEVER hide undefinedness on another input!).
+    pub domain_vc: Option<crate::smt::SmtVc>,
+    /// Human-readable description of the verified concrete witness (e.g. `i = 255`).
+    pub witness_desc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GroundVal {
+    Bool(bool),
+    Int(zil_syntax::formal::FormalInt),
+}
+
+fn collect_exists_int_cands(
+    var: &str,
+    expr: &zil_syntax::formal::FormalExpr,
+    out: &mut Vec<zil_syntax::formal::FormalInt>,
+) {
+    use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalUnOp};
+    let mut push = |v: FormalInt| {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    match expr {
+        FormalExpr::Int(v) => {
+            push(v.clone());
+        }
+        FormalExpr::Unary {
+            op: FormalUnOp::Neg,
+            expr: inner,
+        } => {
+            if let FormalExpr::Int(v) = inner.as_ref() {
+                push(v.negate());
+            } else {
+                collect_exists_int_cands(var, inner, out);
+            }
+        }
+        FormalExpr::Unary { expr: inner, .. } | FormalExpr::Old(inner) => {
+            collect_exists_int_cands(var, inner, out);
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let extract_const = |e: &FormalExpr| -> Option<FormalInt> {
+                match e {
+                    FormalExpr::Int(v) => Some(v.clone()),
+                    FormalExpr::Unary {
+                        op: FormalUnOp::Neg,
+                        expr: inner,
+                    } => match inner.as_ref() {
+                        FormalExpr::Int(v) => Some(v.negate()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let is_var = |e: &FormalExpr| matches!(e, FormalExpr::Ident(n) if n == var);
+            if matches!(
+                op,
+                FormalBinOp::Eq
+                    | FormalBinOp::Ne
+                    | FormalBinOp::Lt
+                    | FormalBinOp::Le
+                    | FormalBinOp::Gt
+                    | FormalBinOp::Ge
+            ) {
+                let c_opt = if is_var(lhs) {
+                    extract_const(rhs)
+                } else if is_var(rhs) {
+                    extract_const(lhs)
+                } else {
+                    None
+                };
+                if let Some(c) = c_opt {
+                    let one = FormalInt::one();
+                    push(c.clone());
+                    push(c.sub(&one));
+                    push(c.add(&one));
+                }
+            }
+            collect_exists_int_cands(var, lhs, out);
+            collect_exists_int_cands(var, rhs, out);
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_exists_int_cands(var, cond, out);
+            collect_exists_int_cands(var, then_br, out);
+            collect_exists_int_cands(var, else_br, out);
+        }
+        FormalExpr::Call { args, .. } => {
+            for a in args {
+                collect_exists_int_cands(var, a, out);
+            }
+        }
+        FormalExpr::Quant {
+            var: qv, body: qb, ..
+        } if qv != var => {
+            collect_exists_int_cands(var, qb, out);
+        }
+        _ => {}
+    }
+}
+
+fn subst_formal_var(
+    expr: &zil_syntax::formal::FormalExpr,
+    var: &str,
+    replacement: &zil_syntax::formal::FormalExpr,
+) -> zil_syntax::formal::FormalExpr {
+    use zil_syntax::formal::FormalExpr;
+    match expr {
+        FormalExpr::Ident(name) if name == var => replacement.clone(),
+        FormalExpr::Unary { op, expr: inner } => FormalExpr::Unary {
+            op: *op,
+            expr: Box::new(subst_formal_var(inner, var, replacement)),
+        },
+        FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_formal_var(lhs, var, replacement)),
+            rhs: Box::new(subst_formal_var(rhs, var, replacement)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => FormalExpr::If {
+            cond: Box::new(subst_formal_var(cond, var, replacement)),
+            then_br: Box::new(subst_formal_var(then_br, var, replacement)),
+            else_br: Box::new(subst_formal_var(else_br, var, replacement)),
+        },
+        FormalExpr::Quant {
+            kind,
+            var: qv,
+            ty,
+            body,
+        } => {
+            if qv == var {
+                expr.clone()
+            } else {
+                FormalExpr::Quant {
+                    kind: *kind,
+                    var: qv.clone(),
+                    ty: ty.clone(),
+                    body: Box::new(subst_formal_var(body, var, replacement)),
+                }
+            }
+        }
+        FormalExpr::Call { callee, args } => FormalExpr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| subst_formal_var(a, var, replacement))
+                .collect(),
+        },
+        FormalExpr::Field { base, name } => FormalExpr::Field {
+            base: Box::new(subst_formal_var(base, var, replacement)),
+            name: name.clone(),
+        },
+        FormalExpr::Index { base, index } => FormalExpr::Index {
+            base: Box::new(subst_formal_var(base, var, replacement)),
+            index: Box::new(subst_formal_var(index, var, replacement)),
+        },
+        FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
+            base: Box::new(subst_formal_var(base, var, replacement)),
+            start: start
+                .as_ref()
+                .map(|s| Box::new(subst_formal_var(s, var, replacement))),
+            end: end
+                .as_ref()
+                .map(|e| Box::new(subst_formal_var(e, var, replacement))),
+        },
+        FormalExpr::Old(inner) => {
+            FormalExpr::Old(Box::new(subst_formal_var(inner, var, replacement)))
+        }
+        FormalExpr::ListLit(items) => FormalExpr::ListLit(
+            items
+                .iter()
+                .map(|it| subst_formal_var(it, var, replacement))
+                .collect(),
+        ),
+        _ => expr.clone(),
+    }
+}
+
+fn eval_closed_spec_formal_expr(expr: &zil_syntax::formal::FormalExpr) -> Option<GroundVal> {
+    use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalUnOp};
+    match expr {
+        FormalExpr::Bool(b) => Some(GroundVal::Bool(*b)),
+        FormalExpr::Int(v) => Some(GroundVal::Int(v.clone())),
+        FormalExpr::Unary { op, expr: inner } => match (op, eval_closed_spec_formal_expr(inner)?) {
+            (FormalUnOp::Not, GroundVal::Bool(b)) => Some(GroundVal::Bool(!b)),
+            (FormalUnOp::Neg, GroundVal::Int(v)) => Some(GroundVal::Int(v.negate())),
+            _ => None,
+        },
+        FormalExpr::Binary { op, lhs, rhs } => match op {
+            FormalBinOp::And => match eval_closed_spec_formal_expr(lhs)? {
+                GroundVal::Bool(false) => Some(GroundVal::Bool(false)),
+                GroundVal::Bool(true) => match eval_closed_spec_formal_expr(rhs)? {
+                    GroundVal::Bool(b) => Some(GroundVal::Bool(b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            FormalBinOp::Or => match eval_closed_spec_formal_expr(lhs)? {
+                GroundVal::Bool(true) => Some(GroundVal::Bool(true)),
+                GroundVal::Bool(false) => match eval_closed_spec_formal_expr(rhs)? {
+                    GroundVal::Bool(b) => Some(GroundVal::Bool(b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            FormalBinOp::Implies => match eval_closed_spec_formal_expr(lhs)? {
+                GroundVal::Bool(false) => Some(GroundVal::Bool(true)),
+                GroundVal::Bool(true) => match eval_closed_spec_formal_expr(rhs)? {
+                    GroundVal::Bool(b) => Some(GroundVal::Bool(b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            FormalBinOp::Iff => match (
+                eval_closed_spec_formal_expr(lhs)?,
+                eval_closed_spec_formal_expr(rhs)?,
+            ) {
+                (GroundVal::Bool(a), GroundVal::Bool(b)) => Some(GroundVal::Bool(a == b)),
+                _ => None,
+            },
+            FormalBinOp::Eq => Some(GroundVal::Bool(
+                eval_closed_spec_formal_expr(lhs)? == eval_closed_spec_formal_expr(rhs)?,
+            )),
+            FormalBinOp::Ne => Some(GroundVal::Bool(
+                eval_closed_spec_formal_expr(lhs)? != eval_closed_spec_formal_expr(rhs)?,
+            )),
+            FormalBinOp::Lt | FormalBinOp::Le | FormalBinOp::Gt | FormalBinOp::Ge => match (
+                eval_closed_spec_formal_expr(lhs)?,
+                eval_closed_spec_formal_expr(rhs)?,
+            ) {
+                (GroundVal::Int(a), GroundVal::Int(b)) => Some(GroundVal::Bool(match op {
+                    FormalBinOp::Lt => a < b,
+                    FormalBinOp::Le => a <= b,
+                    FormalBinOp::Gt => a > b,
+                    FormalBinOp::Ge => a >= b,
+                    _ => unreachable!(),
+                })),
+                _ => None,
+            },
+            FormalBinOp::Add | FormalBinOp::Sub | FormalBinOp::Mul => match (
+                eval_closed_spec_formal_expr(lhs)?,
+                eval_closed_spec_formal_expr(rhs)?,
+            ) {
+                (GroundVal::Int(a), GroundVal::Int(b)) => Some(GroundVal::Int(match op {
+                    FormalBinOp::Add => a.add(&b),
+                    FormalBinOp::Sub => a.sub(&b),
+                    FormalBinOp::Mul => a.mul(&b),
+                    _ => unreachable!(),
+                })),
+                _ => None,
+            },
+            FormalBinOp::Div | FormalBinOp::Mod => match (
+                eval_closed_spec_formal_expr(lhs)?,
+                eval_closed_spec_formal_expr(rhs)?,
+            ) {
+                (GroundVal::Int(a), GroundVal::Int(b)) => {
+                    let av = a.to_signed_wide()?;
+                    let bv = b.to_signed_wide()?;
+                    if bv == 0 {
+                        return None;
+                    }
+                    let res = match op {
+                        FormalBinOp::Div => av.checked_div(bv)?,
+                        FormalBinOp::Mod => av.checked_rem(bv)?,
+                        _ => unreachable!(),
+                    };
+                    Some(GroundVal::Int(FormalInt::from_signed_wide(res)))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => match eval_closed_spec_formal_expr(cond)? {
+            GroundVal::Bool(true) => eval_closed_spec_formal_expr(then_br),
+            GroundVal::Bool(false) => eval_closed_spec_formal_expr(else_br),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Sound constructive existential witness verifier for `#spec ensures` (`exists x: T, body`):
+/// 1. Type-checks and lowers `ens` via [`crate::expr::FormalEvalCtx`] (catching all name/type errors).
+/// 2. Computes pre-simplification `D(body)` across the ENTIRE declared domain `T` (`∀ x ∈ T. D(body)`).
+///    If non-trivial, emits a quantifier-free universal `domain_vc` that MUST be discharged before
+///    accepting any witness (so `exists i: u8, i == 1 || (8 / i == 1)` is strictly REJECTED!).
+/// 3. Searches concrete witnesses `w` strictly within `Domain(T)` (`lo(T) <= w <= hi(T)`, so
+///    `exists i: u8, i == 256` is strictly REJECTED!) and evaluates `body[var := w]` exactly to `true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_find_spec_exists_witness(
+    ens: &zil_syntax::formal::FormalExpr,
+    exit_env: &SymEnv,
+    entry_env: &SymEnv,
+    func: &Function,
+    ir: &IrModule,
+    ret_smt: &str,
+    reach_exit: &str,
+    ctx_declared: &BTreeMap<String, String>,
+    ctx_hyps: &[String],
+    vc_name: String,
+    pointer_width: u32,
+) -> Result<Option<ConstructiveExistsWitness>, crate::expr::ExprError> {
+    use crate::domain::{DomainEnv, domain_of_definition, is_trivially_true};
+    use crate::expr::{FormalEvalCtx, LogicExpr, LogicTy};
+    use zil_syntax::formal::{FormalExpr, FormalInt, FormalQuant};
+
+    let FormalExpr::Quant {
+        kind: FormalQuant::Exists,
+        var,
+        body,
+        ..
+    } = ens
+    else {
+        return Ok(None);
+    };
+
+    let pw = crate::reuse::normalize_pointer_width(pointer_width);
+    let mut extra = BTreeMap::new();
+    extra.insert("result".to_owned(), ret_smt.to_owned());
+    let mut local_decls = ctx_declared.clone();
+    let mut fctx = FormalEvalCtx {
+        cur: exit_env,
+        entry: entry_env,
+        func: Some(func),
+        ir: Some(ir),
+        extra: &extra,
+        contrib_deltas: None,
+        declared: &mut local_decls,
+        bound_vars: BTreeMap::new(),
+        qvar_counter: 0,
+        allow_standalone_idents: false,
+        allow_uninterpreted_calls: false,
+    };
+    let logic = fctx.lower_to_logic(ens)?;
+    let LogicExpr::Quant {
+        kind: FormalQuant::Exists,
+        var_sym,
+        var_ty,
+        body: logic_body,
+    } = logic
+    else {
+        return Ok(None);
+    };
+
+    // Substitute concrete `result` literal when known on all normal exits (and not shadowed by `var`).
+    let body_with_res = if var != "result" {
+        if let Some(rv) = crate::numeric_ops::parse_smt_int_const(ret_smt) {
+            subst_formal_var(
+                body,
+                "result",
+                &FormalExpr::Int(FormalInt::from_signed_wide(rv)),
+            )
+        } else if ret_smt == "true" {
+            subst_formal_var(body, "result", &FormalExpr::Bool(true))
+        } else if ret_smt == "false" {
+            subst_formal_var(body, "result", &FormalExpr::Bool(false))
+        } else {
+            (**body).clone()
+        }
+    } else {
+        (**body).clone()
+    };
+
+    // Collect candidate witnesses strictly within `Domain(var_ty)`!
+    let mut candidates: Vec<(FormalExpr, String)> = Vec::new();
+    let mut var_bounds_smt: Option<(String, String)> = None;
+    let var_smt_sort: &str;
+    match var_ty {
+        LogicTy::Bool => {
+            var_smt_sort = "Bool";
+            candidates.push((FormalExpr::Bool(false), format!("{var} = false")));
+            candidates.push((FormalExpr::Bool(true), format!("{var} = true")));
+        }
+        LogicTy::Int(width) => {
+            var_smt_sort = "Int";
+            let mut int_cands: Vec<FormalInt> = Vec::new();
+            collect_exists_int_cands(var, &body_with_res, &mut int_cands);
+            for small in [0i64, 1, -1, 2, -2] {
+                let v = FormalInt::from_i64(small);
+                if !int_cands.contains(&v) {
+                    int_cands.push(v);
+                }
+            }
+            if let Some((lo, hi)) = width.bounds(pw) {
+                var_bounds_smt = Some((lo.to_smt_str(), hi.to_smt_str()));
+                if !int_cands.contains(&lo) {
+                    int_cands.push(lo.clone());
+                }
+                if !int_cands.contains(&hi) {
+                    int_cands.push(hi.clone());
+                }
+                // Filter STRICTLY to `w ∈ [lo, hi]`!
+                int_cands.retain(|v| v.in_range(&lo, &hi));
+            }
+            for v in int_cands {
+                let desc = format!("{var} = {}", v.to_smt_str());
+                candidates.push((FormalExpr::Int(v), desc));
+            }
+        }
+        _ => return Ok(None),
+    }
+
+    // Verify exact ground evaluation of `body[var := w] == true` for some `w ∈ Domain(var_ty)`.
+    let mut found_witness: Option<String> = None;
+    for (cand, desc) in candidates {
+        let inst = subst_formal_var(&body_with_res, var, &cand);
+        if eval_closed_spec_formal_expr(&inst) == Some(GroundVal::Bool(true)) {
+            found_witness = Some(desc);
+            break;
+        }
+    }
+    let Some(witness_desc) = found_witness else {
+        return Ok(None);
+    };
+
+    // Enforce pre-simplification `∀ var ∈ Domain(var_ty). D(body)` BEFORE accepting the witness!
+    let dom_env = DomainEnv {
+        pointer_width: pw,
+        ..DomainEnv::default()
+    };
+    let d_body = domain_of_definition(&logic_body, &dom_env);
+    let domain_vc = if is_trivially_true(&d_body) {
+        None
+    } else {
+        local_decls
+            .entry(var_sym.clone())
+            .or_insert_with(|| var_smt_sort.to_owned());
+        let declarations: Vec<String> = local_decls
+            .iter()
+            .map(|(n, s)| format!("(declare-const {n} {s})"))
+            .collect();
+        let mut hypotheses: Vec<String> = ctx_hyps.to_vec();
+        if let Some((lo_s, hi_s)) = var_bounds_smt {
+            hypotheses.push(format!("(and (<= {lo_s} {var_sym}) (<= {var_sym} {hi_s}))"));
+        }
+        if reach_exit != "true" {
+            hypotheses.push(reach_exit.to_owned());
+        }
+        let conclusion = d_body.emit_smt_for_width(pw);
+        let logic = crate::passive_ssa::select_smt_logic(&declarations, &hypotheses, &conclusion);
+        Some(crate::smt::SmtVc {
+            name: vc_name,
+            logic: logic.to_owned(),
+            declarations,
+            hypotheses,
+            conclusion,
+            allow_vacuous: false,
+        })
+    };
+
+    Ok(Some(ConstructiveExistsWitness {
+        domain_vc,
+        witness_desc,
+    }))
 }
 
 #[cfg(test)]

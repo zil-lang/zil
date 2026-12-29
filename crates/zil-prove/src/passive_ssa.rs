@@ -20,7 +20,10 @@ use crate::expr::{ExprError, FormalEvalCtx};
 use crate::reuse::normalize_pointer_width;
 use crate::smt::SmtVc;
 use crate::spec_ir::SpecModule;
-use crate::verify::{SymEnv, smt_sort_for_ir_ty};
+use crate::verify::{
+    ConstructiveExistsWitness, RvalueTrapCheck, SymEnv, operand_has_any_index_proj,
+    place_has_any_index_proj, smt_sort_for_ir_ty, try_find_spec_exists_witness,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
@@ -80,6 +83,17 @@ pub(crate) struct PassiveSsaVc {
     pub over_approximated: bool,
 }
 
+/// Constructive existential `#spec ensures` witness discharged in kernel without quantified SMT.
+#[derive(Clone, Debug)]
+pub(crate) struct PassiveExistsWitness {
+    pub obligation_key: String,
+    pub clause_id: String,
+    pub program_point: String,
+    pub witness: ConstructiveExistsWitness,
+    /// Premise VC for anti-vacuity check when `domain_vc` is `None` and premises are non-empty.
+    pub premise_check_vc: Option<SmtVc>,
+}
+
 /// Output of executing a loop-free function through the Passive SSA DAG engine.
 #[derive(Clone, Debug)]
 pub(crate) struct PassiveSsaOutput {
@@ -88,6 +102,10 @@ pub(crate) struct PassiveSsaOutput {
     pub failed_expr_obs: BTreeMap<String, String>,
     pub unsupported_obs: BTreeMap<String, String>,
     pub checked_trap_sites: BTreeSet<(usize, usize)>,
+    /// Trap sites that failed closed as `Unsupported` (must NEVER let `no_trap` prove!).
+    pub unsupported_trap_sites: BTreeSet<(usize, usize)>,
+    /// Constructive existential witnesses for `#spec ensures` (`exists x: T, body`).
+    pub kernel_exists_witnesses: Vec<PassiveExistsWitness>,
     /// True when syntactically 0 normal `Return` edges were reached (every path trapped).
     pub normal_exit_unreachable_static: bool,
     /// When normal `Return` edges exist under a non-trivial `reach_exit` guard, a premise-SAT
@@ -219,7 +237,7 @@ pub(crate) fn vc_uses_floating_point(vc: &SmtVc) -> bool {
 }
 
 /// Independently scans Body IR (NEVER consulting `#spec { no_trap }`) to confirm that a
-/// function has ZERO checked arithmetic/div/rem/shift/neg/convert/index/assert/trap/call
+/// function has ZERO checked arithmetic/div/rem/shift/neg/convert/slice/index/assert/trap/call
 /// trap sites across all blocks (used for zero-risk structural `no_trap` -> `ProvedKernel`).
 pub(crate) fn fn_body_is_structurally_trap_free(
     ir: &IrModule,
@@ -241,11 +259,29 @@ pub(crate) fn fn_body_is_structurally_trap_free(
     let env = SymEnv::from_function_with_width(f, ir, pointer_width);
     for blk in &f.body.blocks {
         for inst in &blk.instructions {
-            if let InstructionKind::Assign { dest, value } = &inst.kind
-                && env.rvalue_normal_guard(dest, value, f, ir).is_some()
-            {
-                visiting.remove(&fid_idx);
-                return false;
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    if !matches!(
+                        env.rvalue_trap_check(dest, value, f, ir),
+                        RvalueTrapCheck::NoTrap
+                    ) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                InstructionKind::Replace { place, value, .. } => {
+                    if place_has_any_index_proj(place) || operand_has_any_index_proj(value) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                InstructionKind::Swap { left, right }
+                    if place_has_any_index_proj(left) || place_has_any_index_proj(right) =>
+                {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+                _ => {}
             }
         }
         match &blk.terminator {
@@ -257,32 +293,52 @@ pub(crate) fn fn_body_is_structurally_trap_free(
                 visiting.remove(&fid_idx);
                 return false;
             }
-            Terminator::Call { callee, .. } => match callee {
-                Callee::Direct(sub_fid) => {
-                    if !fn_body_is_structurally_trap_free(
-                        ir,
-                        sub_fid.index(),
-                        pointer_width,
-                        visiting,
-                    ) {
-                        visiting.remove(&fid_idx);
-                        return false;
-                    }
-                }
-                Callee::Intrinsic(op) => {
-                    if intrinsic_may_trap_under_no_trap(*op) {
-                        visiting.remove(&fid_idx);
-                        return false;
-                    }
-                }
-                Callee::Foreign(_)
-                | Callee::Indirect(_)
-                | Callee::DynSlot { .. }
-                | Callee::Closure { .. } => {
+            Terminator::Return { value } => {
+                if operand_has_any_index_proj(value) {
                     visiting.remove(&fid_idx);
                     return false;
                 }
-            },
+            }
+            Terminator::Switch { discr, .. } => {
+                if operand_has_any_index_proj(discr) {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+            }
+            Terminator::Call {
+                callee, args, dest, ..
+            } => {
+                if place_has_any_index_proj(dest) || args.iter().any(operand_has_any_index_proj) {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+                match callee {
+                    Callee::Direct(sub_fid) => {
+                        if !fn_body_is_structurally_trap_free(
+                            ir,
+                            sub_fid.index(),
+                            pointer_width,
+                            visiting,
+                        ) {
+                            visiting.remove(&fid_idx);
+                            return false;
+                        }
+                    }
+                    Callee::Intrinsic(op) => {
+                        if intrinsic_may_trap_under_no_trap(*op) {
+                            visiting.remove(&fid_idx);
+                            return false;
+                        }
+                    }
+                    Callee::Foreign(_)
+                    | Callee::Indirect(_)
+                    | Callee::DynSlot { .. }
+                    | Callee::Closure { .. } => {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -291,7 +347,7 @@ pub(crate) fn fn_body_is_structurally_trap_free(
 }
 
 /// Checks whether a `Function` in `ir` is syntactically/transitively trap-free (no `Trap`,
-/// no `Assert`, no checked integer arithmetic/convert guards, no trapping intrinsics/calls).
+/// no `Assert`, no checked/unsupported arithmetic/convert/slice/index guards, no trapping intrinsics/calls).
 pub(crate) fn fn_is_transitively_trap_free(
     ir: &IrModule,
     fid_idx: usize,
@@ -330,11 +386,29 @@ pub(crate) fn fn_is_transitively_trap_free(
     let env = SymEnv::from_function_with_width(f, ir, pointer_width);
     for blk in &f.body.blocks {
         for inst in &blk.instructions {
-            if let InstructionKind::Assign { dest, value } = &inst.kind
-                && env.rvalue_normal_guard(dest, value, f, ir).is_some()
-            {
-                visiting.remove(&fid_idx);
-                return false;
+            match &inst.kind {
+                InstructionKind::Assign { dest, value } => {
+                    if !matches!(
+                        env.rvalue_trap_check(dest, value, f, ir),
+                        RvalueTrapCheck::NoTrap
+                    ) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                InstructionKind::Replace { place, value, .. } => {
+                    if place_has_any_index_proj(place) || operand_has_any_index_proj(value) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                InstructionKind::Swap { left, right }
+                    if place_has_any_index_proj(left) || place_has_any_index_proj(right) =>
+                {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+                _ => {}
             }
         }
         match &blk.terminator {
@@ -342,33 +416,53 @@ pub(crate) fn fn_is_transitively_trap_free(
                 visiting.remove(&fid_idx);
                 return false;
             }
-            Terminator::Call { callee, .. } => match callee {
-                Callee::Direct(sub_fid) => {
-                    if !fn_is_transitively_trap_free(
-                        ir,
-                        sub_fid.index(),
-                        spec,
-                        pointer_width,
-                        visiting,
-                    ) {
-                        visiting.remove(&fid_idx);
-                        return false;
-                    }
-                }
-                Callee::Intrinsic(op) => {
-                    if intrinsic_may_trap_under_no_trap(*op) {
-                        visiting.remove(&fid_idx);
-                        return false;
-                    }
-                }
-                Callee::Foreign(_)
-                | Callee::Indirect(_)
-                | Callee::DynSlot { .. }
-                | Callee::Closure { .. } => {
+            Terminator::Return { value } => {
+                if operand_has_any_index_proj(value) {
                     visiting.remove(&fid_idx);
                     return false;
                 }
-            },
+            }
+            Terminator::Switch { discr, .. } => {
+                if operand_has_any_index_proj(discr) {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+            }
+            Terminator::Call {
+                callee, args, dest, ..
+            } => {
+                if place_has_any_index_proj(dest) || args.iter().any(operand_has_any_index_proj) {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+                match callee {
+                    Callee::Direct(sub_fid) => {
+                        if !fn_is_transitively_trap_free(
+                            ir,
+                            sub_fid.index(),
+                            spec,
+                            pointer_width,
+                            visiting,
+                        ) {
+                            visiting.remove(&fid_idx);
+                            return false;
+                        }
+                    }
+                    Callee::Intrinsic(op) => {
+                        if intrinsic_may_trap_under_no_trap(*op) {
+                            visiting.remove(&fid_idx);
+                            return false;
+                        }
+                    }
+                    Callee::Foreign(_)
+                    | Callee::Indirect(_)
+                    | Callee::DynSlot { .. }
+                    | Callee::Closure { .. } => {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -500,18 +594,25 @@ fn eval_pure_callee_block(
                     visiting.remove(&bi);
                     return None;
                 }
-                if let Some((tag, guard)) = env.rvalue_normal_guard(dest, value, func, ir) {
-                    let guarded = if cur_cond == "true" {
-                        guard.clone()
-                    } else {
-                        format!("(=> {cur_cond} {guard})")
-                    };
-                    trap_guards.push((format!("{}::{tag}", func.name), guarded));
-                    cur_cond = if cur_cond == "true" {
-                        guard
-                    } else {
-                        format!("(and {cur_cond} {guard})")
-                    };
+                match env.rvalue_trap_check(dest, value, func, ir) {
+                    RvalueTrapCheck::NoTrap => {}
+                    RvalueTrapCheck::Checked(tag, guard) => {
+                        let guarded = if cur_cond == "true" {
+                            guard.clone()
+                        } else {
+                            format!("(=> {cur_cond} {guard})")
+                        };
+                        trap_guards.push((format!("{}::{tag}", func.name), guarded));
+                        cur_cond = if cur_cond == "true" {
+                            guard
+                        } else {
+                            format!("(and {cur_cond} {guard})")
+                        };
+                    }
+                    RvalueTrapCheck::Unsupported(_, _) => {
+                        visiting.remove(&bi);
+                        return None;
+                    }
                 }
                 env.step_assign_with_ir(dest, value, Some(ir));
             }
@@ -1481,6 +1582,8 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
     let mut failed_expr_obs: BTreeMap<String, String> = BTreeMap::new();
     let mut unsupported_obs: BTreeMap<String, String> = BTreeMap::new();
     let mut checked_trap_sites: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut unsupported_trap_sites: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut kernel_exists_witnesses: Vec<PassiveExistsWitness> = Vec::new();
     let mut nodes_visited = 0usize;
     let mut edges_emitted = 0usize;
     let mut merge_points = 0usize;
@@ -1576,32 +1679,44 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
             match &inst.kind {
                 InstructionKind::Assign { dest, value } => {
                     // Risky-op splitting: R ∧ G (normal edge) vs R ∧ ¬G (failure edge)!
-                    if let Some((tag, guard_smt)) =
-                        cur_env.rvalue_normal_guard(dest, value, input.func, input.ir)
-                    {
-                        if input.check_no_trap {
-                            let ob = format!("no_trap::{}::bb{bi}_i{ii}_{tag}", input.func.name);
-                            let concl = if cur_reach == "true" {
-                                guard_smt.clone()
-                            } else {
-                                format!("(=> {cur_reach} {guard_smt})")
-                            };
-                            let vc = ctx.build_vc(ob.clone(), concl, None, false);
-                            checked_trap_sites.insert((bi, ii));
-                            vcs.push(PassiveSsaVc {
-                                obligation_key: ob.clone(),
-                                clause_id: ob,
-                                phase: "no-trap-arith",
-                                program_point: format!("bb{bi}::i{ii}"),
-                                vc,
-                                trap_site: Some((bi, ii)),
-                                is_no_trap: true,
-                                over_approximated: cur_env.over_approximated,
-                            });
+                    match cur_env.rvalue_trap_check(dest, value, input.func, input.ir) {
+                        RvalueTrapCheck::NoTrap => {}
+                        RvalueTrapCheck::Checked(tag, guard_smt) => {
+                            if input.check_no_trap {
+                                let ob =
+                                    format!("no_trap::{}::bb{bi}_i{ii}_{tag}", input.func.name);
+                                let concl = if cur_reach == "true" {
+                                    guard_smt.clone()
+                                } else {
+                                    format!("(=> {cur_reach} {guard_smt})")
+                                };
+                                let vc = ctx.build_vc(ob.clone(), concl, None, false);
+                                checked_trap_sites.insert((bi, ii));
+                                vcs.push(PassiveSsaVc {
+                                    obligation_key: ob.clone(),
+                                    clause_id: ob,
+                                    phase: "no-trap-arith",
+                                    program_point: format!("bb{bi}::i{ii}"),
+                                    vc,
+                                    trap_site: Some((bi, ii)),
+                                    is_no_trap: true,
+                                    over_approximated: cur_env.over_approximated,
+                                });
+                            }
+                            // Normal continuation requires `cur_reach ∧ guard_smt` EVEN without `no_trap`!
+                            cur_reach = ctx.and_reach(&cur_reach, &guard_smt);
+                            cur_branch_origin = None;
                         }
-                        // Normal continuation requires `cur_reach ∧ guard_smt` EVEN without `no_trap`!
-                        cur_reach = ctx.and_reach(&cur_reach, &guard_smt);
-                        cur_branch_origin = None;
+                        RvalueTrapCheck::Unsupported(tag, reason) => {
+                            cur_env.over_approximated = true;
+                            if input.check_no_trap {
+                                let ob =
+                                    format!("no_trap::{}::bb{bi}_i{ii}_{tag}", input.func.name);
+                                unsupported_obs.entry(ob).or_insert(reason);
+                                checked_trap_sites.insert((bi, ii));
+                                unsupported_trap_sites.insert((bi, ii));
+                            }
+                        }
                     }
                     ctx.sync_to_env(&mut cur_env);
                     cur_env.step_assign_with_ir(dest, value, Some(input.ir));
@@ -2279,7 +2394,55 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
 
         let mut extra = BTreeMap::new();
         extra.insert("result".to_owned(), ret_smt.clone());
+        let mut ctx_hyps = Vec::with_capacity(ctx.sym_bounds.len() + ctx.defs.len());
+        for (sym, (lo, hi)) in &ctx.sym_bounds {
+            ctx_hyps.push(format!("(and (<= {lo} {sym}) (<= {sym} {hi}))"));
+        }
+        ctx_hyps.extend(ctx.defs.iter().cloned());
         for (ei, (ob, ens)) in input.ensures.iter().enumerate() {
+            match try_find_spec_exists_witness(
+                ens,
+                &exit_env,
+                input.entry_env,
+                input.func,
+                input.ir,
+                &ret_smt,
+                &reach_exit,
+                &ctx.declared,
+                &ctx_hyps,
+                format!("{}::spec_ensures_exists_dom_{ei}", input.func.name),
+                pw,
+            ) {
+                Ok(Some(witness)) => {
+                    let premise_check_vc = if witness.domain_vc.is_none() && !ctx_hyps.is_empty() {
+                        Some(ctx.build_vc(
+                            format!("{}::spec_ensures_exists_premise_{ei}", input.func.name),
+                            "true".to_owned(),
+                            Some(ret_sort),
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    kernel_exists_witnesses.push(PassiveExistsWitness {
+                        obligation_key: ob.clone(),
+                        clause_id: ob.clone(),
+                        program_point: format!("exit::ensures_{ei}"),
+                        witness,
+                        premise_check_vc,
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(ExprError::NameOrType(msg)) => {
+                    failed_expr_obs.entry(ob.clone()).or_insert(msg);
+                    continue;
+                }
+                Err(ExprError::Unsupported(msg)) => {
+                    unsupported_obs.entry(ob.clone()).or_insert(msg);
+                    continue;
+                }
+            }
             match eval_formal_with_domain(
                 ens,
                 &exit_env,
@@ -2359,6 +2522,8 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
         failed_expr_obs,
         unsupported_obs,
         checked_trap_sites,
+        unsupported_trap_sites,
+        kernel_exists_witnesses,
         normal_exit_unreachable_static,
         exit_reach_check_vc,
         metrics,

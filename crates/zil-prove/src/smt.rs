@@ -499,6 +499,20 @@ fn run_solver_raw(solver: SmtSolver, script: &str, extra_args: &[&str]) -> Resul
     if !output.status.success() && !allowed_proof_after_sat_exit {
         let lower_err = stderr.to_ascii_lowercase();
         let lower_out = stdout.to_ascii_lowercase();
+        #[cfg(unix)]
+        let sig = {
+            use std::os::unix::process::ExitStatusExt;
+            output.status.signal()
+        };
+        #[cfg(not(unix))]
+        let sig: Option<i32> = None;
+        if let Some(signal) = sig {
+            return Err(format!(
+                "solver `{}` crashed with signal {signal}: {}",
+                solver.binary(),
+                stderr.trim()
+            ));
+        }
         if lower_err.contains("timeout")
             || lower_out.contains("timeout")
             || lower_err.contains("interrupted")

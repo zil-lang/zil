@@ -697,7 +697,19 @@ impl<'a> UnifiedExecutor<'a> {
             self.check_anchored_inline_stmts(bi, ii, &mut st);
             match &inst.kind {
                 InstructionKind::Assign { dest, value } => {
-                    if let Some(guard) = self.check_arith_no_trap_inst(bi, ii, dest, value, &st) {
+                    if let crate::verify::RvalueTrapCheck::Unsupported(tag, reason) =
+                        st.env.rvalue_trap_check(dest, value, self.func, self.ir)
+                    {
+                        st.env.over_approximated = true;
+                        if self.work.check_no_trap {
+                            let ob = format!("no_trap::{}::bb{bi}_i{ii}_{tag}", self.func.name);
+                            self.unsupported_obs.entry(ob).or_insert(reason);
+                            self.checked_trap_sites.insert((bi, ii));
+                            self.failed_trap_sites.insert((bi, ii));
+                        }
+                    } else if let Some(guard) =
+                        self.check_arith_no_trap_inst(bi, ii, dest, value, &st)
+                    {
                         st.facts.push(guard);
                     }
                     if let Some(dl) = dest.as_local() {
@@ -2913,6 +2925,7 @@ pub fn verify_module_unified_spec_with_cache(
             exec_failed_trap_sites,
             exec_normal_exit_unreachable_static,
             exec_exit_reach_check_vc,
+            exec_kernel_exists_witnesses,
         ) = if use_passive_ssa {
             let passive_points: BTreeMap<
                 (usize, usize),
@@ -2950,7 +2963,7 @@ pub fn verify_module_unified_spec_with_cache(
             let p_out = crate::passive_ssa::execute_passive_ssa(&p_input);
             let mut p_emitted = Vec::new();
             let mut p_immediate = Vec::new();
-            let mut p_failed_traps = BTreeSet::new();
+            let mut p_failed_traps = p_out.unsupported_trap_sites;
             for (vi, pvc) in p_out.vcs.into_iter().enumerate() {
                 let goal_key = ProofGoalKey {
                     owner_def: owner_slice.owner_def.clone(),
@@ -3006,6 +3019,7 @@ pub fn verify_module_unified_spec_with_cache(
                 p_failed_traps,
                 p_out.normal_exit_unreachable_static,
                 p_out.exit_reach_check_vc,
+                p_out.kernel_exists_witnesses,
             )
         } else {
             let max_depth = if opts.level == VerificationLevel::Bounded {
@@ -3056,6 +3070,7 @@ pub fn verify_module_unified_spec_with_cache(
                 std::mem::take(&mut exec.failed_trap_sites),
                 false,
                 None,
+                Vec::new(),
             )
         };
 
@@ -3073,6 +3088,141 @@ pub fn verify_module_unified_spec_with_cache(
                 })
                 .or_insert(st);
         };
+
+        let mut kernel_proved_ensures: BTreeSet<String> = BTreeSet::new();
+        for kw in &exec_kernel_exists_witnesses {
+            if let Some(ref dom_vc) = kw.witness.domain_vc {
+                let dom_goal_key = ProofGoalKey {
+                    owner_def: owner_slice.owner_def.clone(),
+                    program_point: format!("{}::exists_domain", kw.program_point),
+                    obligation_kind: kw.clause_id.clone(),
+                    path_id: "exists_dom".to_owned(),
+                    exit_phase: "body".to_owned(),
+                };
+                let (dom_res, dom_origin) = check_vc_with_cache(
+                    dom_vc,
+                    &dom_goal_key,
+                    owner_slice.dependency_slice_fp,
+                    pw,
+                    opts.solver,
+                    opts.strict,
+                    cache,
+                    Some(reuse_stats),
+                );
+                if !dom_res.is_proved(opts.strict) {
+                    let st = record_vc_outcome(
+                        opts,
+                        &dom_vc.name,
+                        &kw.clause_id,
+                        opts.level.as_str(),
+                        dom_vc,
+                        &dom_res,
+                        dom_origin,
+                        &dom_goal_key,
+                        &owner_slice,
+                        false,
+                        ledger,
+                        auto_proof_lines,
+                        observed_goals,
+                    );
+                    merge_status(&kw.obligation_key, st);
+                    continue;
+                }
+            } else if let Some(ref prem_vc) = kw.premise_check_vc {
+                match crate::smt::check_premise_sat(prem_vc, opts.solver) {
+                    crate::smt::VacuityStatus::Satisfiable => {}
+                    crate::smt::VacuityStatus::Vacuous => {
+                        let reason = format!(
+                            "vacuous VC `{}`: premises are unsatisfiable (UNSAT(H))",
+                            prem_vc.name
+                        );
+                        ledger.record_obligation(
+                            kw.obligation_key.clone(),
+                            opts.level.as_str(),
+                            ObligationStatus::Failed,
+                            reason.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: kw.obligation_key.clone(),
+                            owner: Some(func.name.clone()),
+                            clause: Some(kw.clause_id.clone()),
+                            path_id: Some("exists_witness".to_owned()),
+                            phase: opts.level.as_str().to_owned(),
+                            kind: FailureKind::VacuousPremise,
+                            reason,
+                            counterexample: None,
+                        });
+                        merge_status(&kw.obligation_key, ObligationStatus::Failed);
+                        continue;
+                    }
+                    crate::smt::VacuityStatus::Unknown => {
+                        if opts.strict {
+                            let reason = format!(
+                                "premise satisfiability unknown for `{}` in strict mode",
+                                prem_vc.name
+                            );
+                            ledger.record_obligation(
+                                kw.obligation_key.clone(),
+                                opts.level.as_str(),
+                                ObligationStatus::Unknown,
+                                reason.clone(),
+                                None,
+                            );
+                            ledger.failures.push(FailureRecord {
+                                obligation: kw.obligation_key.clone(),
+                                owner: Some(func.name.clone()),
+                                clause: Some(kw.clause_id.clone()),
+                                path_id: Some("exists_witness".to_owned()),
+                                phase: opts.level.as_str().to_owned(),
+                                kind: FailureKind::TruncatedOrUnknown,
+                                reason,
+                                counterexample: None,
+                            });
+                            merge_status(&kw.obligation_key, ObligationStatus::Unknown);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            ledger.record_obligation(
+                kw.obligation_key.clone(),
+                opts.level.as_str(),
+                ObligationStatus::ProvedKernel,
+                format!(
+                    "constructive existential witness ({}) verified in kernel for `{}`",
+                    kw.witness.witness_desc, func.name
+                ),
+                None,
+            );
+            ledger.kernel_checked_lemmas.push(ProofRecord {
+                obligation: kw.obligation_key.clone(),
+                engine: "zil-kernel-exists-witness".to_owned(),
+                steps: 1,
+                vacuity_checked: true,
+                proof_object_checked: true,
+                origin: ProofOrigin::Fresh,
+            });
+            observed_goals.push(ObservedProofGoal {
+                owner_def: owner_slice.owner_def.clone(),
+                goal_key: ProofGoalKey {
+                    owner_def: owner_slice.owner_def.clone(),
+                    program_point: kw.program_point.clone(),
+                    obligation_kind: kw.clause_id.clone(),
+                    path_id: "exists_witness".to_owned(),
+                    exit_phase: "body".to_owned(),
+                },
+                contract_fp: owner_slice.contract_fp,
+                result_fp: goal_result_fp(ObligationStatus::ProvedKernel, true, 1),
+                dependency_slice_fp: owner_slice.dependency_slice_fp,
+                deps: owner_slice.deps.clone(),
+                status: ObligationStatus::ProvedKernel,
+                origin: ProofOrigin::Fresh,
+            });
+            kernel_proved_ensures.insert(kw.obligation_key.clone());
+            merge_status(&kw.obligation_key, ObligationStatus::ProvedKernel);
+        }
 
         let mut seen_immediate_vcs: BTreeSet<String> = BTreeSet::new();
         for imm in &immediate_results {
@@ -3319,6 +3469,12 @@ pub fn verify_module_unified_spec_with_cache(
                 if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                     continue;
                 }
+                if kernel_proved_ensures.contains(ob) {
+                    if vacuous_normal_exit {
+                        ledger.mark_obligation_vacuous_normal_exit(ob, VACUOUS_EXIT_DETAIL);
+                    }
+                    continue;
+                }
                 if exec_truncated {
                     ledger.record_obligation(
                         ob.clone(),
@@ -3484,7 +3640,22 @@ pub fn verify_module_unified_spec_with_cache(
         }
 
         // Summarize `no_trap` obligations!
+        let nt_prefix = format!("no_trap::{}::", func.name);
+        let any_site_failed = exec_failed_expr_obs
+            .keys()
+            .any(|k| k.starts_with(&nt_prefix))
+            || ob_worst_status
+                .iter()
+                .any(|(k, &st)| k.starts_with(&nt_prefix) && st == ObligationStatus::Failed);
+        let any_site_unsupported = exec_unsupported_obs
+            .keys()
+            .any(|k| k.starts_with(&nt_prefix))
+            || ob_worst_status
+                .iter()
+                .any(|(k, &st)| k.starts_with(&nt_prefix) && st == ObligationStatus::Unsupported);
         let structurally_trap_free = exec_checked_trap_sites.is_empty()
+            && !any_site_failed
+            && !any_site_unsupported
             && crate::passive_ssa::fn_body_is_structurally_trap_free(
                 ir,
                 *fi,
@@ -3492,7 +3663,11 @@ pub fn verify_module_unified_spec_with_cache(
                 &mut BTreeSet::new(),
             );
         for ob in &work.no_trap_obs {
-            if !exec_truncated && exec_failed_trap_sites.is_empty() {
+            if !exec_truncated
+                && exec_failed_trap_sites.is_empty()
+                && !any_site_failed
+                && !any_site_unsupported
+            {
                 if structurally_trap_free && opts.level != VerificationLevel::Bounded {
                     ledger.resolve_preregistered(
                         ob,
@@ -3547,13 +3722,6 @@ pub fn verify_module_unified_spec_with_cache(
                     );
                 }
             } else {
-                let nt_prefix = format!("no_trap::{}::", func.name);
-                let any_site_failed = ob_worst_status
-                    .iter()
-                    .any(|(k, &st)| k.starts_with(&nt_prefix) && st == ObligationStatus::Failed);
-                let any_site_unsupported = ob_worst_status.iter().any(|(k, &st)| {
-                    k.starts_with(&nt_prefix) && st == ObligationStatus::Unsupported
-                });
                 let parent_st = if any_site_failed {
                     ObligationStatus::Failed
                 } else if exec_truncated {

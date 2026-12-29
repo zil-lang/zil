@@ -731,9 +731,340 @@ fn p1_verdict_classification_never_conflates_rejection_or_solver_error_with_refu
         ProveVerdict::CandidateCounterexample
     );
 
-    // 4. Cache encoder & semantic versions bumped to invalidate stale Rem proofs!
+    // 4. Cache encoder & semantic versions bumped to invalidate stale Rem & Convert proofs!
     const {
-        assert!(PROOF_ENCODER_VERSION >= 2);
-        assert!(PROOF_SEMANTIC_VERSION >= 2);
+        assert!(PROOF_ENCODER_VERSION >= 3);
+        assert!(PROOF_SEMANTIC_VERSION >= 3);
+    }
+}
+
+// ============================================================================
+// Round-2 P0-1: Checked `f64 -> f32` narrowing, total conversions, & signed `UnOp::Neg`
+// ============================================================================
+
+#[test]
+fn r2_p0_1_f64_to_f32_narrowing_and_signed_neg_traps_never_proved() {
+    // 1. Boss exact P0-1 counterexample (inline `pub #spec probe { no_trap }`) MUST be Refuted!
+    let boss_probe_src = r#"
+pub fn probe() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7;
+}
+pub #spec probe { no_trap }
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(&format!("boss_r2_probe_{tag}"), boss_probe_src, None, &opts);
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("probe ({tag}) diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::Refuted,
+            "Boss P0-1 `f32(1.0e40f64)` ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+    }
+
+    // 2. Exact `f64 -> f32` boundary tests, symbolic narrowing, widening, int->float, & signed Neg.
+    let src = r#"
+pub fn narrow_thresh_trap() -> f32 {
+    return f32(3.4028235677973366e38f64);
+}
+
+pub fn narrow_neg_overflow() -> f32 {
+    return f32(-1.0e40f64);
+}
+
+pub fn narrow_ok_small() -> f32 {
+    return f32(1.5f64);
+}
+
+pub fn narrow_ok_f32_max() -> f32 {
+    return f32(3.4028234663852886e38f64);
+}
+
+pub fn narrow_sym(x: f64) -> f32 {
+    return f32(x);
+}
+
+pub fn narrow_guarded(x: f64) -> f32 {
+    return f32(x);
+}
+
+pub fn narrow_guarded_body(x: f64) -> f32 {
+    if -100.0f64 <= x && x <= 100.0f64 {
+        return f32(x);
+    }
+    return 0.0f32;
+}
+
+pub fn widen_f32_to_f64(x: f32) -> f64 {
+    return f64(x);
+}
+
+pub fn int_to_f64(x: i32) -> f64 {
+    return f64(x);
+}
+
+pub fn neg_i32(x: i32) -> i32 {
+    return -x;
+}
+
+pub fn main() -> i64 { return 0; }
+"#;
+
+    // 2a. Overflowing concrete & unguarded symbolic `f64 -> f32`, plus unguarded signed `-x`, MUST Refute!
+    for (name, spec) in [
+        ("narrow_thresh_trap", "#spec narrow_thresh_trap { no_trap }"),
+        (
+            "narrow_neg_overflow",
+            "#spec narrow_neg_overflow { no_trap }",
+        ),
+        ("neg_i32", "#spec neg_i32 { no_trap }"),
+    ] {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r2_{name}_{tag}"), src, Some(spec), &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "{name} ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 2b. Unguarded symbolic `narrow_sym(x: f64)` MUST NEVER prove (Refuted or Incomplete)!
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(
+            &format!("boss_r2_narrow_sym_{tag}"),
+            src,
+            Some("#spec narrow_sym { no_trap }"),
+            &opts,
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("narrow_sym/{tag} diags={:?}", rep.diagnostics));
+        assert!(
+            matches!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted | ProveVerdict::Incomplete
+            ),
+            "symbolic `narrow_sym` ({tag}) MUST be Refuted or Incomplete (NEVER Proved)! got={:?} failures={:?}",
+            p.policy_verdict(),
+            p.trust_ledger.failures
+        );
+    }
+
+    // 2c. Guarded symbolic `narrow_guarded(x: f64)` (both spec-guarded and body-guarded) MUST NEVER false-refute!
+    for (name, spec) in [
+        (
+            "narrow_guarded",
+            "#spec narrow_guarded { requires (-100) :> f64 <= x && x <= 100 :> f64\n no_trap }",
+        ),
+        (
+            "narrow_guarded_body",
+            "#spec narrow_guarded_body { no_trap }",
+        ),
+    ] {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r2_{name}_{tag}"), src, Some(spec), &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_ne!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "guarded `{name}` ({tag}) MUST NEVER false-refute! failures={:?}",
+                p.trust_ledger.failures
+            );
+            if tag == "z3" {
+                assert_eq!(
+                    p.policy_verdict(),
+                    ProveVerdict::Proved,
+                    "guarded `{name}` must prove on Z3! failures={:?}",
+                    p.trust_ledger.failures
+                );
+            }
+        }
+    }
+
+    // 2d. Concrete safe `f64 -> f32` (`1.5`, `f32::MAX`) + total widening (`f32 -> f64`, `i32 -> f64`) MUST Prove!
+    for (name, spec, expect_structural_kernel) in [
+        (
+            "narrow_ok_small",
+            "#spec narrow_ok_small { no_trap }",
+            false,
+        ),
+        (
+            "narrow_ok_f32_max",
+            "#spec narrow_ok_f32_max { no_trap }",
+            false,
+        ),
+        (
+            "widen_f32_to_f64",
+            "#spec widen_f32_to_f64 { no_trap }",
+            true,
+        ),
+        ("int_to_f64", "#spec int_to_f64 { no_trap }", true),
+    ] {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r2_{name}_{tag}"), src, Some(spec), &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove! failures={:?}",
+                p.trust_ledger.failures
+            );
+            let prof = p
+                .profiles
+                .iter()
+                .find(|pr| pr.name.ends_with(name))
+                .unwrap_or_else(|| panic!("profile missing for {name}"));
+            assert_eq!(
+                prof.no_arith_trap, expect_structural_kernel,
+                "classify_function no_arith_trap mismatch for {name}: {prof:?}"
+            );
+            if expect_structural_kernel {
+                let nt = p
+                    .trust_ledger
+                    .obligations
+                    .iter()
+                    .find(|o| o.name.contains("no_trap"))
+                    .expect("no_trap obligation");
+                assert_eq!(
+                    nt.status,
+                    ObligationStatus::ProvedKernel,
+                    "total conversion {name} should prove via structural-ir-scan ProvedKernel: {nt:?}"
+                );
+            }
+            // Verify classifier also marks `neg_i32` and `narrow_sym` as having trap sites!
+            let neg_prof = p
+                .profiles
+                .iter()
+                .find(|pr| pr.name.ends_with("neg_i32"))
+                .expect("neg_i32 profile");
+            assert!(
+                !neg_prof.no_arith_trap && !neg_prof.arith_trap_sites.is_empty(),
+                "signed UnOp::Neg MUST be recorded in arith_trap_sites: {neg_prof:?}"
+            );
+            let sym_prof = p
+                .profiles
+                .iter()
+                .find(|pr| pr.name.ends_with("narrow_sym"))
+                .expect("narrow_sym profile");
+            assert!(
+                !sym_prof.no_arith_trap && !sym_prof.arith_trap_sites.is_empty(),
+                "f64 -> f32 Convert MUST be recorded in arith_trap_sites: {sym_prof:?}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Round-2 P1: Function `#spec` Existential Constructive Witness (Item 03)
+// ============================================================================
+
+#[test]
+fn r2_p1_spec_ensures_existential_constructive_witness_soundness() {
+    // 1. Boss exact Item 03 positive case: MUST Prove under `StrictHybrid` with ZERO cvc5 crash!
+    let pos_src = r#"
+pub fn f() -> i32 { return 0; }
+pub #spec f { ensures exists i: u8, i == 255 }
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(&format!("boss_r2_exists_255_{tag}"), pos_src, None, &opts);
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("exists_255/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::Proved,
+            "Item 03 `ensures exists i: u8, i == 255` ({tag}) MUST Prove cleanly! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+        assert!(
+            p.trust_ledger
+                .kernel_checked_lemmas
+                .iter()
+                .any(|r| r.engine == "zil-kernel-exists-witness" && r.proof_object_checked),
+            "must record zil-kernel-exists-witness ProofRecord: {:?}",
+            p.trust_ledger.kernel_checked_lemmas
+        );
+    }
+
+    // 2. Concrete `result` witness positive control: `ensures exists i: u8, i == result`.
+    let res_src = r#"
+pub fn g() -> i32 { return 42; }
+pub #spec g { ensures exists i: u8, i == result }
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_res = prove_source("boss_r2_exists_result", res_src, None, &opts_cvc5_strict());
+    let p_res = rep_res
+        .proved
+        .as_ref()
+        .unwrap_or_else(|| panic!("exists_result diags={:?}", rep_res.diagnostics));
+    assert_eq!(
+        p_res.policy_verdict(),
+        ProveVerdict::Proved,
+        "`ensures exists i: u8, i == result` for `return 42` MUST Prove under StrictHybrid! failures={:?}",
+        p_res.trust_ledger.failures
+    );
+
+    // 3. Out-of-range witness (`i == 256` for `u8`): MUST be REJECTED (Refuted, NEVER Proved)!
+    let oob_src = r#"
+pub fn f() -> i32 { return 0; }
+pub #spec f { ensures exists i: u8, i == 256 }
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(&format!("boss_r2_exists_256_{tag}"), oob_src, None, &opts);
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("exists_256/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::Refuted,
+            "`ensures exists i: u8, i == 256` ({tag}) MUST be Refuted (NEVER Proved)! failures={:?}",
+            p.trust_ledger.failures
+        );
+    }
+
+    // 4. Undefinedness hidden in existential body (`i == 1 || (8 / i == 1)` fails D at `i = 0`):
+    //    MUST be REJECTED (Refuted, NEVER Proved)!
+    let div0_src = r#"
+pub fn f() -> i32 { return 0; }
+pub #spec f { ensures exists i: u8, i == 1 || (8 / i == 1) }
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(&format!("boss_r2_exists_div0_{tag}"), div0_src, None, &opts);
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("exists_div0/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::Refuted,
+            "`ensures exists i: u8, i == 1 || (8 / i == 1)` ({tag}) MUST be Refuted (div0 at i=0, NEVER Proved)! failures={:?}",
+            p.trust_ledger.failures
+        );
     }
 }
