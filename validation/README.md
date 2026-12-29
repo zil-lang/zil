@@ -4,6 +4,7 @@
 
 - **发布与阶段合同**：[`product-gates.json`](product-gates.json)（终态产品门）、[`language-release-gates.json`](language-release-gates.json)（基础语言 12 域功能门）、[`language-alpha-profile.json`](language-alpha-profile.json)（Alpha 验收配置）、[`language-alpha-resource-profile.json`](language-alpha-resource-profile.json)（预算与资源档位）、[`language-foundation-profile.json`](language-foundation-profile.json)。
 - **验证登记与输入溯源**：[`engineering-contracts.json`](engineering-contracts.json)、[`task-test-plans.json`](task-test-plans.json)、[`input-provenance.json`](input-provenance.json) 以及真实 ZIL 输入 [`inputs/`](inputs/)；可执行正反例位于 [`conformance/`](../conformance/) 与 [`tests/`](../tests/)。
+- **一等域内存安全 Lean 4 机械化证明**：[`lean/`](lean/)（依据 `spec/scope.md §§3–5, 7–10`，零第三方依赖，`lean-toolchain` 锁定 `v4.37.1`，在 `validation/lean` 目录执行 `lake build` 自动完成全定理零 `sorry` 与标准公理审计；模型针对一等域核心演算，与 Rust 检查器实现等价性及裸指针/FFI 仍单列核验）。
 
 ## 留证红线
 
