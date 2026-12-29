@@ -33,6 +33,13 @@ use zil_syntax::formal::{
 /// Current schema version for serialized [`ReleaseBaseline`] manifests.
 pub const RELEASE_BASELINE_SCHEMA_VERSION: u32 = 1;
 
+/// Current binding canonicalization encoding version for serialized [`ReleaseBaseline`] manifests.
+///
+/// - Version `1` (legacy): pre-disjoint-namespace encoding (raw parameter names or `__zil_param_N`).
+/// - Version `2`: capture-avoiding 3-namespace encoding (`__zil_fp_{i}` parameters, `__zil_qb_{d}`
+///   De Bruijn local binders, `__zil_u_*` escaped reserved identifiers) + explicit `target_visibility`.
+pub const RELEASE_BINDING_ENCODING_VERSION: u32 = 2;
+
 /// Visibility of the specification block owning a required release obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BlockVisibility {
@@ -138,6 +145,7 @@ pub const fn evidence_satisfies_policy(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicContractSummary {
     pub target: String,
+    pub target_visibility: BlockVisibility,
     pub signature_fp: String,
     pub requires_clauses: Vec<String>,
     pub ensures_clauses: Vec<String>,
@@ -152,6 +160,29 @@ pub struct PublicContractSummary {
 
 impl PublicContractSummary {
     pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"target\":{},\"target_visibility\":{},\"signature_fp\":{},\"requires_clauses\":[{}],",
+                "\"ensures_clauses\":[{}],\"env_requires\":[{}],\"writes\":[{}],",
+                "\"exits\":[{}],\"min_policy\":{},\"assumptions\":[{}],",
+                "\"model_domain_fp\":{},\"quantifier_shape_fp\":{}}}"
+            ),
+            json_string(&self.target),
+            json_string(self.target_visibility.as_str()),
+            json_string(&self.signature_fp),
+            json_str_list(&self.requires_clauses),
+            json_str_list(&self.ensures_clauses),
+            json_str_set(&self.env_requires),
+            json_str_set(&self.writes),
+            json_str_set(&self.exits),
+            json_string(self.min_policy.as_str()),
+            json_str_set(&self.assumptions),
+            json_string(&self.model_domain_fp),
+            json_string(&self.quantifier_shape_fp),
+        )
+    }
+
+    fn to_json_v1(&self) -> String {
         format!(
             concat!(
                 "{{\"target\":{},\"signature_fp\":{},\"requires_clauses\":[{}],",
@@ -178,6 +209,11 @@ impl PublicContractSummary {
             .as_object()
             .ok_or_else(|| "public_contract must be a JSON object".to_owned())?;
         let target = req_str(obj, "target")?;
+        let target_visibility = match opt_str(obj, "target_visibility")? {
+            Some(s) => BlockVisibility::parse(&s)
+                .ok_or_else(|| format!("unknown target_visibility `{s}` in public_contract"))?,
+            None => BlockVisibility::Private,
+        };
         let signature_fp = req_str(obj, "signature_fp")?;
         let requires_clauses = opt_str_vec(obj, "requires_clauses")?;
         let ensures_clauses = opt_str_vec(obj, "ensures_clauses")?;
@@ -192,6 +228,7 @@ impl PublicContractSummary {
         let quantifier_shape_fp = opt_str(obj, "quantifier_shape_fp")?.unwrap_or_default();
         Ok(Self {
             target,
+            target_visibility,
             signature_fp,
             requires_clauses,
             ensures_clauses,
@@ -230,6 +267,7 @@ pub struct RequiredObligation {
     pub id: String,
     pub target: String,
     pub block_visibility: BlockVisibility,
+    pub target_visibility: BlockVisibility,
     pub proposition_fp: String,
     pub precondition_fp: String,
     pub target_pointer_width: u32,
@@ -240,10 +278,13 @@ pub struct RequiredObligation {
 }
 
 impl RequiredObligation {
-    fn feed_hash(&self, b: &mut FingerprintBuilder) {
+    fn feed_hash(&self, b: &mut FingerprintBuilder, binding_encoding_version: u32) {
         fp_str(b, &self.id);
         fp_str(b, &self.target);
         fp_str(b, self.block_visibility.as_str());
+        if binding_encoding_version >= 2 {
+            fp_str(b, self.target_visibility.as_str());
+        }
         fp_str(b, &self.proposition_fp);
         fp_str(b, &self.precondition_fp);
         b.update(&self.target_pointer_width.to_le_bytes());
@@ -256,7 +297,11 @@ impl RequiredObligation {
         match &self.public_contract {
             Some(pc) => {
                 b.update(&[1]);
-                fp_str(b, &pc.to_json());
+                if binding_encoding_version >= 2 {
+                    fp_str(b, &pc.to_json());
+                } else {
+                    fp_str(b, &pc.to_json_v1());
+                }
             }
             None => b.update(&[0]),
         }
@@ -269,13 +314,14 @@ impl RequiredObligation {
         };
         format!(
             concat!(
-                "{{\"id\":{},\"target\":{},\"block_visibility\":{},\"proposition_fp\":{},",
+                "{{\"id\":{},\"target\":{},\"block_visibility\":{},\"target_visibility\":{},\"proposition_fp\":{},",
                 "\"precondition_fp\":{},\"target_pointer_width\":{},\"min_policy\":{},",
                 "\"allowed_assumptions\":[{}],\"require_non_vacuous\":{},\"public_contract\":{}}}"
             ),
             json_string(&self.id),
             json_string(&self.target),
             json_string(self.block_visibility.as_str()),
+            json_string(self.target_visibility.as_str()),
             json_string(&self.proposition_fp),
             json_string(&self.precondition_fp),
             self.target_pointer_width,
@@ -295,6 +341,11 @@ impl RequiredObligation {
         let vis_str = opt_str(obj, "block_visibility")?.unwrap_or_else(|| "public".to_owned());
         let block_visibility = BlockVisibility::parse(&vis_str)
             .ok_or_else(|| format!("unknown block_visibility `{vis_str}`"))?;
+        let target_visibility = match opt_str(obj, "target_visibility")? {
+            Some(s) => BlockVisibility::parse(&s)
+                .ok_or_else(|| format!("unknown target_visibility `{s}`"))?,
+            None => BlockVisibility::Private,
+        };
         let proposition_fp = req_str(obj, "proposition_fp")?;
         let precondition_fp = opt_str(obj, "precondition_fp")?.unwrap_or_default();
         let pw_u64 = req_u64(obj, "target_pointer_width")?;
@@ -313,6 +364,7 @@ impl RequiredObligation {
             id,
             target,
             block_visibility,
+            target_visibility,
             proposition_fp,
             precondition_fp,
             target_pointer_width,
@@ -328,21 +380,32 @@ impl RequiredObligation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseBaseline {
     pub schema_version: u32,
+    pub binding_encoding_version: u32,
     pub baseline_id: String,
     pub baseline_sha256: Option<String>,
     pub required_obligations: Vec<RequiredObligation>,
 }
 
 impl ReleaseBaseline {
+    /// Current binding canonicalization encoding version produced by this verifier.
+    pub const CURRENT_BINDING_ENCODING_VERSION: u32 = RELEASE_BINDING_ENCODING_VERSION;
+
     /// Computes the canonical SHA-256 fingerprint of this baseline's required payload.
+    ///
+    /// Preserves exact v1 hash compatibility when `binding_encoding_version < 2` so legacy v1
+    /// JSON baselines verify integrity cleanly before triggering an explicit `NeedsReview`
+    /// migration diagnostic in [`reconcile_release_set`].
     pub fn canonical_payload_sha256(&self) -> String {
         let mut b = FingerprintBuilder::new();
         fp_str(&mut b, "zil.prove.release_baseline.v1");
         b.update(&self.schema_version.to_le_bytes());
+        if self.binding_encoding_version >= 2 {
+            b.update(&self.binding_encoding_version.to_le_bytes());
+        }
         fp_str(&mut b, &self.baseline_id);
         b.update(&(self.required_obligations.len() as u64).to_le_bytes());
         for req in &self.required_obligations {
-            req.feed_hash(&mut b);
+            req.feed_hash(&mut b, self.binding_encoding_version);
         }
         b.digest().to_hex()
     }
@@ -387,8 +450,9 @@ impl ReleaseBaseline {
             .map(RequiredObligation::to_json)
             .collect();
         format!(
-            "{{\"schema_version\":{},\"baseline_id\":{},\"baseline_sha256\":{},\"required_obligations\":[{}]}}",
+            "{{\"schema_version\":{},\"binding_encoding_version\":{},\"baseline_id\":{},\"baseline_sha256\":{},\"required_obligations\":[{}]}}",
             self.schema_version,
+            self.binding_encoding_version,
             json_string(&self.baseline_id),
             sha_json,
             reqs.join(",")
@@ -396,6 +460,10 @@ impl ReleaseBaseline {
     }
 
     /// Parses a [`ReleaseBaseline`] from JSON text.
+    ///
+    /// Older v1 JSON files that omit `binding_encoding_version` default to `1` so
+    /// [`reconcile_release_set`] emits a clean `NeedsReview` migration diagnostic rather than
+    /// misleading contract-diff failures.
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let value = parse_json(raw)?;
         let obj = value
@@ -409,6 +477,16 @@ impl ReleaseBaseline {
                 "unsupported release baseline schema_version {schema_version} (expected {RELEASE_BASELINE_SCHEMA_VERSION})"
             ));
         }
+        let binding_encoding_version = match obj.get("binding_encoding_version") {
+            None | Some(JsonValue::Null) => 1u32,
+            Some(v) => {
+                let u = v.as_u64().ok_or_else(|| {
+                    "field `binding_encoding_version` must be a non-negative integer".to_owned()
+                })?;
+                u32::try_from(u)
+                    .map_err(|_| "binding_encoding_version out of u32 range".to_owned())?
+            }
+        };
         let baseline_id = req_str(obj, "baseline_id")?;
         let baseline_sha256 = opt_str(obj, "baseline_sha256")?;
         let req_arr = obj
@@ -421,6 +499,7 @@ impl ReleaseBaseline {
         }
         Ok(Self {
             schema_version,
+            binding_encoding_version,
             baseline_id,
             baseline_sha256,
             required_obligations,
@@ -430,9 +509,9 @@ impl ReleaseBaseline {
     /// Constructs a [`ReleaseBaseline`] snapshot from a cleanly verified [`ProvedModule`].
     ///
     /// Captures authoritative root obligations (from `proved.obligation_meta` plus `unsafe::*`
-    /// obligations) with their REAL `block_visibility`, REAL `proposition_fp`, REAL
-    /// `precondition_fp`, and populated `public_contract` (never hardcoding `Public` or leaving
-    /// `public_contract` empty).
+    /// obligations) with their REAL `block_visibility`, REAL `target_visibility`, REAL
+    /// `proposition_fp`, REAL `precondition_fp`, and populated `public_contract` (never hardcoding
+    /// `Public` or leaving `public_contract` empty).
     pub fn from_proved_module(
         proved: &ProvedModule,
         baseline_id: impl Into<String>,
@@ -458,6 +537,7 @@ impl ReleaseBaseline {
                     id: e.id,
                     target: e.target,
                     block_visibility: e.block_visibility,
+                    target_visibility: e.target_visibility,
                     proposition_fp: e.proposition_fp,
                     precondition_fp: e.precondition_fp,
                     target_pointer_width,
@@ -470,6 +550,7 @@ impl ReleaseBaseline {
             .collect();
         Self {
             schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
             baseline_id: baseline_id.into(),
             baseline_sha256: None,
             required_obligations,
@@ -484,6 +565,7 @@ pub struct CandidateEvidence {
     pub id: String,
     pub target: String,
     pub block_visibility: BlockVisibility,
+    pub target_visibility: BlockVisibility,
     pub proposition_fp: String,
     pub precondition_fp: String,
     pub target_pointer_width: u32,
@@ -514,6 +596,10 @@ fn build_public_contract(
     if !meta.supports_auto_compat {
         return None;
     }
+    let target_visibility = match meta.target_is_public {
+        Some(true) => BlockVisibility::Public,
+        _ => BlockVisibility::Private,
+    };
     let requires_clauses: Vec<String> = meta.requires.iter().map(format_formal_expr).collect();
     let ensures_clauses: Vec<String> = meta.ensures.iter().map(format_formal_expr).collect();
     let env_requires: BTreeSet<String> = meta
@@ -528,6 +614,7 @@ fn build_public_contract(
     }
     Some(PublicContractSummary {
         target: meta.target.clone(),
+        target_visibility,
         signature_fp: meta.signature_fp.clone(),
         requires_clauses,
         ensures_clauses,
@@ -669,6 +756,10 @@ impl CandidateReleaseView {
                 .unwrap_or_else(|| extract_obligation_target(&ob.name));
             let block_visibility = match meta_opt {
                 Some(m) if m.is_public => BlockVisibility::Public,
+                _ => BlockVisibility::Private,
+            };
+            let target_visibility = match meta_opt.and_then(|m| m.target_is_public) {
+                Some(true) => BlockVisibility::Public,
                 _ => BlockVisibility::Private,
             };
             let proposition_fp = match meta_opt {
@@ -834,6 +925,7 @@ impl CandidateReleaseView {
                 id: ob.name.clone(),
                 target,
                 block_visibility,
+                target_visibility,
                 proposition_fp,
                 precondition_fp,
                 target_pointer_width,
@@ -885,6 +977,12 @@ pub enum ReleaseViolationKind {
         required: BlockVisibility,
         actual: BlockVisibility,
     },
+    TargetVisibilityReduced {
+        id: String,
+        target: String,
+        required: BlockVisibility,
+        actual: BlockVisibility,
+    },
     ConfigMismatch {
         id: String,
         expected_pointer_width: u32,
@@ -933,6 +1031,7 @@ impl ReleaseViolationKind {
             Self::BaselineIntegrityFailed { .. } => "BaselineIntegrityFailed",
             Self::MissingRequired { .. } => "MissingRequired",
             Self::VisibilityReduced { .. } => "VisibilityReduced",
+            Self::TargetVisibilityReduced { .. } => "TargetVisibilityReduced",
             Self::ConfigMismatch { .. } => "ConfigMismatch",
             Self::StaleEvidence { .. } => "StaleEvidence",
             Self::EvidenceDowngraded { .. } => "EvidenceDowngraded",
@@ -971,6 +1070,18 @@ impl ReleaseViolationKind {
             } => format!(
                 "{{\"kind\":\"VisibilityReduced\",\"id\":{},\"required\":{},\"actual\":{}}}",
                 json_string(id),
+                json_string(required.as_str()),
+                json_string(actual.as_str())
+            ),
+            Self::TargetVisibilityReduced {
+                id,
+                target,
+                required,
+                actual,
+            } => format!(
+                "{{\"kind\":\"TargetVisibilityReduced\",\"id\":{},\"target\":{},\"required\":{},\"actual\":{}}}",
+                json_string(id),
+                json_string(target),
                 json_string(required.as_str()),
                 json_string(actual.as_str())
             ),
@@ -1103,6 +1214,12 @@ pub fn verify_baseline_unchanged(
         )
     {
         let mut details = Vec::new();
+        if candidate.binding_encoding_version != reviewed.binding_encoding_version {
+            details.push(format!(
+                "changed binding_encoding_version from {} to {}",
+                reviewed.binding_encoding_version, candidate.binding_encoding_version
+            ));
+        }
         let cand_by_id: BTreeMap<&str, &RequiredObligation> = candidate
             .required_obligations
             .iter()
@@ -1142,6 +1259,15 @@ pub fn verify_baseline_unchanged(
                             c_req.block_visibility.as_str()
                         ));
                     }
+                    if req.target_visibility == BlockVisibility::Public
+                        && c_req.target_visibility != BlockVisibility::Public
+                    {
+                        details.push(format!(
+                            "downgraded target_visibility for `{}` from `public` to `{}`",
+                            req.id,
+                            c_req.target_visibility.as_str()
+                        ));
+                    }
                     if !c_req
                         .allowed_assumptions
                         .is_subset(&req.allowed_assumptions)
@@ -1157,6 +1283,14 @@ pub fn verify_baseline_unchanged(
                                 details.push(format!(
                                     "altered public_contract.signature_fp for `{}`",
                                     req.id
+                                ));
+                            } else if r_pc.target_visibility == BlockVisibility::Public
+                                && c_pc.target_visibility != BlockVisibility::Public
+                            {
+                                details.push(format!(
+                                    "downgraded public_contract.target_visibility for `{}` from `public` to `{}`",
+                                    req.id,
+                                    c_pc.target_visibility.as_str()
                                 ));
                             } else if c_pc != r_pc {
                                 details.push(format!("altered public_contract for `{}`", req.id));
@@ -1257,6 +1391,44 @@ pub fn reconcile_release_set(
         violations.push(v);
     }
 
+    if baseline.binding_encoding_version != RELEASE_BINDING_ENCODING_VERSION {
+        let reason = if baseline.binding_encoding_version < RELEASE_BINDING_ENCODING_VERSION {
+            format!(
+                "release baseline `{}` uses legacy binding_encoding_version={} (current={}); re-generate and review baseline from the audited source before authorizing",
+                baseline.baseline_id,
+                baseline.binding_encoding_version,
+                RELEASE_BINDING_ENCODING_VERSION
+            )
+        } else {
+            format!(
+                "release baseline `{}` uses unsupported future binding_encoding_version={} (current={}); upgrade verifier or re-generate baseline before authorizing",
+                baseline.baseline_id,
+                baseline.binding_encoding_version,
+                RELEASE_BINDING_ENCODING_VERSION
+            )
+        };
+        violations.push(ReleaseViolationKind::NeedsReview {
+            id: baseline.baseline_id.clone(),
+            reasons: vec![reason],
+        });
+        let baseline_sha256 = Some(
+            baseline
+                .baseline_sha256
+                .clone()
+                .unwrap_or_else(|| baseline.canonical_payload_sha256()),
+        );
+        return ReleaseReconciliation {
+            authorized: false,
+            local_verdict: candidate.local_verdict,
+            baseline_id: baseline.baseline_id.clone(),
+            baseline_source_path: None,
+            baseline_sha256,
+            required_count: baseline.required_obligations.len(),
+            satisfied_ids,
+            violations,
+        };
+    }
+
     if require_non_empty && baseline.required_obligations.is_empty() {
         violations.push(ReleaseViolationKind::EmptyRequiredSet);
     }
@@ -1289,8 +1461,8 @@ pub fn reconcile_release_set(
 
         let mut req_failed = false;
 
-        // 0. Public visibility preservation: a public required obligation MUST NOT be hidden
-        //    behind a private `#spec` / `#lemma` / `#protocol` block!
+        // 0a. Spec-block public visibility preservation: a public required obligation MUST NOT
+        //     be hidden behind a private `#spec` / `#lemma` / `#protocol` block!
         if req.block_visibility == BlockVisibility::Public
             && entry.block_visibility != BlockVisibility::Public
         {
@@ -1298,6 +1470,20 @@ pub fn reconcile_release_set(
                 id: req.id.clone(),
                 required: req.block_visibility,
                 actual: entry.block_visibility,
+            });
+            req_failed = true;
+        }
+
+        // 0b. Target item visibility preservation: a public target function/method/item MUST NOT
+        //     be narrowed to private (`pub fn` -> `fn`) even if its `#spec` block stays `pub`!
+        if req.target_visibility == BlockVisibility::Public
+            && entry.target_visibility != BlockVisibility::Public
+        {
+            violations.push(ReleaseViolationKind::TargetVisibilityReduced {
+                id: req.id.clone(),
+                target: req.target.clone(),
+                required: req.target_visibility,
+                actual: entry.target_visibility,
             });
             req_failed = true;
         }
@@ -1390,6 +1576,8 @@ pub fn reconcile_release_set(
         let contract_fields_match = match (&req.public_contract, &entry.public_contract) {
             (Some(old), Some(new)) => {
                 old.target == new.target
+                    && !(old.target_visibility == BlockVisibility::Public
+                        && new.target_visibility != BlockVisibility::Public)
                     && old.signature_fp == new.signature_fp
                     && old.model_domain_fp == new.model_domain_fp
                     && old.quantifier_shape_fp == new.quantifier_shape_fp
@@ -1513,7 +1701,8 @@ pub fn reconcile_release_set(
 /// baseline public contract `old` (§7.3).
 ///
 /// Compatibility holds ONLY when:
-/// 1. Target and signature fingerprints are identical.
+/// 1. Target and signature fingerprints are identical, and target visibility is not narrowed
+///    from `public` to `private`.
 /// 2. Precondition is weakened or equivalent (`old.requires ⇒ new.requires`).
 /// 3. Postcondition is strengthened or equivalent under old precondition
 ///    (`(old.requires ∧ new.ensures) ⇒ old.ensures`).
@@ -1534,6 +1723,16 @@ pub fn check_public_compatibility(
         hard_errors.push(format!(
             "target mismatch: baseline `{}` vs candidate `{}`",
             old.target, new.target
+        ));
+    }
+    if old.target_visibility == BlockVisibility::Public
+        && new.target_visibility != BlockVisibility::Public
+    {
+        hard_errors.push(format!(
+            "target visibility reduced for `{}` from `{}` to `{}`",
+            old.target,
+            old.target_visibility.as_str(),
+            new.target_visibility.as_str()
         ));
     }
     if old.signature_fp != new.signature_fp {
@@ -2606,6 +2805,7 @@ mod tests {
     fn sample_contract(requires: &[&str], ensures: &[&str]) -> PublicContractSummary {
         PublicContractSummary {
             target: "inc_pos".to_owned(),
+            target_visibility: BlockVisibility::Public,
             signature_fp: "sig_fp_v1".to_owned(),
             requires_clauses: requires.iter().map(|s| (*s).to_owned()).collect(),
             ensures_clauses: ensures.iter().map(|s| (*s).to_owned()).collect(),
@@ -2623,12 +2823,14 @@ mod tests {
     fn baseline_json_roundtrip_and_integrity_check() {
         let baseline = ReleaseBaseline {
             schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
             baseline_id: "rel-2026-12".to_owned(),
             baseline_sha256: None,
             required_obligations: vec![RequiredObligation {
                 id: "spec::inc_pos::ensures[0]".to_owned(),
                 target: "inc_pos".to_owned(),
                 block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
                 proposition_fp: "prop_a".to_owned(),
                 precondition_fp: "pre_a".to_owned(),
                 target_pointer_width: 64,
@@ -2681,22 +2883,31 @@ mod tests {
             check_public_compatibility(&old, &model_changed),
             CompatVerdict::NeedsReview { .. }
         ));
+
+        let mut vis_narrowed = old.clone();
+        vis_narrowed.target_visibility = BlockVisibility::Private;
+        assert!(matches!(
+            check_public_compatibility(&old, &vis_narrowed),
+            CompatVerdict::Incompatible { .. }
+        ));
     }
 
     #[test]
     fn reconcile_never_skips_signature_or_contract_checks_when_prop_and_pre_match() {
-        let old_pc = sample_contract(&["__zil_param_0 < 2147483647"], &[]);
+        let old_pc = sample_contract(&["__zil_fp_0 < 2147483647"], &[]);
         let mut new_pc = old_pc.clone();
         new_pc.signature_fp = "sig_fp_v2_i8".to_owned();
 
         let baseline = ReleaseBaseline {
             schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
             baseline_id: "sig-check-v1".to_owned(),
             baseline_sha256: None,
             required_obligations: vec![RequiredObligation {
                 id: "spec_clause::next::no_trap".to_owned(),
                 target: "next".to_owned(),
                 block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
                 proposition_fp: "same_prop_fp".to_owned(),
                 precondition_fp: "same_pre_fp".to_owned(),
                 target_pointer_width: 64,
@@ -2715,6 +2926,7 @@ mod tests {
                 id: "spec_clause::next::no_trap".to_owned(),
                 target: "next".to_owned(),
                 block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
                 proposition_fp: "same_prop_fp".to_owned(),
                 precondition_fp: "same_pre_fp".to_owned(),
                 target_pointer_width: 64,
@@ -2743,7 +2955,7 @@ mod tests {
 
         // Also check verify_baseline_unchanged catches tampering with public_contract.signature_fp.
         let reviewed_bytes = baseline.to_json().into_bytes();
-        let mut tampered = baseline;
+        let mut tampered = baseline.clone();
         tampered.required_obligations[0]
             .public_contract
             .as_mut()
@@ -2756,10 +2968,21 @@ mod tests {
             Err(ReleaseViolationKind::BaselineTampered { ref reason })
                 if reason.contains("altered public_contract.signature_fp")
         ));
+
+        // Also check verify_baseline_unchanged catches tampering with target_visibility.
+        let mut tampered_vis = baseline;
+        tampered_vis.required_obligations[0].target_visibility = BlockVisibility::Private;
+        tampered_vis = tampered_vis.with_integrity_hash();
+        let tampered_vis_bytes = tampered_vis.to_json().into_bytes();
+        assert!(matches!(
+            verify_baseline_unchanged(&reviewed_bytes, &tampered_vis_bytes),
+            Err(ReleaseViolationKind::BaselineTampered { ref reason })
+                if reason.contains("downgraded target_visibility")
+        ));
     }
 
     #[test]
-    fn canonicalize_formal_expr_params_respects_shadowing_and_non_param_names() {
+    fn canonicalize_formal_expr_params_disjoint_namespaces_capture_free() {
         use crate::spec_ir::{canonical_param_name, canonicalize_formal_expr_params};
         use zil_syntax::formal::FormalQuant;
 
@@ -2767,9 +2990,9 @@ mod tests {
         pmap.insert("a".to_owned(), canonical_param_name(0));
         pmap.insert("b".to_owned(), canonical_param_name(1));
 
-        // Free `a` becomes `__zil_param_0`, `result` stays `result`, field `.a` stays `.a`,
-        // callee `a(...)` stays `a(...)`, and bound `forall a: i32 => a == b` keeps bound `a`
-        // while substituting free `b` -> `__zil_param_1`.
+        // 1. Free `a` -> `__zil_fp_0`, `result` stays `result`, field `.a` stays `.a`,
+        //    callee `a(...)` stays `a(...)`, bound `forall a: i32 => a == b` renames binder
+        //    `a` -> `__zil_qb_0` (shadowing param `a`) while free `b` -> `__zil_fp_1`.
         let expr = FormalExpr::Binary {
             op: FormalBinOp::And,
             lhs: Box::new(FormalExpr::Binary {
@@ -2798,7 +3021,150 @@ mod tests {
         let formatted = format_formal_expr(&canon);
         assert_eq!(
             formatted,
-            "((result == a((__zil_param_0.a))) && (forall a: i32 => (a == __zil_param_1)))"
+            "((result == a((__zil_fp_0.a))) && (forall __zil_qb_0: i32 => (__zil_qb_0 == __zil_fp_1)))"
+        );
+        assert!(
+            parse_formal_expr_via_syntax(&formatted).is_ok(),
+            "canonicalized expr must round-trip through parse_formal_item: {formatted}"
+        );
+
+        // 2. Boss P0-2 capture avoidance: binder named `__zil_param_0` OR `__zil_fp_0` OR `__zil_qb_0`
+        //    NEVER collides with function parameter `a` (`__zil_fp_0`)!
+        for binder in ["__zil_param_0", "__zil_fp_0", "__zil_qb_0"] {
+            let orig = FormalExpr::Quant {
+                kind: FormalQuant::Exists,
+                var: binder.to_owned(),
+                ty: "u8".to_owned(),
+                body: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+                    rhs: Box::new(FormalExpr::Ident("a".to_owned())),
+                }),
+            };
+            let cand = FormalExpr::Quant {
+                kind: FormalQuant::Exists,
+                var: binder.to_owned(),
+                ty: "u8".to_owned(),
+                body: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+                    rhs: Box::new(FormalExpr::Ident(binder.to_owned())),
+                }),
+            };
+            let orig_s = format_formal_expr(&canonicalize_formal_expr_params(&orig, &pmap));
+            let cand_s = format_formal_expr(&canonicalize_formal_expr_params(&cand, &pmap));
+            assert_eq!(orig_s, "(exists __zil_qb_0: u8 => (result == __zil_fp_0))");
+            assert_eq!(cand_s, "(exists __zil_qb_0: u8 => (result == __zil_qb_0))");
+            assert_ne!(orig_s, cand_s);
+        }
+
+        // 3. Free user identifiers starting with `__zil_` are escaped into `__zil_u_*`,
+        //    disjoint from BOTH `__zil_fp_*` and `__zil_qb_*`.
+        let free_reserved = FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs: Box::new(FormalExpr::Ident("__zil_fp_0".to_owned())),
+            rhs: Box::new(FormalExpr::Ident("__zil_qb_0".to_owned())),
+        };
+        assert_eq!(
+            format_formal_expr(&canonicalize_formal_expr_params(&free_reserved, &pmap)),
+            "(__zil_u___zil_fp_0 == __zil_u___zil_qb_0)"
+        );
+
+        // 4. Nested binders increment De Bruijn depth cleanly.
+        let nested = FormalExpr::Quant {
+            kind: FormalQuant::Forall,
+            var: "x".to_owned(),
+            ty: "i32".to_owned(),
+            body: Box::new(FormalExpr::Quant {
+                kind: FormalQuant::Exists,
+                var: "y".to_owned(),
+                ty: "u8".to_owned(),
+                body: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: Box::new(FormalExpr::Ident("x".to_owned())),
+                    rhs: Box::new(FormalExpr::Ident("y".to_owned())),
+                }),
+            }),
+        };
+        assert_eq!(
+            format_formal_expr(&canonicalize_formal_expr_params(&nested, &BTreeMap::new())),
+            "(forall __zil_qb_0: i32 => (exists __zil_qb_1: u8 => (__zil_qb_0 == __zil_qb_1)))"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_baseline_triggers_needs_review_not_false_incompatible() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "baseline_id": "legacy-v1-baseline",
+            "baseline_sha256": null,
+            "required_obligations": [{
+                "id": "spec_clause::next::no_trap",
+                "target": "next",
+                "block_visibility": "public",
+                "proposition_fp": "legacy_prop",
+                "precondition_fp": "legacy_pre",
+                "target_pointer_width": 64,
+                "min_policy": "strict-hybrid",
+                "allowed_assumptions": [],
+                "require_non_vacuous": true,
+                "public_contract": {
+                    "target": "next",
+                    "signature_fp": "sig_v1",
+                    "requires_clauses": ["a < 100"],
+                    "ensures_clauses": [],
+                    "env_requires": [],
+                    "writes": [],
+                    "exits": [],
+                    "min_policy": "strict-hybrid",
+                    "assumptions": [],
+                    "model_domain_fp": "m1",
+                    "quantifier_shape_fp": "q1"
+                }
+            }]
+        }"#;
+        let baseline = ReleaseBaseline::from_json(legacy_json).expect("parse legacy v1 json");
+        assert_eq!(baseline.binding_encoding_version, 1);
+        assert!(baseline.verify_integrity().is_ok());
+
+        let cand = CandidateReleaseView {
+            module_name: "m".to_owned(),
+            local_verdict: ProveVerdict::Proved,
+            entries: vec![CandidateEvidence {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "v2_prop".to_owned(),
+                precondition_fp: "v2_pre".to_owned(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedAlethe,
+                has_proof_evidence: true,
+                public_contract: Some(sample_contract(&["__zil_fp_0 < 100"], &[])),
+                compat_proof: None,
+            }],
+        };
+
+        let rec = reconcile_release_set(&baseline, &cand, true);
+        assert!(!rec.authorized);
+        assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+        assert!(rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, reasons }
+                if id == "legacy-v1-baseline"
+                    && reasons.iter().any(|r| r.contains("legacy binding_encoding_version=1"))
+        )));
+        assert!(
+            !rec.violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+            "legacy v1 baseline must emit NeedsReview, NOT bogus IncompatibleContract: {:?}",
+            rec.violations
         );
     }
 }

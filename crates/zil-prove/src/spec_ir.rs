@@ -134,6 +134,9 @@ pub struct FnDeferInfo {
 pub struct SpecModule {
     pub module_name: String,
     pub declared_items: BTreeSet<String>,
+    /// Visibility of locally declared items (`true` = `pub`, `false` = private), keyed by item
+    /// name (and module-qualified by `qualify_for_module`).
+    pub item_visibility: BTreeMap<String, bool>,
     pub extern_fns: BTreeSet<String>,
     pub extern_fn_params: BTreeMap<String, Vec<String>>,
     pub specs: Vec<SpecDecl>,
@@ -166,9 +169,10 @@ pub struct SpecModule {
 
 impl SpecModule {
     /// Qualifies module-owned targets (`specs`, `invs`, `lemmas`, `laws`, `proofs`, `axioms`,
-    /// `fn_stmts`, `fn_stmt_records`, `fn_defer_info`, `extern_fns`, `declared_items`) with
-    /// `logical_path` (e.g. `"a"` or `"pkg.sub"`) so items with identical short names in distinct
-    /// modules (`a.read` vs `b.read`) never collide during Layer-2 verification.
+    /// `fn_stmts`, `fn_stmt_records`, `fn_defer_info`, `extern_fns`, `declared_items`,
+    /// `item_visibility`) with `logical_path` (e.g. `"a"` or `"pkg.sub"`) so items with identical
+    /// short names in distinct modules (`a.read` vs `b.read`) never collide during Layer-2
+    /// verification.
     pub fn qualify_for_module(&mut self, logical_path: &str) {
         let prefix_segs: Vec<String> = logical_path
             .split('.')
@@ -192,6 +196,10 @@ impl SpecModule {
         self.declared_items = std::mem::take(&mut self.declared_items)
             .into_iter()
             .map(qualify_name)
+            .collect();
+        self.item_visibility = std::mem::take(&mut self.item_visibility)
+            .into_iter()
+            .map(|(k, v)| (qualify_name(k), v))
             .collect();
         self.extern_fns = std::mem::take(&mut self.extern_fns)
             .into_iter()
@@ -281,6 +289,7 @@ impl SpecModule {
             }
         }
         self.declared_items.extend(other.declared_items);
+        self.item_visibility.extend(other.item_visibility);
         self.extern_fns.extend(other.extern_fns);
         self.extern_fn_params.extend(other.extern_fn_params);
         let base_block_id = self.specs.len();
@@ -926,13 +935,16 @@ pub fn lower_spec_module_with_source(
         ..SpecModule::default()
     };
     let mut errs = Vec::new();
+    let mut deferred_impl_method_vis: Vec<(String, String, String, bool, bool)> = Vec::new();
 
-    // Pass 1: record every locally declared runtime item (for sidecar orphan check)
-    // plus ghost params, ghost fields, trait contracts, and impl bindings.
+    // Pass 1: record every locally declared runtime item (for sidecar orphan check),
+    // its source visibility (`pub` vs private), plus ghost params, ghost fields,
+    // trait contracts, and impl bindings.
     for item in &ast_mod.items {
         match &item.kind {
             ItemKind::Function(f) => {
                 sm.declared_items.insert(f.name.clone());
+                sm.item_visibility.insert(f.name.clone(), item.public);
                 extract_ghost_params(&f.name, f, &mut sm.ghost_params);
                 let mut recs = Vec::new();
                 match collect_fn_body_formals(&f.body, &mut recs, &mut sm.manual_proof_loc) {
@@ -951,6 +963,7 @@ pub fn lower_spec_module_with_source(
             }
             ItemKind::Aggregate(a) => {
                 sm.declared_items.insert(a.name.clone());
+                sm.item_visibility.insert(a.name.clone(), item.public);
                 for field in &a.fields {
                     if field.ghost {
                         sm.ghost_fields.push(GhostFieldInfo {
@@ -968,6 +981,8 @@ pub fn lower_spec_module_with_source(
                             let qname = format!("{}.{}", a.name, f.name);
                             sm.declared_items.insert(qname.clone());
                             sm.declared_items.insert(f.name.clone());
+                            sm.item_visibility
+                                .insert(qname.clone(), item.public && m.public);
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             let mut recs = Vec::new();
                             match collect_fn_body_formals(
@@ -1005,9 +1020,11 @@ pub fn lower_spec_module_with_source(
             }
             ItemKind::Enum(e) => {
                 sm.declared_items.insert(e.name.clone());
+                sm.item_visibility.insert(e.name.clone(), item.public);
             }
             ItemKind::Trait(t) => {
                 sm.declared_items.insert(t.name.clone());
+                sm.item_visibility.insert(t.name.clone(), item.public);
                 let mut tc = TraitContract {
                     trait_name: t.name.clone(),
                     models: Vec::new(),
@@ -1015,34 +1032,41 @@ pub fn lower_spec_module_with_source(
                     laws: Vec::new(),
                 };
                 for m in &t.members {
-                    if let ItemKind::Meta(meta) = &m.kind
-                        && let Some(fi) = meta_item_to_formal_item_with_meta(
-                            meta,
-                            m.public,
-                            FormalOrigin::Inline,
-                            raw_source,
-                        )
-                    {
-                        match parse_formal_item(&fi) {
-                            Ok(FormalDecl::Model(md)) => {
-                                sm.spec_loc += non_empty_lines(&fi.raw);
-                                tc.models.push(md);
-                            }
-                            Ok(FormalDecl::Spec(sp)) => {
-                                sm.spec_loc += non_empty_lines(&fi.raw);
-                                tc.method_specs.push(sp);
-                            }
-                            Ok(FormalDecl::Law(lw)) => {
-                                sm.spec_loc += non_empty_lines(&fi.raw);
-                                sm.laws.push(lw.clone());
-                                tc.laws.push(lw);
-                            }
-                            Ok(_) => {}
-                            Err(e) => errs.push(SpecError {
-                                message: e.message,
-                                span: Some(e.span),
-                            }),
+                    match &m.kind {
+                        ItemKind::Function(f) => {
+                            let qname = format!("{}.{}", t.name, f.name);
+                            sm.item_visibility.insert(qname, item.public);
                         }
+                        ItemKind::Meta(meta) => {
+                            if let Some(fi) = meta_item_to_formal_item_with_meta(
+                                meta,
+                                m.public,
+                                FormalOrigin::Inline,
+                                raw_source,
+                            ) {
+                                match parse_formal_item(&fi) {
+                                    Ok(FormalDecl::Model(md)) => {
+                                        sm.spec_loc += non_empty_lines(&fi.raw);
+                                        tc.models.push(md);
+                                    }
+                                    Ok(FormalDecl::Spec(sp)) => {
+                                        sm.spec_loc += non_empty_lines(&fi.raw);
+                                        tc.method_specs.push(sp);
+                                    }
+                                    Ok(FormalDecl::Law(lw)) => {
+                                        sm.spec_loc += non_empty_lines(&fi.raw);
+                                        sm.laws.push(lw.clone());
+                                        tc.laws.push(lw);
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => errs.push(SpecError {
+                                        message: e.message,
+                                        span: Some(e.span),
+                                    }),
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if !tc.models.is_empty() || !tc.method_specs.is_empty() || !tc.laws.is_empty() {
@@ -1070,6 +1094,13 @@ pub fn lower_spec_module_with_source(
                             let qname = format!("{target_type}.{}", f.name);
                             sm.declared_items.insert(qname.clone());
                             sm.declared_items.insert(f.name.clone());
+                            deferred_impl_method_vis.push((
+                                qname.clone(),
+                                target_type.clone(),
+                                trait_name.clone(),
+                                item.public,
+                                m.public,
+                            ));
                             binding.method_names.push(f.name.clone());
                             extract_ghost_params(&qname, f, &mut sm.ghost_params);
                             let mut recs = Vec::new();
@@ -1134,6 +1165,8 @@ pub fn lower_spec_module_with_source(
             }
             ItemKind::Extern { function, .. } => {
                 sm.declared_items.insert(function.name.clone());
+                sm.item_visibility
+                    .insert(function.name.clone(), item.public);
                 sm.extern_fns.insert(function.name.clone());
                 sm.extern_fn_params.insert(
                     function.name.clone(),
@@ -1154,6 +1187,22 @@ pub fn lower_spec_module_with_source(
             }
             _ => {}
         }
+    }
+
+    // Resolve `impl` method visibility order-independently after all types & traits are recorded.
+    for (qname, target_type, trait_name, impl_pub, method_pub) in deferred_impl_method_vis {
+        let target_pub = sm
+            .item_visibility
+            .get(&target_type)
+            .copied()
+            .unwrap_or(true);
+        let vis = if trait_name.is_empty() {
+            target_pub && method_pub
+        } else {
+            let trait_pub = sm.item_visibility.get(&trait_name).copied().unwrap_or(true);
+            target_pub && (method_pub || impl_pub || trait_pub)
+        };
+        sm.item_visibility.insert(qname, vis);
     }
 
     // Snapshot formal LOC originating strictly inside primary `.zil` files (Pass 1 ONLY),
@@ -1416,6 +1465,12 @@ pub fn check_spec_fidelity_with_source(
     if spec.extern_fns != expected.extern_fns {
         return Err(SpecError {
             message: "spec fidelity content mismatch in extern function declarations".to_owned(),
+            span: None,
+        });
+    }
+    if spec.item_visibility != expected.item_visibility {
+        return Err(SpecError {
+            message: "spec fidelity content mismatch in item visibility declarations".to_owned(),
             span: None,
         });
     }
@@ -1783,6 +1838,9 @@ pub struct ObligationSpecMeta {
     pub target: String,
     pub block_id: Option<usize>,
     pub is_public: bool,
+    /// Visibility of the target declaration (`Some(true)` = `pub`, `Some(false)` = private,
+    /// `None` = target visibility could not be confirmed, which fail-closes to `Private`).
+    pub target_is_public: Option<bool>,
     /// SHA-256 of canonical clause AST (NEVER bare obligation name!).
     pub proposition_fp: String,
     /// SHA-256 of canonical sorted `requires` + `stable` + `modifies` ASTs.
@@ -2133,55 +2191,98 @@ fn compute_model_domain_fp(spec: &SpecModule) -> String {
     b.digest().to_hex()
 }
 
-/// Returns the canonical positional parameter identifier for 0-based parameter index `idx`.
+/// Returns the canonical positional function-parameter identifier for 0-based index `idx`.
 ///
-/// Uses valid ZIL formal identifier syntax (`__zil_param_0`, `__zil_param_1`, ...) so
-/// formatted clauses round-trip cleanly through `zil_syntax::formal::parse_formal_item`
-/// during §7.3 public compatibility checking.
+/// Part of three pairwise-disjoint canonical identifier namespaces (all valid ZIL formal
+/// identifiers so formatted clauses round-trip cleanly through `parse_formal_item`):
+/// - Function parameters: `__zil_fp_{i}`
+/// - Local binders (`Quant`, `Lambda`, `AfterClause`): `__zil_qb_{d}` (De Bruijn depth `d`)
+/// - Escaped free user identifiers starting with `__zil_`: `__zil_u_{name}`
 pub fn canonical_param_name(idx: usize) -> String {
-    format!("__zil_param_{idx}")
+    format!("__zil_fp_{idx}")
 }
 
-/// Replaces free occurrences of parameter identifiers in `expr` with their positional
-/// canonical names from `param_map`, strictly respecting lexical shadowing by `Quant` and
-/// `Lambda` bindings and NEVER renaming field names, method names, callees, or `result`.
-pub fn canonicalize_formal_expr_params(
+/// Returns the canonical De Bruijn binder identifier for 0-based binding depth `depth`.
+pub fn canonical_binder_name(depth: usize) -> String {
+    format!("__zil_qb_{depth}")
+}
+
+/// Escapes any free user identifier starting with the reserved `__zil_` prefix into the
+/// disjoint `__zil_u_` namespace so it can never collide with `__zil_fp_*` or `__zil_qb_*`.
+pub fn escape_reserved_ident(name: &str) -> String {
+    if name.starts_with("__zil_") {
+        format!("__zil_u_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn canonicalize_ident(
+    name: &str,
+    param_map: &BTreeMap<String, String>,
+    bound_map: &BTreeMap<String, String>,
+) -> String {
+    if name == "result" {
+        name.to_owned()
+    } else if let Some(bound) = bound_map.get(name) {
+        bound.clone()
+    } else if let Some(param) = param_map.get(name) {
+        param.clone()
+    } else {
+        escape_reserved_ident(name)
+    }
+}
+
+fn canonicalize_formal_expr_inner(
     expr: &FormalExpr,
     param_map: &BTreeMap<String, String>,
+    bound_map: &BTreeMap<String, String>,
+    binder_depth: usize,
 ) -> FormalExpr {
-    if param_map.is_empty() {
-        return expr.clone();
-    }
     match expr {
         FormalExpr::Bool(b) => FormalExpr::Bool(*b),
         FormalExpr::Int(fi) => FormalExpr::Int(fi.clone()),
         FormalExpr::Str(s) => FormalExpr::Str(s.clone()),
         FormalExpr::Ident(name) => {
-            if name == "result" {
-                FormalExpr::Ident(name.clone())
-            } else if let Some(canon) = param_map.get(name) {
-                FormalExpr::Ident(canon.clone())
-            } else {
-                FormalExpr::Ident(name.clone())
-            }
+            FormalExpr::Ident(canonicalize_ident(name, param_map, bound_map))
         }
         FormalExpr::EmptySeq => FormalExpr::EmptySeq,
         FormalExpr::ListLit(xs) => FormalExpr::ListLit(
             xs.iter()
-                .map(|x| canonicalize_formal_expr_params(x, param_map))
+                .map(|x| canonicalize_formal_expr_inner(x, param_map, bound_map, binder_depth))
                 .collect(),
         ),
         FormalExpr::Unary { op, expr } => FormalExpr::Unary {
             op: *op,
-            expr: Box::new(canonicalize_formal_expr_params(expr, param_map)),
+            expr: Box::new(canonicalize_formal_expr_inner(
+                expr,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
         },
         FormalExpr::Binary { op, lhs, rhs } => FormalExpr::Binary {
             op: *op,
-            lhs: Box::new(canonicalize_formal_expr_params(lhs, param_map)),
-            rhs: Box::new(canonicalize_formal_expr_params(rhs, param_map)),
+            lhs: Box::new(canonicalize_formal_expr_inner(
+                lhs,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
+            rhs: Box::new(canonicalize_formal_expr_inner(
+                rhs,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
         },
         FormalExpr::Cast { expr, ty } => FormalExpr::Cast {
-            expr: Box::new(canonicalize_formal_expr_params(expr, param_map)),
+            expr: Box::new(canonicalize_formal_expr_inner(
+                expr,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
             ty: ty.clone(),
         },
         FormalExpr::If {
@@ -2189,35 +2290,83 @@ pub fn canonicalize_formal_expr_params(
             then_br,
             else_br,
         } => FormalExpr::If {
-            cond: Box::new(canonicalize_formal_expr_params(cond, param_map)),
-            then_br: Box::new(canonicalize_formal_expr_params(then_br, param_map)),
-            else_br: Box::new(canonicalize_formal_expr_params(else_br, param_map)),
+            cond: Box::new(canonicalize_formal_expr_inner(
+                cond,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
+            then_br: Box::new(canonicalize_formal_expr_inner(
+                then_br,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
+            else_br: Box::new(canonicalize_formal_expr_inner(
+                else_br,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
         },
         FormalExpr::Field { base, name } => FormalExpr::Field {
-            base: Box::new(canonicalize_formal_expr_params(base, param_map)),
+            base: Box::new(canonicalize_formal_expr_inner(
+                base,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
             name: name.clone(),
         },
-        FormalExpr::Deref(inner) => {
-            FormalExpr::Deref(Box::new(canonicalize_formal_expr_params(inner, param_map)))
-        }
+        FormalExpr::Deref(inner) => FormalExpr::Deref(Box::new(canonicalize_formal_expr_inner(
+            inner,
+            param_map,
+            bound_map,
+            binder_depth,
+        ))),
         FormalExpr::Index { base, index } => FormalExpr::Index {
-            base: Box::new(canonicalize_formal_expr_params(base, param_map)),
-            index: Box::new(canonicalize_formal_expr_params(index, param_map)),
+            base: Box::new(canonicalize_formal_expr_inner(
+                base,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
+            index: Box::new(canonicalize_formal_expr_inner(
+                index,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
         },
         FormalExpr::Slice { base, start, end } => FormalExpr::Slice {
-            base: Box::new(canonicalize_formal_expr_params(base, param_map)),
-            start: start
-                .as_deref()
-                .map(|s| Box::new(canonicalize_formal_expr_params(s, param_map))),
-            end: end
-                .as_deref()
-                .map(|e| Box::new(canonicalize_formal_expr_params(e, param_map))),
+            base: Box::new(canonicalize_formal_expr_inner(
+                base,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
+            start: start.as_deref().map(|s| {
+                Box::new(canonicalize_formal_expr_inner(
+                    s,
+                    param_map,
+                    bound_map,
+                    binder_depth,
+                ))
+            }),
+            end: end.as_deref().map(|e| {
+                Box::new(canonicalize_formal_expr_inner(
+                    e,
+                    param_map,
+                    bound_map,
+                    binder_depth,
+                ))
+            }),
         },
         FormalExpr::Call { callee, args } => FormalExpr::Call {
             callee: callee.clone(),
             args: args
                 .iter()
-                .map(|a| canonicalize_formal_expr_params(a, param_map))
+                .map(|a| canonicalize_formal_expr_inner(a, param_map, bound_map, binder_depth))
                 .collect(),
         },
         FormalExpr::MethodCall {
@@ -2225,47 +2374,137 @@ pub fn canonicalize_formal_expr_params(
             method,
             args,
         } => FormalExpr::MethodCall {
-            receiver: Box::new(canonicalize_formal_expr_params(receiver, param_map)),
+            receiver: Box::new(canonicalize_formal_expr_inner(
+                receiver,
+                param_map,
+                bound_map,
+                binder_depth,
+            )),
             method: method.clone(),
             args: args
                 .iter()
-                .map(|a| canonicalize_formal_expr_params(a, param_map))
+                .map(|a| canonicalize_formal_expr_inner(a, param_map, bound_map, binder_depth))
                 .collect(),
         },
         FormalExpr::Lambda { params, body } => {
-            let mut inner_map = param_map.clone();
+            let mut inner_bound = bound_map.clone();
+            let mut next_depth = binder_depth;
+            let mut canon_params = Vec::with_capacity(params.len());
             for p in params {
-                inner_map.remove(p);
+                let canon_p = canonical_binder_name(next_depth);
+                next_depth += 1;
+                inner_bound.insert(p.clone(), canon_p.clone());
+                canon_params.push(canon_p);
             }
             FormalExpr::Lambda {
-                params: params.clone(),
-                body: Box::new(canonicalize_formal_expr_params(body, &inner_map)),
+                params: canon_params,
+                body: Box::new(canonicalize_formal_expr_inner(
+                    body,
+                    param_map,
+                    &inner_bound,
+                    next_depth,
+                )),
             }
         }
-        FormalExpr::Old(inner) => {
-            FormalExpr::Old(Box::new(canonicalize_formal_expr_params(inner, param_map)))
-        }
-        FormalExpr::Final(inner) => {
-            FormalExpr::Final(Box::new(canonicalize_formal_expr_params(inner, param_map)))
-        }
-        FormalExpr::Contribution(inner) => {
-            FormalExpr::Contribution(Box::new(canonicalize_formal_expr_params(inner, param_map)))
-        }
+        FormalExpr::Old(inner) => FormalExpr::Old(Box::new(canonicalize_formal_expr_inner(
+            inner,
+            param_map,
+            bound_map,
+            binder_depth,
+        ))),
+        FormalExpr::Final(inner) => FormalExpr::Final(Box::new(canonicalize_formal_expr_inner(
+            inner,
+            param_map,
+            bound_map,
+            binder_depth,
+        ))),
+        FormalExpr::Contribution(inner) => FormalExpr::Contribution(Box::new(
+            canonicalize_formal_expr_inner(inner, param_map, bound_map, binder_depth),
+        )),
         FormalExpr::Quant {
             kind,
             var,
             ty,
             body,
         } => {
-            let mut inner_map = param_map.clone();
-            inner_map.remove(var);
+            let canon_var = canonical_binder_name(binder_depth);
+            let mut inner_bound = bound_map.clone();
+            inner_bound.insert(var.clone(), canon_var.clone());
             FormalExpr::Quant {
                 kind: *kind,
-                var: var.clone(),
+                var: canon_var,
                 ty: ty.clone(),
-                body: Box::new(canonicalize_formal_expr_params(body, &inner_map)),
+                body: Box::new(canonicalize_formal_expr_inner(
+                    body,
+                    param_map,
+                    &inner_bound,
+                    binder_depth + 1,
+                )),
             }
         }
+    }
+}
+
+/// Capture-avoiding canonicalization of `expr` using three pairwise-disjoint namespaces:
+/// - Function parameters (`param_map`): `__zil_fp_{i}`
+/// - Local binders (`Quant`, `Lambda`): `__zil_qb_{d}` (De Bruijn depth `d`, overriding `param_map`)
+/// - Free user identifiers starting with `__zil_`: escaped to `__zil_u_{name}`
+///
+/// NEVER renames `result`, field names (`Field.name`), method names (`MethodCall.method`),
+/// or function callee names (`Call.callee`).
+pub fn canonicalize_formal_expr_params(
+    expr: &FormalExpr,
+    param_map: &BTreeMap<String, String>,
+) -> FormalExpr {
+    canonicalize_formal_expr_inner(expr, param_map, &BTreeMap::new(), 0)
+}
+
+fn canonicalize_ghost_stmt_inner(
+    st: &GhostStmt,
+    param_map: &BTreeMap<String, String>,
+    bound_map: &BTreeMap<String, String>,
+    binder_depth: usize,
+) -> GhostStmt {
+    match st {
+        GhostStmt::Assign { target, value } => GhostStmt::Assign {
+            target: target.clone(),
+            value: canonicalize_formal_expr_inner(value, param_map, bound_map, binder_depth),
+        },
+        GhostStmt::OrAssign { target, value } => GhostStmt::OrAssign {
+            target: target.clone(),
+            value: canonicalize_formal_expr_inner(value, param_map, bound_map, binder_depth),
+        },
+        GhostStmt::AddAssign { target, value } => GhostStmt::AddAssign {
+            target: target.clone(),
+            value: canonicalize_formal_expr_inner(value, param_map, bound_map, binder_depth),
+        },
+        GhostStmt::Assert(e) => GhostStmt::Assert(canonicalize_formal_expr_inner(
+            e,
+            param_map,
+            bound_map,
+            binder_depth,
+        )),
+        GhostStmt::Consume(e) => GhostStmt::Consume(canonicalize_formal_expr_inner(
+            e,
+            param_map,
+            bound_map,
+            binder_depth,
+        )),
+        GhostStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => GhostStmt::If {
+            cond: canonicalize_formal_expr_inner(cond, param_map, bound_map, binder_depth),
+            then_stmts: then_stmts
+                .iter()
+                .map(|s| canonicalize_ghost_stmt_inner(s, param_map, bound_map, binder_depth))
+                .collect(),
+            else_stmts: else_stmts
+                .iter()
+                .map(|s| canonicalize_ghost_stmt_inner(s, param_map, bound_map, binder_depth))
+                .collect(),
+        },
     }
 }
 
@@ -2273,63 +2512,47 @@ fn canonicalize_ghost_stmt_params(
     st: &GhostStmt,
     param_map: &BTreeMap<String, String>,
 ) -> GhostStmt {
-    match st {
-        GhostStmt::Assign { target, value } => GhostStmt::Assign {
-            target: target.clone(),
-            value: canonicalize_formal_expr_params(value, param_map),
-        },
-        GhostStmt::OrAssign { target, value } => GhostStmt::OrAssign {
-            target: target.clone(),
-            value: canonicalize_formal_expr_params(value, param_map),
-        },
-        GhostStmt::AddAssign { target, value } => GhostStmt::AddAssign {
-            target: target.clone(),
-            value: canonicalize_formal_expr_params(value, param_map),
-        },
-        GhostStmt::Assert(e) => GhostStmt::Assert(canonicalize_formal_expr_params(e, param_map)),
-        GhostStmt::Consume(e) => GhostStmt::Consume(canonicalize_formal_expr_params(e, param_map)),
-        GhostStmt::If {
-            cond,
-            then_stmts,
-            else_stmts,
-        } => GhostStmt::If {
-            cond: canonicalize_formal_expr_params(cond, param_map),
-            then_stmts: then_stmts
-                .iter()
-                .map(|s| canonicalize_ghost_stmt_params(s, param_map))
-                .collect(),
-            else_stmts: else_stmts
-                .iter()
-                .map(|s| canonicalize_ghost_stmt_params(s, param_map))
-                .collect(),
-        },
-    }
+    canonicalize_ghost_stmt_inner(st, param_map, &BTreeMap::new(), 0)
 }
 
 fn canonicalize_after_clause_params(
     ac: &AfterClause,
     param_map: &BTreeMap<String, String>,
 ) -> AfterClause {
-    let callee = param_map
-        .get(&ac.callee)
-        .cloned()
-        .unwrap_or_else(|| ac.callee.clone());
-    let mut inner_map = param_map.clone();
+    let empty_bound = BTreeMap::new();
+    let callee = canonicalize_ident(&ac.callee, param_map, &empty_bound);
+    let mut inner_bound = BTreeMap::new();
+    let mut next_depth = 0usize;
+    let mut canon_args = Vec::with_capacity(ac.args.len());
     for a in &ac.args {
-        inner_map.remove(a);
+        if a == "_" {
+            canon_args.push(a.clone());
+        } else {
+            let canon_a = canonical_binder_name(next_depth);
+            next_depth += 1;
+            inner_bound.insert(a.clone(), canon_a.clone());
+            canon_args.push(canon_a);
+        }
     }
-    if let Some(r) = &ac.ret {
-        inner_map.remove(r);
-    }
+    let canon_ret = ac.ret.as_ref().map(|r| {
+        if r == "_" {
+            r.clone()
+        } else {
+            let canon_r = canonical_binder_name(next_depth);
+            next_depth += 1;
+            inner_bound.insert(r.clone(), canon_r.clone());
+            canon_r
+        }
+    });
     AfterClause {
         phase: ac.phase,
         callee,
-        args: ac.args.clone(),
-        ret: ac.ret.clone(),
+        args: canon_args,
+        ret: canon_ret,
         stmts: ac
             .stmts
             .iter()
-            .map(|s| canonicalize_ghost_stmt_params(s, &inner_map))
+            .map(|s| canonicalize_ghost_stmt_inner(s, param_map, &inner_bound, next_depth))
             .collect(),
     }
 }
@@ -2380,17 +2603,17 @@ fn canonicalize_formal_clause_params(
             target,
             protocol,
             args,
-        } => FormalClause::Satisfies {
-            target: param_map
-                .get(target)
-                .cloned()
-                .unwrap_or_else(|| target.clone()),
-            protocol: protocol.clone(),
-            args: args
-                .iter()
-                .map(|(k, v)| (k.clone(), canonicalize_formal_expr_params(v, param_map)))
-                .collect(),
-        },
+        } => {
+            let empty_bound = BTreeMap::new();
+            FormalClause::Satisfies {
+                target: canonicalize_ident(target, param_map, &empty_bound),
+                protocol: protocol.clone(),
+                args: args
+                    .iter()
+                    .map(|(k, v)| (k.clone(), canonicalize_formal_expr_params(v, param_map)))
+                    .collect(),
+            }
+        }
         FormalClause::ProofBlock(steps) => FormalClause::ProofBlock(steps.clone()),
     }
 }
@@ -2442,6 +2665,47 @@ fn canonical_proposition_fp(kind: &str, payload: &str) -> String {
     b.digest().to_hex()
 }
 
+fn lookup_target_visibility(
+    spec: &SpecModule,
+    target: &str,
+    spec_target_segs: Option<&[String]>,
+) -> Option<bool> {
+    if let Some(&vis) = spec.item_visibility.get(target) {
+        return Some(vis);
+    }
+    if let Some(segs) = spec_target_segs
+        && let Some(mod_prefix) = spec.spec_unqualified_module.get(segs)
+        && let Some(short) = segs.last()
+    {
+        let prefix_dot = format!("{}.", mod_prefix.join("."));
+        let mut matched: Option<bool> = None;
+        let mut count = 0usize;
+        for (k, &v) in &spec.item_visibility {
+            if k.starts_with(&prefix_dot) && k.rsplit('.').next() == Some(short.as_str()) {
+                matched = Some(v);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return matched;
+        }
+    }
+    if !target.contains('.') {
+        let mut matched: Option<bool> = None;
+        let mut count = 0usize;
+        for (k, &v) in &spec.item_visibility {
+            if k.rsplit('.').next() == Some(target) {
+                matched = Some(v);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return matched;
+        }
+    }
+    None
+}
+
 /// Collects authoritative AST-bound [`ObligationSpecMeta`] for every root obligation declared
 /// in `spec`, using the exact same obligation keys as [`preregister_spec_obligations`].
 pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, ObligationSpecMeta> {
@@ -2459,6 +2723,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
 
     let model_domain_fp = compute_model_domain_fp(spec);
     let empty_pre_fp = canonical_precondition_fp(&[], &[], &[]);
+    let empty_pmap = BTreeMap::new();
     let mut out = BTreeMap::new();
 
     for l in &spec.lemmas {
@@ -2513,6 +2778,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                 target: l.name.clone(),
                 block_id: None,
                 is_public: l.is_public,
+                target_is_public: Some(l.is_public),
                 proposition_fp,
                 precondition_fp,
                 requires: canon_requires,
@@ -2555,6 +2821,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                 target: law.name.clone(),
                 block_id: None,
                 is_public: law.is_public,
+                target_is_public: Some(law.is_public),
                 proposition_fp,
                 precondition_fp: empty_pre_fp.clone(),
                 requires: Vec::new(),
@@ -2613,6 +2880,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                 target: p.name.clone(),
                 block_id: None,
                 is_public: p.is_public,
+                target_is_public: Some(p.is_public),
                 proposition_fp: canonical_proposition_fp("protocol", &payload),
                 precondition_fp,
                 requires: reqs,
@@ -2636,7 +2904,11 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
     for inv in &spec.invs {
         let target = inv.target.join(".");
         let id = format!("inv::{target}");
-        let clauses_str: Vec<String> = inv.clauses.iter().map(format_clause_canonical).collect();
+        let clauses_str: Vec<String> = inv
+            .clauses
+            .iter()
+            .map(|cl| format_clause_canonical(&canonicalize_formal_clause_params(cl, &empty_pmap)))
+            .collect();
         let quantifier_shape_fp = compute_quantifier_shape_fp(&[], &[]);
         out.insert(
             id.clone(),
@@ -2645,6 +2917,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                 target: target.clone(),
                 block_id: None,
                 is_public: inv.is_public,
+                target_is_public: lookup_target_visibility(spec, &target, None),
                 proposition_fp: canonical_proposition_fp("inv", &clauses_str.join(";")),
                 precondition_fp: empty_pre_fp.clone(),
                 requires: Vec::new(),
@@ -2665,7 +2938,11 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
     for (idx, pf) in spec.proofs.iter().enumerate() {
         let target = pf.target.join(".");
         let id = format!("proof::{target}::{idx}");
-        let clauses_str: Vec<String> = pf.clauses.iter().map(format_clause_canonical).collect();
+        let clauses_str: Vec<String> = pf
+            .clauses
+            .iter()
+            .map(|cl| format_clause_canonical(&canonicalize_formal_clause_params(cl, &empty_pmap)))
+            .collect();
         out.insert(
             id.clone(),
             ObligationSpecMeta {
@@ -2673,6 +2950,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                 target: target.clone(),
                 block_id: None,
                 is_public: false,
+                target_is_public: lookup_target_visibility(spec, &target, None),
                 proposition_fp: canonical_proposition_fp(
                     "proof",
                     &format!("clauses=[{}]|steps={:?}", clauses_str.join(";"), pf.steps),
@@ -2727,6 +3005,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                     target: ib.trait_name.clone(),
                     block_id: None,
                     is_public: false,
+                    target_is_public: lookup_target_visibility(spec, &ib.trait_name, None),
                     proposition_fp: canonical_proposition_fp("trait_impl", &payload),
                     precondition_fp: empty_pre_fp.clone(),
                     requires: Vec::new(),
@@ -2750,6 +3029,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
 
     for sp in &spec.specs {
         let target = sp.target.join(".");
+        let target_is_public = lookup_target_visibility(spec, &target, Some(&sp.target));
         let mut requires = Vec::new();
         let mut stables = Vec::new();
         let mut modifies = Vec::new();
@@ -2799,6 +3079,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                     target: target.clone(),
                     block_id: Some(sp.block_id),
                     is_public: sp.is_public,
+                    target_is_public,
                     proposition_fp: canonical_proposition_fp("ffi_assumption", &cls.join(";")),
                     precondition_fp: canonical_precondition_fp(
                         &canon_requires,
@@ -2842,6 +3123,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                         target: target.clone(),
                         block_id: Some(sp.block_id),
                         is_public: sp.is_public,
+                        target_is_public,
                         proposition_fp,
                         precondition_fp: precondition_fp.clone(),
                         requires: requires.clone(),
@@ -3007,6 +3289,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
     }
 
     for (fn_name, recs) in &spec.fn_stmt_records {
+        let fn_target_is_public = lookup_target_visibility(spec, fn_name, None);
         for (idx, rec) in recs.iter().enumerate() {
             let entry = match &rec.node {
                 FormalStmtNode::Assert(e) => Some((
@@ -3052,6 +3335,7 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
                         target: fn_name.clone(),
                         block_id: None,
                         is_public: false,
+                        target_is_public: fn_target_is_public,
                         proposition_fp: canonical_proposition_fp(kind, &payload),
                         precondition_fp: empty_pre_fp.clone(),
                         requires: Vec::new(),
@@ -3087,13 +3371,16 @@ fn fp_foreign_decl_sig(fd: &zil_ir::body::ForeignDecl, ir: &zil_ir::body::Module
     b.digest().to_hex()
 }
 
-/// Binds real Layer-1 Body-IR function signature fingerprints AND positional parameter bindings
-/// (`__zil_param_0`, `__zil_param_1`, ...) onto [`ObligationSpecMeta`] entries so:
+/// Binds real Layer-1 Body-IR function signature fingerprints AND capture-avoiding positional
+/// canonical bindings (`__zil_fp_{i}` function parameters, `__zil_qb_{d}` De Bruijn local binders,
+/// `__zil_u_*` escaped reserved identifiers) onto [`ObligationSpecMeta`] entries so:
 /// 1. Parameter/return type changes always alter `signature_fp` and `proposition_fp`.
 /// 2. Swapping parameter order (e.g. `(a: i32, b: i32)` -> `(b: i32, a: i32)`) always alters
 ///    positional `requires`/`ensures`/`stables`/`modifies`, `precondition_fp`, and `proposition_fp`.
-/// 3. Benign alpha-renaming (`(a: i32, b: i32)` + `requires a < N` -> `(x: i32, y: i32)` +
-///    `requires x < N`) preserves identical positional contracts and fingerprints.
+/// 3. User quantifier/lambda binders (even if named `__zil_param_0` or `__zil_fp_0`) can NEVER
+///    capture or collide with positional function parameters.
+/// 4. Benign alpha-renaming of parameters and/or quantifier binders preserves identical canonical
+///    contracts and fingerprints.
 pub fn attach_ir_signatures(
     meta: &mut BTreeMap<String, ObligationSpecMeta>,
     ir: &zil_ir::body::Module,
@@ -3244,10 +3531,8 @@ pub fn attach_ir_signatures(
                             protocol,
                             args,
                         } => {
-                            let c_target = param_map
-                                .get(&target)
-                                .cloned()
-                                .unwrap_or_else(|| target.clone());
+                            let empty_bound = BTreeMap::new();
+                            let c_target = canonicalize_ident(&target, param_map, &empty_bound);
                             let c_args: Vec<(String, FormalExpr)> = args
                                 .iter()
                                 .map(|(k, v)| {
