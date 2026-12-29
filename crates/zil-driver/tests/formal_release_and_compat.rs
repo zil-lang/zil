@@ -3312,9 +3312,11 @@ pub fn main() -> i32 {
     ));
 
     // Part 2: E2E proved baseline with spec-local `let` calling a helper function —
+    // declaration-order `D(let t)` requires `requires` to precede `let t = helper(x)`
+    // (negative control: putting `let` before `requires` is rejected by `D(let)`!),
     // mutating the helper MUST change `contract_deps_fp` and block release (`NeedsReview`),
     // while alpha-renaming `let t -> let u` MUST authorize cleanly!
-    let dep_orig_src = r#"pub fn helper(x: i32) -> i32 {
+    let dep_unguarded_src = r#"pub fn helper(x: i32) -> i32 {
     return x + 1;
 }
 
@@ -3325,6 +3327,32 @@ pub fn f(x: i32) -> i32 {
 pub #spec f {
     let t = helper(x)
     requires 0 <= x && x < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let dep_unguarded_path = dir.join("let_dep_unguarded.zil");
+    write_file(&dep_unguarded_path, dep_unguarded_src);
+    let rep_unguarded = prove_path(&dep_unguarded_path, &opts);
+    assert!(
+        !rep_unguarded.is_proved(),
+        "unguarded `let t = helper(x)` before `requires` MUST be rejected by declaration-order D(let)"
+    );
+
+    let dep_orig_src = r#"pub fn helper(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub fn f(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec f {
+    requires 0 <= x && x < 100
+    let t = helper(x)
     no_trap
 }
 
@@ -3704,6 +3732,226 @@ pub fn main() -> i32 {
         "expected MissingRequired when one of two pub #spec blocks is deleted, got: {:?}",
         rec_one_pub.violations
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_10d_p0_4_public_model_e2e_referenced_unreferenced_hybrid_and_lean() {
+    let dir = temp_dir("boss-10d-p0-4-public-model-e2e");
+    let opts_hybrid = strict_hybrid_cli_opts();
+
+    // 1. Boss exact counterexample (referenced `pub #model fn refval` -> private `#model fn refval`):
+    let orig_ref = r#"pub #model fn refval(x: i32) -> i32 { x }
+
+pub fn f(a: i32) -> i32 {
+    return a;
+}
+
+pub #spec f {
+    ensures result == refval(a)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (orig_path, _, base_ref) =
+        prove_and_persist_baseline(&dir, "pub_model_ref.zil", orig_ref, "10d-p0-4-ref");
+    let orig_rep = prove_path(&orig_path, &opts_hybrid);
+    let orig_proved = orig_rep.proved.as_ref().expect("orig_ref proved module");
+    assert!(
+        base_ref
+            .required_obligations
+            .iter()
+            .any(|o| o.id == "model::refval"
+                && o.block_visibility == BlockVisibility::Public
+                && o.target_visibility == BlockVisibility::Public),
+        "fixed baseline MUST record independent public commitment `model::refval`: {:?}",
+        base_ref
+            .required_obligations
+            .iter()
+            .map(|o| (&o.id, o.block_visibility, o.target_visibility))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        orig_proved
+            .trust_ledger
+            .obligations
+            .iter()
+            .any(|o| o.name == "model::refval" && o.status == ObligationStatus::ProvedKernel),
+        "kernel MUST emit ProvedKernel obligation for `model::refval`"
+    );
+
+    // 1a. Hiding `pub #model` -> `#model` MUST block fixed-baseline release authorization!
+    let hidden_ref = orig_ref.replacen("pub #model fn refval", "#model fn refval", 1);
+    let hidden_ref_path = dir.join("pub_model_ref_hidden.zil");
+    write_file(&hidden_ref_path, &hidden_ref);
+    let rep_hidden = prove_path(&hidden_ref_path, &opts_hybrid);
+    assert!(rep_hidden.is_proved(), "hidden model still proves locally");
+    let view_hidden =
+        CandidateReleaseView::from_proved_module(rep_hidden.proved.as_ref().unwrap(), 64);
+    let rec_hidden = reconcile_release_set(&base_ref, &view_hidden, true);
+    assert!(
+        !rec_hidden.authorized,
+        "turning referenced `pub #model refval` private MUST block release authorization!"
+    );
+    assert!(
+        rec_hidden.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced { id, .. }
+                | ReleaseViolationKind::TargetVisibilityReduced { id, .. }
+                if id == "model::refval"
+        )),
+        "expected VisibilityReduced/TargetVisibilityReduced on `model::refval`, got: {:?}",
+        rec_hidden.violations
+    );
+
+    // 1b. Safe alpha-rename of model param `x -> z` MUST still authorize cleanly!
+    let renamed_ref = orig_ref.replace(
+        "pub #model fn refval(x: i32) -> i32 { x }",
+        "pub #model fn refval(z: i32) -> i32 { z }",
+    );
+    let renamed_ref_path = dir.join("pub_model_ref_rename.zil");
+    write_file(&renamed_ref_path, &renamed_ref);
+    let rep_renamed = prove_path(&renamed_ref_path, &opts_hybrid);
+    assert!(rep_renamed.is_proved());
+    let view_renamed =
+        CandidateReleaseView::from_proved_module(rep_renamed.proved.as_ref().unwrap(), 64);
+    let rec_renamed = reconcile_release_set(&base_ref, &view_renamed, true);
+    assert!(
+        rec_renamed.authorized,
+        "alpha-renaming `pub #model fn refval(x)` -> `(z)` MUST authorize cleanly: {:?}",
+        rec_renamed.violations
+    );
+
+    // 1c. Changing `pub #model` return type or body MUST block release!
+    let body_changed_ref = orig_ref.replace(
+        "pub #model fn refval(x: i32) -> i32 { x }",
+        "pub #model fn refval(x: i32) -> i32 { x + 0 }",
+    );
+    let body_changed_path = dir.join("pub_model_ref_body.zil");
+    write_file(&body_changed_path, &body_changed_ref);
+    let rep_body_changed = prove_path(&body_changed_path, &opts_hybrid);
+    assert!(rep_body_changed.is_proved());
+    let view_body_changed =
+        CandidateReleaseView::from_proved_module(rep_body_changed.proved.as_ref().unwrap(), 64);
+    let rec_body_changed = reconcile_release_set(&base_ref, &view_body_changed, true);
+    assert!(
+        !rec_body_changed.authorized,
+        "modifying `pub #model refval` body MUST block automatic release (NeedsReview/Incompatible)"
+    );
+
+    // 2. UNREFERENCED `pub #model` turned private or deleted MUST STILL BLOCK release!
+    let orig_unref = r#"pub #model fn exported_math(x: i32) -> i64 { x + 1 }
+
+pub fn f(a: i32) -> i32 {
+    return a;
+}
+
+pub #spec f {
+    ensures result == a
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, base_unref) =
+        prove_and_persist_baseline(&dir, "pub_model_unref.zil", orig_unref, "10d-p0-4-unref");
+    assert!(
+        base_unref
+            .required_obligations
+            .iter()
+            .any(|o| o.id == "model::exported_math"),
+        "fixed baseline MUST record unreferenced public model `model::exported_math`"
+    );
+
+    let hidden_unref =
+        orig_unref.replacen("pub #model fn exported_math", "#model fn exported_math", 1);
+    let hidden_unref_path = dir.join("pub_model_unref_hidden.zil");
+    write_file(&hidden_unref_path, &hidden_unref);
+    let rep_hidden_unref = prove_path(&hidden_unref_path, &opts_hybrid);
+    assert!(rep_hidden_unref.is_proved());
+    let view_hidden_unref =
+        CandidateReleaseView::from_proved_module(rep_hidden_unref.proved.as_ref().unwrap(), 64);
+    let rec_hidden_unref = reconcile_release_set(&base_unref, &view_hidden_unref, true);
+    assert!(
+        !rec_hidden_unref.authorized,
+        "hiding UNREFERENCED `pub #model exported_math` MUST block release authorization!"
+    );
+
+    let deleted_unref = orig_unref.replace(
+        "pub #model fn exported_math(x: i32) -> i64 { x + 1 }\n\n",
+        "",
+    );
+    let deleted_unref_path = dir.join("pub_model_unref_deleted.zil");
+    write_file(&deleted_unref_path, &deleted_unref);
+    let rep_deleted_unref = prove_path(&deleted_unref_path, &opts_hybrid);
+    assert!(rep_deleted_unref.is_proved());
+    let view_deleted_unref =
+        CandidateReleaseView::from_proved_module(rep_deleted_unref.proved.as_ref().unwrap(), 64);
+    let rec_deleted_unref = reconcile_release_set(&base_unref, &view_deleted_unref, true);
+    assert!(
+        !rec_deleted_unref.authorized,
+        "deleting UNREFERENCED `pub #model exported_math` MUST block release authorization!"
+    );
+    assert!(
+        rec_deleted_unref
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::MissingRequired { id, .. } if id == "model::exported_math")),
+        "expected MissingRequired on `model::exported_math`, got: {:?}",
+        rec_deleted_unref.violations
+    );
+
+    // 3. StrictLean parity (when real `lean` is available): `pub #model` promotes to
+    //    `ProvedLeanExternal` and hiding it still blocks fixed-baseline release!
+    if zil_prove::resolve_lean_binary().is_some() {
+        let mut opts_lean = strict_hybrid_cli_opts();
+        opts_lean.prove.policy = Some(ProofPolicy::StrictLean);
+        let lean_orig_path = dir.join("pub_model_lean_orig.zil");
+        write_file(&lean_orig_path, orig_ref);
+        let rep_lean_orig = prove_path(&lean_orig_path, &opts_lean);
+        assert!(
+            rep_lean_orig.is_proved(),
+            "StrictLean must prove `pub #model fn refval` + `f`: verdict={:?} failures={:?} obs={:?}",
+            rep_lean_orig.policy_verdict(),
+            rep_lean_orig
+                .proved
+                .as_ref()
+                .map(|p| &p.trust_ledger.failures),
+            rep_lean_orig
+                .proved
+                .as_ref()
+                .map(|p| &p.trust_ledger.obligations)
+        );
+        let lean_proved = rep_lean_orig.proved.as_ref().unwrap();
+        assert!(
+            lean_proved
+                .trust_ledger
+                .obligations
+                .iter()
+                .any(|o| o.name == "model::refval"
+                    && o.status == ObligationStatus::ProvedLeanExternal),
+            "StrictLean MUST promote `model::refval` to ProvedLeanExternal"
+        );
+        let lean_base = ReleaseBaseline::from_proved_module(
+            lean_proved,
+            "10d-p0-4-lean",
+            64,
+            ProofPolicy::StrictLean,
+        );
+        let rep_lean_hidden = prove_path(&hidden_ref_path, &opts_lean);
+        assert!(rep_lean_hidden.is_proved());
+        let view_lean_hidden =
+            CandidateReleaseView::from_proved_module(rep_lean_hidden.proved.as_ref().unwrap(), 64);
+        let rec_lean_hidden = reconcile_release_set(&lean_base, &view_lean_hidden, true);
+        assert!(
+            !rec_lean_hidden.authorized,
+            "StrictLean fixed baseline MUST also block hiding `pub #model refval`"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
