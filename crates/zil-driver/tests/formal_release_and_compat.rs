@@ -10,15 +10,16 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zil_base::ResultCategory;
 use zil_driver::{
     BlockVisibility, CancellationToken, CandidateEvidence, CandidateReleaseView,
-    CompatJustification, CompatVerdict, ObligationStatus, OverlayEntry, OverlayInputView,
-    ProofPolicy, ProveCliOptions, ProveVerdict, PublicContractSummary,
-    RELEASE_BASELINE_SCHEMA_VERSION, ReleaseBaseline, ReleaseViolationKind, RequiredObligation,
-    SmtSolver, VerificationLevel, check_public_compatibility, prove_input_view,
-    prove_input_view_report, prove_path, reconcile_release_set,
+    CompatJustification, CompatVerdict, CompilationSession, CompileOptions, ObligationStatus,
+    OverlayEntry, OverlayInputView, ProofPolicy, ProveCliOptions, ProveVerdict,
+    PublicContractSummary, RELEASE_BASELINE_SCHEMA_VERSION, ReleaseBaseline, ReleaseViolationKind,
+    RequiredObligation, SmtSolver, Stage, VerificationLevel, check_public_compatibility,
+    prove_input_view, prove_input_view_report, prove_path, reconcile_release_set,
     reconcile_release_set_with_reviewed_baseline, render_prove_cli_json, verify_baseline_unchanged,
 };
 
@@ -47,6 +48,7 @@ fn make_req(id: &str, target: &str, pw: u32, min_policy: ProofPolicy) -> Require
         id: id.to_owned(),
         target: target.to_owned(),
         block_visibility: BlockVisibility::Public,
+        target_visibility: BlockVisibility::Public,
         proposition_fp: format!("prop_fp::{id}"),
         precondition_fp: format!("pre_fp::{id}"),
         target_pointer_width: pw,
@@ -68,6 +70,7 @@ fn make_cand(
         id: id.to_owned(),
         target: target.to_owned(),
         block_visibility: BlockVisibility::Public,
+        target_visibility: BlockVisibility::Public,
         proposition_fp: format!("prop_fp::{id}"),
         precondition_fp: format!("pre_fp::{id}"),
         target_pointer_width: pw,
@@ -86,6 +89,7 @@ fn make_cand(
 fn base_contract(target: &str, requires: &[&str], ensures: &[&str]) -> PublicContractSummary {
     PublicContractSummary {
         target: target.to_owned(),
+        target_visibility: BlockVisibility::Public,
         signature_fp: format!("sig::{target}::i64->i64"),
         requires_clauses: requires.iter().map(|s| (*s).to_owned()).collect(),
         ensures_clauses: ensures.iter().map(|s| (*s).to_owned()).collect(),
@@ -107,6 +111,7 @@ fn base_contract(target: &str, requires: &[&str], ensures: &[&str]) -> PublicCon
 fn item17_release_reconciliation_exhaustive_fail_closed_matrix() {
     let baseline = ReleaseBaseline {
         schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+        binding_encoding_version: ReleaseBaseline::CURRENT_BINDING_ENCODING_VERSION,
         baseline_id: "release-v3-2026".to_owned(),
         baseline_sha256: None,
         required_obligations: vec![
@@ -243,6 +248,7 @@ fn item17_release_reconciliation_exhaustive_fail_closed_matrix() {
     // 5b. StrictHybrid cannot satisfy StrictLean!
     let strict_lean_baseline = ReleaseBaseline {
         schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+        binding_encoding_version: ReleaseBaseline::CURRENT_BINDING_ENCODING_VERSION,
         baseline_id: "release-strict-lean".to_owned(),
         baseline_sha256: None,
         required_obligations: vec![make_req("lean::B", "B", 64, ProofPolicy::StrictLean)],
@@ -296,6 +302,7 @@ fn item17_release_reconciliation_exhaustive_fail_closed_matrix() {
     // 7. Empty required set when require_non_empty = true -> BLOCKED (EmptyRequiredSet).
     let empty_baseline = ReleaseBaseline {
         schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+        binding_encoding_version: ReleaseBaseline::CURRENT_BINDING_ENCODING_VERSION,
         baseline_id: "empty".to_owned(),
         baseline_sha256: None,
         required_obligations: Vec::new(),
@@ -471,6 +478,7 @@ fn public_contract_compatibility_checks_contra_and_covariant_rules() {
     req.public_contract = Some(old.clone());
     let baseline = ReleaseBaseline {
         schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+        binding_encoding_version: ReleaseBaseline::CURRENT_BINDING_ENCODING_VERSION,
         baseline_id: "compat-rel".to_owned(),
         baseline_sha256: None,
         required_obligations: vec![req],
@@ -1156,8 +1164,8 @@ pub fn main() -> i32 {
         base_pc
             .requires_clauses
             .iter()
-            .any(|c| c.contains("__zil_param_0")),
-        "baseline requires must be bound positionally to __zil_param_0: {:?}",
+            .any(|c| c.contains("__zil_fp_0")),
+        "baseline requires must be bound positionally to __zil_fp_0: {:?}",
         base_pc.requires_clauses
     );
 
@@ -1203,8 +1211,8 @@ pub fn main() -> i32 {
         cand_pc
             .requires_clauses
             .iter()
-            .any(|c| c.contains("__zil_param_1")),
-        "swapped requires must be bound positionally to __zil_param_1: {:?}",
+            .any(|c| c.contains("__zil_fp_1")),
+        "swapped requires must be bound positionally to __zil_fp_1: {:?}",
         cand_pc.requires_clauses
     );
 
@@ -1534,6 +1542,537 @@ pub fn main() -> i32 {
         "Boss P0-1 `f32(1.0e40f64)` MUST NEVER be authorized by fixed release baseline!"
     );
     assert_eq!(rec_trap.local_verdict, ProveVerdict::Refuted);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Boss Round-3 P0-2: Capture-Avoiding Disjoint-Namespace Canonicalization &
+// Explicit Baseline Encoding Version
+// ============================================================================
+
+#[test]
+fn boss_r3_p0_2_quantifier_binder_named_like_param_encoding_must_block() {
+    let dir = temp_dir("boss-r3-p0-2-quant-capture");
+    let opts = strict_hybrid_cli_opts();
+
+    // Test Boss's exact counterexample with binder named `__zil_param_0`, PLUS adversarial
+    // binders literally matching the new namespaces `__zil_fp_0` and `__zil_qb_0`, PLUS a
+    // regular binder `i`. Every single one MUST keep `result == a` (`__zil_fp_0`) disjoint
+    // from `result == <binder>` (`__zil_qb_0`) and BLOCK the candidate returning 42!
+    for (tag, binder) in [
+        ("param_0", "__zil_param_0"),
+        ("fp_0", "__zil_fp_0"),
+        ("qb_0", "__zil_qb_0"),
+        ("regular_i", "i"),
+    ] {
+        let orig_src = format!(
+            r#"pub fn probe(a: i32) -> i32 {{
+    return 7;
+}}
+
+pub #spec probe {{
+    ensures exists {binder}: u8, result == 7 || result == a
+}}
+
+pub fn main() -> i32 {{
+    return probe(9);
+}}
+"#
+        );
+        let cand_src = format!(
+            r#"pub fn probe(a: i32) -> i32 {{
+    return 42;
+}}
+
+pub #spec probe {{
+    ensures exists {binder}: u8, result == 7 || result == {binder}
+}}
+
+pub fn main() -> i32 {{
+    return probe(9);
+}}
+"#
+        );
+
+        let (_, _, baseline) = prove_and_persist_baseline(
+            &dir,
+            &format!("orig_{tag}.zil"),
+            &orig_src,
+            &format!("r3-p0-2-{tag}-v2"),
+        );
+        assert_eq!(
+            baseline.binding_encoding_version,
+            ReleaseBaseline::CURRENT_BINDING_ENCODING_VERSION
+        );
+        let base_pc = baseline.required_obligations[0]
+            .public_contract
+            .as_ref()
+            .expect("baseline public_contract");
+        assert!(
+            base_pc
+                .ensures_clauses
+                .iter()
+                .any(|c| c.contains("__zil_qb_0") && c.contains("__zil_fp_0")),
+            "[{tag}] original ensures must bind quantifier to __zil_qb_0 and param `a` to __zil_fp_0: {:?}",
+            base_pc.ensures_clauses
+        );
+
+        let cand_path = dir.join(format!("cand_{tag}.zil"));
+        write_file(&cand_path, &cand_src);
+        let rep_cand = prove_path(&cand_path, &opts);
+        assert!(
+            rep_cand.is_proved(),
+            "[{tag}] candidate returning 42 proves locally with witness {binder}=42: verdict={:?} failures={:?}",
+            rep_cand.verdict(),
+            rep_cand.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        );
+        let proved_cand = rep_cand.proved.as_ref().expect("proved candidate");
+        let cand_baseline = ReleaseBaseline::from_proved_module(
+            proved_cand,
+            format!("r3-p0-2-{tag}-cand"),
+            64,
+            ProofPolicy::StrictHybrid,
+        );
+        assert_ne!(
+            baseline.required_obligations[0].proposition_fp,
+            cand_baseline.required_obligations[0].proposition_fp,
+            "[{tag}] original and candidate proposition_fp MUST NOT collide!"
+        );
+        let cand_pc = cand_baseline.required_obligations[0]
+            .public_contract
+            .as_ref()
+            .expect("candidate public_contract");
+        assert!(
+            cand_pc
+                .ensures_clauses
+                .iter()
+                .any(|c| c.contains("__zil_qb_0") && !c.contains("__zil_fp_0")),
+            "[{tag}] candidate ensures must reference bound __zil_qb_0, NOT param __zil_fp_0: {:?}",
+            cand_pc.ensures_clauses
+        );
+
+        let view_cand = CandidateReleaseView::from_proved_module(proved_cand, 64);
+        let rec = reconcile_release_set(&baseline, &view_cand, true);
+        assert!(
+            !rec.authorized,
+            "[{tag}] Boss P0-2 quantifier binder capture counterexample MUST BLOCK release!"
+        );
+        assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+        assert!(
+            rec.violations.iter().any(|v| matches!(
+                v,
+                ReleaseViolationKind::NeedsReview { .. }
+                    | ReleaseViolationKind::IncompatibleContract { .. }
+            )),
+            "[{tag}] expected NeedsReview or IncompatibleContract, got: {:?}",
+            rec.violations
+        );
+    }
+
+    // Benign alpha-renaming of BOTH function parameter (`a` -> `x`) AND quantifier binder
+    // (`i` -> `j`) preserves identical canonical clauses and MUST authorize!
+    let orig_alpha_src = r#"pub fn probe(a: i32) -> i32 {
+    return 7;
+}
+
+pub #spec probe {
+    ensures exists i: u8, result == 7 || result == a
+}
+
+pub fn main() -> i32 {
+    return probe(9);
+}
+"#;
+    let renamed_alpha_src = r#"pub fn probe(x: i32) -> i32 {
+    return 7;
+}
+
+pub #spec probe {
+    ensures exists j: u8, result == 7 || result == x
+}
+
+pub fn main() -> i32 {
+    return probe(9);
+}
+"#;
+    let (_, _, baseline_alpha) =
+        prove_and_persist_baseline(&dir, "alpha_orig.zil", orig_alpha_src, "r3-p0-2-alpha-v2");
+    let renamed_path = dir.join("alpha_renamed.zil");
+    write_file(&renamed_path, renamed_alpha_src);
+    let rep_renamed = prove_path(&renamed_path, &opts);
+    assert!(rep_renamed.is_proved());
+    let view_renamed =
+        CandidateReleaseView::from_proved_module(rep_renamed.proved.as_ref().unwrap(), 64);
+    let rec_alpha = reconcile_release_set(&baseline_alpha, &view_renamed, true);
+    assert!(
+        rec_alpha.authorized,
+        "benign param + quantifier binder alpha-renaming MUST authorize: {:?}",
+        rec_alpha.violations
+    );
+    assert!(rec_alpha.violations.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r3_p0_2_legacy_v1_baseline_reports_needs_review() {
+    let dir = temp_dir("boss-r3-p0-2-legacy-v1");
+    let opts = strict_hybrid_cli_opts();
+
+    let src = r#"pub fn next(a: i32, b: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return next(7, 0);
+}
+"#;
+    let path = dir.join("main.zil");
+    write_file(&path, src);
+    let rep = prove_path(&path, &opts);
+    assert!(rep.is_proved());
+    let proved = rep.proved.as_ref().expect("proved");
+    let view = CandidateReleaseView::from_proved_module(proved, 64);
+
+    // Construct a legacy v1 JSON baseline omitting `binding_encoding_version` and `target_visibility`,
+    // with raw parameter name `a` in `requires_clauses` and a valid v1 `baseline_sha256`!
+    let legacy_no_sha = r#"{
+        "schema_version": 1,
+        "baseline_id": "legacy-v1-audited",
+        "baseline_sha256": null,
+        "required_obligations": [{
+            "id": "spec_clause::next::no_trap",
+            "target": "next",
+            "block_visibility": "public",
+            "proposition_fp": "legacy_prop_fp",
+            "precondition_fp": "legacy_pre_fp",
+            "target_pointer_width": 64,
+            "min_policy": "strict-hybrid",
+            "allowed_assumptions": [],
+            "require_non_vacuous": true,
+            "public_contract": {
+                "target": "next",
+                "signature_fp": "spec_clause::no_trap::legacy_sig",
+                "requires_clauses": ["(a < 2147483647)"],
+                "ensures_clauses": [],
+                "env_requires": [],
+                "writes": [],
+                "exits": [],
+                "min_policy": "strict-hybrid",
+                "assumptions": [],
+                "model_domain_fp": "legacy_model",
+                "quantifier_shape_fp": "legacy_quant"
+            }
+        }]
+    }"#;
+    let mut parsed_legacy =
+        ReleaseBaseline::from_json(legacy_no_sha).expect("parse legacy v1 JSON");
+    assert_eq!(parsed_legacy.binding_encoding_version, 1);
+    let v1_sha = parsed_legacy.canonical_payload_sha256();
+    parsed_legacy.baseline_sha256 = Some(v1_sha.clone());
+    assert!(
+        parsed_legacy.verify_integrity().is_ok(),
+        "legacy v1 baseline integrity hash must verify cleanly"
+    );
+
+    // Re-serialize without `binding_encoding_version` (exact v1 disk format with real v1 hash).
+    let legacy_with_sha = legacy_no_sha.replace(
+        "\"baseline_sha256\": null",
+        &format!("\"baseline_sha256\": \"{v1_sha}\""),
+    );
+    let reloaded_legacy =
+        ReleaseBaseline::from_json(&legacy_with_sha).expect("reload v1 JSON with hash");
+    assert_eq!(reloaded_legacy.binding_encoding_version, 1);
+    assert!(reloaded_legacy.verify_integrity().is_ok());
+
+    let rec = reconcile_release_set(&reloaded_legacy, &view, true);
+    assert!(
+        !rec.authorized,
+        "legacy v1 baseline MUST NOT authorize without migration"
+    );
+    assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, reasons }
+                if id == "legacy-v1-audited"
+                    && reasons.iter().any(|r| r.contains("legacy binding_encoding_version=1"))
+        )),
+        "expected NeedsReview for legacy v1 baseline, got: {:?}",
+        rec.violations
+    );
+    assert!(
+        !rec.violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "legacy v1 baseline must NOT emit bogus IncompatibleContract: {:?}",
+        rec.violations
+    );
+    assert!(
+        !rec.violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::BaselineIntegrityFailed { .. })),
+        "untampered legacy v1 baseline must NOT emit BaselineIntegrityFailed: {:?}",
+        rec.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Boss Round-3 P0-3: Target Function Visibility (`pub fn` -> private `fn`)
+// ============================================================================
+
+#[test]
+fn boss_r3_p0_3_fn_visibility_public_to_private_blocks_release_and_breaks_external_client() {
+    let dir = temp_dir("boss-r3-p0-3-fn-vis");
+    let opts = strict_hybrid_cli_opts();
+
+    let api_path = dir.join("api.zil");
+    let client_path = dir.join("client.zil");
+    let client_src = r#"import api;
+
+pub fn main() -> i32 {
+    return api.pick(7, 42);
+}
+"#;
+    write_file(&client_path, client_src);
+
+    let build_and_run_client = |tag: &str| -> i32 {
+        let exe = dir.join(format!("client-{tag}{}", std::env::consts::EXE_SUFFIX));
+        let build_opts = CompileOptions {
+            stop_after: Stage::Build,
+            output: Some(exe.clone()),
+            ..CompileOptions::default()
+        };
+        let rep = CompilationSession::new().compile_path(&client_path, &build_opts);
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "[{tag}] client.zil must compile cleanly: {:?}",
+            rep.diagnostics
+        );
+        let out = Command::new(&exe)
+            .output()
+            .unwrap_or_else(|e| panic!("[{tag}] failed to execute {}: {e}", exe.display()));
+        out.status
+            .code()
+            .expect("client process exited with status code")
+    };
+
+    // 1. Original: `pub fn pick(a: i32, b: i32) -> i32` + `pub #spec pick`.
+    //    External client compiles & returns 7; baseline records both block & target Public;
+    //    fixed release baseline authorizes!
+    let orig_api = r#"pub fn pick(a: i32, b: i32) -> i32 {
+    return a;
+}
+
+pub #spec pick {
+    ensures result == a
+}
+"#;
+    let (_, baseline_path, baseline) =
+        prove_and_persist_baseline(&dir, "api.zil", orig_api, "r3-p0-3-api-v1");
+    assert_eq!(
+        baseline.required_obligations[0].block_visibility,
+        BlockVisibility::Public
+    );
+    assert_eq!(
+        baseline.required_obligations[0].target_visibility,
+        BlockVisibility::Public
+    );
+    assert_eq!(
+        baseline.required_obligations[0]
+            .public_contract
+            .as_ref()
+            .expect("public_contract")
+            .target_visibility,
+        BlockVisibility::Public
+    );
+    assert_eq!(build_and_run_client("orig"), 7);
+
+    let rep_orig = prove_path(&api_path, &opts);
+    assert!(rep_orig.is_proved());
+    let view_orig = CandidateReleaseView::from_proved_module(rep_orig.proved.as_ref().unwrap(), 64);
+    let rec_orig = reconcile_release_set(&baseline, &view_orig, true);
+    assert!(
+        rec_orig.authorized,
+        "unchanged pub fn + pub #spec MUST authorize: {:?}",
+        rec_orig.violations
+    );
+
+    // 2. Benign param rename `pub fn pick(x: i32, y: i32)` + `pub #spec pick`:
+    //    client compiles & returns 7; release gate authorizes!
+    let renamed_api = r#"pub fn pick(x: i32, y: i32) -> i32 {
+    return x;
+}
+
+pub #spec pick {
+    ensures result == x
+}
+"#;
+    write_file(&api_path, renamed_api);
+    assert_eq!(build_and_run_client("renamed"), 7);
+    let rep_renamed = prove_path(&api_path, &opts);
+    assert!(rep_renamed.is_proved());
+    let view_renamed =
+        CandidateReleaseView::from_proved_module(rep_renamed.proved.as_ref().unwrap(), 64);
+    let rec_renamed = reconcile_release_set(&baseline, &view_renamed, true);
+    assert!(
+        rec_renamed.authorized,
+        "benign param rename on pub fn + pub #spec MUST authorize: {:?}",
+        rec_renamed.violations
+    );
+
+    // 3. Remove `pub` from `#spec` ONLY (keeping `pub fn pick`):
+    //    client still compiles & returns 7, release gate BLOCKS with VisibilityReduced!
+    let spec_hidden_api = r#"pub fn pick(a: i32, b: i32) -> i32 {
+    return a;
+}
+
+#spec pick {
+    ensures result == a
+}
+"#;
+    write_file(&api_path, spec_hidden_api);
+    assert_eq!(build_and_run_client("spec-hidden"), 7);
+    let rep_spec_hidden = prove_path(&api_path, &opts);
+    assert!(rep_spec_hidden.is_proved());
+    let view_spec_hidden =
+        CandidateReleaseView::from_proved_module(rep_spec_hidden.proved.as_ref().unwrap(), 64);
+    let rec_spec_hidden = reconcile_release_set(&baseline, &view_spec_hidden, true);
+    assert!(!rec_spec_hidden.authorized);
+    assert_eq!(rec_spec_hidden.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_spec_hidden.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced {
+                required: BlockVisibility::Public,
+                actual: BlockVisibility::Private,
+                ..
+            }
+        )),
+        "expected VisibilityReduced when hiding #spec, got: {:?}",
+        rec_spec_hidden.violations
+    );
+
+    // 4. Boss's exact P0-3 counterexample: remove `pub` from `fn pick` ONLY while keeping
+    //    `pub #spec pick` unchanged!
+    //    - External client `client.zil` fails compilation with `E-VISIBILITY`!
+    //    - `api.zil` still proves locally (`Proved`)!
+    //    - Fixed release baseline BLOCKS with `TargetVisibilityReduced`!
+    let fn_private_api = r#"fn pick(a: i32, b: i32) -> i32 {
+    return a;
+}
+
+pub #spec pick {
+    ensures result == a
+}
+"#;
+    write_file(&api_path, fn_private_api);
+    let check_opts = CompileOptions {
+        stop_after: Stage::Verify,
+        ..CompileOptions::default()
+    };
+    let client_rep = CompilationSession::new().compile_path(&client_path, &check_opts);
+    assert_eq!(
+        client_rep.status,
+        ResultCategory::SafeReject,
+        "external client calling private `api.pick` MUST fail compilation: {:?}",
+        client_rep.diagnostics
+    );
+    assert!(
+        client_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E-VISIBILITY"),
+        "expected E-VISIBILITY diagnostic for private `api.pick`, got: {:?}",
+        client_rep.diagnostics
+    );
+
+    let rep_fn_priv = prove_path(&api_path, &opts);
+    assert!(
+        rep_fn_priv.is_proved(),
+        "private `fn pick` with `pub #spec pick` still proves locally: verdict={:?} failures={:?}",
+        rep_fn_priv.verdict(),
+        rep_fn_priv
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let view_fn_priv =
+        CandidateReleaseView::from_proved_module(rep_fn_priv.proved.as_ref().unwrap(), 64);
+    let rec_fn_priv = reconcile_release_set(&baseline, &view_fn_priv, true);
+    assert!(
+        !rec_fn_priv.authorized,
+        "Boss P0-3: narrowing `pub fn pick` -> private `fn pick` MUST BLOCK release!"
+    );
+    assert_eq!(rec_fn_priv.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_fn_priv.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::TargetVisibilityReduced {
+                target,
+                required: BlockVisibility::Public,
+                actual: BlockVisibility::Private,
+                ..
+            } if target == "pick"
+        )),
+        "expected TargetVisibilityReduced for `pick`, got: {:?}",
+        rec_fn_priv.violations
+    );
+
+    // Also verify baseline tampering (changing target_visibility public -> private in baseline JSON)
+    // is caught by `verify_baseline_unchanged`.
+    let reviewed_bytes = fs::read(&baseline_path).expect("read baseline");
+    let mut tampered = baseline.clone();
+    tampered.required_obligations[0].target_visibility = BlockVisibility::Private;
+    tampered = tampered.with_integrity_hash();
+    assert!(matches!(
+        verify_baseline_unchanged(&reviewed_bytes, &tampered.to_json().into_bytes()),
+        Err(ReleaseViolationKind::BaselineTampered { ref reason })
+            if reason.contains("downgraded target_visibility")
+    ));
+
+    // 5. Private `fn internal` + private `#spec internal`: proves locally (`Proved`) AND
+    //    private-to-private baseline stays authorized (`authorized == true`)!
+    let priv_src = r#"fn internal(a: i32) -> i32 {
+    return a;
+}
+
+#spec internal {
+    ensures result == a
+}
+
+pub fn main() -> i32 {
+    return internal(5);
+}
+"#;
+    let (priv_path, _, priv_baseline) =
+        prove_and_persist_baseline(&dir, "internal.zil", priv_src, "r3-p0-3-priv-v1");
+    assert_eq!(
+        priv_baseline.required_obligations[0].block_visibility,
+        BlockVisibility::Private
+    );
+    assert_eq!(
+        priv_baseline.required_obligations[0].target_visibility,
+        BlockVisibility::Private
+    );
+    let rep_priv = prove_path(&priv_path, &opts);
+    assert!(rep_priv.is_proved());
+    let view_priv = CandidateReleaseView::from_proved_module(rep_priv.proved.as_ref().unwrap(), 64);
+    let rec_priv = reconcile_release_set(&priv_baseline, &view_priv, true);
+    assert!(
+        rec_priv.authorized,
+        "private fn + private #spec matched against private baseline MUST stay authorized: {:?}",
+        rec_priv.violations
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
