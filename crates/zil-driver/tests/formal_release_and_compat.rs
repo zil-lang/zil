@@ -1060,3 +1060,63 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boss_release_gate_rem_guard_false_proof_must_be_refuted_and_blocked() {
+    let dir = temp_dir("boss-rem-guard-rel");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"pub fn f(x: i32) -> i32 {
+    return 42;
+}
+
+pub #spec f {
+    ensures result == 42
+}
+
+pub fn main() -> i32 {
+    return f(0);
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "branch_orig.zil", orig_src, "rem-guard-v1");
+
+    // Boss's exact P0 veto counterexample: at x == -2147483648, `x % (-1i32)` is NORMAL (0),
+    // so `f(-2147483648)` returns 7 != 42. Both strict proof AND fixed-baseline release gate
+    // MUST reject it!
+    let buggy_src = r#"pub fn f(x: i32) -> i32 {
+    if x == -2147483648 {
+        let r = x % (-1i32);
+        return 7;
+    }
+    return 42;
+}
+
+pub #spec f {
+    ensures result == 42
+}
+
+pub fn main() -> i32 {
+    return f(-2147483648);
+}
+"#;
+    let buggy_path = dir.join("branch_buggy.zil");
+    write_file(&buggy_path, buggy_src);
+    let rep_buggy = prove_path(&buggy_path, &opts);
+    assert_eq!(
+        rep_buggy.policy_verdict(),
+        Some(ProveVerdict::Refuted),
+        "Boss rem-guard counterexample MUST be Refuted under StrictHybrid, got policy_verdict={:?}",
+        rep_buggy.policy_verdict()
+    );
+    let proved_buggy = rep_buggy.proved.as_ref().expect("proved report for buggy");
+    let view_buggy = CandidateReleaseView::from_proved_module(proved_buggy, 64);
+    let rec_buggy = reconcile_release_set(&baseline, &view_buggy, true);
+    assert!(
+        !rec_buggy.authorized,
+        "Boss rem-guard counterexample MUST NEVER be authorized by fixed release baseline!"
+    );
+    assert_eq!(rec_buggy.local_verdict, ProveVerdict::Refuted);
+
+    let _ = fs::remove_dir_all(&dir);
+}

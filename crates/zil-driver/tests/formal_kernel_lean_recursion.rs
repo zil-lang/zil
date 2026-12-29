@@ -1408,6 +1408,12 @@ pub fn main() -> i64 { return 0; }
     );
     if lean_available {
         assert_eq!(
+            rep_right.verdict(),
+            Some(ProveVerdict::Proved),
+            "rem-right must achieve overall StrictLean Proved verdict: failures={:?}",
+            p_right.trust_ledger.failures
+        );
+        assert_eq!(
             p_right.trust_ledger.lean_checked_theorems.len(),
             2,
             "Lean 4.37.1 MUST prove BOTH no_trap and result == 0 for MIN % -1! failures={:?}, exported={:#?}",
@@ -1460,6 +1466,12 @@ pub fn main() -> i64 { return 0; }
         "expected no_trap Lean theorem for rem-safe"
     );
     if lean_available {
+        assert_eq!(
+            rep_safe.verdict(),
+            Some(ProveVerdict::Proved),
+            "rem-safe must achieve overall StrictLean Proved verdict: failures={:?}",
+            p_safe.trust_ledger.failures
+        );
         assert_eq!(
             p_safe.trust_ledger.lean_checked_theorems.len(),
             1,

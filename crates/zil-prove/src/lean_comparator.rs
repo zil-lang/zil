@@ -19,6 +19,7 @@
 
 use crate::expr::IntWidth;
 use crate::ledger::ProofRecord;
+use crate::numeric_ops::{BinOpNormalGuard, UnOpNormalGuard};
 use crate::reuse::{
     PROOF_CACHE_ABI_VERSION, PROOF_ENCODER_VERSION, PROOF_KERNEL_VERSION, ProofOrigin,
     ProofReuseCache, ProofReuseStats, normalize_pointer_width,
@@ -1210,21 +1211,6 @@ pub fn export_lean_module_with_width(
     Ok(exported)
 }
 
-fn ir_int_ty_to_width(it: IntTy) -> IntWidth {
-    match it {
-        IntTy::U8 => IntWidth::U8,
-        IntTy::I8 => IntWidth::I8,
-        IntTy::U16 => IntWidth::U16,
-        IntTy::I16 => IntWidth::I16,
-        IntTy::U32 => IntWidth::U32,
-        IntTy::I32 => IntWidth::I32,
-        IntTy::U64 => IntWidth::U64,
-        IntTy::I64 => IntWidth::I64,
-        IntTy::Usize => IntWidth::Usize,
-        IntTy::Isize => IntWidth::Isize,
-    }
-}
-
 fn ir_int_ty_name(it: IntTy) -> &'static str {
     match it {
         IntTy::U8 => "u8",
@@ -1391,26 +1377,15 @@ fn eval_pure_ir_paths_for_lean(
                                 expr: Box::new(inner),
                             },
                             IrUnOp::Neg => {
-                                if let Some(it) = operand_int_ty(operand, func, ir)
-                                    && let Some((lo, hi)) = ir_int_ty_to_width(it).bounds(pw)
-                                {
+                                if let Some(it) = operand_int_ty(operand, func, ir) {
                                     let neg = FormalExpr::Unary {
                                         op: FormalUnOp::Neg,
                                         expr: Box::new(inner.clone()),
                                     };
-                                    no_trap_conds.push(FormalExpr::Binary {
-                                        op: FormalBinOp::And,
-                                        lhs: Box::new(FormalExpr::Binary {
-                                            op: FormalBinOp::Le,
-                                            lhs: Box::new(FormalExpr::Int(lo)),
-                                            rhs: Box::new(neg.clone()),
-                                        }),
-                                        rhs: Box::new(FormalExpr::Binary {
-                                            op: FormalBinOp::Le,
-                                            lhs: Box::new(neg.clone()),
-                                            rhs: Box::new(FormalExpr::Int(hi)),
-                                        }),
-                                    });
+                                    if let Some(guard) = UnOpNormalGuard::for_int_unop(*op, it, pw)
+                                    {
+                                        no_trap_conds.extend(guard.encode_formal_expr(&inner));
+                                    }
                                     neg
                                 } else {
                                     visiting.remove(&bi);
@@ -1457,86 +1432,23 @@ fn eval_pure_ir_paths_for_lean(
                             lhs: Box::new(l.clone()),
                             rhs: Box::new(r.clone()),
                         };
-                        match op {
-                            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul => {
-                                let Some(it) = int_ty else {
-                                    visiting.remove(&bi);
-                                    return Err(
-                                        "non-integer arithmetic unsupported in Lean `#spec` export"
-                                            .to_owned(),
-                                    );
-                                };
-                                if let Some((lo, hi)) = ir_int_ty_to_width(it).bounds(pw) {
-                                    no_trap_conds.push(FormalExpr::Binary {
-                                        op: FormalBinOp::And,
-                                        lhs: Box::new(FormalExpr::Binary {
-                                            op: FormalBinOp::Le,
-                                            lhs: Box::new(FormalExpr::Int(lo)),
-                                            rhs: Box::new(res_expr.clone()),
-                                        }),
-                                        rhs: Box::new(FormalExpr::Binary {
-                                            op: FormalBinOp::Le,
-                                            lhs: Box::new(res_expr.clone()),
-                                            rhs: Box::new(FormalExpr::Int(hi)),
-                                        }),
-                                    });
-                                }
+                        if matches!(
+                            op,
+                            IrBinOp::Add
+                                | IrBinOp::Sub
+                                | IrBinOp::Mul
+                                | IrBinOp::Div
+                                | IrBinOp::Rem
+                        ) {
+                            let Some(it) = int_ty else {
+                                visiting.remove(&bi);
+                                return Err(format!(
+                                    "non-integer `{op:?}` unsupported in Lean `#spec` export"
+                                ));
+                            };
+                            if let Some(guard) = BinOpNormalGuard::for_int_binop(*op, it, pw) {
+                                no_trap_conds.extend(guard.encode_formal_expr(&l, &r, &res_expr));
                             }
-                            IrBinOp::Div => {
-                                let Some(it) = int_ty else {
-                                    visiting.remove(&bi);
-                                    return Err(
-                                        "non-integer div unsupported in Lean `#spec` export"
-                                            .to_owned(),
-                                    );
-                                };
-                                no_trap_conds.push(FormalExpr::Binary {
-                                    op: FormalBinOp::Ne,
-                                    lhs: Box::new(r.clone()),
-                                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
-                                });
-                                let w = ir_int_ty_to_width(it);
-                                if w.is_signed()
-                                    && let Some((lo, _)) = w.bounds(pw)
-                                {
-                                    // Signed MIN / -1 overflows and traps.
-                                    no_trap_conds.push(FormalExpr::Unary {
-                                        op: FormalUnOp::Not,
-                                        expr: Box::new(FormalExpr::Binary {
-                                            op: FormalBinOp::And,
-                                            lhs: Box::new(FormalExpr::Binary {
-                                                op: FormalBinOp::Eq,
-                                                lhs: Box::new(l),
-                                                rhs: Box::new(FormalExpr::Int(lo)),
-                                            }),
-                                            rhs: Box::new(FormalExpr::Binary {
-                                                op: FormalBinOp::Eq,
-                                                lhs: Box::new(r),
-                                                rhs: Box::new(FormalExpr::Int(
-                                                    FormalInt::from_i64(-1),
-                                                )),
-                                            }),
-                                        }),
-                                    });
-                                }
-                            }
-                            IrBinOp::Rem => {
-                                if int_ty.is_none() {
-                                    visiting.remove(&bi);
-                                    return Err(
-                                        "non-integer rem unsupported in Lean `#spec` export"
-                                            .to_owned(),
-                                    );
-                                }
-                                // Signed `MIN % -1` is NORMAL and equals `0` (`Int.tmod MIN (-1) = 0`);
-                                // ONLY remainder by zero traps!
-                                no_trap_conds.push(FormalExpr::Binary {
-                                    op: FormalBinOp::Ne,
-                                    lhs: Box::new(r),
-                                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
-                                });
-                            }
-                            _ => {}
                         }
                         res_expr
                     }

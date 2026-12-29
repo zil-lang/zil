@@ -17,6 +17,7 @@ use crate::reuse::normalize_pointer_width;
 use crate::smt::smt_wrap_int_for_width;
 use zil_base::numeric::{FloatValue, IntegerValue};
 use zil_ir::body::{BinOp, FloatTy, IntTy, UnOp};
+use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalUnOp};
 
 /// Exact mathematical range and width metadata for a ZIL machine integer type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +297,85 @@ impl BinOpNormalGuard {
             }
         }
     }
+
+    /// Encodes the normal-execution guard as `FormalExpr` conjuncts for downstream proof
+    /// exporters (e.g., Lean 4), sharing the exact same single source of truth as SMT.
+    pub fn encode_formal_expr(
+        self,
+        lhs: &FormalExpr,
+        rhs: &FormalExpr,
+        res_expr: &FormalExpr,
+    ) -> Vec<FormalExpr> {
+        match self {
+            Self::CheckedRange { range, .. } => {
+                let lo = FormalInt::from_signed_wide(range.min);
+                let hi = FormalInt::from_signed_wide(range.max);
+                vec![FormalExpr::Binary {
+                    op: FormalBinOp::And,
+                    lhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(FormalExpr::Int(lo)),
+                        rhs: Box::new(res_expr.clone()),
+                    }),
+                    rhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(res_expr.clone()),
+                        rhs: Box::new(FormalExpr::Int(hi)),
+                    }),
+                }]
+            }
+            Self::CheckedDiv { range } => {
+                let mut conds = vec![FormalExpr::Binary {
+                    op: FormalBinOp::Ne,
+                    lhs: Box::new(rhs.clone()),
+                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                }];
+                if range.signed {
+                    let lo = FormalInt::from_signed_wide(range.min);
+                    conds.push(FormalExpr::Unary {
+                        op: FormalUnOp::Not,
+                        expr: Box::new(FormalExpr::Binary {
+                            op: FormalBinOp::And,
+                            lhs: Box::new(FormalExpr::Binary {
+                                op: FormalBinOp::Eq,
+                                lhs: Box::new(lhs.clone()),
+                                rhs: Box::new(FormalExpr::Int(lo)),
+                            }),
+                            rhs: Box::new(FormalExpr::Binary {
+                                op: FormalBinOp::Eq,
+                                lhs: Box::new(rhs.clone()),
+                                rhs: Box::new(FormalExpr::Int(FormalInt::from_i64(-1))),
+                            }),
+                        }),
+                    });
+                }
+                conds
+            }
+            Self::CheckedRem { .. } => {
+                // ZIL §2.4: `MIN % -1 == 0` is NORMAL and NEVER traps; ONLY `rhs != 0` is required!
+                vec![FormalExpr::Binary {
+                    op: FormalBinOp::Ne,
+                    lhs: Box::new(rhs.clone()),
+                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                }]
+            }
+            Self::ShiftAmount { range, .. } => {
+                vec![FormalExpr::Binary {
+                    op: FormalBinOp::And,
+                    lhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                        rhs: Box::new(rhs.clone()),
+                    }),
+                    rhs: Box::new(FormalExpr::Binary {
+                        op: FormalBinOp::Lt,
+                        lhs: Box::new(rhs.clone()),
+                        rhs: Box::new(FormalExpr::Int(FormalInt::from_u64(u64::from(range.width)))),
+                    }),
+                }]
+            }
+        }
+    }
 }
 
 /// Structured normal-execution guard for checked unary operations.
@@ -325,6 +405,20 @@ impl UnOpNormalGuard {
             Self::CheckedNeg { range } => {
                 let (min_b, _) = range.smt_bounds();
                 format!("(not (= {operand} {min_b}))")
+            }
+        }
+    }
+
+    /// Encodes the unary normal-execution guard as `FormalExpr` conjuncts for Lean export.
+    pub fn encode_formal_expr(self, operand: &FormalExpr) -> Vec<FormalExpr> {
+        match self {
+            Self::CheckedNeg { range } => {
+                let lo = FormalInt::from_signed_wide(range.min);
+                vec![FormalExpr::Binary {
+                    op: FormalBinOp::Ne,
+                    lhs: Box::new(operand.clone()),
+                    rhs: Box::new(FormalExpr::Int(lo)),
+                }]
             }
         }
     }
