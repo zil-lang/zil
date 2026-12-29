@@ -25,6 +25,13 @@ const NUMERIC_HARNESS_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 int32_t __zil_case_id(void) {
     const char *s = getenv("ZIL_CASE");
@@ -101,6 +108,19 @@ void __zil_out_hex64(uint64_t v) {
 void __zil_out_bool(int32_t b) {
     printf("B=%d\n", b ? 1 : 0);
     fflush(stdout);
+}
+
+void __zil_neg_exit42(void) {
+    exit(42);
+}
+
+void __zil_neg_hw_div0(void) {
+#ifdef _WIN32
+    RaiseException(0xC0000094u, EXCEPTION_NONCONTINUABLE, 0, NULL);
+#else
+    raise(SIGFPE);
+    _exit(136);
+#endif
 }
 "#;
 
@@ -290,43 +310,82 @@ fn assert_exited_ok(outcome: &NativeOutcome, expected_stdout: &str, ctx: &str) {
     );
 }
 
+/// Exact Windows MSVC UCRT `abort()` termination codes:
+/// - `3`: UCRT `abort()` `_exit(3)`
+/// - `0xC000_0409` (`-1073740791`): `STATUS_STACK_BUFFER_OVERRUN` / `__fastfail(FAST_FAIL_FATAL_APP_EXIT)`
+/// - `0x4000_0015` (`1073741845`): `STATUS_FATAL_APP_EXIT`
+///
+/// None of these overlap with normal exit codes (`0`, `1`, `42`, `99`) or hardware CPU fault
+/// status codes (`0xC0000094` `STATUS_INTEGER_DIVIDE_BY_ZERO`, `0xC0000095`
+/// `STATUS_INTEGER_OVERFLOW`, `0xC0000005` `STATUS_ACCESS_VIOLATION`, `0xC000001D`
+/// `STATUS_ILLEGAL_INSTRUCTION`, `0xC0000096` `STATUS_PRIVILEGED_INSTRUCTION`).
+const WINDOWS_ABORT_EXIT_CODES: [i32; 3] = [3, 0xC000_0409u32 as i32, 0x4000_0015u32 as i32];
+
+fn is_valid_windows_abort_exit_code(code: i32) -> bool {
+    WINDOWS_ABORT_EXIT_CODES.contains(&code)
+}
+
+fn validate_trapped_abort_for_platform(
+    outcome: &NativeOutcome,
+    expected_stdout: &str,
+    ctx: &str,
+    is_windows: bool,
+) -> Result<(), String> {
+    if expected_stdout.is_empty() {
+        return Err(format!(
+            "trap assertion must verify a non-empty pre-trap marker for {ctx}"
+        ));
+    }
+    if outcome.success {
+        return Err(format!(
+            "expected runtime abort trap for {ctx}, but process exited cleanly: {outcome:?}"
+        ));
+    }
+    if is_windows {
+        if !outcome.code.is_some_and(is_valid_windows_abort_exit_code) {
+            let code_desc = outcome
+                .code
+                .map(|c| format!("0x{:08X} ({c})", c as u32))
+                .unwrap_or_else(|| "None".to_string());
+            return Err(format!(
+                "expected Windows UCRT abort() exit code (3, 0xC0000409, or 0x40000015) for {ctx}, got code={code_desc} ({outcome:?})"
+            ));
+        }
+    } else if outcome.signal != Some(6) {
+        return Err(format!("expected SIGABRT (6) for {ctx}, got {outcome:?}"));
+    }
+    if outcome.stdout != expected_stdout {
+        return Err(format!(
+            "expected pre-trap stdout {expected_stdout:?} (without post-trap marker) for {ctx}, got {outcome:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn format_observed_trap_code(outcome: &NativeOutcome) -> String {
+    if cfg!(windows) {
+        match outcome.code {
+            Some(c) => format!("0x{:08X}({c})", c as u32),
+            None => "code=None".to_string(),
+        }
+    } else {
+        match outcome.signal {
+            Some(6) => "SIGABRT(6)".to_string(),
+            Some(sig) => format!("SIG({sig})"),
+            None => match outcome.code {
+                Some(c) => format!("code={c}"),
+                None => "code=None".to_string(),
+            },
+        }
+    }
+}
+
 fn assert_trapped_abort(outcome: &NativeOutcome, expected_stdout: &str, ctx: &str) {
-    assert!(
-        !expected_stdout.is_empty(),
-        "trap assertion must verify a non-empty pre-trap marker for {ctx}"
-    );
-    assert!(
-        !outcome.success,
-        "expected runtime abort trap for {ctx}, but process exited cleanly: {outcome:?}"
-    );
-    #[cfg(unix)]
+    if let Err(err) =
+        validate_trapped_abort_for_platform(outcome, expected_stdout, ctx, cfg!(windows))
     {
-        assert_eq!(
-            outcome.signal,
-            Some(6), // SIGABRT
-            "expected SIGABRT (6) for {ctx}, got {outcome:?}"
-        );
+        panic!("{err}");
     }
-    #[cfg(windows)]
-    {
-        // Windows UCRT `abort()` terminates abnormally with a non-zero status code
-        // (typically 3, STATUS_STACK_BUFFER_OVERRUN 0xC0000409, or STATUS_ILLEGAL_INSTRUCTION 0xC000001D).
-        assert!(
-            matches!(outcome.code, Some(c) if c != 0 && c != 99),
-            "expected abnormal non-zero abort exit on Windows for {ctx}, got {outcome:?}"
-        );
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        assert!(
-            outcome.code != Some(0),
-            "expected abnormal trap exit for {ctx}, got {outcome:?}"
-        );
-    }
-    assert_eq!(
-        outcome.stdout, expected_stdout,
-        "expected pre-trap stdout {expected_stdout:?} (without post-trap marker) for {ctx}, got {outcome:?}"
-    );
 }
 
 // ============================================================================
@@ -1974,6 +2033,7 @@ fn numeric_shared_ct_interp_native_correspondence_matrix() {
         CodegenOptions { units: 1, jobs: 1 },
     );
     let mut native_trap_counts: Vec<(&'static str, usize)> = Vec::new();
+    let mut observed_trap_codes = std::collections::BTreeSet::new();
     for bin in &trap_bins {
         let mut bin_traps = 0usize;
         for (idx, case) in trap_cases.iter().enumerate() {
@@ -1986,6 +2046,7 @@ fn numeric_shared_ct_interp_native_correspondence_matrix() {
                     case.name, case.expr, bin.label
                 ),
             );
+            observed_trap_codes.insert(format_observed_trap_code(&outcome));
             bin_traps += 1;
         }
         native_trap_counts.push((bin.label, bin_traps));
@@ -2001,6 +2062,10 @@ fn numeric_shared_ct_interp_native_correspondence_matrix() {
     assert_eq!(interp_value_count + interp_trap_count, total_cases);
     assert_eq!(native_value_counts.len(), dual_configs().len());
     assert_eq!(native_trap_counts.len(), dual_configs().len());
+    assert!(
+        !observed_trap_codes.is_empty(),
+        "must observe at least one runtime trap exit code/signal"
+    );
     for ((lbl_v, nv), (lbl_t, nt)) in native_value_counts.iter().zip(native_trap_counts.iter()) {
         assert_eq!(lbl_v, lbl_t);
         assert_eq!(*nv, value_cases.len());
@@ -2013,8 +2078,9 @@ fn numeric_shared_ct_interp_native_correspondence_matrix() {
         .zip(native_trap_counts.iter())
         .map(|((lbl, nv), (_, nt))| format!("{lbl}={}+{}={}", nv, nt, nv + nt))
         .collect();
+    let trap_codes: Vec<String> = observed_trap_codes.into_iter().collect();
     println!(
-        "[numeric-shared-matrix] total={} (values={}, traps={}) | ct={}+{}={} | interp={}+{}={} | native=[{}]",
+        "[numeric-shared-matrix] total={} (values={}, traps={}) | ct={}+{}={} | interp={}+{}={} | native=[{}] | trap_codes=[{}]",
         total_cases,
         value_cases.len(),
         trap_cases.len(),
@@ -2025,6 +2091,7 @@ fn numeric_shared_ct_interp_native_correspondence_matrix() {
         interp_trap_count,
         interp_value_count + interp_trap_count,
         native_summary.join(", "),
+        trap_codes.join(", "),
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2850,6 +2917,262 @@ fn numeric_compile_time_diagnostics_reject_invalid_ops() {
         assert!(
             !report.diagnostics.is_empty(),
             "CT failure for `{name}` must produce a diagnostic"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn numeric_trap_criterion_rejects_normal_exit_and_hardware_div0_negative_controls() {
+    // 1. Unit positive controls (Windows UCRT abort() codes and Unix SIGABRT).
+    for win_abort_code in [3, 0xC000_0409u32 as i32, 0x4000_0015u32 as i32] {
+        assert!(
+            is_valid_windows_abort_exit_code(win_abort_code),
+            "expected Windows UCRT abort code 0x{:08X} ({win_abort_code}) to be accepted",
+            win_abort_code as u32
+        );
+        let outcome = NativeOutcome {
+            success: false,
+            code: Some(win_abort_code),
+            signal: None,
+            stdout: "M=1\n".to_string(),
+        };
+        assert!(
+            validate_trapped_abort_for_platform(&outcome, "M=1\n", "win positive control", true)
+                .is_ok(),
+            "expected Ok(()) for Windows abort code 0x{:08X}",
+            win_abort_code as u32
+        );
+    }
+
+    let unix_sigabrt = NativeOutcome {
+        success: false,
+        code: None,
+        signal: Some(6),
+        stdout: "M=1\n".to_string(),
+    };
+    assert!(
+        validate_trapped_abort_for_platform(&unix_sigabrt, "M=1\n", "unix SIGABRT positive", false)
+            .is_ok()
+    );
+
+    // 2. Unit negative controls: normal exits and hardware CPU fault codes MUST be rejected.
+    let rejected_win_codes: [(&str, i32); 9] = [
+        ("exit(0)", 0),
+        ("exit(1)", 1),
+        ("exit(42)", 42),
+        ("exit(99)", 99),
+        ("STATUS_INTEGER_DIVIDE_BY_ZERO", 0xC000_0094u32 as i32),
+        ("STATUS_INTEGER_OVERFLOW", 0xC000_0095u32 as i32),
+        ("STATUS_ACCESS_VIOLATION", 0xC000_0005u32 as i32),
+        ("STATUS_ILLEGAL_INSTRUCTION", 0xC000_001Du32 as i32),
+        ("STATUS_PRIVILEGED_INSTRUCTION", 0xC000_0096u32 as i32),
+    ];
+    for (label, code) in rejected_win_codes {
+        assert!(
+            !is_valid_windows_abort_exit_code(code),
+            "Windows abort criterion MUST reject {label} (0x{:08X})",
+            code as u32
+        );
+        let outcome = NativeOutcome {
+            success: code == 0,
+            code: Some(code),
+            signal: None,
+            stdout: "M=1\n".to_string(),
+        };
+        assert!(
+            validate_trapped_abort_for_platform(&outcome, "M=1\n", label, true).is_err(),
+            "Windows trap validator MUST reject {label}"
+        );
+        assert!(
+            validate_trapped_abort_for_platform(&outcome, "M=1\n", label, false).is_err(),
+            "Unix trap validator MUST reject non-SIGABRT {label}"
+        );
+    }
+
+    // Windows None exit code MUST be rejected.
+    let win_none_code = NativeOutcome {
+        success: false,
+        code: None,
+        signal: None,
+        stdout: "M=1\n".to_string(),
+    };
+    assert!(
+        validate_trapped_abort_for_platform(&win_none_code, "M=1\n", "win code=None", true)
+            .is_err()
+    );
+
+    // Unix hardware fault signals (SIGFPE=8, SIGSEGV=11, SIGILL=4) MUST be rejected.
+    for (label, sig) in [("SIGFPE", 8), ("SIGSEGV", 11), ("SIGILL", 4)] {
+        let outcome = NativeOutcome {
+            success: false,
+            code: None,
+            signal: Some(sig),
+            stdout: "M=1\n".to_string(),
+        };
+        assert!(
+            validate_trapped_abort_for_platform(&outcome, "M=1\n", label, false).is_err(),
+            "Unix trap validator MUST reject {label} ({sig})"
+        );
+    }
+
+    // Missing marker, extra post-trap marker, and empty expected marker MUST be rejected.
+    for is_windows in [true, false] {
+        let valid_status = |stdout: &str| NativeOutcome {
+            success: false,
+            code: if is_windows { Some(3) } else { None },
+            signal: if is_windows { None } else { Some(6) },
+            stdout: stdout.to_string(),
+        };
+        assert!(
+            validate_trapped_abort_for_platform(
+                &valid_status(""),
+                "M=1\n",
+                "missing pre-trap marker",
+                is_windows,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trapped_abort_for_platform(
+                &valid_status("M=1\nM=2\n"),
+                "M=1\n",
+                "extra post-trap marker",
+                is_windows,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trapped_abort_for_platform(
+                &valid_status("M=1\n"),
+                "",
+                "empty expected marker",
+                is_windows,
+            )
+            .is_err()
+        );
+    }
+
+    // 3. Real compiled executable negative controls across all dual_configs() (Clang + LLVM API, O0/O2).
+    let dir = temp_dir("trap_neg_controls");
+    let src = format!(
+        r#"{HARNESS_EXTERN_DECLS}
+extern "C" fn __zil_neg_exit42();
+extern "C" fn __zil_neg_hw_div0();
+
+fn zil_neg_exit42() {{ trust {{ __zil_neg_exit42(); }} }}
+fn zil_neg_hw_div0() {{ trust {{ __zil_neg_hw_div0(); }} }}
+
+pub fn main() -> i32 {{
+    let cid = zil_case_id();
+    if cid == 0 {{
+        let i32_max = i32(zil_arg_i64(0));
+        zil_mark(1);
+        let _ = i32_max + 1i32;
+        zil_mark(2);
+        return 0;
+    }} else if cid == 1 {{
+        zil_mark(1);
+        zil_neg_exit42();
+        zil_mark(2);
+        return 0;
+    }} else if cid == 2 {{
+        zil_mark(1);
+        zil_neg_hw_div0();
+        zil_mark(2);
+        return 0;
+    }}
+    return 99;
+}}
+"#
+    );
+
+    let binaries = build_dual_binaries(
+        &dir,
+        "trap_neg_controls",
+        &src,
+        true,
+        CodegenOptions { units: 1, jobs: 1 },
+    );
+    assert_eq!(binaries.len(), dual_configs().len());
+
+    for bin in &binaries {
+        // Case 0 (positive control): checked overflow abort() MUST pass validation.
+        let pos = run_case(&bin.exe, 0, Some("2147483647"), None);
+        let pos_res = validate_trapped_abort_for_platform(
+            &pos,
+            "M=1\n",
+            &format!("positive overflow abort on {}", bin.label),
+            cfg!(windows),
+        );
+        assert!(
+            pos_res.is_ok(),
+            "positive overflow control MUST pass on {}: {pos_res:?} ({pos:?})",
+            bin.label
+        );
+
+        // Case 1 (negative control 1): normal exit(42) after M=1 MUST be rejected!
+        let neg_exit42 = run_case(&bin.exe, 1, None, None);
+        assert_eq!(
+            neg_exit42.stdout, "M=1\n",
+            "exit(42) negative control must emit M=1 before exiting on {}",
+            bin.label
+        );
+        assert_eq!(
+            neg_exit42.code,
+            Some(42),
+            "exit(42) negative control must exit with code 42 on {}",
+            bin.label
+        );
+        let neg_exit42_res = validate_trapped_abort_for_platform(
+            &neg_exit42,
+            "M=1\n",
+            &format!("negative control exit(42) on {}", bin.label),
+            cfg!(windows),
+        );
+        assert!(
+            neg_exit42_res.is_err(),
+            "trap validator MUST reject real exit(42) on {}, got Ok(()) for {neg_exit42:?}",
+            bin.label
+        );
+
+        // Case 2 (negative control 2): hardware divide-by-zero fault after M=1 MUST be rejected!
+        let neg_hw_div0 = run_case(&bin.exe, 2, None, None);
+        assert_eq!(
+            neg_hw_div0.stdout, "M=1\n",
+            "hw_div0 negative control must emit M=1 before faulting on {}",
+            bin.label
+        );
+        assert!(
+            !neg_hw_div0.success,
+            "hw_div0 negative control must terminate abnormally on {}",
+            bin.label
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            neg_hw_div0.signal,
+            Some(8),
+            "Unix hw_div0 negative control must raise SIGFPE (8) on {}, got {neg_hw_div0:?}",
+            bin.label
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            neg_hw_div0.code,
+            Some(0xC000_0094u32 as i32),
+            "Windows hw_div0 negative control must exit with STATUS_INTEGER_DIVIDE_BY_ZERO (0xC0000094) on {}, got {neg_hw_div0:?}",
+            bin.label
+        );
+        let neg_hw_div0_res = validate_trapped_abort_for_platform(
+            &neg_hw_div0,
+            "M=1\n",
+            &format!("negative control hw_div0 on {}", bin.label),
+            cfg!(windows),
+        );
+        assert!(
+            neg_hw_div0_res.is_err(),
+            "trap validator MUST reject real hardware div0 fault on {}, got Ok(()) for {neg_hw_div0:?}",
+            bin.label
         );
     }
 
