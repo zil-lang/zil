@@ -63,7 +63,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         {
             (ok_ty, val_expr, rhs)
         } else if self.types.can_unify(rt, ok_ty) {
-            let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+            let rhs = self.coerce_value_with(
+                rhs,
+                ok_ty,
+                rhs_ast.span,
+                ExpectedOrigin::FallbackValue {
+                    lhs_span: Some(lhs_ast.span),
+                },
+            );
             (ok_ty, val_expr, rhs)
         } else if let TyData::Adt {
             adt: AdtRef(0),
@@ -133,11 +140,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 (rt, wrapped, rhs)
             } else {
-                let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+                let rhs = self.coerce_value_with(
+                    rhs,
+                    ok_ty,
+                    rhs_ast.span,
+                    ExpectedOrigin::FallbackValue {
+                        lhs_span: Some(lhs_ast.span),
+                    },
+                );
                 (ok_ty, val_expr, rhs)
             }
         } else {
-            let rhs = self.coerce_value(rhs, ok_ty, rhs_ast.span);
+            let rhs = self.coerce_value_with(
+                rhs,
+                ok_ty,
+                rhs_ast.span,
+                ExpectedOrigin::FallbackValue {
+                    lhs_span: Some(lhs_ast.span),
+                },
+            );
             (ok_ty, val_expr, rhs)
         };
         let (ok_pat, else_pat) = match lhs_kind {

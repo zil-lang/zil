@@ -722,12 +722,45 @@ pub(super) fn resolve_type_full_ext(
                 }
                 Some(
                     ItemRef::Fn(_) | ItemRef::Foreign(_) | ItemRef::Trait(_) | ItemRef::Const(_),
-                )
-                | None => Err(diag::error(
+                ) => Err(diag::error(
                     diag::NAME_UNRESOLVED,
                     t.span,
-                    format!("unknown type `{}`", path.join(".")),
-                )),
+                    format!("`{}` is not a type", path.join(".")),
+                )
+                .with_reason("not_a_type")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause)),
+                None => {
+                    if let Some(private_item) =
+                        lookup_private_item_in(modules, mod_by_path, from, path)
+                    {
+                        let kind = match private_item {
+                            ItemRef::Adt(_) => "type",
+                            ItemRef::TypeAlias(_, _) => "type alias",
+                            ItemRef::Trait(_) => "trait",
+                            ItemRef::Fn(_) => "function",
+                            ItemRef::Foreign(_) => "extern function",
+                            ItemRef::Const(_) => "constant",
+                        };
+                        return Err(diag::error(
+                            "E-VISIBILITY",
+                            t.span,
+                            format!("{kind} `{}` is private", path.join(".")),
+                        )
+                        .with_reason("private_item")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+                        .with_note(format!(
+                            "mark `{}` as `pub` in its defining module to access it here",
+                            path.last().map(String::as_str).unwrap_or("")
+                        )));
+                    }
+                    Err(diag::error(
+                        diag::NAME_UNRESOLVED,
+                        t.span,
+                        format!("unknown type `{}`", path.join(".")),
+                    )
+                    .with_reason("unknown_type")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause))
+                }
             }
         }
         ast::TypeKind::Tuple(items) => {

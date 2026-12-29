@@ -689,8 +689,11 @@ fn main() -> i32 { return helper.secret(); }"#,
     )
     .unwrap_err();
     assert!(
-        err.iter().any(|d| d.code == "E-NAME-UNRESOLVED"),
-        "expected E-NAME-UNRESOLVED, got {err:?}"
+        err.iter().any(|d| d.code == "E-VISIBILITY"
+            && d.related
+                .iter()
+                .any(|r| r.role == zil_base::DiagnosticRole::DefinedHere)),
+        "expected E-VISIBILITY with DefinedHere, got {err:?}"
     );
 }
 

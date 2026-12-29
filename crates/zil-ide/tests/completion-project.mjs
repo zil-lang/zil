@@ -118,7 +118,8 @@ test((mode ? 'control ' : 'completion ') + 'module exports follow unsaved edits 
     s.change(main, 3, [{range: range(edit.range.start, names[3].length), text: 'hidden'}])
     assert.equal((await verify(s, 7)).status, 'SafeReject')
     await s.wait(() => s.published.some(p => p.version === 3 && p.file === main
-      && p.diagnostics.some(d => d.code === 'E-NAME-UNRESOLVED')), 'non-exported function')
+      && p.diagnostics.some(d => d.code === 'E-VISIBILITY'
+        && (d.relatedInformation || []).some(r => r.location?.uri === s.uri(model)))), 'non-exported function')
     s.change(model, 2, 'pub ' + moduleText(names[3]))
     assert.equal((await verify(s, 8)).status, 'Success')
   }, [main])

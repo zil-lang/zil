@@ -493,7 +493,10 @@ pub(crate) fn format_violation(
         ),
     };
 
-    let mut diag = Diagnostic::error(Phase::Analyze, "E-SAFETY-SOLVE", primary_span, message);
+    let mut diag = Diagnostic::error(Phase::Analyze, "E-SAFETY-SOLVE", primary_span, message)
+        .with_rule(rule)
+        .with_reason(rule.replace('-', "_"))
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
     diag.notes.push(format!("rule: {rule}"));
     if let Some(origin) = origin_note {
         diag.notes.push(origin);

@@ -170,6 +170,78 @@ pub struct FnCx<'c, 'a, 'e> {
     /// so incomplete or unknown member accesses (`p.`, `p.va`, `p.re()`, `make().`) still
     /// retain the compiler-inferred receiver `Ty`. Always `None` during ordinary compilation.
     tolerant_member_receivers: Option<HashMap<Span, Ty>>,
+    /// Type inference variables that unified/coerced against `TyData::Error` due to an
+    /// earlier error in this function; maps each poisoned variable to the root-cause span
+    /// so downstream `E-TYPE-INFERENCE` diagnostics are classified as `DiagnosticOrigin::Derived`.
+    poisoned_vars: HashMap<crate::ty::VarId, Span>,
+}
+
+/// Explicit, zero-allocation provenance for an expected type at a coercion site.
+/// Constructed on every coercion site with copyable IDs/spans only; formatting
+/// and diagnostic enrichment happen strictly on the cold error path.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExpectedOrigin {
+    Unknown,
+    FunctionReturn {
+        ret_span: Option<Span>,
+    },
+    ClosureReturn {
+        ret_span: Option<Span>,
+    },
+    CallArg {
+        callee: FnRef,
+        param_idx: u32,
+        arg_pos: u32,
+        is_receiver: bool,
+    },
+    ForeignArg {
+        callee: ForeignRef,
+        param_idx: u32,
+    },
+    TraitMethodArg {
+        trait_ref: crate::ty::TraitRef,
+        method_idx: u32,
+        param_idx: u32,
+    },
+    IndirectCallArg {
+        param_idx: u32,
+    },
+    LocalAnnotation {
+        type_span: Span,
+    },
+    AssignTarget {
+        target_span: Span,
+        target_is_borrow: bool,
+    },
+    StructField {
+        adt: AdtRef,
+        variant: u32,
+        field_idx: u32,
+    },
+    VariantArg {
+        adt: AdtRef,
+        variant: u32,
+        field_idx: u32,
+    },
+    Condition {
+        kind: &'static str,
+    },
+    IfElseBranch {
+        then_span: Span,
+    },
+    MatchArm {
+        first_arm_span: Span,
+    },
+    BreakValue {
+        prev_span: Option<Span>,
+    },
+    ArrayElement {
+        first_span: Option<Span>,
+    },
+    UnitContext,
+    FallbackValue {
+        lhs_span: Option<Span>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +258,7 @@ pub(super) struct BreakTarget {
     pub(super) kind: BreakTargetKind,
     pub(super) expected: Option<Ty>,
     pub(super) break_ty: Option<Ty>,
+    pub(super) break_span: Option<Span>,
     pub(super) has_break: bool,
 }
 
@@ -196,6 +269,7 @@ impl BreakTarget {
             kind: BreakTargetKind::Loop,
             expected,
             break_ty: None,
+            break_span: None,
             has_break: false,
         }
     }
@@ -205,6 +279,7 @@ impl BreakTarget {
             kind: BreakTargetKind::WhileOrFor,
             expected: None,
             break_ty: Some(unit),
+            break_span: None,
             has_break: false,
         }
     }
@@ -218,6 +293,7 @@ impl BreakTarget {
             },
             expected,
             break_ty: None,
+            break_span: None,
             has_break: false,
         }
     }
@@ -364,6 +440,7 @@ fn infer_fn_inner<'a>(
         go_parent_frames: Vec::new(),
         array_repeat_copy_checks: Vec::new(),
         tolerant_member_receivers: capture_receivers.then(HashMap::new),
+        poisoned_vars: HashMap::new(),
     };
     let mut params = Vec::new();
     for p in &decl.params {
@@ -429,7 +506,13 @@ fn infer_fn_inner<'a>(
             }
             let value = cx.infer_expected(e, decl.result);
             cx.override_target_scope = saved_override;
-            let value = cx.coerce_value(value, decl.result, e.span);
+            let ret_span = decl.ast.return_type.as_ref().map(|r| r.span);
+            let value = cx.coerce_value_with(
+                value,
+                decl.result,
+                e.span,
+                ExpectedOrigin::FunctionReturn { ret_span },
+            );
             let span = e.span;
             let ty = cx.types.never();
             Expr {
@@ -452,24 +535,32 @@ fn infer_fn_inner<'a>(
     }
     let unit = cx.types.unit();
     if !cx.types.is_never(body.ty) && decl.result != unit {
-        cx.diags.push(diag::error(
-            diag::MISSING_RETURN,
-            decl.ast.span,
-            format!("`{}` can finish without returning a value", decl.name),
-        ));
+        cx.diags.push(
+            diag::error(
+                diag::MISSING_RETURN,
+                decl.ast.span,
+                format!("`{}` can finish without returning a value", decl.name),
+            )
+            .with_reason("missing_return")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+        );
     }
     if matches!(cx.types.data(decl.result), TyData::OpaqueReturn { .. })
         && cx.opaque_return_ty.is_none()
         && cx.diags.len() == errors_before
     {
-        cx.diags.push(diag::error(
-            diag::TYPE_INFERENCE,
-            decl.ast.span,
-            format!(
-                "opaque return type `#Trait` on `{}` requires at least one concrete return value",
-                decl.name
-            ),
-        ));
+        cx.diags.push(
+            diag::error(
+                diag::TYPE_INFERENCE,
+                decl.ast.span,
+                format!(
+                    "opaque return type `#Trait` on `{}` requires at least one concrete return value",
+                    decl.name
+                ),
+            )
+            .with_reason("opaque_return_unconstrained")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+        );
     }
     let explicit_scope_overrides = cx.explicit_scope_overrides;
     let array_repeat_copy_checks = std::mem::take(&mut cx.array_repeat_copy_checks);
@@ -521,11 +612,15 @@ fn infer_fn_inner<'a>(
         if !matches!(types.data(resolved), TyData::Error | TyData::Var(_))
             && !items.is_copy_in_env(resolved, &decl.generics, types)
         {
-            diags.push(diag::error(
-                diag::TYPE_MISMATCH,
-                sp,
-                "array repeat literal `[v; N]` requires a `Copy` element type",
-            ));
+            diags.push(
+                diag::error(
+                    diag::TYPE_MISMATCH,
+                    sp,
+                    "array repeat literal `[v; N]` requires a `Copy` element type",
+                )
+                .with_reason("array_repeat_requires_copy")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause),
+            );
         }
     }
     if diags.len() == errors_before {
@@ -587,8 +682,247 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .find_map(|s| s.iter().rev().find(|(n, _)| n == name).map(|(_, l)| *l))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn default_reason_for_code(code: &str) -> Option<&'static str> {
+        match code {
+            diag::NAME_UNRESOLVED => Some("unknown_name"),
+            diag::NAME_DUPLICATE => Some("duplicate_name"),
+            diag::TYPE_MISMATCH => Some("type_mismatch"),
+            diag::TYPE_INFERENCE => Some("unresolved_type_var"),
+            diag::TYPE_ARGUMENT => Some("type_argument_arity"),
+            diag::GENERIC_BOUND => Some("unsatisfied_bound"),
+            diag::CALL_ARITY => Some("call_arity"),
+            diag::PIPE_NOT_UNARY => Some("pipe_not_unary"),
+            diag::LITERAL_RANGE => Some("literal_out_of_range"),
+            diag::FLOAT_LITERAL => Some("invalid_float_literal"),
+            diag::NUMERIC_CONVERSION => Some("invalid_numeric_conversion"),
+            diag::OPERATOR_TYPE => Some("operator_type"),
+            diag::UNKNOWN_FIELD => Some("unknown_member"),
+            diag::RECORD_MISSING_FIELD => Some("missing_struct_fields"),
+            diag::RECORD_DUPLICATE_FIELD => Some("duplicate_struct_field"),
+            diag::RECORD_UNKNOWN_FIELD => Some("unknown_struct_field"),
+            diag::ENUM_VARIANT => Some("unknown_variant"),
+            diag::ENUM_ARITY => Some("enum_variant_arity"),
+            diag::MATCH_ARITY => Some("match_pattern_arity"),
+            diag::MATCH_NONEXHAUSTIVE => Some("missing_match_arms"),
+            diag::PATTERN_REFUTABLE => Some("refutable_pattern"),
+            diag::ASSIGN_IMMUTABLE => Some("assign_immutable"),
+            diag::ASSIGN_TARGET => Some("not_a_place"),
+            diag::MISSING_RETURN => Some("missing_return"),
+            diag::LOOP_CONTROL => Some("invalid_loop_control"),
+            diag::ARRAY_LENGTH => Some("invalid_array_length"),
+            diag::FFI_DECLARATION => Some("invalid_ffi_declaration"),
+            diag::FFI_UNSAFE => Some("ffi_requires_trust"),
+            diag::TRUST_REQUIRED => Some("trust_required"),
+            diag::DROP_BINDING => Some("invalid_drop_binding"),
+            diag::DROP_DUPLICATE => Some("duplicate_drop"),
+            diag::DROP_SIGNATURE => Some("invalid_drop_signature"),
+            diag::RESOURCE_TYPE => Some("invalid_resource_type"),
+            diag::ERROR_INJECTION => Some("error_injection"),
+            diag::TRY_NOT_ERROR => Some("try_operand_not_fallible"),
+            diag::TRY_RETURN_TYPE => Some("try_return_type"),
+            diag::TRY_ERROR_TYPE => Some("try_error_type_mismatch"),
+            diag::UNUSED_ERROR_UNION => Some("unused_error_union"),
+            diag::MUST_USE => Some("must_use_ignored"),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn error(&mut self, code: &str, span: Span, message: impl Into<String>) {
-        self.diags.push(diag::error(code, span, message));
+        let mut d =
+            diag::error(code, span, message).with_origin(zil_base::DiagnosticOrigin::RootCause);
+        if let Some(reason) = Self::default_reason_for_code(code) {
+            d = d.with_reason(reason);
+        }
+        self.diags.push(d);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poison_vars_in(&mut self, ty: Ty, cause_span: Span, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        let t = self.types.shallow(ty);
+        match self.types.data(t).clone() {
+            TyData::Var(v) => {
+                self.poisoned_vars.entry(v).or_insert(cause_span);
+            }
+            TyData::Adt { args, .. } => {
+                for a in args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+            }
+            TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
+                for e in elems {
+                    self.poison_vars_in(e, cause_span, depth + 1);
+                }
+            }
+            TyData::Array { element, .. }
+            | TyData::Slice(element)
+            | TyData::Ref {
+                pointee: element, ..
+            }
+            | TyData::ScopePtr {
+                pointee: element, ..
+            }
+            | TyData::RawPtr {
+                pointee: element, ..
+            } => {
+                self.poison_vars_in(element, cause_span, depth + 1);
+            }
+            TyData::ArrayConst { element, length } => {
+                self.poison_vars_in(element, cause_span, depth + 1);
+                self.poison_vars_in(length, cause_span, depth + 1);
+            }
+            TyData::ErrorUnion { ok, err } => {
+                self.poison_vars_in(ok, cause_span, depth + 1);
+                self.poison_vars_in(err, cause_span, depth + 1);
+            }
+            TyData::FnPtr { params, result, .. }
+            | TyData::Closure { params, result, .. }
+            | TyData::ImplCallable { params, result, .. }
+            | TyData::DynCallable { params, result, .. } => {
+                for p in params {
+                    self.poison_vars_in(p, cause_span, depth + 1);
+                }
+                self.poison_vars_in(result, cause_span, depth + 1);
+            }
+            TyData::Opaque(kind) => match kind {
+                OpaqueKind::Mutex(inner)
+                | OpaqueKind::MutexGuard(inner)
+                | OpaqueKind::Pool(inner)
+                | OpaqueKind::Cell(inner)
+                | OpaqueKind::Vec(inner)
+                | OpaqueKind::VecIntoIter(inner)
+                | OpaqueKind::AsyncTask { result: inner, .. } => {
+                    self.poison_vars_in(inner, cause_span, depth + 1);
+                }
+                OpaqueKind::ForeignCallback { params, result } => {
+                    for p in params {
+                        self.poison_vars_in(p, cause_span, depth + 1);
+                    }
+                    self.poison_vars_in(result, cause_span, depth + 1);
+                }
+                OpaqueKind::AsyncTaskReservation {
+                    type_args,
+                    params,
+                    result,
+                    ..
+                } => {
+                    for a in type_args {
+                        self.poison_vars_in(a, cause_span, depth + 1);
+                    }
+                    for p in params {
+                        self.poison_vars_in(p, cause_span, depth + 1);
+                    }
+                    self.poison_vars_in(result, cause_span, depth + 1);
+                }
+                OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::SyncCell(_)
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::PoolKey(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskGroup => {}
+            },
+            TyData::OpaqueReturn { owner_args, .. } => {
+                for a in owner_args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+            }
+            TyData::Dyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            }
+            | TyData::BoxDyn {
+                trait_args,
+                assoc_bindings,
+                ..
+            } => {
+                for a in trait_args {
+                    self.poison_vars_in(a, cause_span, depth + 1);
+                }
+                for (_, at) in assoc_bindings {
+                    self.poison_vars_in(at, cause_span, depth + 1);
+                }
+            }
+            TyData::Assoc { base, .. } => {
+                self.poison_vars_in(base, cause_span, depth + 1);
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Error => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn find_earlier_error_span(&self, span: Span) -> Option<Span> {
+        self.diags.iter().rev().find_map(|d| {
+            let ds = d.span?;
+            (ds.file == span.file && ds.start <= span.end && span.start <= ds.end).then_some(ds)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_type_inference_error(
+        &mut self,
+        var: crate::ty::VarId,
+        span: Span,
+        msg: &'static str,
+    ) {
+        if let Some(cause_span) = self.poisoned_vars.get(&var).copied() {
+            let mut d = diag::error(diag::TYPE_INFERENCE, span, msg)
+                .with_reason("type_inference_after_error")
+                .with_origin(zil_base::DiagnosticOrigin::Derived);
+            d.relate(
+                zil_base::DiagnosticRole::Input,
+                Some(cause_span),
+                None,
+                "earlier error prevented inferring this type",
+            );
+            self.diags.push(d);
+        } else {
+            self.diags.push(
+                diag::error(diag::TYPE_INFERENCE, span, msg)
+                    .with_reason("unresolved_type_var")
+                    .with_origin(zil_base::DiagnosticOrigin::RootCause),
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_assign_target_after_error(&mut self, span: Span, err_expr_span: Span) {
+        let mut d = diag::error(diag::ASSIGN_TARGET, span, "only a place can be assigned")
+            .with_reason("assign_target_after_error")
+            .with_origin(zil_base::DiagnosticOrigin::Derived);
+        let cause = self
+            .find_earlier_error_span(err_expr_span)
+            .unwrap_or(err_expr_span);
+        if cause != Span::default() {
+            d.relate(
+                zil_base::DiagnosticRole::Input,
+                Some(cause),
+                None,
+                "target expression failed to type-check here",
+            );
+        }
+        self.diags.push(d);
     }
 
     fn unsupported(&mut self, feature: &str, span: Span) {
@@ -1529,20 +1863,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let target_expected = self.break_targets[idx]
             .expected
             .or(self.break_targets[idx].break_ty);
+        let prev_break_span = self.break_targets[idx].break_span;
         let (val_opt, val_ty) = match value {
             Some(v) => {
                 let mut e = match target_expected {
                     Some(exp) => {
                         let x = self.infer_expected(v, exp);
-                        self.coerce_value(x, exp, v.span)
+                        self.coerce_value_with(
+                            x,
+                            exp,
+                            v.span,
+                            ExpectedOrigin::BreakValue {
+                                prev_span: prev_break_span,
+                            },
+                        )
                     }
                     None => self.infer(v),
                 };
                 if let Some(prev) = self.break_targets[idx].break_ty
                     && !self.types.is_never(e.ty)
+                    && target_expected != Some(prev)
                 {
-                    e = self.coerce_value(e, prev, v.span);
-                    self.unify(e.ty, prev, v.span);
+                    e = self.coerce_value_with(
+                        e,
+                        prev,
+                        v.span,
+                        ExpectedOrigin::BreakValue {
+                            prev_span: prev_break_span,
+                        },
+                    );
                 }
                 let ty = e.ty;
                 (Some(Box::new(e)), ty)
@@ -1554,7 +1903,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         ty: unit,
                         span,
                     };
-                    let coerced = self.coerce_value(u, exp, span);
+                    let coerced = self.coerce_value_with(
+                        u,
+                        exp,
+                        span,
+                        ExpectedOrigin::BreakValue {
+                            prev_span: prev_break_span,
+                        },
+                    );
                     let ty = coerced.ty;
                     let opt = if matches!(coerced.kind, ExprKind::Lit(Lit::Unit)) {
                         None
@@ -1570,6 +1926,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.break_targets[idx].has_break = true;
         if self.break_targets[idx].break_ty.is_none() && !self.types.is_never(val_ty) {
             self.break_targets[idx].break_ty = Some(val_ty);
+            self.break_targets[idx].break_span = Some(value.map_or(span, |v| v.span));
         }
         Expr {
             kind: ExprKind::Break(up, val_opt),
@@ -2067,50 +2424,608 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     #[cold]
     #[inline(never)]
-    fn report_coerce_error(&mut self, got: Ty, exp: Ty, span: Span) {
+    fn report_private_item_error(&mut self, path: &[String], item: ItemRef, span: Span) {
+        let kind = self.items.item_kind_label(item);
+        let joined = path.join(".");
+        let leaf = path.last().map(String::as_str).unwrap_or(&joined);
+        let mut d = diag::error(
+            "E-VISIBILITY",
+            span,
+            format!("{kind} `{joined}` is private"),
+        )
+        .with_reason("private_item")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
+        .with_note(format!(
+            "mark `{leaf}` as `pub` in its defining module if it should be accessible here"
+        ));
+        if let Some(decl_span) = self.items.item_decl_span(item) {
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(decl_span),
+                None,
+                format!("private {kind} `{joined}` declared here"),
+            );
+        }
+        self.diags.push(d);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_coerce_error(
+        &mut self,
+        got: Ty,
+        exp: Ty,
+        span: Span,
+        value_kind: &ExprKind,
+        origin: ExpectedOrigin,
+    ) {
         let got_str = crate::ty_fmt::format_ty(self.items, self.types, got, &self.decl.generics);
         let exp_str = crate::ty_fmt::format_ty(self.items, self.types, exp, &self.decl.generics);
         let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
-        let msg = if got_str != exp_str && !is_placeholder(&got_str) && !is_placeholder(&exp_str) {
+        let has_concrete_names =
+            got_str != exp_str && !is_placeholder(&got_str) && !is_placeholder(&exp_str);
+        let msg = if has_concrete_names {
             format!(
                 "the value does not have the expected type: expected `{exp_str}`, found `{got_str}`"
             )
         } else {
             "the value does not have the expected type".to_string()
         };
-        let mut d = diag::error(diag::TYPE_MISMATCH, span, msg);
-        if self.normalize(self.decl.result) == exp
-            && let Some(ret_ast) = &self.decl.ast.return_type
-            && ret_ast.span != span
-        {
-            d.relate(
-                zil_base::DiagnosticRole::Expected,
-                Some(ret_ast.span),
-                None,
-                format!("expected `{exp_str}` because of return type"),
+        let mut d = diag::error(diag::TYPE_MISMATCH, span, msg)
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+        if !is_placeholder(&exp_str) || !is_placeholder(&got_str) {
+            d = d.with_expected_found(
+                (!is_placeholder(&exp_str)).then(|| exp_str.clone()),
+                (!is_placeholder(&got_str)).then(|| got_str.clone()),
             );
         }
-        if let TyData::Ref { pointee, .. } = self.types.data(got).clone() {
-            let pt = self.normalize(pointee);
-            if self.types.can_unify(pt, exp) {
-                d = d.with_note("use explicit `.*` to read the target of a borrow");
+
+        // Attach strictly verified expectation provenance (never guess from type equality).
+        match origin {
+            ExpectedOrigin::Unknown => {}
+            ExpectedOrigin::FunctionReturn { ret_span } => {
+                d = d.with_constraint_source("function_return");
+                if let Some(rspan) = ret_span
+                    && rspan != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(rspan),
+                        None,
+                        format!("expected `{exp_str}` because of return type"),
+                    );
+                }
             }
-        } else if let TyData::Ref { pointee, .. } = self.types.data(exp).clone() {
-            let pt = self.normalize(pointee);
-            if self.types.can_unify(got, pt) {
-                d = d.with_note(
-                    "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
-                );
+            ExpectedOrigin::ClosureReturn { ret_span } => {
+                d = d.with_constraint_source("closure_return");
+                if let Some(rspan) = ret_span
+                    && rspan != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(rspan),
+                        None,
+                        format!("expected `{exp_str}` because of closure return type"),
+                    );
+                }
+            }
+            ExpectedOrigin::CallArg {
+                callee,
+                param_idx,
+                arg_pos,
+                is_receiver,
+            } => {
+                let fdecl = self.items.func(callee);
+                let fname = fdecl.name.clone();
+                let fn_span = fdecl.ast.span;
+                let pinfo = fdecl.params.get(param_idx as usize);
+                let pname = pinfo.map(|p| p.name.clone());
+                let pspan = pinfo.map(|p| p.span).unwrap_or(fn_span);
+                d = d
+                    .with_constraint_source(if is_receiver {
+                        "method_receiver"
+                    } else {
+                        "call_argument"
+                    })
+                    .with_parameter(arg_pos, pname.clone());
+                if pspan != span {
+                    let rel_msg = if is_receiver {
+                        format!("receiver of `{fname}` expects `{exp_str}` here")
+                    } else if let Some(pn) = pname {
+                        format!("parameter `{pn}` of `{fname}` expects `{exp_str}` here")
+                    } else {
+                        format!(
+                            "argument #{} of `{fname}` expects `{exp_str}` here",
+                            arg_pos + 1
+                        )
+                    };
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(pspan),
+                        None,
+                        rel_msg,
+                    );
+                }
+            }
+            ExpectedOrigin::ForeignArg { callee, param_idx } => {
+                let fdecl = self.items.foreign(callee);
+                let fname = fdecl.name.clone();
+                let fspan = fdecl.span;
+                d = d
+                    .with_constraint_source("foreign_call_argument")
+                    .with_parameter(param_idx, None);
+                if fspan != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(fspan),
+                        None,
+                        format!(
+                            "extern function `{fname}` expects `{exp_str}` for argument #{}",
+                            param_idx + 1
+                        ),
+                    );
+                }
+            }
+            ExpectedOrigin::TraitMethodArg {
+                trait_ref,
+                method_idx,
+                param_idx,
+            } => {
+                let tr = self.items.trait_decl(trait_ref);
+                let tname = tr.name.clone();
+                let m = tr.methods.get(method_idx as usize);
+                let mname = m.map(|m| m.name.clone()).unwrap_or_default();
+                let mspan = m.map(|m| m.span).unwrap_or(tr.span);
+                d = d
+                    .with_constraint_source("trait_method_argument")
+                    .with_parameter(param_idx, None);
+                if mspan != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(mspan),
+                        None,
+                        format!(
+                            "trait method `{tname}.{mname}` expects `{exp_str}` for argument #{}",
+                            param_idx + 1
+                        ),
+                    );
+                }
+            }
+            ExpectedOrigin::IndirectCallArg { param_idx } => {
+                d = d
+                    .with_constraint_source("call_argument")
+                    .with_parameter(param_idx, None);
+            }
+            ExpectedOrigin::LocalAnnotation { type_span } => {
+                d = d.with_constraint_source("local_annotation");
+                if type_span != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(type_span),
+                        None,
+                        format!("expected `{exp_str}` due to this type annotation"),
+                    );
+                }
+            }
+            ExpectedOrigin::AssignTarget { target_span, .. } => {
+                d = d.with_constraint_source("assign_target");
+                if target_span != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(target_span),
+                        None,
+                        format!("expected `{exp_str}` because of assignment target type"),
+                    );
+                }
+            }
+            ExpectedOrigin::StructField {
+                adt,
+                variant,
+                field_idx,
+            } => {
+                let decl = self.items.adt(adt);
+                let adt_name = decl.name.clone();
+                let adt_span = decl.span;
+                let f = decl
+                    .variants
+                    .get(variant as usize)
+                    .and_then(|v| v.fields.get(field_idx as usize));
+                let fname = f.map(|f| f.name.clone());
+                let fspan = f
+                    .and_then(|f| f.span)
+                    .or((adt_span != Span::default()).then_some(adt_span));
+                d = d.with_constraint_source("struct_field");
+                if let Some(ref name) = fname {
+                    d.details_mut().parameter_name = Some(name.clone());
+                }
+                if let Some(sp) = fspan
+                    && sp != span
+                {
+                    let label = match fname {
+                        Some(name) => {
+                            format!("field `{name}` of `{adt_name}` expects `{exp_str}` here")
+                        }
+                        None => format!("struct `{adt_name}` declared here"),
+                    };
+                    d.relate(zil_base::DiagnosticRole::Expected, Some(sp), None, label);
+                }
+            }
+            ExpectedOrigin::VariantArg {
+                adt,
+                variant,
+                field_idx,
+            } => {
+                let decl = self.items.adt(adt);
+                let adt_name = decl.name.clone();
+                let adt_span = decl.span;
+                let v = decl.variants.get(variant as usize);
+                let vname = v.map(|v| v.name.clone()).unwrap_or_default();
+                let fspan = v
+                    .and_then(|v| v.fields.get(field_idx as usize))
+                    .and_then(|f| f.span)
+                    .or((adt_span != Span::default()).then_some(adt_span));
+                d = d
+                    .with_constraint_source("variant_field")
+                    .with_parameter(field_idx, None);
+                if let Some(sp) = fspan
+                    && sp != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(sp),
+                        None,
+                        format!("variant `{adt_name}.{vname}` expects `{exp_str}` here"),
+                    );
+                }
+            }
+            ExpectedOrigin::Condition { kind } => {
+                d = d
+                    .with_constraint_source("condition")
+                    .with_note(format!("{kind} condition must evaluate to `bool`"));
+            }
+            ExpectedOrigin::IfElseBranch { then_span } => {
+                d = d.with_constraint_source("if_branch");
+                if then_span != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(then_span),
+                        None,
+                        format!("`if` branch has type `{exp_str}` here"),
+                    );
+                }
+            }
+            ExpectedOrigin::MatchArm { first_arm_span } => {
+                d = d.with_constraint_source("match_arm");
+                if first_arm_span != span {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(first_arm_span),
+                        None,
+                        format!("earlier `match` arm has type `{exp_str}` here"),
+                    );
+                }
+            }
+            ExpectedOrigin::BreakValue { prev_span } => {
+                d = d.with_constraint_source("break_value");
+                if let Some(ps) = prev_span
+                    && ps != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(ps),
+                        None,
+                        format!("expected `{exp_str}` because of earlier `break` value"),
+                    );
+                }
+            }
+            ExpectedOrigin::ArrayElement { first_span } => {
+                d = d.with_constraint_source("array_element");
+                if let Some(fs) = first_span
+                    && fs != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(fs),
+                        None,
+                        format!("array element type `{exp_str}` inferred here"),
+                    );
+                }
+            }
+            ExpectedOrigin::UnitContext => {
+                d = d
+                    .with_constraint_source("unit_context")
+                    .with_note("expected `()` in statement position; add `;` to discard the value");
+            }
+            ExpectedOrigin::FallbackValue { lhs_span } => {
+                d = d.with_constraint_source("fallback_value");
+                if let Some(ls) = lhs_span
+                    && ls != span
+                {
+                    d.relate(
+                        zil_base::DiagnosticRole::Expected,
+                        Some(ls),
+                        None,
+                        format!("fallback value must match inner type `{exp_str}` here"),
+                    );
+                }
             }
         }
+
+        // Context-accurate cause classification and ZIL-native suggestions.
+        let got_data = self.types.data(got).clone();
+        let exp_data = self.types.data(exp).clone();
+        if let TyData::Ref {
+            mutable: got_mut,
+            pointee: got_pt,
+            ..
+        } = &got_data
+        {
+            let pt = self.normalize(*got_pt);
+            let exp_mut_pointee = if let TyData::Ref {
+                mutable: true,
+                pointee: exp_pt,
+                ..
+            } = &exp_data
+                && !*got_mut
+            {
+                Some(self.normalize(*exp_pt))
+            } else {
+                None
+            };
+            if let Some(ep) = exp_mut_pointee
+                && self.types.can_unify(pt, ep)
+            {
+                d = d
+                    .with_reason("shared_for_mut_borrow")
+                    .with_note("expected an exclusive borrow `~`, found a shared borrow `^`; borrow mutably with `~`");
+            } else if self.types.can_unify(pt, exp) {
+                d = d
+                    .with_reason("missing_deref")
+                    .with_note("use explicit `.*` to read the target of a borrow (e.g. `expr.*`)")
+                    .with_suggestion(zil_base::DiagnosticSuggestion {
+                        id: "insert-deref".into(),
+                        message: "dereference the borrow with `.*`".into(),
+                        applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+                        edits: vec![zil_base::DiagnosticEdit {
+                            span: Span::new(span.file, span.end, span.end),
+                            replacement: ".*".into(),
+                            expected_text: Some(String::new()),
+                        }],
+                    });
+            }
+        } else if let TyData::Ref {
+            mutable: exp_mut,
+            pointee: exp_pt,
+            ..
+        } = &exp_data
+        {
+            let ep = self.normalize(*exp_pt);
+            if self.types.can_unify(got, ep) {
+                if let ExpectedOrigin::AssignTarget {
+                    target_span,
+                    target_is_borrow: true,
+                } = origin
+                {
+                    d = d
+                        .with_reason("assign_through_borrow")
+                        .with_note(
+                            "assigning through a borrow requires explicit `.*` on the left-hand side (e.g. `p.* = value;`)",
+                        )
+                        .with_suggestion(zil_base::DiagnosticSuggestion {
+                            id: "deref-assign-target".into(),
+                            message: "dereference the assignment target with `.*`".into(),
+                            applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+                            edits: vec![zil_base::DiagnosticEdit {
+                                span: Span::new(
+                                    target_span.file,
+                                    target_span.end,
+                                    target_span.end,
+                                ),
+                                replacement: ".*".into(),
+                                expected_text: Some(String::new()),
+                            }],
+                        });
+                } else {
+                    let suffix = if *exp_mut { "~" } else { "^" };
+                    let kind_label = if *exp_mut {
+                        "an exclusive borrow"
+                    } else {
+                        "a shared borrow"
+                    };
+                    let reason = if *exp_mut {
+                        "missing_mut_borrow"
+                    } else {
+                        "missing_shared_borrow"
+                    };
+                    let local_info = if let ExprKind::Local(lid) = value_kind {
+                        self.locals.get(lid.0 as usize)
+                    } else {
+                        None
+                    };
+                    let local_name = local_info
+                        .map(|info| info.name.as_str())
+                        .filter(|n| !n.is_empty() && !n.starts_with("__"));
+                    let immutable_local = *exp_mut && local_info.is_some_and(|info| !info.mutable);
+                    d = d.with_reason(reason);
+                    if immutable_local {
+                        let name = local_name.unwrap_or("value");
+                        d = d.with_note(format!(
+                            "expected {kind_label} `{exp_str}`; `{name}` is immutable — declare it with `var` before borrowing `{name}~`"
+                        ));
+                    } else if is_place(value_kind) {
+                        let example = local_name
+                            .map(|n| format!("`{n}{suffix}`"))
+                            .unwrap_or_else(|| format!("`expr{suffix}`"));
+                        d = d
+                            .with_note(format!(
+                                "expected {kind_label} `{exp_str}`; borrow the value explicitly with {example}"
+                            ))
+                            .with_suggestion(zil_base::DiagnosticSuggestion {
+                                id: if *exp_mut {
+                                    "insert-mut-borrow".into()
+                                } else {
+                                    "insert-shared-borrow".into()
+                                },
+                                message: if let Some(n) = local_name {
+                                    format!("borrow `{n}` explicitly as `{n}{suffix}`")
+                                } else {
+                                    format!("borrow the expression with `{suffix}`")
+                                },
+                                applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+                                edits: vec![zil_base::DiagnosticEdit {
+                                    span: Span::new(span.file, span.end, span.end),
+                                    replacement: suffix.into(),
+                                    expected_text: Some(String::new()),
+                                }],
+                            });
+                    } else {
+                        d = d.with_note(format!(
+                            "expected {kind_label} `{exp_str}`; bind the value to a local before borrowing with `{suffix}`"
+                        ));
+                    }
+                }
+            }
+        } else if let TyData::Adt {
+            adt: AdtRef(0),
+            args,
+            ..
+        } = &got_data
+            && args.len() == 1
+        {
+            let inner = self.normalize(args[0]);
+            if self.types.can_unify(inner, exp) {
+                let fn_ret = self.normalize(self.ret_ty);
+                let can_propagate_opt =
+                    matches!(self.types.data(fn_ret), TyData::Adt { adt: AdtRef(0), .. });
+                d = d.with_reason("option_not_unwrapped");
+                if can_propagate_opt {
+                    d = d
+                        .with_note(format!(
+                            "`{got_str}` may be `None`; propagate with `!`, provide a fallback with `?? <default>`, or handle `Some(v)` and `None` with `match`"
+                        ))
+                        .with_suggestion(zil_base::DiagnosticSuggestion {
+                            id: "propagate-option".into(),
+                            message: "propagate `None` with `!`".into(),
+                            applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+                            edits: vec![zil_base::DiagnosticEdit {
+                                span: Span::new(span.file, span.end, span.end),
+                                replacement: "!".into(),
+                                expected_text: Some(String::new()),
+                            }],
+                        });
+                } else {
+                    d = d
+                        .with_note(format!(
+                            "`{got_str}` may be `None`; provide a fallback with `?? <default>` or handle `Some(v)` and `None` with `match`"
+                        ))
+                        .with_suggestion(zil_base::DiagnosticSuggestion {
+                            id: "unwrap-option".into(),
+                            message:
+                                "provide a fallback with `?? <default>` or match `Some(v)` / `None`"
+                                    .into(),
+                            applicability: zil_base::SuggestionApplicability::ExplainOnly,
+                            edits: Vec::new(),
+                        });
+                }
+            }
+        } else if let TyData::Adt {
+            adt: AdtRef(0),
+            args,
+            ..
+        } = &exp_data
+            && args.len() == 1
+        {
+            let inner = self.normalize(args[0]);
+            if self.types.can_unify(got, inner) {
+                d = d.with_reason("missing_some_wrap").with_note(format!(
+                    "wrap the value in `Some(...)` to produce `{exp_str}`"
+                ));
+            }
+        } else if let TyData::ErrorUnion { ok, err } = &got_data {
+            let ok_norm = self.normalize(*ok);
+            if self.types.can_unify(ok_norm, exp) {
+                let fn_ret = self.normalize(self.ret_ty);
+                let can_propagate = if let TyData::ErrorUnion { err: fn_err, .. } =
+                    self.types.data(fn_ret).clone()
+                {
+                    let err_norm = self.normalize(*err);
+                    let fn_err_norm = self.normalize(fn_err);
+                    self.types.can_unify(err_norm, fn_err_norm)
+                        || matches!(
+                            self.types.data(fn_err_norm).clone(),
+                            TyData::Union { members, .. }
+                                if members.iter().any(|&m| self.types.can_unify(err_norm, m))
+                        )
+                } else {
+                    false
+                };
+                d = d.with_reason("error_union_not_handled");
+                if can_propagate {
+                    d = d
+                        .with_note(
+                            "propagate the error with `!` (e.g. `expr!`) or handle `.ok(v)` and `.err(e)` explicitly with `match`",
+                        )
+                        .with_suggestion(zil_base::DiagnosticSuggestion {
+                            id: "propagate-error-union".into(),
+                            message: "propagate the error with `!`".into(),
+                            applicability: zil_base::SuggestionApplicability::NeedsConfirmation,
+                            edits: vec![zil_base::DiagnosticEdit {
+                                span: Span::new(span.file, span.end, span.end),
+                                replacement: "!".into(),
+                                expected_text: Some(String::new()),
+                            }],
+                        });
+                } else {
+                    d = d
+                        .with_note(
+                            "the enclosing function does not return a compatible error union; handle `.ok(v)` and `.err(e)` explicitly with `match`",
+                        )
+                        .with_suggestion(zil_base::DiagnosticSuggestion {
+                            id: "match-error-union".into(),
+                            message: "handle `.ok(v)` and `.err(e)` explicitly with `match`".into(),
+                            applicability: zil_base::SuggestionApplicability::ExplainOnly,
+                            edits: Vec::new(),
+                        });
+                }
+            }
+        } else if matches!(
+            (&got_data, &exp_data),
+            (TyData::Int(_), TyData::Int(_)) | (TyData::Float(_), TyData::Float(_))
+        ) {
+            d = d
+                .with_reason("numeric_conversion")
+                .with_note(format!(
+                    "ZIL does not implicitly convert between `{got_str}` and `{exp_str}`; use explicit `{exp_str}(...)` if conversion is intended"
+                ));
+        }
+
+        if d.details
+            .as_deref()
+            .and_then(|det| det.reason.as_deref())
+            .is_none()
+        {
+            d = d.with_reason("type_mismatch");
+        }
+
         self.diags.push(d);
     }
 
     fn coerce(&mut self, value: &Expr, expected: Ty, span: Span) {
+        self.coerce_with(value, expected, span, ExpectedOrigin::Unknown);
+    }
+
+    fn coerce_with(&mut self, value: &Expr, expected: Ty, span: Span, origin: ExpectedOrigin) {
         let got = self.normalize(value.ty);
         let exp = self.normalize(expected);
+        let got_err = self.types.is_error(got);
+        let exp_err = self.types.is_error(exp);
+        if got_err && !exp_err {
+            self.poison_vars_in(exp, span, 0);
+        } else if exp_err && !got_err {
+            self.poison_vars_in(got, span, 0);
+        }
         if self.types.coerce(got, exp).is_err() {
-            self.report_coerce_error(got, exp, span);
+            self.report_coerce_error(got, exp, span, &value.kind, origin);
         }
     }
 
@@ -2249,7 +3164,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// address converts to a shared one (`&*p`); both are new loans the
     /// kernel checks like any other.
     fn coerce_arg(&mut self, value: Expr, expected: Ty, span: Span) -> Expr {
-        self.coerce_value(value, expected, span)
+        self.coerce_value_with(value, expected, span, ExpectedOrigin::Unknown)
+    }
+
+    fn coerce_arg_with(
+        &mut self,
+        value: Expr,
+        expected: Ty,
+        span: Span,
+        origin: ExpectedOrigin,
+    ) -> Expr {
+        self.coerce_value_with(value, expected, span, origin)
     }
 
     #[cold]
@@ -2260,6 +3185,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
             "closure does not satisfy the declared `#Fn` callable return type",
         )
+        .with_reason("opaque_fn_mismatch")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
         .with_note("callable hierarchy is `Fn^` (shared) <: `Fn~` (mut) <: `Fn` (once)");
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
@@ -2279,7 +3206,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::TYPE_MISMATCH,
             span,
             "opaque return type `#Fn` requires a single concrete closure across all return paths",
-        );
+        )
+        .with_reason("opaque_fn_multiple_closures")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
                 zil_base::DiagnosticRole::Expected,
@@ -2298,7 +3227,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::GENERIC_BOUND,
             span,
             format!("returned value does not satisfy `{bound_name}` bound on `#Trait` return type"),
-        );
+        )
+        .with_reason("opaque_return_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         if let Some(ret_ast) = &self.decl.ast.return_type {
             d.relate(
                 zil_base::DiagnosticRole::RequiredBy,
@@ -2320,7 +3251,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             diag::GENERIC_BOUND,
             span,
             format!("returned value does not satisfy `{tname}` bound on `#Trait` return type"),
-        );
+        )
+        .with_reason("opaque_return_trait_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -2341,8 +3274,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     #[cold]
     #[inline(never)]
     fn report_fn_ptr_contract_error(&mut self, span: Span, msg: &'static str, note: &'static str) {
-        self.diags
-            .push(diag::error(diag::TYPE_MISMATCH, span, msg).with_note(note));
+        self.diags.push(
+            diag::error(diag::TYPE_MISMATCH, span, msg)
+                .with_reason("fn_ptr_contract_mismatch")
+                .with_origin(zil_base::DiagnosticOrigin::RootCause)
+                .with_note(note),
+        );
     }
 
     #[cold]
@@ -2353,6 +3290,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             span,
             "closure that may suspend cannot coerce to `with sync` function pointer",
         )
+        .with_reason("sync_closure_may_suspend")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause)
         .with_note("remove suspending calls inside the closure or drop `with sync` on the target function pointer");
         d.relate(
             zil_base::DiagnosticRole::SuspensionPoint,
@@ -2372,7 +3311,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         msg: String,
     ) {
         let tr_span = self.items.trait_decl(tr).span;
-        let mut d = diag::error(diag::GENERIC_BOUND, err_span, msg);
+        let mut d = diag::error(diag::GENERIC_BOUND, err_span, msg)
+            .with_reason("dyn_not_object_safe")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -2401,7 +3342,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             format!(
                 "value of type `{concrete_str}` does not satisfy trait `{trait_name}` required by `dyn {trait_name}`"
             ),
-        );
+        )
+        .with_reason("dyn_trait_bound")
+        .with_origin(zil_base::DiagnosticOrigin::RootCause);
         d.relate(
             zil_base::DiagnosticRole::DefinedHere,
             Some(tr_span),
@@ -2425,6 +3368,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 err_span,
                 format!("callable does not satisfy `dyn {label}` protocol"),
             )
+            .with_reason("dyn_callable_bound")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
             .with_note("check closure capture mode (`Fn^` shared, `Fn~` mutable, `Fn` consuming) and parameter/return types"),
         );
     }
@@ -2433,11 +3378,115 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     /// (`Managed<R>` or `&Managed<R>` -> `Desc<R>`), and implicit error-union
     /// injection (`T` or `E` -> `E!T`).
     fn coerce_value(&mut self, value: Expr, expected: Ty, span: Span) -> Expr {
+        self.coerce_value_with(value, expected, span, ExpectedOrigin::Unknown)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_unknown_name(&mut self, n: &str, span: Span) {
+        let msg = if self
+            .break_targets
+            .iter()
+            .any(|t| t.label.as_deref() == Some(n))
+        {
+            format!(
+                "unknown name `{n}`; label `{n}` is in scope — label references require a leading colon (e.g. `break :{n};`, or migrate ZIL 0.9 syntax with `zil fix --from-09`)"
+            )
+        } else {
+            format!("unknown name `{n}`")
+        };
+        let mut d = diag::error(diag::NAME_UNRESOLVED, span, msg)
+            .with_reason("unknown_name")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+        let mut candidates: Vec<&str> = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for (name, _) in scope {
+                if !name.starts_with("__") {
+                    candidates.push(name.as_str());
+                }
+            }
+        }
+        for name in self.items.modules[self.decl.module.0 as usize].names.keys() {
+            candidates.push(name.as_str());
+        }
+        if let Some(suggestion) = Self::best_did_you_mean(n, candidates) {
+            d = d.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        self.diags.push(d);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn report_missing_record_fields(
+        &mut self,
+        adt_name: &str,
+        adt_span: Span,
+        span: Span,
+        missing_fields: Vec<String>,
+        is_pattern: bool,
+    ) {
+        let msg = if missing_fields.len() == 1 {
+            if is_pattern {
+                format!(
+                    "field `{}` is missing from the pattern for `{adt_name}`",
+                    missing_fields[0]
+                )
+            } else {
+                format!(
+                    "missing field `{}` in initializer of `{adt_name}`",
+                    missing_fields[0]
+                )
+            }
+        } else {
+            let list = missing_fields
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if is_pattern {
+                format!("missing fields {list} in pattern for `{adt_name}`")
+            } else {
+                format!("missing fields {list} in initializer of `{adt_name}`")
+            }
+        };
+        let mut d = diag::error(diag::RECORD_MISSING_FIELD, span, msg)
+            .with_reason("missing_struct_fields")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause)
+            .with_missing_items(missing_fields);
+        if is_pattern {
+            d = d.with_note("add the missing fields or `..` to ignore remaining fields");
+        }
+        if adt_span != Span::default() {
+            d.relate(
+                zil_base::DiagnosticRole::DefinedHere,
+                Some(adt_span),
+                None,
+                format!("struct `{adt_name}` declared here"),
+            );
+        }
+        self.diags.push(d);
+    }
+
+    fn coerce_value_with(
+        &mut self,
+        value: Expr,
+        expected: Ty,
+        span: Span,
+        origin: ExpectedOrigin,
+    ) -> Expr {
         if self.types.is_never(value.ty) {
             return value;
         }
         let et = self.normalize(expected);
         let vt = self.normalize(value.ty);
+        if et == vt
+            && matches!(
+                self.types.data(et),
+                TyData::Int(_) | TyData::Float(_) | TyData::Bool | TyData::Unit
+            )
+        {
+            return value;
+        }
         let ed = self.types.data(et).clone();
         let vd = self.types.data(vt).clone();
 
@@ -2843,7 +3892,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
                 span: vspan,
             };
-            self.coerce(&out, expected, span);
+            self.coerce_with(&out, expected, span, origin);
             return out;
         }
 
@@ -3008,8 +4057,54 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
 
-        self.coerce(&value, expected, span);
+        self.coerce_with(&value, expected, span, origin);
         value
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn best_did_you_mean<'s, I>(needle: &str, candidates: I) -> Option<String>
+    where
+        I: IntoIterator<Item = &'s str>,
+    {
+        if needle.is_empty() || needle.len() > 64 {
+            return None;
+        }
+        let max_dist = match needle.chars().count() {
+            0..=2 => return None,
+            3..=5 => 1,
+            _ => 2,
+        };
+        let mut best: Option<(usize, &str)> = None;
+        let mut tied = false;
+        let mut seen = HashSet::new();
+        for cand in candidates {
+            if cand == needle || cand.is_empty() || !seen.insert(cand) {
+                continue;
+            }
+            let d = levenshtein_bounded(needle, cand, max_dist);
+            if d <= max_dist {
+                match best {
+                    None => {
+                        best = Some((d, cand));
+                        tied = false;
+                    }
+                    Some((bd, _)) if d < bd => {
+                        best = Some((d, cand));
+                        tied = false;
+                    }
+                    Some((bd, _)) if d == bd => {
+                        tied = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if tied {
+            None
+        } else {
+            best.map(|(_, s)| s.to_string())
+        }
     }
 
     #[cold]
@@ -3023,12 +4118,28 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         } else {
             "mismatched types".to_string()
         };
-        self.error(diag::TYPE_MISMATCH, span, msg);
+        let mut d = diag::error(diag::TYPE_MISMATCH, span, msg)
+            .with_reason("type_mismatch")
+            .with_origin(zil_base::DiagnosticOrigin::RootCause);
+        if !is_placeholder(&tb) || !is_placeholder(&ta) {
+            d = d.with_expected_found(
+                (!is_placeholder(&tb)).then_some(tb),
+                (!is_placeholder(&ta)).then_some(ta),
+            );
+        }
+        self.diags.push(d);
     }
 
     fn unify(&mut self, a: Ty, b: Ty, span: Span) {
         let a = self.normalize(a);
         let b = self.normalize(b);
+        let a_err = self.types.is_error(a);
+        let b_err = self.types.is_error(b);
+        if a_err && !b_err {
+            self.poison_vars_in(b, span, 0);
+        } else if b_err && !a_err {
+            self.poison_vars_in(a, span, 0);
+        }
         if self.types.unify(a, b).is_err() {
             self.report_unify_error(a, b, span);
         }
@@ -3235,15 +4346,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 return match self.items.adt(adt).variant_named(variant) {
                     Some(v) => Some((adt, v)),
                     None => {
-                        self.error(
+                        let decl = self.items.adt(adt);
+                        let adt_span = decl.span;
+                        let suggestion = Self::best_did_you_mean(
+                            variant,
+                            decl.variants.iter().map(|v| v.name.as_str()),
+                        );
+                        let mut d = diag::error(
                             diag::ENUM_VARIANT,
                             span,
                             format!("`{}` has no variant `{variant}`", enum_path.join(".")),
-                        );
+                        )
+                        .with_reason("unknown_variant")
+                        .with_origin(zil_base::DiagnosticOrigin::RootCause);
+                        if adt_span != Span::default() {
+                            d.relate(
+                                zil_base::DiagnosticRole::DefinedHere,
+                                Some(adt_span),
+                                None,
+                                format!("enum `{}` declared here", decl.name),
+                            );
+                        }
+                        if let Some(s) = suggestion {
+                            d = d.with_note(format!("did you mean variant `{s}`?"));
+                        }
+                        self.diags.push(d);
                         None
                     }
                 };
             }
+            if let Some(private_item) = self.items.lookup_private_item(self.decl.module, enum_path)
+            {
+                self.report_private_item_error(enum_path, private_item, span);
+                return None;
+            }
+        }
+        if let Some(private_item) = self.items.lookup_private_item(self.decl.module, path) {
+            self.report_private_item_error(path, private_item, span);
+            return None;
         }
         self.error(
             diag::NAME_UNRESOLVED,
@@ -3602,14 +4742,18 @@ pub(crate) fn check_opaque_return_cycles(
                         reported[u] = true;
                         let decl = items.func(FnRef(u as u32));
                         let target_name = &items.func(dep).name;
-                        diags.push(diag::error(
-                            diag::TYPE_INFERENCE,
-                            decl.ast.span,
-                            format!(
-                                "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
-                                decl.name, target_name
-                            ),
-                        ));
+                        diags.push(
+                            diag::error(
+                                diag::TYPE_INFERENCE,
+                                decl.ast.span,
+                                format!(
+                                    "cyclic opaque return type `#Trait` between `{}` and `{}` cannot determine a concrete type",
+                                    decl.name, target_name
+                                ),
+                            )
+                            .with_reason("cyclic_opaque_return")
+                            .with_origin(zil_base::DiagnosticOrigin::RootCause),
+                        );
                     }
                 } else if state[v] == 0 {
                     dfs(v, items, types, thir, state, reported, diags);
@@ -3628,4 +4772,37 @@ pub(crate) fn check_opaque_return_cycles(
             dfs(i, items, types, thir, &mut state, &mut reported, diags);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let (m, n) = (a_chars.len(), b_chars.len());
+    if m.abs_diff(n) > max_dist {
+        return max_dist + 1;
+    }
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            let del = prev[j + 1] + 1;
+            let ins = curr[j] + 1;
+            let sub = prev[j] + cost;
+            let val = del.min(ins).min(sub);
+            curr[j + 1] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
 }
