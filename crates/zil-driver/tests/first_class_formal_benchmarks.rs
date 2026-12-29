@@ -304,8 +304,12 @@ fn b1_first_class_theorems_kernel_and_lean_comparator() {
     let lean_dir = unique_temp_dir("zil_b1_lean");
 
     let src = r#"
+#model fn matches_query(x: i64, q: i64) -> bool {
+    x >= q
+}
+
 #model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
-    xs.filter(x => matches_query(x, q)).map(x => x.id)
+    xs.filter(x => matches_query(x, q)).map(x => x)
 }
 
 #lemma wanted_split(a: Seq<i64>, b: Seq<i64>, q: i64) {
@@ -685,10 +689,60 @@ pub fn main() -> i64 { return 0; }
         }],
     );
 
-    // K2: Non-decreasing induction hypothesis `ih(a)` instead of `ih(tail)` MUST be rejected.
-    let k2_bad_ih = r#"
+    // F4: Old invalid B1 fragment (`x.id` on `i64` + undeclared `matches_query`) MUST be rejected as SpecOrInputError!
+    let b1_invalid_model = r#"
 #model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
     xs.filter(x => matches_query(x, q)).map(x => x.id)
+}
+#lemma bad_split(a: Seq<i64>, b: Seq<i64>, q: i64) {
+    ensures wanted(a ++ b, q) == wanted(a, q) ++ wanted(b, q)
+    #proof {
+        induct a {
+            base: { refl }
+            step: {
+                cases matches_query(head, q) {
+                    true: { ih(tail) }
+                    false: { ih(tail) }
+                }
+            }
+        }
+    }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let r_b1_invalid = prove_source("b1_invalid_model", b1_invalid_model, None, &opts);
+    assert_eq!(
+        r_b1_invalid.verdict(),
+        Some(ProveVerdict::Failed),
+        "old invalid B1 model (`x.id` on `i64` + undeclared `matches_query`) MUST fail"
+    );
+    let p_b1_invalid = r_b1_invalid.proved.as_ref().expect("proved report");
+    assert_eq!(
+        p_b1_invalid
+            .trust_ledger
+            .verdict_for_policy(zil_driver::ProofPolicy::Smt),
+        ProveVerdict::SpecError,
+        "old invalid B1 model MUST classify as SpecError: {:?}",
+        p_b1_invalid.trust_ledger.failures
+    );
+    assert!(
+        p_b1_invalid.trust_ledger.failures.iter().any(|f| {
+            f.owner.as_deref() == Some("wanted")
+                && f.clause.as_deref() == Some("model_wf::wanted")
+                && f.phase == "model-wf"
+                && f.kind == FailureKind::SpecOrInputError
+        }),
+        "expected model-wf SpecOrInputError on `wanted`: {:?}",
+        p_b1_invalid.trust_ledger.failures
+    );
+
+    // K2: Non-decreasing induction hypothesis `ih(a)` instead of `ih(tail)` MUST be rejected.
+    let k2_bad_ih = r#"
+#model fn matches_query(x: i64, q: i64) -> bool {
+    x >= q
+}
+#model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
+    xs.filter(x => matches_query(x, q)).map(x => x)
 }
 #lemma bad_split(a: Seq<i64>, b: Seq<i64>, q: i64) {
     ensures wanted(a ++ b, q) == wanted(a, q) ++ wanted(b, q)

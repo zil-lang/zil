@@ -663,12 +663,287 @@ fn try_render_lean_model(
         Some(rt) => try_render_lean_type(rt, pw, allow_custom_types)?.0,
         None => "List Int".to_owned(),
     };
-    let body = render_lean_expr_with_width(body_expr, pw);
+    let body = if ret == "Bool" {
+        render_lean_bool_expr_with_width(body_expr, pw)
+    } else {
+        render_lean_expr_with_width(body_expr, pw)
+    };
     Ok(format!(
         "def {} {} : {ret} :=\n  {body}",
         lean_decl_name(&m.name),
         params.join(" ")
     ))
+}
+
+fn formal_extract_const_int(e: &FormalExpr) -> Option<FormalInt> {
+    match e {
+        FormalExpr::Int(v) => Some(v.clone()),
+        FormalExpr::Unary {
+            op: FormalUnOp::Neg,
+            expr,
+        } => formal_extract_const_int(expr).map(|v| v.negate()),
+        _ => None,
+    }
+}
+
+fn formal_mk_and(a: FormalExpr, b: FormalExpr) -> FormalExpr {
+    if a == FormalExpr::Bool(true) {
+        return b;
+    }
+    if b == FormalExpr::Bool(true) {
+        return a;
+    }
+    FormalExpr::Binary {
+        op: FormalBinOp::And,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    }
+}
+
+fn formal_mk_implies(a: FormalExpr, b: FormalExpr) -> FormalExpr {
+    if b == FormalExpr::Bool(true) {
+        return FormalExpr::Bool(true);
+    }
+    if a == FormalExpr::Bool(true) {
+        return b;
+    }
+    FormalExpr::Binary {
+        op: FormalBinOp::Implies,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    }
+}
+
+/// Computes pre-simplification Domain of Definition `D(e)` in `FormalExpr` for Lean 4 export
+/// so Lean's total `Int.tdiv`/`Int.tmod` (where `tdiv x 0 = 0`) can NEVER prove undefined
+/// goals like `x / 0 == x / 0` or `exists i: u8, i == 1 || (8 / i == 1)`!
+fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
+    match e {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => FormalExpr::Bool(true),
+        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
+            xs.iter().fold(FormalExpr::Bool(true), |acc, x| {
+                formal_mk_and(acc, formal_domain_guard(x))
+            })
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. } => formal_domain_guard(expr),
+        FormalExpr::Binary { op, lhs, rhs } => match op {
+            FormalBinOp::And | FormalBinOp::Implies => {
+                let da = formal_domain_guard(lhs);
+                let db = formal_domain_guard(rhs);
+                formal_mk_and(da, formal_mk_implies((**lhs).clone(), db))
+            }
+            FormalBinOp::Or => {
+                let da = formal_domain_guard(lhs);
+                let db = formal_domain_guard(rhs);
+                let not_a = FormalExpr::Unary {
+                    op: FormalUnOp::Not,
+                    expr: lhs.clone(),
+                };
+                formal_mk_and(da, formal_mk_implies(not_a, db))
+            }
+            FormalBinOp::Div | FormalBinOp::Mod => {
+                let da = formal_domain_guard(lhs);
+                let db = formal_domain_guard(rhs);
+                let mut acc = formal_mk_and(da, db);
+                let is_const_nonzero = formal_extract_const_int(rhs).is_some_and(|v| !v.is_zero());
+                if !is_const_nonzero {
+                    let nz = FormalExpr::Binary {
+                        op: FormalBinOp::Ne,
+                        lhs: rhs.clone(),
+                        rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                    };
+                    acc = formal_mk_and(acc, nz);
+                }
+                acc
+            }
+            _ => formal_mk_and(formal_domain_guard(lhs), formal_domain_guard(rhs)),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let dc = formal_domain_guard(cond);
+            let dt = formal_domain_guard(then_br);
+            let df = formal_domain_guard(else_br);
+            let not_c = FormalExpr::Unary {
+                op: FormalUnOp::Not,
+                expr: cond.clone(),
+            };
+            formal_mk_and(
+                dc,
+                formal_mk_and(
+                    formal_mk_implies((**cond).clone(), dt),
+                    formal_mk_implies(not_c, df),
+                ),
+            )
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            let mut acc = formal_domain_guard(receiver);
+            for a in args {
+                acc = formal_mk_and(acc, formal_domain_guard(a));
+            }
+            acc
+        }
+        FormalExpr::Index { base, index } => {
+            formal_mk_and(formal_domain_guard(base), formal_domain_guard(index))
+        }
+        FormalExpr::Slice { base, start, end } => {
+            let mut acc = formal_domain_guard(base);
+            if let Some(s) = start {
+                acc = formal_mk_and(acc, formal_domain_guard(s));
+            }
+            if let Some(en) = end {
+                acc = formal_mk_and(acc, formal_domain_guard(en));
+            }
+            acc
+        }
+        FormalExpr::Quant { var, ty, body, .. } => {
+            let db = formal_domain_guard(body);
+            if db == FormalExpr::Bool(true) {
+                FormalExpr::Bool(true)
+            } else {
+                FormalExpr::Quant {
+                    kind: FormalQuant::Forall,
+                    var: var.clone(),
+                    ty: ty.clone(),
+                    body: Box::new(db),
+                }
+            }
+        }
+    }
+}
+
+fn attach_domain_guards_for_lean(ensures: &[FormalExpr]) -> Vec<FormalExpr> {
+    ensures
+        .iter()
+        .map(|e| {
+            let dom = formal_domain_guard(e);
+            if dom == FormalExpr::Bool(true) {
+                e.clone()
+            } else {
+                formal_mk_and(dom, e.clone())
+            }
+        })
+        .collect()
+}
+
+fn collect_lean_exists_int_cands(var: &str, e: &FormalExpr, out: &mut Vec<FormalInt>) {
+    match e {
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            if matches!(lhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && let Some(v) = formal_extract_const_int(rhs)
+                && !out.contains(&v)
+            {
+                out.push(v);
+            } else if matches!(rhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && let Some(v) = formal_extract_const_int(lhs)
+                && !out.contains(&v)
+            {
+                out.push(v);
+            }
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            collect_lean_exists_int_cands(var, lhs, out);
+            collect_lean_exists_int_cands(var, rhs, out);
+        }
+        FormalExpr::Unary { expr, .. } => collect_lean_exists_int_cands(var, expr, out),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_lean_exists_int_cands(var, cond, out);
+            collect_lean_exists_int_cands(var, then_br, out);
+            collect_lean_exists_int_cands(var, else_br, out);
+        }
+        _ => {}
+    }
+}
+
+/// Synthesizes sound Lean 4 existential witness tactics (`exact ⟨w, by omega⟩` / `decide`)
+/// for theorems proving `∃ x: T, P(x)` (or `D ∧ ∃ x: T, P(x)`).
+fn collect_lean_exists_witness_tactics(ensures: &[FormalExpr]) -> Vec<String> {
+    let mut tactics = Vec::new();
+    let Some(first) = ensures.first() else {
+        return tactics;
+    };
+    let (has_dom_conj, exists_expr) = match first {
+        FormalExpr::Quant {
+            kind: FormalQuant::Exists,
+            ..
+        } => (false, first),
+        FormalExpr::Binary {
+            op: FormalBinOp::And,
+            rhs,
+            ..
+        } if matches!(
+            rhs.as_ref(),
+            FormalExpr::Quant {
+                kind: FormalQuant::Exists,
+                ..
+            }
+        ) =>
+        {
+            (true, rhs.as_ref())
+        }
+        _ => return tactics,
+    };
+    let FormalExpr::Quant {
+        kind: FormalQuant::Exists,
+        var,
+        ty,
+        body,
+    } = exists_expr
+    else {
+        return tactics;
+    };
+    let mut witnesses: Vec<String> = Vec::new();
+    if ty.trim() == "bool" {
+        witnesses.push("true".to_owned());
+        witnesses.push("false".to_owned());
+    } else {
+        let mut int_cands = Vec::new();
+        collect_lean_exists_int_cands(var, body, &mut int_cands);
+        for small in [0i64, 1, -1] {
+            let v = FormalInt::from_i64(small);
+            if !int_cands.contains(&v) {
+                int_cands.push(v);
+            }
+        }
+        for v in int_cands.into_iter().take(6) {
+            witnesses.push(v.to_lean_str());
+        }
+    }
+    for w in witnesses {
+        if has_dom_conj {
+            tactics.push(format!(
+                "(intros; constructor; · (intros; omega); · exact ⟨{w}, by decide⟩)"
+            ));
+            tactics.push(format!(
+                "(intros; constructor; · (intros; omega); · exact ⟨{w}, by omega⟩)"
+            ));
+        } else {
+            tactics.push(format!("(intros; exact ⟨{w}, by decide⟩)"));
+            tactics.push(format!("(intros; exact ⟨{w}, by omega⟩)"));
+        }
+    }
+    tactics
 }
 
 /// Renders both the `theorem <name> <params> : <prop>` header AND the exact closed
@@ -738,6 +1013,7 @@ fn write_exported_lean_file(
     defs_block: &str,
     transitive_defs_fp: &str,
     simp_list: &str,
+    extra_tactics: &[String],
     used_paths: &mut BTreeSet<PathBuf>,
 ) -> Result<ExportedLeanTheorem, String> {
     let file_path = out_dir.join(format!("{lean_name}.lean"));
@@ -748,6 +1024,18 @@ fn write_exported_lean_file(
         ));
     }
     let statement_fp = Fingerprint::of(canonical_statement.as_bytes()).to_hex();
+    let mut tactic_branches: Vec<String> = vec![
+        "rfl".to_owned(),
+        "decide".to_owned(),
+        "(intros; decide)".to_owned(),
+        "(intros; omega)".to_owned(),
+    ];
+    tactic_branches.extend(extra_tactics.iter().cloned());
+    tactic_branches.push("((repeat (first | intro _ | constructor)); all_goals omega)".to_owned());
+    tactic_branches.push(format!("(intros; simp [{simp_list}])"));
+    tactic_branches.push(format!("simp [{simp_list}]"));
+    tactic_branches.push("omega".to_owned());
+    let tactic_line = format!("first | {}", tactic_branches.join(" | "));
     let lean_source = format!(
         concat!(
             "-- Auto-exported by `zil prove --export-lean`\n",
@@ -757,7 +1045,7 @@ fn write_exported_lean_file(
             "set_option linter.unusedSimpArgs false\n\n",
             "{defs}",
             "{stmt} := by\n",
-            "  first | rfl | decide | (intros; omega) | ((repeat (first | intro _ | constructor)); all_goals omega) | (intros; simp [{simp_list}]) | simp [{simp_list}] | omega\n\n",
+            "  {tactic_line}\n\n",
             "#check (@{lean_name} : {expected_ty})\n",
             "#print axioms {lean_name}\n"
         ),
@@ -766,7 +1054,7 @@ fn write_exported_lean_file(
         defs_fp = transitive_defs_fp,
         defs = defs_block,
         stmt = canonical_statement,
-        simp_list = simp_list,
+        tactic_line = tactic_line,
         lean_name = lean_name,
         expected_ty = expected_lean_type,
     );
@@ -801,6 +1089,22 @@ pub fn export_lean_module_with_width(
     pointer_width: u32,
 ) -> Result<Vec<ExportedLeanTheorem>, String> {
     let pw = normalize_pointer_width(pointer_width);
+    if !spec.models.is_empty() {
+        let (illegal_models, violations) =
+            crate::kernel::validate_standalone_models_for_lean(spec, pw);
+        if !illegal_models.is_empty() {
+            let reason = violations
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "refusing to export invalid/undefined `#model`(s): {}",
+                        illegal_models.into_iter().collect::<Vec<_>>().join(", ")
+                    )
+                });
+            return Err(reason);
+        }
+    }
     fs::create_dir_all(out_dir).map_err(|e| {
         format!(
             "failed to create Lean export directory {}: {e}",
@@ -878,11 +1182,13 @@ pub fn export_lean_module_with_width(
                 lemma.name
             ));
         }
+        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures);
+        let extra_tactics = collect_lean_exists_witness_tactics(&guarded_ensures);
         let (canonical_statement, expected_lean_type) = build_lean_theorem_sig(
             &lean_name,
             &lemma.params,
             &lemma.requires,
-            &lemma.ensures,
+            &guarded_ensures,
             pw,
             true,
         )?;
@@ -896,6 +1202,7 @@ pub fn export_lean_module_with_width(
             &defs_block,
             &transitive_defs_fp,
             &simp_list,
+            &extra_tactics,
             &mut used_paths,
         )?;
         exported.push(thm);
@@ -1175,11 +1482,11 @@ fn eval_pure_ir_paths_for_lean(
                                     });
                                 }
                             }
-                            IrBinOp::Div | IrBinOp::Rem => {
+                            IrBinOp::Div => {
                                 let Some(it) = int_ty else {
                                     visiting.remove(&bi);
                                     return Err(
-                                        "non-integer div/rem unsupported in Lean `#spec` export"
+                                        "non-integer div unsupported in Lean `#spec` export"
                                             .to_owned(),
                                     );
                                 };
@@ -1192,7 +1499,7 @@ fn eval_pure_ir_paths_for_lean(
                                 if w.is_signed()
                                     && let Some((lo, _)) = w.bounds(pw)
                                 {
-                                    // Signed MIN / -1 overflows.
+                                    // Signed MIN / -1 overflows and traps.
                                     no_trap_conds.push(FormalExpr::Unary {
                                         op: FormalUnOp::Not,
                                         expr: Box::new(FormalExpr::Binary {
@@ -1212,6 +1519,22 @@ fn eval_pure_ir_paths_for_lean(
                                         }),
                                     });
                                 }
+                            }
+                            IrBinOp::Rem => {
+                                if int_ty.is_none() {
+                                    visiting.remove(&bi);
+                                    return Err(
+                                        "non-integer rem unsupported in Lean `#spec` export"
+                                            .to_owned(),
+                                    );
+                                }
+                                // Signed `MIN % -1` is NORMAL and equals `0` (`Int.tmod MIN (-1) = 0`);
+                                // ONLY remainder by zero traps!
+                                no_trap_conds.push(FormalExpr::Binary {
+                                    op: FormalBinOp::Ne,
+                                    lhs: Box::new(r),
+                                    rhs: Box::new(FormalExpr::Int(FormalInt::zero())),
+                                });
                             }
                             _ => {}
                         }
@@ -1520,15 +1843,28 @@ pub fn export_lean_module_for_strict(
     let mut defs_block = String::new();
     let mut simp_lemmas: Vec<String> = Vec::new();
 
+    // Validate non-illegal `#model` bodies strictly before exporting any definition to Lean 4.
+    let candidate_models: BTreeSet<String> = spec
+        .models
+        .iter()
+        .filter(|m| !illegal_models.contains(&m.name) && m.body.is_some())
+        .map(|m| m.name.clone())
+        .collect();
     for m in &spec.models {
-        if illegal_models.contains(&m.name) || m.body.is_none() {
+        if illegal_models.contains(&m.name) {
             continue;
         }
+        let Some(body_expr) = &m.body else {
+            continue;
+        };
         let lean_name = lean_decl_name(&m.name);
         if !is_valid_lean_ident(&lean_name)
             || !m.params.iter().all(|(p, _)| is_valid_lean_ident(p))
             || used_decl_names.contains_key(&lean_name)
         {
+            continue;
+        }
+        if validate_expr_for_strict_lean(body_expr, pw, &candidate_models).is_err() {
             continue;
         }
         if let Ok(rendered) = try_render_lean_model(m, pw, false) {
@@ -1581,11 +1917,13 @@ pub fn export_lean_module_for_strict(
             result.skipped_unsupported.push((root_ob, reason));
             continue;
         }
+        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures);
+        let extra_tactics = collect_lean_exists_witness_tactics(&guarded_ensures);
         match build_lean_theorem_sig(
             &lean_name,
             &lemma.params,
             &lemma.requires,
-            &lemma.ensures,
+            &guarded_ensures,
             pw,
             false,
         ) {
@@ -1601,6 +1939,7 @@ pub fn export_lean_module_for_strict(
                     &defs_block,
                     &transitive_defs_fp,
                     &simp_list,
+                    &extra_tactics,
                     &mut used_paths,
                 )?;
                 result.exported.push(thm);
@@ -1627,14 +1966,9 @@ pub fn export_lean_module_for_strict(
             result.skipped_unsupported.push((root_ob, reason));
             continue;
         }
-        match build_lean_theorem_sig(
-            &lean_name,
-            &law.params,
-            &[],
-            std::slice::from_ref(&law.prop),
-            pw,
-            false,
-        ) {
+        let guarded_law = attach_domain_guards_for_lean(std::slice::from_ref(&law.prop));
+        let extra_tactics = collect_lean_exists_witness_tactics(&guarded_law);
+        match build_lean_theorem_sig(&lean_name, &law.params, &[], &guarded_law, pw, false) {
             Ok((canonical_statement, expected_lean_type)) => {
                 used_decl_names.insert(lean_name.clone(), law_display.clone());
                 let thm = write_exported_lean_file(
@@ -1647,6 +1981,7 @@ pub fn export_lean_module_for_strict(
                     &defs_block,
                     &transitive_defs_fp,
                     &simp_list,
+                    &extra_tactics,
                     &mut used_paths,
                 )?;
                 result.exported.push(thm);
@@ -1839,6 +2174,7 @@ pub fn export_lean_module_for_strict(
                         &defs_block,
                         &transitive_defs_fp,
                         &simp_list,
+                        &[],
                         &mut used_paths,
                     )?;
                     result.exported.push(thm);
@@ -1893,6 +2229,7 @@ pub fn export_lean_module_for_strict(
                         &defs_block,
                         &transitive_defs_fp,
                         &simp_list,
+                        &[],
                         &mut used_paths,
                     )?;
                     result.exported.push(thm);
@@ -2430,8 +2767,11 @@ mod tests {
     #[test]
     fn lean_comparator_checks_name_file_hash_execution_axioms_and_statement() {
         let src = r#"
+#model fn matches(it: i64, q: i64) -> bool {
+    it >= q
+}
 #model fn wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
-    xs.filter(it => matches(it, q)).map(it => it.id)
+    xs.filter(it => matches(it, q)).map(it => it)
 }
 #lemma split(a: Seq<i64>, b: Seq<i64>, q: i64) {
     ensures wanted(a ++ b, q) == wanted(a, q) ++ wanted(b, q)
@@ -2447,6 +2787,25 @@ mod tests {
         let exported = export_lean_module(&spec, &tmp).expect("export works");
         assert_eq!(exported.len(), 1);
         let thm = &exported[0];
+
+        // Invalid `#model` bodies (`x / 0`, undeclared calls, return type mismatch) MUST be rejected by Lean export!
+        for bad_src in [
+            "#model fn bad_div0(x: i64) -> i64 { x / 0 }\n#lemma eq(x: i64) { ensures bad_div0(x) == bad_div0(x) #proof { refl } }\n",
+            "#model fn bad_call(x: i64) -> i64 { not_declared(x) }\n#lemma eq(x: i64) { ensures bad_call(x) == bad_call(x) #proof { refl } }\n",
+            "#model fn bad_ret(x: i64) -> i64 { true }\n#lemma eq(x: i64) { ensures bad_ret(x) == bad_ret(x) #proof { refl } }\n",
+        ] {
+            let bsu = SourceUnit::new(FileId(99), ModuleId(99), "bad_model.zil", bad_src);
+            let bparsed = zil_syntax::parse(&bsu);
+            assert!(bparsed.is_ok());
+            let bspec = crate::spec_ir::lower_spec_module("bad_model", &bparsed.module, &[])
+                .expect("bad spec lowers");
+            let btmp = test_temp_dir("bad_model_export");
+            assert!(
+                export_lean_module(&bspec, &btmp).is_err(),
+                "export_lean_module MUST reject invalid model: {bad_src}"
+            );
+            let _ = fs::remove_dir_all(&btmp);
+        }
 
         // Genuine-shape receipt passes all 5 checks when `.lean` file exists on disk with matching SHA-256.
         let good = LeanProofReceipt {

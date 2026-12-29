@@ -57,6 +57,14 @@ impl DomainEnv {
     ) {
         self.callee_domains.insert(callee.into(), (params, domain));
     }
+
+    pub fn has_callee_domain(&self, callee: &str) -> bool {
+        self.callee_domains.contains_key(callee)
+    }
+
+    pub fn is_empty_callee_domains(&self) -> bool {
+        self.callee_domains.is_empty()
+    }
 }
 
 /// Returns `true` iff `expr` is structurally the literal boolean `true`.
@@ -408,6 +416,9 @@ pub fn domain_of_definition(expr: &LogicExpr, env: &DomainEnv) -> LogicExpr {
         LogicExpr::Call { callee, args, .. } => {
             let d_args = mk_and_all(args.iter().map(|a| domain_of_definition(a, env)));
             if let Some((param_syms, dom_pred)) = env.callee_domains.get(callee) {
+                if param_syms.len() != args.len() {
+                    return LogicExpr::Bool(false);
+                }
                 let mut subst = BTreeMap::new();
                 for (psym, arg) in param_syms.iter().zip(args.iter()) {
                     subst.insert(psym.clone(), arg.clone());
@@ -763,5 +774,72 @@ mod tests {
             &["(= x 256)"],
             &d_cast
         ));
+    }
+
+    #[test]
+    fn domain_propagates_registered_callee_domains_for_models() {
+        let mut env = DomainEnv::with_pointer_width(64);
+        let x = term("x", LogicTy::Int(IntWidth::I64));
+        let y = term("y", LogicTy::Int(IntWidth::I64));
+
+        // Register model `bad_div0(p)` whose body `p / 0` has domain `0 != 0`.
+        let p = term("p", LogicTy::Int(IntWidth::I64));
+        let bad_body = bin(FormalBinOp::Div, p, int(0), LogicTy::Int(IntWidth::MathInt));
+        let d_bad_body = domain_of_definition(&bad_body, &env);
+        env.register_callee_domain("bad_div0", vec!["p".to_owned()], d_bad_body);
+        assert!(env.has_callee_domain("bad_div0"));
+
+        let call_bad = LogicExpr::Call {
+            callee: "bad_div0".to_owned(),
+            args: vec![x.clone()],
+            ty: LogicTy::Int(IntWidth::I64),
+        };
+        let refl_bad = bin(FormalBinOp::Eq, call_bad.clone(), call_bad, LogicTy::Bool);
+        let d_refl_bad = domain_of_definition(&refl_bad, &env);
+        assert!(
+            !check_smt_valid(
+                "d_model_bad_div0",
+                &["(declare-const x Int)"],
+                &["true"],
+                &d_refl_bad
+            ),
+            "D(bad_div0(x) == bad_div0(x)) MUST fail when bad_div0's domain is registered: {}",
+            d_refl_bad.emit_smt()
+        );
+
+        // Register model `req_nz(a, b)` with domain `b != 0`.
+        let b = term("b", LogicTy::Int(IntWidth::I64));
+        let d_nz = bin(FormalBinOp::Ne, b, int(0), LogicTy::Bool);
+        env.register_callee_domain("req_nz", vec!["a".to_owned(), "b".to_owned()], d_nz);
+
+        let call_zero = LogicExpr::Call {
+            callee: "req_nz".to_owned(),
+            args: vec![x.clone(), int(0)],
+            ty: LogicTy::Int(IntWidth::I64),
+        };
+        assert!(
+            !check_smt_valid(
+                "d_model_req_nz_zero",
+                &["(declare-const x Int)"],
+                &["true"],
+                &domain_of_definition(&call_zero, &env)
+            ),
+            "D(req_nz(x, 0)) MUST fail"
+        );
+
+        let call_nonzero = LogicExpr::Call {
+            callee: "req_nz".to_owned(),
+            args: vec![x, y],
+            ty: LogicTy::Int(IntWidth::I64),
+        };
+        assert!(
+            check_smt_valid(
+                "d_model_req_nz_ok",
+                &["(declare-const x Int)", "(declare-const y Int)"],
+                &["(not (= y 0))"],
+                &domain_of_definition(&call_nonzero, &env)
+            ),
+            "D(req_nz(x, y)) MUST hold under y != 0"
+        );
     }
 }

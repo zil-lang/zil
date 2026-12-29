@@ -272,10 +272,7 @@ fn item03_typed_quantifiers_and_witness_domain() {
     let mut opts_z3 = opts_cvc5.clone();
     opts_z3.prove.solver = SmtSolver::Z3;
 
-    // 1. `exists i: u8, i == 255` MUST PASS under real cvc5 and z3!
-    //    (Note: cvc5 1.1.2 has an upstream segfault in `--proof-format-mode=alethe` on
-    //     existential quantifier instantiation proofs; our strict backend fails closed cleanly
-    //     on solver crash, while non-strict cvc5/z3 prove the exact typed existential VC.)
+    // 1. `exists i: u8, i == 255` MUST PASS under StrictHybrid, StrictLean (live Lean 4), cvc5, and z3!
     let ok_u8_255 = r#"
 #lemma exists_u8_255() {
     ensures exists i: u8, i == 255
@@ -283,6 +280,50 @@ fn item03_typed_quantifiers_and_witness_domain() {
 }
 pub fn main() -> i64 { return 0; }
 "#;
+    let rep_255_strict = prove_source("item03_u8_255_strict", ok_u8_255, None, &opts_strict);
+    assert_eq!(
+        rep_255_strict.verdict(),
+        Some(ProveVerdict::Proved),
+        "exists i: u8, i == 255 MUST pass under StrictHybrid: failures={:?}, obligations={:?}",
+        rep_255_strict
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures),
+        rep_255_strict
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.obligations),
+    );
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let dir_255 = unique_temp_dir("item03_u8_255_strict_lean");
+    let rep_255_lean = prove_source(
+        "item03_u8_255_strict_lean",
+        ok_u8_255,
+        None,
+        &opts_strict_lean(dir_255.clone()),
+    );
+    let expected_lean_verdict = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+    assert_eq!(
+        rep_255_lean.verdict(),
+        Some(expected_lean_verdict),
+        "exists i: u8, i == 255 StrictLean verdict mismatch (lean_available={lean_available}): failures={:?}, obligations={:?}",
+        rep_255_lean
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures),
+        rep_255_lean
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.obligations),
+    );
+    let _ = fs::remove_dir_all(&dir_255);
     assert_eq!(
         prove_source("item03_u8_255_cvc5", ok_u8_255, None, &opts_cvc5).verdict(),
         Some(ProveVerdict::Proved),
@@ -897,4 +938,549 @@ pub fn main() -> i64 { return 0; }
         "lemma::l2 must transitively inherit `cheat` in used_assumptions: {:?}",
         l2.used_assumptions
     );
+}
+
+// ============================================================================
+// Track F Rework Stream 2: P0 #model Body Typing/Domain + Strict Item 03 + Lean Signed Rem
+// ============================================================================
+
+#[test]
+fn rework_p0_model_body_binding_typing_return_type_and_domain_soundness() {
+    let opts_hybrid = opts_strict_hybrid();
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(
+            lean_available,
+            "ZIL_REQUIRE_LEAN is set, so real `lean` binary MUST be available on PATH"
+        );
+    }
+
+    // 1. `model-div0`: `#model fn foo(x: i64) -> i64 { x / 0 }` + `refl` MUST BE REJECTED
+    //    under BOTH `StrictHybrid` AND `StrictLean`!
+    let model_div0 = r#"
+#model fn foo(x: i64) -> i64 { x / 0 }
+#lemma eq(x: i64) {
+    ensures foo(x) == foo(x)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_div0_h = prove_source("rework_model_div0_h", model_div0, None, &opts_hybrid);
+    let p_div0_h = rep_div0_h.proved.as_ref().expect("proved");
+    assert_eq!(
+        rep_div0_h.verdict(),
+        Some(ProveVerdict::Failed),
+        "model-div0 MUST fail under StrictHybrid"
+    );
+    assert_eq!(
+        p_div0_h
+            .trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "model-div0 MUST classify as SpecError: {:?}",
+        p_div0_h.trust_ledger.failures
+    );
+    let dir_div0 = unique_temp_dir("rework_model_div0_lean");
+    let rep_div0_l = prove_source(
+        "rework_model_div0_l",
+        model_div0,
+        None,
+        &opts_strict_lean(dir_div0.clone()),
+    );
+    let p_div0_l = rep_div0_l.proved.as_ref().expect("proved");
+    assert_eq!(
+        rep_div0_l.verdict(),
+        Some(ProveVerdict::Failed),
+        "model-div0 MUST fail under StrictLean (NEVER exported as total Int.tdiv x 0!)"
+    );
+    assert!(
+        p_div0_l.exported_lean.is_empty(),
+        "invalid div0 model lemma MUST NOT be exported to Lean: {:?}",
+        p_div0_l.exported_lean
+    );
+
+    // 2. `model-undeclared`: `#model fn foo(x: i64) -> i64 { not_declared(x) }` MUST BE REJECTED!
+    let model_undecl = r#"
+#model fn foo(x: i64) -> i64 { not_declared(x) }
+#lemma eq(x: i64) {
+    ensures foo(x) == foo(x)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_undecl = prove_source("rework_model_undecl", model_undecl, None, &opts_hybrid);
+    let p_undecl = rep_undecl.proved.as_ref().expect("proved");
+    assert_eq!(rep_undecl.verdict(), Some(ProveVerdict::Failed));
+    assert_eq!(
+        p_undecl
+            .trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "model-undeclared MUST classify as SpecError: {:?}",
+        p_undecl.trust_ledger.failures
+    );
+
+    // 3. `model-type-mismatch`: `#model fn foo(x: i64) -> i64 { true }` MUST BE REJECTED!
+    let model_ty_mismatch = r#"
+#model fn foo(x: i64) -> i64 { true }
+#lemma eq(x: i64) {
+    ensures foo(x) == foo(x)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_ty = prove_source("rework_model_ty", model_ty_mismatch, None, &opts_hybrid);
+    let p_ty = rep_ty.proved.as_ref().expect("proved");
+    assert_eq!(rep_ty.verdict(), Some(ProveVerdict::Failed));
+    assert_eq!(
+        p_ty.trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "model-type-mismatch MUST classify as SpecError: {:?}",
+        p_ty.trust_ledger.failures
+    );
+
+    // 4. `model-b1-invalid`: `#model fn bad_wanted(xs: Seq<i64>, q: i64)` using `x.id` / undeclared `matches_query` MUST BE REJECTED!
+    let model_b1_bad = r#"
+#model fn bad_wanted(xs: Seq<i64>, q: i64) -> Seq<i64> {
+    xs.filter(x => matches_query(x, q)).map(x => x.id)
+}
+#lemma eq(xs: Seq<i64>, q: i64) {
+    ensures bad_wanted(xs, q) == bad_wanted(xs, q)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_b1_bad = prove_source("rework_model_b1_bad", model_b1_bad, None, &opts_hybrid);
+    assert_eq!(
+        rep_b1_bad
+            .proved
+            .as_ref()
+            .expect("proved")
+            .trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "model-b1-invalid MUST be rejected as SpecError"
+    );
+
+    // 4b. Even when `matches_query` IS declared, `.id` on `i64` MUST STILL BE REJECTED!
+    let model_prim_field = r#"
+#model fn matches_query(x: i64, q: i64) -> bool { x >= q }
+#model fn bad_field(xs: Seq<i64>, q: i64) -> Seq<i64> {
+    xs.filter(x => matches_query(x, q)).map(x => x.id)
+}
+#lemma eq(xs: Seq<i64>, q: i64) {
+    ensures bad_field(xs, q) == bad_field(xs, q)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_pf = prove_source(
+        "rework_model_prim_field",
+        model_prim_field,
+        None,
+        &opts_hybrid,
+    );
+    assert_eq!(
+        rep_pf
+            .proved
+            .as_ref()
+            .expect("proved")
+            .trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "field access `x.id` on `i64` in model body MUST be rejected as SpecError"
+    );
+
+    // 4c. Division by zero inside a lambda body (`xs.map(x => x / 0)`) MUST ALSO BE REJECTED!
+    let model_lambda_div0 = r#"
+#model fn bad_map(xs: Seq<i64>) -> Seq<i64> {
+    xs.map(x => x / 0)
+}
+#lemma eq(xs: Seq<i64>) {
+    ensures bad_map(xs) == bad_map(xs)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_ld0 = prove_source(
+        "rework_model_lambda_div0",
+        model_lambda_div0,
+        None,
+        &opts_hybrid,
+    );
+    assert_eq!(
+        rep_ld0
+            .proved
+            .as_ref()
+            .expect("proved")
+            .trust_ledger
+            .verdict_for_policy(ProofPolicy::StrictHybrid),
+        ProveVerdict::SpecError,
+        "div0 inside model lambda body MUST be rejected as SpecError"
+    );
+
+    // 5. `model-valid`: `#model fn id_m(x: i64) -> i64 { x }` + `refl` MUST PASS
+    //    under BOTH `StrictHybrid` AND `StrictLean` (real Lean 4.37.1; Incomplete when lean absent)!
+    let model_valid = r#"
+#model fn id_m(x: i64) -> i64 { x }
+#lemma eq(x: i64) {
+    ensures id_m(x) == id_m(x)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_val_h = prove_source("rework_model_valid_h", model_valid, None, &opts_hybrid);
+    assert_eq!(
+        rep_val_h.verdict(),
+        Some(ProveVerdict::Proved),
+        "model-valid MUST pass under StrictHybrid: {:?}",
+        rep_val_h.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let dir_val = unique_temp_dir("rework_model_valid_lean");
+    let rep_val_l = prove_source(
+        "rework_model_valid_l",
+        model_valid,
+        None,
+        &opts_strict_lean(dir_val.clone()),
+    );
+    let expected_lean = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+    assert_eq!(
+        rep_val_l.verdict(),
+        Some(expected_lean),
+        "model-valid StrictLean verdict mismatch (lean_available={lean_available}): {:?}",
+        rep_val_l.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+
+    let _ = fs::remove_dir_all(&dir_div0);
+    let _ = fs::remove_dir_all(&dir_val);
+}
+
+#[test]
+fn rework_p1_item03_strict_exists_hybrid_and_lean() {
+    let opts_hybrid = opts_strict_hybrid();
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let expected_lean_ok = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+
+    // 1. `item03-strict-255`: `exists i: u8, i == 255` -> Proved under BOTH StrictHybrid AND StrictLean!
+    let src_255 = r#"
+#lemma exists_u8_255() {
+    ensures exists i: u8, i == 255
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let rep_255_h = prove_source("item03_strict_255_h", src_255, None, &opts_hybrid);
+    assert_eq!(
+        rep_255_h.verdict(),
+        Some(ProveVerdict::Proved),
+        "item03-strict-255 MUST prove under StrictHybrid: {:?}",
+        rep_255_h.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let dir_255 = unique_temp_dir("item03_strict_255_l");
+    let rep_255_l = prove_source(
+        "item03_strict_255_l",
+        src_255,
+        None,
+        &opts_strict_lean(dir_255.clone()),
+    );
+    assert_eq!(
+        rep_255_l.verdict(),
+        Some(expected_lean_ok),
+        "item03-strict-255 MUST prove under StrictLean (lean_available={lean_available}): failures={:?}, obligations={:?}",
+        rep_255_l.proved.as_ref().map(|p| &p.trust_ledger.failures),
+        rep_255_l
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.obligations)
+    );
+
+    // 2. `item03-strict-256`: `exists i: u8, i == 256` -> REJECTED under BOTH StrictHybrid AND StrictLean!
+    let src_256 = r#"
+#lemma exists_u8_256() {
+    ensures exists i: u8, i == 256
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("item03_strict_256_h", src_256, None, &opts_hybrid).verdict(),
+        Some(ProveVerdict::Failed),
+        "item03-strict-256 MUST be rejected under StrictHybrid"
+    );
+    let dir_256 = unique_temp_dir("item03_strict_256_l");
+    let rep_256_l = prove_source(
+        "item03_strict_256_l",
+        src_256,
+        None,
+        &opts_strict_lean(dir_256.clone()),
+    );
+    assert_eq!(
+        rep_256_l.verdict(),
+        Some(ProveVerdict::Failed),
+        "item03-strict-256 MUST be rejected under StrictLean"
+    );
+    if lean_available {
+        let p_256 = rep_256_l.proved.as_ref().expect("proved");
+        assert!(
+            p_256.trust_ledger.lean_checked_theorems.is_empty(),
+            "Lean 4 MUST NOT prove `exists i: u8, i == 256`"
+        );
+    }
+
+    // 3. `item03-strict-undef-witness`: `exists i: u8, i == 1 || (8 / i == 1)` -> REJECTED under BOTH!
+    let src_undef = r#"
+#lemma exists_u8_undef() {
+    ensures exists i: u8, i == 1 || (8 / i == 1)
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    assert_eq!(
+        prove_source("item03_strict_undef_h", src_undef, None, &opts_hybrid).verdict(),
+        Some(ProveVerdict::Failed),
+        "item03-strict-undef-witness MUST be rejected under StrictHybrid (div0 at i = 0)"
+    );
+    let dir_undef = unique_temp_dir("item03_strict_undef_l");
+    let rep_undef_l = prove_source(
+        "item03_strict_undef_l",
+        src_undef,
+        None,
+        &opts_strict_lean(dir_undef.clone()),
+    );
+    assert_eq!(
+        rep_undef_l.verdict(),
+        Some(ProveVerdict::Failed),
+        "item03-strict-undef-witness MUST be rejected under StrictLean (div0 at i = 0)"
+    );
+    if lean_available {
+        let p_undef = rep_undef_l.proved.as_ref().expect("proved");
+        assert!(
+            p_undef.trust_ledger.lean_checked_theorems.is_empty(),
+            "Lean 4 MUST NOT prove `exists i: u8, i == 1 || (8 / i == 1)` (pre-simplification D(exists) fails at i=0!)"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir_255);
+    let _ = fs::remove_dir_all(&dir_256);
+    let _ = fs::remove_dir_all(&dir_undef);
+}
+
+#[test]
+fn rework_p0_lean_signed_rem_semantics() {
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+
+    // 1. `lean-rem-literal`: `(-2147483648i32) % (-1i32)` is NORMAL (= 0), NOT trapping!
+    //    So `ensures false` MUST BE REJECTED by Lean 4 under `StrictLean`!
+    let rem_literal = r#"
+pub fn f() -> i32 {
+    return (-2147483648i32) % (-1i32);
+}
+#spec f {
+    ensures false
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_lit = unique_temp_dir("rework_lean_rem_literal");
+    let rep_lit = prove_source(
+        "rework_lean_rem_literal",
+        rem_literal,
+        None,
+        &opts_strict_lean(dir_lit.clone()),
+    );
+    let p_lit = rep_lit.proved.as_ref().expect("proved");
+    assert!(
+        !p_lit.exported_lean.is_empty(),
+        "expected exported Lean theorem for rem-literal"
+    );
+    if lean_available {
+        assert_eq!(
+            rep_lit.verdict(),
+            Some(ProveVerdict::Failed),
+            "rem-literal `ensures false` MUST FAIL under StrictLean!"
+        );
+        assert!(
+            p_lit.trust_ledger.lean_checked_theorems.is_empty(),
+            "Lean 4 MUST NOT prove `ensures false` on MIN % -1! lean_checked={:?}",
+            p_lit.trust_ledger.lean_checked_theorems
+        );
+        assert!(
+            p_lit
+                .trust_ledger
+                .failures
+                .iter()
+                .any(|f| f.phase == "lean4-comparator"),
+            "expected lean4-comparator rejection on rem-literal: {:?}",
+            p_lit.trust_ledger.failures
+        );
+    } else {
+        assert_ne!(rep_lit.verdict(), Some(ProveVerdict::Proved));
+    }
+
+    // 2. `lean-rem-guard`: `if x == MIN { let r = x % -1; return 7; } return 42; ensures result == 42`
+    //    MUST BE REJECTED by Lean 4 under `StrictLean` because `x == MIN` returns 7 (no trap)!
+    let rem_guard = r#"
+pub fn g(x: i32) -> i32 {
+    if x == -2147483648i32 {
+        let r = x % (-1i32);
+        return 7i32;
+    }
+    return 42i32;
+}
+#spec g {
+    ensures result == 42
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_guard = unique_temp_dir("rework_lean_rem_guard");
+    let rep_guard = prove_source(
+        "rework_lean_rem_guard",
+        rem_guard,
+        None,
+        &opts_strict_lean(dir_guard.clone()),
+    );
+    let p_guard = rep_guard.proved.as_ref().expect("proved");
+    assert!(
+        !p_guard.exported_lean.is_empty(),
+        "expected exported Lean theorem for rem-guard"
+    );
+    if lean_available {
+        assert_eq!(
+            rep_guard.verdict(),
+            Some(ProveVerdict::Failed),
+            "rem-guard `ensures result == 42` MUST FAIL under StrictLean!"
+        );
+        assert!(
+            p_guard.trust_ledger.lean_checked_theorems.is_empty(),
+            "Lean 4 MUST NOT prove `result == 42` on rem-guard! lean_checked={:?}",
+            p_guard.trust_ledger.lean_checked_theorems
+        );
+        assert!(
+            p_guard
+                .trust_ledger
+                .failures
+                .iter()
+                .any(|f| f.phase == "lean4-comparator"),
+            "expected lean4-comparator rejection on rem-guard: {:?}",
+            p_guard.trust_ledger.failures
+        );
+    } else {
+        assert_ne!(rep_guard.verdict(), Some(ProveVerdict::Proved));
+    }
+
+    // 3. `lean-rem-right`: `(-2147483648i32) % (-1i32) == 0` + `no_trap` MUST BE PROVED by Lean 4!
+    let rem_right = r#"
+pub fn h() -> i32 {
+    return (-2147483648i32) % (-1i32);
+}
+#spec h {
+    no_trap
+    ensures result == 0
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_right = unique_temp_dir("rework_lean_rem_right");
+    let rep_right = prove_source(
+        "rework_lean_rem_right",
+        rem_right,
+        None,
+        &opts_strict_lean(dir_right.clone()),
+    );
+    let p_right = rep_right.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_right.exported_lean.len(),
+        2,
+        "expected both no_trap and ensures_0 Lean theorems for rem-right"
+    );
+    if lean_available {
+        assert_eq!(
+            p_right.trust_ledger.lean_checked_theorems.len(),
+            2,
+            "Lean 4.37.1 MUST prove BOTH no_trap and result == 0 for MIN % -1! failures={:?}, exported={:#?}",
+            p_right.trust_ledger.failures,
+            p_right
+                .exported_lean
+                .iter()
+                .map(|t| &t.lean_source)
+                .collect::<Vec<_>>()
+        );
+        for rec in &p_right.trust_ledger.lean_checked_theorems {
+            assert!(
+                rec.proof_object_checked,
+                "expected proof_object_checked on {}",
+                rec.obligation
+            );
+            assert!(
+                p_right.trust_ledger.obligations.iter().any(|ob| {
+                    ob.name == rec.obligation && ob.status == ObligationStatus::ProvedLeanExternal
+                }),
+                "expected ProvedLeanExternal on {}: {:?}",
+                rec.obligation,
+                p_right.trust_ledger.obligations
+            );
+        }
+    }
+
+    // 4. `lean-rem-safe`: `requires y != 0; return x % y; no_trap` MUST BE PROVED by Lean 4!
+    let rem_safe = r#"
+pub fn safe_rem(x: i32, y: i32) -> i32 {
+    return x % y;
+}
+#spec safe_rem {
+    requires y != 0
+    no_trap
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_safe = unique_temp_dir("rework_lean_rem_safe");
+    let rep_safe = prove_source(
+        "rework_lean_rem_safe",
+        rem_safe,
+        None,
+        &opts_strict_lean(dir_safe.clone()),
+    );
+    let p_safe = rep_safe.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_safe.exported_lean.len(),
+        1,
+        "expected no_trap Lean theorem for rem-safe"
+    );
+    if lean_available {
+        assert_eq!(
+            p_safe.trust_ledger.lean_checked_theorems.len(),
+            1,
+            "Lean 4.37.1 MUST prove `no_trap` on `requires y != 0; return x % y`! failures={:?}",
+            p_safe.trust_ledger.failures
+        );
+        assert!(p_safe.trust_ledger.lean_checked_theorems[0].proof_object_checked);
+        let safe_ob = &p_safe.trust_ledger.lean_checked_theorems[0].obligation;
+        assert!(
+            p_safe
+                .trust_ledger
+                .obligations
+                .iter()
+                .any(|ob| &ob.name == safe_ob && ob.status == ObligationStatus::ProvedLeanExternal),
+            "expected ProvedLeanExternal on {safe_ob}: {:?}",
+            p_safe.trust_ledger.obligations
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir_lit);
+    let _ = fs::remove_dir_all(&dir_guard);
+    let _ = fs::remove_dir_all(&dir_right);
+    let _ = fs::remove_dir_all(&dir_safe);
 }
