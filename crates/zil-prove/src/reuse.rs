@@ -61,9 +61,9 @@ pub const PROOF_CACHE_ABI_VERSION: u32 = 1;
 /// Proof kernel & semantic Alethe/Lean checker version; bumped when verification rules change.
 pub const PROOF_KERNEL_VERSION: u32 = 1;
 /// SMT / Typed Logic IR encoder version; bumped when VC encoding semantics change.
-pub const PROOF_ENCODER_VERSION: u32 = 4;
+pub const PROOF_ENCODER_VERSION: u32 = 5;
 /// Formal language / specification semantic version; bumped whenever proof semantics change.
-pub const PROOF_SEMANTIC_VERSION: u32 = 4;
+pub const PROOF_SEMANTIC_VERSION: u32 = 5;
 
 const WIRE_MAGIC: &[u8; 12] = b"ZILP_CACHE\0\0";
 const WIRE_TAG_ALETHE: u8 = 1;
@@ -2742,6 +2742,103 @@ pub fn fp_ir_fn_body(func: &Function, ir: &IrModule) -> Fingerprint {
         encode_terminator(&mut b, &blk.terminator, ir);
     }
     b.digest()
+}
+
+/// Deterministic, span-free, nominal-id-independent, and **alpha-invariant** structural Body IR
+/// fingerprint for contract semantic dependency closure.
+///
+/// Identical to [`fp_ir_fn_body`] except local/parameter source names (`ld.name`) are omitted so
+/// benign parameter or local variable renaming inside a helper preserves the exact same
+/// fingerprint while ANY change to signature, concrete type instantiations, checked operations,
+/// conversions, traps, assertions, constants, control flow, or callee identities alters it.
+pub fn fp_ir_fn_semantics_alpha_free(func: &Function, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.fn_semantics_alpha_free.v1");
+    fp_write_fp(&mut b, fp_ir_fn_sig(func, ir));
+    fp_write_u32(&mut b, func.body.param_count);
+    fp_write_u64(&mut b, func.body.locals.len() as u64);
+    for ld in &func.body.locals {
+        encode_ty(
+            &mut b,
+            ld.ty,
+            ir,
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+        );
+    }
+    fp_write_u64(&mut b, func.body.captures.len() as u64);
+    for &c in &func.body.captures {
+        encode_ty(&mut b, c, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    }
+    fp_write_bool(&mut b, func.body.closure.is_some());
+    if let Some(cid) = func.body.closure {
+        encode_closure_id(&mut b, cid, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    }
+    encode_ty(
+        &mut b,
+        func.body.result,
+        ir,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    );
+    fp_write_u64(&mut b, func.body.param_env.copy_params.len() as u64);
+    for &cp in &func.body.param_env.copy_params {
+        fp_write_bool(&mut b, cp);
+    }
+    fp_write_u64(&mut b, func.body.drop_flags.len() as u64);
+    for df in &func.body.drop_flags {
+        fp_write_u32(&mut b, df.flag.0);
+        encode_place(&mut b, &df.place, ir);
+    }
+    fp_write_u64(&mut b, func.body.blocks.len() as u64);
+    for blk in &func.body.blocks {
+        fp_write_u64(&mut b, blk.instructions.len() as u64);
+        for inst in &blk.instructions {
+            encode_inst_kind(&mut b, &inst.kind, ir);
+        }
+        encode_terminator(&mut b, &blk.terminator, ir);
+    }
+    b.digest()
+}
+
+pub(crate) fn fp_adt_def_structural(adt_id: AdtId, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.adt_def.v1");
+    encode_adt_def(
+        &mut b,
+        adt_id,
+        ir.tys.adt(adt_id),
+        ir,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    );
+    b.digest()
+}
+
+pub(crate) fn fp_foreign_decl_structural(fd: &ForeignDecl, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.foreign_decl.v1");
+    encode_foreign_decl(&mut b, fd, ir);
+    b.digest()
+}
+
+pub(crate) fn fp_dyn_def_structural(did: DynId, ir: &IrModule) -> Fingerprint {
+    let mut b = FingerprintBuilder::new();
+    fp_write_str(&mut b, "zil.dep.ir.dyn_def.v1");
+    encode_dyn_id(&mut b, did, ir, &mut BTreeSet::new(), &mut BTreeSet::new());
+    b.digest()
+}
+
+pub(crate) fn fp_ty_structural_pub(ty: TyId, ir: &IrModule) -> Fingerprint {
+    fp_ty_structural(ty, ir)
+}
+
+pub(crate) fn collect_adts_in_ty_pub(ty: TyId, ir: &IrModule, out: &mut BTreeSet<AdtId>) {
+    collect_adts_in_ty(ty, ir, out, &mut BTreeSet::new());
+}
+
+pub(crate) fn collect_dyns_in_ty_pub(ty: TyId, ir: &IrModule, out: &mut BTreeSet<DynId>) {
+    collect_dyns_in_ty(ty, ir, out, &mut BTreeSet::new());
 }
 
 fn fp_dyn_impl(di: &DynImpl, ir: &IrModule) -> Fingerprint {

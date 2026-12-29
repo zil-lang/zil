@@ -78,19 +78,19 @@ pub use reuse::{
     aggregate_unbounded_proved_goals, canonical_premise_fp, canonical_vc_fp,
     compute_fn_dependency_slice, compute_law_dependency_slice, compute_lean_dependency_slice,
     compute_lemma_dependency_slice, compute_protocol_dependency_slice, count_revoked_goals,
-    decode_replayable_artifact, encode_replayable_artifact, expected_asserts_fp, goal_result_fp,
-    is_pure_inlinable_ir_fn, normalize_pointer_width, premise_cache_key,
-    status_is_unbounded_proved,
+    decode_replayable_artifact, encode_replayable_artifact, expected_asserts_fp,
+    fp_ir_fn_semantics_alpha_free, goal_result_fp, is_pure_inlinable_ir_fn,
+    normalize_pointer_width, premise_cache_key, status_is_unbounded_proved,
 };
 pub use smt::{
     SatStatus, SmtSolver, SmtVc, VacuityStatus, VcResult, check_vc, check_vc_with_cache,
     check_vc_with_context, live_solver_version, smt_wrap_int, smt_wrap_int_for_width,
 };
 pub use spec_ir::{
-    ObligationSpecMeta, SpecError, SpecModule, attach_ir_signatures, check_spec_fidelity,
-    check_spec_fidelity_with_source, collect_obligation_spec_meta, format_formal_expr,
-    lower_spec_module, lower_spec_module_with_source, preregister_spec_obligations,
-    spec_clause_key,
+    ObligationSpecMeta, SpecError, SpecModule, attach_ir_signatures, attach_ir_signatures_and_deps,
+    check_spec_fidelity, check_spec_fidelity_with_source, collect_obligation_spec_meta,
+    format_formal_expr, lower_spec_module, lower_spec_module_with_source,
+    preregister_spec_obligations, spec_clause_key,
 };
 pub use verify::{
     BorrowId, DomainHeap, GhostAllocId, LogicPlacePath, ProphecyStore, VerifyOptions,
@@ -953,7 +953,7 @@ pub fn prove_program_with_cache(
     };
 
     let mut obligation_meta = collect_obligation_spec_meta(&spec);
-    attach_ir_signatures(&mut obligation_meta, verified.module());
+    attach_ir_signatures_and_deps(&mut obligation_meta, verified.module(), &spec);
 
     ProvedModule {
         module_name: module_name.to_owned(),

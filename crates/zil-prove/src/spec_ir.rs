@@ -2155,42 +2155,6 @@ fn compute_quantifier_shape_fp(requires: &[FormalExpr], ensures: &[FormalExpr]) 
     b.digest().to_hex()
 }
 
-fn compute_model_domain_fp(spec: &SpecModule) -> String {
-    let mut all_models: Vec<&ModelFnDecl> = spec.models.iter().collect();
-    for tc in &spec.trait_contracts {
-        all_models.extend(tc.models.iter());
-    }
-    for ib in &spec.impl_bindings {
-        all_models.extend(ib.models.iter());
-    }
-    all_models.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut b = FingerprintBuilder::new();
-    fp_len_str(&mut b, "zil.spec.models.v1");
-    b.update(&(all_models.len() as u64).to_le_bytes());
-    for m in all_models {
-        fp_len_str(&mut b, &m.name);
-        b.update(&(m.generics.len() as u64).to_le_bytes());
-        for g in &m.generics {
-            fp_len_str(&mut b, g);
-        }
-        b.update(&(m.params.len() as u64).to_le_bytes());
-        for (pn, pt) in &m.params {
-            fp_len_str(&mut b, pn);
-            fp_len_str(&mut b, pt);
-        }
-        fp_len_str(&mut b, m.return_ty.as_deref().unwrap_or(""));
-        match &m.body {
-            Some(body) => {
-                b.update(&[1]);
-                fp_len_str(&mut b, &format_formal_expr(body));
-            }
-            None => b.update(&[0]),
-        }
-    }
-    b.digest().to_hex()
-}
-
 /// Returns the canonical positional function-parameter identifier for 0-based index `idx`.
 ///
 /// Part of three pairwise-disjoint canonical identifier namespaces (all valid ZIL formal
@@ -2721,7 +2685,9 @@ pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, Oblig
         })
     }
 
-    let model_domain_fp = compute_model_domain_fp(spec);
+    // Per-obligation exact transitive semantic dependency closure is populated by
+    // `attach_ir_signatures_and_deps` (never a coarse whole-module model hash).
+    let model_domain_fp = String::new();
     let empty_pre_fp = canonical_precondition_fp(&[], &[], &[]);
     let empty_pmap = BTreeMap::new();
     let mut out = BTreeMap::new();
@@ -3371,9 +3337,18 @@ fn fp_foreign_decl_sig(fd: &zil_ir::body::ForeignDecl, ir: &zil_ir::body::Module
     b.digest().to_hex()
 }
 
-/// Binds real Layer-1 Body-IR function signature fingerprints AND capture-avoiding positional
+/// Thin compatibility wrapper calling [`attach_ir_signatures_and_deps`] with an empty [`SpecModule`].
+pub fn attach_ir_signatures(
+    meta: &mut BTreeMap<String, ObligationSpecMeta>,
+    ir: &zil_ir::body::Module,
+) {
+    attach_ir_signatures_and_deps(meta, ir, &SpecModule::default());
+}
+
+/// Binds real Layer-1 Body-IR function signature fingerprints, capture-avoiding positional
 /// canonical bindings (`__zil_fp_{i}` function parameters, `__zil_qb_{d}` De Bruijn local binders,
-/// `__zil_u_*` escaped reserved identifiers) onto [`ObligationSpecMeta`] entries so:
+/// `__zil_u_*` escaped reserved identifiers), AND per-obligation exact transitive semantic
+/// dependency fingerprints (`model_domain_fp`) onto [`ObligationSpecMeta`] entries so:
 /// 1. Parameter/return type changes always alter `signature_fp` and `proposition_fp`.
 /// 2. Swapping parameter order (e.g. `(a: i32, b: i32)` -> `(b: i32, a: i32)`) always alters
 ///    positional `requires`/`ensures`/`stables`/`modifies`, `precondition_fp`, and `proposition_fp`.
@@ -3381,14 +3356,21 @@ fn fp_foreign_decl_sig(fd: &zil_ir::body::ForeignDecl, ir: &zil_ir::body::Module
 ///    capture or collide with positional function parameters.
 /// 4. Benign alpha-renaming of parameters and/or quantifier binders preserves identical canonical
 ///    contracts and fingerprints.
-pub fn attach_ir_signatures(
+/// 5. Every obligation hashes ONLY the exact transitive semantic dependency closure referenced by
+///    THIS obligation's contract (ordinary functions, methods, `#model` functions, transitive
+///    callees, ADTs + `#inv`, foreign declarations, dynamic dispatch targets, protocols) — NEVER
+///    a coarse whole-module hash.
+pub fn attach_ir_signatures_and_deps(
     meta: &mut BTreeMap<String, ObligationSpecMeta>,
     ir: &zil_ir::body::Module,
+    spec: &SpecModule,
 ) {
-    let mut exact_fns: BTreeMap<&str, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    let mut exact_fns: BTreeMap<&str, (usize, String, BTreeMap<String, String>)> = BTreeMap::new();
     let mut short_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut short_fns: BTreeMap<&str, (String, BTreeMap<String, String>)> = BTreeMap::new();
-    for func in &ir.functions {
+    let mut short_fns: BTreeMap<&str, (usize, String, BTreeMap<String, String>)> = BTreeMap::new();
+    let mut fn_param_maps: Vec<BTreeMap<String, String>> = Vec::with_capacity(ir.functions.len());
+
+    for (fn_idx, func) in ir.functions.iter().enumerate() {
         let sig_hex = crate::reuse::fp_ir_fn_sig(func, ir).to_hex();
         let mut param_map = BTreeMap::new();
         for (idx, ld) in func
@@ -3405,7 +3387,8 @@ pub fn attach_ir_signatures(
                 param_map.insert(name.to_owned(), canonical_param_name(idx));
             }
         }
-        let info = (sig_hex, param_map);
+        fn_param_maps.push(param_map.clone());
+        let info = (fn_idx, sig_hex, param_map);
         exact_fns.insert(func.name.as_str(), info.clone());
         if let Some(short) = func.name.split(['.', ':']).next_back() {
             *short_counts.entry(short).or_insert(0) += 1;
@@ -3425,7 +3408,9 @@ pub fn attach_ir_signatures(
         }
     }
 
-    for m in meta.values_mut() {
+    let mut resolved_targets: BTreeMap<String, Option<usize>> = BTreeMap::new();
+
+    for (ob_id, m) in meta.iter_mut() {
         if m.clause_kind == "ffi_assumption" {
             let f_sig = exact_foreigns.get(m.target.as_str()).or_else(|| {
                 let short = m.target.split(['.', ':']).next_back()?;
@@ -3442,6 +3427,7 @@ pub fn attach_ir_signatures(
                     &format!("sig={sig_hex}|{}", m.proposition_fp),
                 );
             }
+            resolved_targets.insert(ob_id.clone(), None);
             continue;
         }
 
@@ -3449,12 +3435,27 @@ pub fn attach_ir_signatures(
             m.clause_kind.as_str(),
             "lemma" | "law" | "protocol" | "inv" | "trait_impl"
         ) {
+            resolved_targets.insert(ob_id.clone(), None);
             continue;
         }
 
-        let resolved_info = crate::verify::resolve_ir_function(ir, std::slice::from_ref(&m.target))
-            .ok()
-            .and_then(|(_, func)| exact_fns.get(func.name.as_str()))
+        let resolved_info = m
+            .block_id
+            .and_then(|bid| spec.specs.get(bid))
+            .and_then(|sp| {
+                let unqualified_mod = spec
+                    .spec_unqualified_module
+                    .get(&sp.target)
+                    .map(Vec::as_slice);
+                crate::verify::resolve_ir_function_in_module(ir, &sp.target, unqualified_mod)
+                    .ok()
+                    .and_then(|(_, func)| exact_fns.get(func.name.as_str()))
+            })
+            .or_else(|| {
+                crate::verify::resolve_ir_function(ir, std::slice::from_ref(&m.target))
+                    .ok()
+                    .and_then(|(_, func)| exact_fns.get(func.name.as_str()))
+            })
             .or_else(|| exact_fns.get(m.target.as_str()))
             .or_else(|| {
                 if short_counts.get(m.target.as_str()) == Some(&1) {
@@ -3464,9 +3465,11 @@ pub fn attach_ir_signatures(
                 }
             });
 
-        let Some((sig_hex, param_map)) = resolved_info else {
+        let Some((fn_idx, sig_hex, param_map)) = resolved_info else {
+            resolved_targets.insert(ob_id.clone(), None);
             continue;
         };
+        resolved_targets.insert(ob_id.clone(), Some(*fn_idx));
 
         m.signature_fp = format!("{}::{sig_hex}", m.clause_kind);
 
@@ -3581,4 +3584,1326 @@ pub fn attach_ir_signatures(
             }
         }
     }
+
+    // Second pass: compute exact fine-grained per-obligation transitive semantic dependency
+    // closure (zero whole-repo hashing!).
+    let mut dep_index = ContractDepIndex::build(ir, spec, fn_param_maps);
+    for (ob_id, m) in meta.iter_mut() {
+        let target_fn_idx = resolved_targets.get(ob_id).copied().flatten();
+        m.model_domain_fp =
+            compute_obligation_contract_deps_fp(m, target_fn_idx, ir, spec, &mut dep_index);
+    }
+}
+
+// ============================================================================
+// Per-Obligation Fine-Grained Transitive Semantic Dependency Closure
+// ============================================================================
+
+struct ContractDepIndex<'a> {
+    all_models: Vec<&'a ModelFnDecl>,
+    models_by_exact: BTreeMap<&'a str, Vec<usize>>,
+    models_by_short: BTreeMap<&'a str, Vec<usize>>,
+    ir_fn_by_exact: BTreeMap<&'a str, usize>,
+    ir_fn_by_short: BTreeMap<&'a str, Vec<usize>>,
+    ir_methods_by_name: BTreeMap<&'a str, Vec<usize>>,
+    ir_methods_by_adt_and_name: BTreeMap<(&'a str, &'a str), Vec<usize>>,
+    foreign_by_exact: BTreeMap<&'a str, usize>,
+    foreign_by_short: BTreeMap<&'a str, Vec<usize>>,
+    specs_by_fn_idx: BTreeMap<usize, Vec<&'a SpecDecl>>,
+    invs_by_adt: BTreeMap<String, Vec<&'a InvDecl>>,
+    protocols_by_name: BTreeMap<&'a str, Vec<usize>>,
+    adts_by_name: BTreeMap<String, Vec<zil_ir::body::AdtId>>,
+    closure_fn_by_id: BTreeMap<zil_ir::body::ClosureId, usize>,
+    fn_param_maps: Vec<BTreeMap<String, String>>,
+    fn_sem_fp_cache: Vec<Option<String>>,
+}
+
+impl<'a> ContractDepIndex<'a> {
+    fn build(
+        ir: &'a zil_ir::body::Module,
+        spec: &'a SpecModule,
+        fn_param_maps: Vec<BTreeMap<String, String>>,
+    ) -> Self {
+        let mut all_models: Vec<&'a ModelFnDecl> = spec.models.iter().collect();
+        for tc in &spec.trait_contracts {
+            all_models.extend(tc.models.iter());
+        }
+        for ib in &spec.impl_bindings {
+            all_models.extend(ib.models.iter());
+        }
+
+        let mut models_by_exact: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut models_by_short: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (idx, m) in all_models.iter().enumerate() {
+            models_by_exact
+                .entry(m.name.as_str())
+                .or_default()
+                .push(idx);
+            let short = m.name.rsplit(['.', ':']).next().unwrap_or(m.name.as_str());
+            models_by_short.entry(short).or_default().push(idx);
+        }
+
+        let mut ir_fn_by_exact: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut ir_fn_by_short: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut ir_methods_by_name: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut ir_methods_by_adt_and_name: BTreeMap<(&'a str, &'a str), Vec<usize>> =
+            BTreeMap::new();
+        let mut closure_fn_by_id: BTreeMap<zil_ir::body::ClosureId, usize> = BTreeMap::new();
+        for (idx, func) in ir.functions.iter().enumerate() {
+            ir_fn_by_exact.insert(func.name.as_str(), idx);
+            if let Some(cid) = func.body.closure {
+                closure_fn_by_id.insert(cid, idx);
+            }
+            let segs: Vec<&str> = func
+                .name
+                .split(['.', ':'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(&short) = segs.last() {
+                ir_fn_by_short.entry(short).or_default().push(idx);
+            }
+            if segs.len() >= 2 {
+                let method = segs[segs.len() - 1];
+                let owner = segs[segs.len() - 2];
+                ir_methods_by_name.entry(method).or_default().push(idx);
+                ir_methods_by_adt_and_name
+                    .entry((owner, method))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        let mut foreign_by_exact: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut foreign_by_short: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (idx, fd) in ir.foreigns.iter().enumerate() {
+            foreign_by_exact.insert(fd.symbol.as_str(), idx);
+            if let Some(short) = fd.symbol.split(['.', ':']).next_back() {
+                foreign_by_short.entry(short).or_default().push(idx);
+            }
+        }
+
+        let mut specs_by_fn_idx: BTreeMap<usize, Vec<&'a SpecDecl>> = BTreeMap::new();
+        for sp in &spec.specs {
+            let target = sp.target.join(".");
+            if spec.extern_fns.contains(&target) {
+                continue;
+            }
+            let unqualified_mod = spec
+                .spec_unqualified_module
+                .get(&sp.target)
+                .map(Vec::as_slice);
+            let resolved =
+                crate::verify::resolve_ir_function_in_module(ir, &sp.target, unqualified_mod)
+                    .ok()
+                    .map(|(fi, _)| fi)
+                    .or_else(|| ir_fn_by_exact.get(target.as_str()).copied())
+                    .or_else(|| {
+                        let short = target.split(['.', ':']).next_back()?;
+                        let v = ir_fn_by_short.get(short)?;
+                        if v.len() == 1 { Some(v[0]) } else { None }
+                    });
+            if let Some(fi) = resolved {
+                specs_by_fn_idx.entry(fi).or_default().push(sp);
+            }
+        }
+
+        let mut invs_by_adt: BTreeMap<String, Vec<&'a InvDecl>> = BTreeMap::new();
+        for inv in &spec.invs {
+            let full = inv.target.join(".");
+            invs_by_adt.entry(full.clone()).or_default().push(inv);
+            if let Some(short) = inv.target.last()
+                && short.as_str() != full.as_str()
+            {
+                invs_by_adt.entry(short.clone()).or_default().push(inv);
+            }
+        }
+
+        let mut protocols_by_name: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (idx, p) in spec.protocols.iter().enumerate() {
+            protocols_by_name
+                .entry(p.name.as_str())
+                .or_default()
+                .push(idx);
+            if let Some(short) = p.name.rsplit(['.', ':']).next()
+                && short != p.name.as_str()
+            {
+                protocols_by_name.entry(short).or_default().push(idx);
+            }
+        }
+
+        let mut adts_by_name: BTreeMap<String, Vec<zil_ir::body::AdtId>> = BTreeMap::new();
+        for idx in 0..ir.tys.adt_count() {
+            let aid = zil_ir::body::AdtId::from_index(idx);
+            let adt = ir.tys.adt(aid);
+            adts_by_name.entry(adt.name.clone()).or_default().push(aid);
+            if let Some(short) = adt.name.rsplit(['.', ':']).next()
+                && short != adt.name.as_str()
+            {
+                adts_by_name.entry(short.to_owned()).or_default().push(aid);
+            }
+        }
+
+        let fn_sem_fp_cache = vec![None; ir.functions.len()];
+
+        Self {
+            all_models,
+            models_by_exact,
+            models_by_short,
+            ir_fn_by_exact,
+            ir_fn_by_short,
+            ir_methods_by_name,
+            ir_methods_by_adt_and_name,
+            foreign_by_exact,
+            foreign_by_short,
+            specs_by_fn_idx,
+            invs_by_adt,
+            protocols_by_name,
+            adts_by_name,
+            closure_fn_by_id,
+            fn_param_maps,
+            fn_sem_fp_cache,
+        }
+    }
+
+    fn fn_semantics_fp_hex(&mut self, fn_idx: usize, ir: &zil_ir::body::Module) -> String {
+        if let Some(cached) = &self.fn_sem_fp_cache[fn_idx] {
+            return cached.clone();
+        }
+        let hex = crate::reuse::fp_ir_fn_semantics_alpha_free(&ir.functions[fn_idx], ir).to_hex();
+        self.fn_sem_fp_cache[fn_idx] = Some(hex.clone());
+        hex
+    }
+}
+
+fn is_pure_builtin_free_call(name: &str) -> bool {
+    matches!(
+        name,
+        "empty"
+            | "len"
+            | "is_nan"
+            | "is_finite"
+            | "is_infinite"
+            | "is_subnormal"
+            | "is_normal"
+            | "signbit"
+            | "abs"
+            | "min"
+            | "max"
+    )
+}
+
+fn is_pure_builtin_seq_method(name: &str) -> bool {
+    matches!(
+        name,
+        "seq"
+            | "view"
+            | "len"
+            | "is_empty"
+            | "head"
+            | "tail"
+            | "prefix_of"
+            | "is_prefix_of"
+            | "filter"
+            | "map"
+            | "empty"
+    )
+}
+
+fn is_canonical_or_special_ident(name: &str) -> bool {
+    name == "result" || name.starts_with("__zil_fp_") || name.starts_with("__zil_qb_")
+}
+
+fn extract_static_ident_path(expr: &FormalExpr) -> Option<String> {
+    match expr {
+        FormalExpr::Ident(n) if !is_canonical_or_special_ident(n) => Some(n.clone()),
+        FormalExpr::Field { base, name } => {
+            let prefix = extract_static_ident_path(base)?;
+            Some(format!("{prefix}.{name}"))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_named_adts_from_ty_str(
+    ty_str: &str,
+    index: &ContractDepIndex<'_>,
+    out: &mut Vec<zil_ir::body::AdtId>,
+) {
+    let trimmed = ty_str
+        .trim()
+        .trim_end_matches(['^', '~'])
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(ids) = index.adts_by_name.get(trimmed) {
+        out.extend(ids.iter().copied());
+        return;
+    }
+    let short = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+    if let Some(ids) = index.adts_by_name.get(short) {
+        out.extend(ids.iter().copied());
+    }
+}
+
+fn resolve_formal_expr_ty(
+    expr: &FormalExpr,
+    ty_env: &BTreeMap<String, zil_ir::body::TyId>,
+    ir: &zil_ir::body::Module,
+) -> Option<zil_ir::body::TyId> {
+    match expr {
+        FormalExpr::Ident(n) => ty_env.get(n).copied(),
+        FormalExpr::Deref(inner) | FormalExpr::Old(inner) | FormalExpr::Final(inner) => {
+            let inner_ty = resolve_formal_expr_ty(inner, ty_env, ir)?;
+            match ir.tys.get(inner_ty) {
+                Some(
+                    zil_ir::body::TyKind::Ref { pointee, .. }
+                    | zil_ir::body::TyKind::ScopePtr { pointee, .. }
+                    | zil_ir::body::TyKind::RawPtr { pointee, .. },
+                ) => Some(*pointee),
+                _ => Some(inner_ty),
+            }
+        }
+        FormalExpr::Field { base, name } => {
+            let base_ty = resolve_formal_expr_ty(base, ty_env, ir)?;
+            let adt_id = crate::verify::peel_adt_id(&ir.tys, base_ty)?;
+            let adt = ir.tys.adt(adt_id);
+            if adt.variants.len() == 1 {
+                adt.variants[0]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct DepWorklists {
+    pending_calls: Vec<String>,
+    pending_methods: Vec<(Option<zil_ir::body::AdtId>, String)>,
+    pending_ir_fns: Vec<usize>,
+    pending_models: Vec<usize>,
+    pending_adts: Vec<zil_ir::body::AdtId>,
+    pending_foreigns: Vec<usize>,
+    pending_protocols: Vec<usize>,
+    pending_dyns: Vec<zil_ir::body::DynId>,
+}
+
+impl DepWorklists {
+    fn new() -> Self {
+        Self {
+            pending_calls: Vec::new(),
+            pending_methods: Vec::new(),
+            pending_ir_fns: Vec::new(),
+            pending_models: Vec::new(),
+            pending_adts: Vec::new(),
+            pending_foreigns: Vec::new(),
+            pending_protocols: Vec::new(),
+            pending_dyns: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending_calls.is_empty()
+            && self.pending_methods.is_empty()
+            && self.pending_ir_fns.is_empty()
+            && self.pending_models.is_empty()
+            && self.pending_adts.is_empty()
+            && self.pending_foreigns.is_empty()
+            && self.pending_protocols.is_empty()
+            && self.pending_dyns.is_empty()
+    }
+}
+
+fn collect_refs_from_formal_expr(
+    expr: &FormalExpr,
+    ty_env: &BTreeMap<String, zil_ir::body::TyId>,
+    ir: &zil_ir::body::Module,
+    index: &ContractDepIndex<'_>,
+    wl: &mut DepWorklists,
+) {
+    match expr {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => {}
+        FormalExpr::ListLit(xs) => {
+            for x in xs {
+                collect_refs_from_formal_expr(x, ty_env, ir, index, wl);
+            }
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Lambda { body: expr, .. } => {
+            collect_refs_from_formal_expr(expr, ty_env, ir, index, wl);
+        }
+        FormalExpr::Cast { expr, ty } => {
+            collect_refs_from_formal_expr(expr, ty_env, ir, index, wl);
+            resolve_named_adts_from_ty_str(ty, index, &mut wl.pending_adts);
+        }
+        FormalExpr::Binary { lhs, rhs, .. }
+        | FormalExpr::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_refs_from_formal_expr(lhs, ty_env, ir, index, wl);
+            collect_refs_from_formal_expr(rhs, ty_env, ir, index, wl);
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_refs_from_formal_expr(cond, ty_env, ir, index, wl);
+            collect_refs_from_formal_expr(then_br, ty_env, ir, index, wl);
+            collect_refs_from_formal_expr(else_br, ty_env, ir, index, wl);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_refs_from_formal_expr(base, ty_env, ir, index, wl);
+            if let Some(s) = start {
+                collect_refs_from_formal_expr(s, ty_env, ir, index, wl);
+            }
+            if let Some(e) = end {
+                collect_refs_from_formal_expr(e, ty_env, ir, index, wl);
+            }
+        }
+        FormalExpr::Call { callee, args } => {
+            for a in args {
+                collect_refs_from_formal_expr(a, ty_env, ir, index, wl);
+            }
+            if !is_canonical_or_special_ident(callee) {
+                wl.pending_calls.push(callee.clone());
+            }
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            collect_refs_from_formal_expr(receiver, ty_env, ir, index, wl);
+            for a in args {
+                collect_refs_from_formal_expr(a, ty_env, ir, index, wl);
+            }
+            if let Some(recv_ty) = resolve_formal_expr_ty(receiver, ty_env, ir) {
+                if let Some(adt_id) = crate::verify::peel_adt_id(&ir.tys, recv_ty) {
+                    wl.pending_adts.push(adt_id);
+                    wl.pending_methods.push((Some(adt_id), method.clone()));
+                } else if !is_pure_builtin_seq_method(method) {
+                    wl.pending_methods.push((None, method.clone()));
+                }
+            } else if let Some(path) = extract_static_ident_path(receiver) {
+                if path == "Seq" && method == "empty" && args.is_empty() {
+                    return;
+                }
+                let qual = format!("{path}.{method}");
+                let qual_resolved = index.models_by_exact.contains_key(qual.as_str())
+                    || index.ir_fn_by_exact.contains_key(qual.as_str())
+                    || index.foreign_by_exact.contains_key(qual.as_str())
+                    || crate::verify::resolve_ir_function(ir, std::slice::from_ref(&qual)).is_ok();
+                if qual_resolved {
+                    wl.pending_calls.push(qual);
+                } else if let Some(adts) = index.adts_by_name.get(&path) {
+                    for &aid in adts {
+                        wl.pending_adts.push(aid);
+                        wl.pending_methods.push((Some(aid), method.clone()));
+                    }
+                } else if !is_pure_builtin_seq_method(method) {
+                    wl.pending_methods.push((None, method.clone()));
+                }
+            } else if !is_pure_builtin_seq_method(method) {
+                wl.pending_methods.push((None, method.clone()));
+            }
+        }
+        FormalExpr::Quant { ty, body, .. } => {
+            resolve_named_adts_from_ty_str(ty, index, &mut wl.pending_adts);
+            collect_refs_from_formal_expr(body, ty_env, ir, index, wl);
+        }
+    }
+}
+
+fn collect_refs_from_ghost_stmt(
+    st: &GhostStmt,
+    ty_env: &BTreeMap<String, zil_ir::body::TyId>,
+    ir: &zil_ir::body::Module,
+    index: &ContractDepIndex<'_>,
+    wl: &mut DepWorklists,
+) {
+    match st {
+        GhostStmt::Assign { value, .. }
+        | GhostStmt::OrAssign { value, .. }
+        | GhostStmt::AddAssign { value, .. }
+        | GhostStmt::Assert(value)
+        | GhostStmt::Consume(value) => {
+            collect_refs_from_formal_expr(value, ty_env, ir, index, wl);
+        }
+        GhostStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            collect_refs_from_formal_expr(cond, ty_env, ir, index, wl);
+            for s in then_stmts {
+                collect_refs_from_ghost_stmt(s, ty_env, ir, index, wl);
+            }
+            for s in else_stmts {
+                collect_refs_from_ghost_stmt(s, ty_env, ir, index, wl);
+            }
+        }
+    }
+}
+
+fn collect_refs_from_formal_clause(
+    cl: &FormalClause,
+    ty_env: &BTreeMap<String, zil_ir::body::TyId>,
+    ir: &zil_ir::body::Module,
+    index: &ContractDepIndex<'_>,
+    wl: &mut DepWorklists,
+) {
+    match cl {
+        FormalClause::Requires(e)
+        | FormalClause::Ensures(e)
+        | FormalClause::EnsuresCancel(e)
+        | FormalClause::Invariant(e)
+        | FormalClause::Decreases(e)
+        | FormalClause::Modifies(e)
+        | FormalClause::Stable(e)
+        | FormalClause::GhostLet { value: e, .. }
+        | FormalClause::GhostVar { value: e, .. } => {
+            collect_refs_from_formal_expr(e, ty_env, ir, index, wl);
+        }
+        FormalClause::After(ac) => {
+            if !is_canonical_or_special_ident(&ac.callee) {
+                wl.pending_calls.push(ac.callee.clone());
+            }
+            for st in &ac.stmts {
+                collect_refs_from_ghost_stmt(st, ty_env, ir, index, wl);
+            }
+        }
+        FormalClause::Satisfies { protocol, args, .. } => {
+            if let Some(pidxs) = index.protocols_by_name.get(protocol.as_str()) {
+                wl.pending_protocols.extend(pidxs.iter().copied());
+            }
+            for (_, v) in args {
+                collect_refs_from_formal_expr(v, ty_env, ir, index, wl);
+            }
+        }
+        FormalClause::Terminates
+        | FormalClause::NoTrap
+        | FormalClause::NoAlloc
+        | FormalClause::NoOom
+        | FormalClause::Reason(_)
+        | FormalClause::ProofBlock(_) => {}
+    }
+}
+
+fn build_fn_canonical_ty_env(
+    func: &zil_ir::body::Function,
+) -> BTreeMap<String, zil_ir::body::TyId> {
+    let mut ty_env = BTreeMap::new();
+    let pcount = func.body.param_count as usize;
+    for idx in 0..pcount {
+        if let Some(ty) = func
+            .sig
+            .params
+            .get(idx)
+            .copied()
+            .or_else(|| func.body.locals.get(idx).map(|l| l.ty))
+        {
+            ty_env.insert(canonical_param_name(idx), ty);
+        }
+    }
+    ty_env.insert("result".to_owned(), func.sig.result);
+    ty_env
+}
+
+fn build_decl_ty_env(
+    params: &[(String, String)],
+    ir: &zil_ir::body::Module,
+    index: &ContractDepIndex<'_>,
+) -> BTreeMap<String, zil_ir::body::TyId> {
+    let mut ty_env = BTreeMap::new();
+    for (idx, (_, ty_str)) in params.iter().enumerate() {
+        let mut adts = Vec::new();
+        resolve_named_adts_from_ty_str(ty_str, index, &mut adts);
+        if adts.len() == 1 {
+            // Find any TyId matching that ADT in the module's type table for receiver resolution.
+            let target_adt = adts[0];
+            for func in &ir.functions {
+                for &p in func
+                    .sig
+                    .params
+                    .iter()
+                    .chain(std::iter::once(&func.sig.result))
+                {
+                    if crate::verify::peel_adt_id(&ir.tys, p) == Some(target_adt) {
+                        ty_env.insert(canonical_param_name(idx), p);
+                        break;
+                    }
+                }
+                if ty_env.contains_key(&canonical_param_name(idx)) {
+                    break;
+                }
+            }
+        }
+    }
+    ty_env
+}
+
+fn enqueue_ty_adts_and_dyns(
+    ty: zil_ir::body::TyId,
+    ir: &zil_ir::body::Module,
+    wl: &mut DepWorklists,
+) {
+    let mut adts = BTreeSet::new();
+    crate::reuse::collect_adts_in_ty_pub(ty, ir, &mut adts);
+    wl.pending_adts.extend(adts);
+    let mut dyns = BTreeSet::new();
+    crate::reuse::collect_dyns_in_ty_pub(ty, ir, &mut dyns);
+    wl.pending_dyns.extend(dyns);
+}
+
+fn owner_module_prefix(target: &str) -> Option<&str> {
+    target.rfind('.').map(|pos| &target[..pos])
+}
+
+/// Computes an exact, fine-grained, deterministic SHA-256 fingerprint of the complete transitive
+/// semantic dependency closure referenced by `m`'s contract (NEVER whole-module hashing).
+fn compute_obligation_contract_deps_fp(
+    m: &ObligationSpecMeta,
+    target_fn_idx: Option<usize>,
+    ir: &zil_ir::body::Module,
+    spec: &SpecModule,
+    index: &mut ContractDepIndex<'_>,
+) -> String {
+    use zil_ir::body::{
+        AggregateKind, Callee, InstructionKind, Operand, PlaceRoot, Rvalue, Terminator, TyKind,
+    };
+
+    let mut wl = DepWorklists::new();
+    let owner_mod = owner_module_prefix(&m.target);
+
+    // Step 1: Build receiver type environment and collect direct references from THIS obligation.
+    let target_ty_env = if let Some(fi) = target_fn_idx {
+        let func = &ir.functions[fi];
+        for &p in &func.sig.params {
+            enqueue_ty_adts_and_dyns(p, ir, &mut wl);
+        }
+        enqueue_ty_adts_and_dyns(func.sig.result, ir, &mut wl);
+        build_fn_canonical_ty_env(func)
+    } else {
+        BTreeMap::new()
+    };
+
+    for e in &m.requires {
+        collect_refs_from_formal_expr(e, &target_ty_env, ir, index, &mut wl);
+    }
+    for e in &m.ensures {
+        collect_refs_from_formal_expr(e, &target_ty_env, ir, index, &mut wl);
+    }
+    for e in &m.stables {
+        collect_refs_from_formal_expr(e, &target_ty_env, ir, index, &mut wl);
+    }
+    for e in &m.modifies {
+        collect_refs_from_formal_expr(e, &target_ty_env, ir, index, &mut wl);
+    }
+    if let Some(payload) = &m.clause_payload {
+        match payload {
+            ClauseAstPayload::Expr(e) => {
+                collect_refs_from_formal_expr(e, &target_ty_env, ir, index, &mut wl);
+            }
+            ClauseAstPayload::Satisfies { protocol, args, .. } => {
+                if let Some(pidxs) = index.protocols_by_name.get(protocol.as_str()) {
+                    wl.pending_protocols.extend(pidxs.iter().copied());
+                }
+                for (_, v) in args {
+                    collect_refs_from_formal_expr(v, &target_ty_env, ir, index, &mut wl);
+                }
+            }
+            ClauseAstPayload::After(ac) => {
+                if !is_canonical_or_special_ident(&ac.callee) {
+                    wl.pending_calls.push(ac.callee.clone());
+                }
+                for st in &ac.stmts {
+                    collect_refs_from_ghost_stmt(st, &target_ty_env, ir, index, &mut wl);
+                }
+            }
+            ClauseAstPayload::GhostStmts(gs) => {
+                for st in gs {
+                    collect_refs_from_ghost_stmt(st, &target_ty_env, ir, index, &mut wl);
+                }
+            }
+        }
+    }
+
+    // Declaration-specific contract expressions not mirrored in requires/ensures/clause_payload.
+    match m.clause_kind.as_str() {
+        k if k.starts_with("spec_clause::") => {
+            if let Some(bid) = m.block_id
+                && let Some(sp) = spec.specs.get(bid)
+            {
+                let empty_pmap = BTreeMap::new();
+                let pmap = target_fn_idx
+                    .and_then(|fi| index.fn_param_maps.get(fi))
+                    .unwrap_or(&empty_pmap);
+                for cl in &sp.clauses {
+                    if let FormalClause::GhostLet { value, .. }
+                    | FormalClause::GhostVar { value, .. } = cl
+                    {
+                        let cv = canonicalize_formal_expr_params(value, pmap);
+                        collect_refs_from_formal_expr(&cv, &target_ty_env, ir, index, &mut wl);
+                    }
+                }
+            }
+        }
+        "ffi_assumption" => {
+            if let Some(&for_idx) = index.foreign_by_exact.get(m.target.as_str()) {
+                wl.pending_foreigns.push(for_idx);
+            } else if let Some(short) = m.target.split(['.', ':']).next_back()
+                && let Some(v) = index.foreign_by_short.get(short)
+            {
+                wl.pending_foreigns.extend(v.iter().copied());
+            }
+            if let Some(bid) = m.block_id
+                && let Some(sp) = spec.specs.get(bid)
+            {
+                for cl in &sp.clauses {
+                    collect_refs_from_formal_clause(cl, &target_ty_env, ir, index, &mut wl);
+                }
+            }
+        }
+        "lemma" => {
+            if let Some(l) = spec
+                .lemmas
+                .iter()
+                .find(|l| format!("lemma::{}", l.name) == m.obligation_id)
+            {
+                let pmap = build_decl_param_map(&l.params);
+                let l_ty_env = build_decl_ty_env(&l.params, ir, index);
+                for (_, pt) in &l.params {
+                    resolve_named_adts_from_ty_str(pt, index, &mut wl.pending_adts);
+                }
+                if let Some(rt) = &l.return_ty {
+                    resolve_named_adts_from_ty_str(rt, index, &mut wl.pending_adts);
+                }
+                if let Some(dec) = &l.decreases {
+                    let cd = canonicalize_formal_expr_params(dec, &pmap);
+                    collect_refs_from_formal_expr(&cd, &l_ty_env, ir, index, &mut wl);
+                }
+                if let Some(body) = &l.body_expr {
+                    let cb = canonicalize_formal_expr_params(body, &pmap);
+                    collect_refs_from_formal_expr(&cb, &l_ty_env, ir, index, &mut wl);
+                }
+            }
+        }
+        "law" => {
+            if let Some(law) = spec
+                .laws
+                .iter()
+                .find(|lw| format!("lemma::law::{}", lw.name) == m.obligation_id)
+            {
+                for (_, pt) in &law.params {
+                    resolve_named_adts_from_ty_str(pt, index, &mut wl.pending_adts);
+                }
+            }
+        }
+        "protocol" => {
+            if let Some(p) = spec
+                .protocols
+                .iter()
+                .find(|p| format!("protocol::{}", p.name) == m.obligation_id)
+            {
+                let pmap = build_decl_param_map(&p.params);
+                let p_ty_env = build_decl_ty_env(&p.params, ir, index);
+                for (_, pt) in &p.params {
+                    resolve_named_adts_from_ty_str(pt, index, &mut wl.pending_adts);
+                }
+                for cl in &p.clauses {
+                    let ccl = canonicalize_formal_clause_params(cl, &pmap);
+                    collect_refs_from_formal_clause(&ccl, &p_ty_env, ir, index, &mut wl);
+                }
+            }
+        }
+        "inv" => {
+            if let Some(inv) = spec
+                .invs
+                .iter()
+                .find(|inv| format!("inv::{}", inv.target.join(".")) == m.obligation_id)
+            {
+                let target_str = inv.target.join(".");
+                resolve_named_adts_from_ty_str(&target_str, index, &mut wl.pending_adts);
+                let empty_pmap = BTreeMap::new();
+                for cl in &inv.clauses {
+                    let ccl = canonicalize_formal_clause_params(cl, &empty_pmap);
+                    collect_refs_from_formal_clause(&ccl, &target_ty_env, ir, index, &mut wl);
+                }
+            }
+        }
+        "proof" => {
+            for (idx, pf) in spec.proofs.iter().enumerate() {
+                if format!("proof::{}::{idx}", pf.target.join(".")) == m.obligation_id {
+                    let empty_pmap = BTreeMap::new();
+                    for cl in &pf.clauses {
+                        let ccl = canonicalize_formal_clause_params(cl, &empty_pmap);
+                        collect_refs_from_formal_clause(&ccl, &target_ty_env, ir, index, &mut wl);
+                    }
+                }
+            }
+        }
+        "trait_impl" => {
+            for ib in &spec.impl_bindings {
+                if format!("trait_impl::{}::{}", ib.trait_name, ib.target_type) == m.obligation_id {
+                    resolve_named_adts_from_ty_str(&ib.target_type, index, &mut wl.pending_adts);
+                    for md in &ib.models {
+                        if let Some(body) = &md.body {
+                            collect_refs_from_formal_expr(body, &target_ty_env, ir, index, &mut wl);
+                        }
+                    }
+                    if let Some(tc) = spec
+                        .trait_contracts
+                        .iter()
+                        .find(|t| t.trait_name == ib.trait_name)
+                    {
+                        for sp in &tc.method_specs {
+                            for cl in &sp.clauses {
+                                collect_refs_from_formal_clause(
+                                    cl,
+                                    &target_ty_env,
+                                    ir,
+                                    index,
+                                    &mut wl,
+                                );
+                            }
+                        }
+                        for lw in &tc.laws {
+                            collect_refs_from_formal_expr(
+                                &lw.prop,
+                                &target_ty_env,
+                                ir,
+                                index,
+                                &mut wl,
+                            );
+                        }
+                        for md in &tc.models {
+                            if let Some(body) = &md.body {
+                                collect_refs_from_formal_expr(
+                                    body,
+                                    &target_ty_env,
+                                    ir,
+                                    index,
+                                    &mut wl,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Step 2: Exact transitive closure via BFS/DFS worklist.
+    let mut visited_models: BTreeSet<usize> = BTreeSet::new();
+    let mut visited_ir_fns: BTreeSet<usize> = BTreeSet::new();
+    let mut visited_adts: BTreeSet<u32> = BTreeSet::new();
+    let mut visited_foreigns: BTreeSet<usize> = BTreeSet::new();
+    let mut visited_protocols: BTreeSet<usize> = BTreeSet::new();
+    let mut visited_dyns: BTreeSet<u32> = BTreeSet::new();
+    let mut unresolved_callees: BTreeSet<String> = BTreeSet::new();
+    let mut dynamic_markers: BTreeSet<String> = BTreeSet::new();
+    let mut entries: BTreeMap<(&'static str, String), String> = BTreeMap::new();
+
+    while !wl.is_empty() {
+        // 2a. Resolve free / qualified calls.
+        while let Some(callee) = wl.pending_calls.pop() {
+            if is_canonical_or_special_ident(&callee) {
+                continue;
+            }
+            let mut matched_any = false;
+
+            // 1. Check `#model` functions (exact -> module-prefixed -> short).
+            if let Some(midxs) = index.models_by_exact.get(callee.as_str()) {
+                wl.pending_models.extend(midxs.iter().copied());
+                matched_any = true;
+            } else if let Some(mp) = owner_mod
+                && let Some(midxs) = index.models_by_exact.get(format!("{mp}.{callee}").as_str())
+            {
+                wl.pending_models.extend(midxs.iter().copied());
+                matched_any = true;
+            } else {
+                let short = callee.rsplit(['.', ':']).next().unwrap_or(callee.as_str());
+                if let Some(midxs) = index.models_by_short.get(short) {
+                    wl.pending_models.extend(midxs.iter().copied());
+                    matched_any = true;
+                }
+            }
+
+            // 2. Check ordinary IR functions (exact -> module-prefixed -> resolve_ir_function -> short).
+            if let Some(&fi) = index.ir_fn_by_exact.get(callee.as_str()) {
+                wl.pending_ir_fns.push(fi);
+                matched_any = true;
+            } else if let Some(mp) = owner_mod
+                && let Some(&fi) = index.ir_fn_by_exact.get(format!("{mp}.{callee}").as_str())
+            {
+                wl.pending_ir_fns.push(fi);
+                matched_any = true;
+            } else if let Ok((fi, _)) =
+                crate::verify::resolve_ir_function(ir, std::slice::from_ref(&callee))
+            {
+                wl.pending_ir_fns.push(fi);
+                matched_any = true;
+            } else {
+                let short = callee.rsplit(['.', ':']).next().unwrap_or(callee.as_str());
+                if let Some(fis) = index.ir_fn_by_short.get(short) {
+                    wl.pending_ir_fns.extend(fis.iter().copied());
+                    matched_any = true;
+                }
+            }
+
+            // 3. Check foreign declarations.
+            if let Some(&for_idx) = index.foreign_by_exact.get(callee.as_str()) {
+                wl.pending_foreigns.push(for_idx);
+                matched_any = true;
+            } else if let Some(short) = callee.split(['.', ':']).next_back()
+                && let Some(fidxs) = index.foreign_by_short.get(short)
+            {
+                wl.pending_foreigns.extend(fidxs.iter().copied());
+                matched_any = true;
+            }
+
+            if !matched_any && !is_pure_builtin_free_call(&callee) {
+                unresolved_callees.insert(callee);
+            }
+        }
+
+        // 2b. Resolve method calls (receiver-ADT-scoped when known, else method-name-scoped).
+        while let Some((opt_adt, method)) = wl.pending_methods.pop() {
+            let mut matched_any = false;
+            if let Some(adt_id) = opt_adt {
+                let adt = ir.tys.adt(adt_id);
+                let adt_short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                if let Some(fis) = index
+                    .ir_methods_by_adt_and_name
+                    .get(&(adt_short, method.as_str()))
+                {
+                    wl.pending_ir_fns.extend(fis.iter().copied());
+                    matched_any = true;
+                }
+                if adt_short != adt.name.as_str()
+                    && let Some(fis) = index
+                        .ir_methods_by_adt_and_name
+                        .get(&(adt.name.as_str(), method.as_str()))
+                {
+                    wl.pending_ir_fns.extend(fis.iter().copied());
+                    matched_any = true;
+                }
+                let m_qual_short = format!("{adt_short}.{method}");
+                if let Some(midxs) = index.models_by_exact.get(m_qual_short.as_str()) {
+                    wl.pending_models.extend(midxs.iter().copied());
+                    matched_any = true;
+                }
+                if !matched_any && !is_pure_builtin_seq_method(&method) {
+                    if let Some(midxs) = index.models_by_short.get(method.as_str()) {
+                        wl.pending_models.extend(midxs.iter().copied());
+                        matched_any = true;
+                    }
+                    if !matched_any && let Some(fis) = index.ir_methods_by_name.get(method.as_str())
+                    {
+                        wl.pending_ir_fns.extend(fis.iter().copied());
+                        matched_any = true;
+                    }
+                }
+            } else if !is_pure_builtin_seq_method(&method) {
+                if let Some(fis) = index.ir_methods_by_name.get(method.as_str()) {
+                    wl.pending_ir_fns.extend(fis.iter().copied());
+                    matched_any = true;
+                }
+                if let Some(midxs) = index.models_by_short.get(method.as_str()) {
+                    wl.pending_models.extend(midxs.iter().copied());
+                    matched_any = true;
+                }
+            }
+            if !matched_any && !is_pure_builtin_seq_method(&method) {
+                unresolved_callees.insert(format!("method::{method}"));
+            }
+        }
+
+        // 2c. Process reached `#model` functions (alpha-invariant over model's own param names!).
+        while let Some(model_idx) = wl.pending_models.pop() {
+            if !visited_models.insert(model_idx) {
+                continue;
+            }
+            let model = index.all_models[model_idx];
+            let model_pmap = build_decl_param_map(&model.params);
+            let model_ty_env = build_decl_ty_env(&model.params, ir, index);
+            for (_, pt) in &model.params {
+                resolve_named_adts_from_ty_str(pt, index, &mut wl.pending_adts);
+            }
+            if let Some(rt) = &model.return_ty {
+                resolve_named_adts_from_ty_str(rt, index, &mut wl.pending_adts);
+            }
+
+            let mut b = FingerprintBuilder::new();
+            fp_len_str(&mut b, "zil.contract_dep.model.v1");
+            fp_len_str(&mut b, &model.name);
+            b.update(&[u8::from(model.is_public)]);
+            b.update(&(model.generics.len() as u64).to_le_bytes());
+            for g in &model.generics {
+                fp_len_str(&mut b, g);
+            }
+            b.update(&(model.params.len() as u64).to_le_bytes());
+            for (idx, (_, pt)) in model.params.iter().enumerate() {
+                // Hash positional canonical param name + declared type (alpha-invariant!).
+                fp_len_str(&mut b, &canonical_param_name(idx));
+                fp_len_str(&mut b, pt);
+            }
+            fp_len_str(&mut b, model.return_ty.as_deref().unwrap_or(""));
+            match &model.body {
+                Some(body) => {
+                    b.update(&[1]);
+                    let canon_body = canonicalize_formal_expr_params(body, &model_pmap);
+                    fp_len_str(&mut b, &format_formal_expr(&canon_body));
+                    collect_refs_from_formal_expr(&canon_body, &model_ty_env, ir, index, &mut wl);
+                }
+                None => b.update(&[0]),
+            }
+            entries.insert(("model", model.name.clone()), b.digest().to_hex());
+        }
+
+        // 2d. Process reached ordinary IR functions & methods (transitively through Body IR!).
+        while let Some(fn_idx) = wl.pending_ir_fns.pop() {
+            if fn_idx >= ir.functions.len() || !visited_ir_fns.insert(fn_idx) {
+                continue;
+            }
+            let func = &ir.functions[fn_idx];
+            let sem_fp = index.fn_semantics_fp_hex(fn_idx, ir);
+            let vis = lookup_target_visibility(spec, &func.name, None);
+
+            let mut b = FingerprintBuilder::new();
+            fp_len_str(&mut b, "zil.contract_dep.ir_fn.v1");
+            fp_len_str(&mut b, &func.name);
+            b.update(&[match vis {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            }]);
+            fp_len_str(&mut b, &sem_fp);
+
+            // Include canonicalized `#spec` blocks attached to this helper function, and walk their
+            // clauses transitively in case the helper's contract depends on further callees/models.
+            let mut spec_entries: Vec<String> = Vec::new();
+            if let Some(specs) = index.specs_by_fn_idx.get(&fn_idx) {
+                let pmap = &index.fn_param_maps[fn_idx];
+                let helper_ty_env = build_fn_canonical_ty_env(func);
+                for sp in specs {
+                    let mut cls: Vec<String> = Vec::with_capacity(sp.clauses.len());
+                    for cl in &sp.clauses {
+                        let ccl = canonicalize_formal_clause_params(cl, pmap);
+                        collect_refs_from_formal_clause(&ccl, &helper_ty_env, ir, index, &mut wl);
+                        cls.push(format_clause_canonical(&ccl));
+                    }
+                    spec_entries.push(format!("pub={}|[{}]", sp.is_public, cls.join(";")));
+                }
+            }
+            spec_entries.sort();
+            b.update(&(spec_entries.len() as u64).to_le_bytes());
+            for se in &spec_entries {
+                fp_len_str(&mut b, se);
+            }
+            entries.insert(("ir_fn", func.name.clone()), b.digest().to_hex());
+
+            // Collect ADTs & Dyn traits from this function's signature and locals.
+            for &p in &func.sig.params {
+                enqueue_ty_adts_and_dyns(p, ir, &mut wl);
+            }
+            enqueue_ty_adts_and_dyns(func.sig.result, ir, &mut wl);
+            for ld in &func.body.locals {
+                enqueue_ty_adts_and_dyns(ld.ty, ir, &mut wl);
+            }
+
+            // Walk Body IR blocks to follow EVERY direct, closure, fn-ref, foreign, and dynamic callee!
+            for blk in &func.body.blocks {
+                for inst in &blk.instructions {
+                    if let InstructionKind::Assign { value, .. } = &inst.kind {
+                        match value {
+                            Rvalue::FnRef(fid) => {
+                                if fid.index() < ir.functions.len() {
+                                    wl.pending_ir_fns.push(fid.index());
+                                }
+                            }
+                            Rvalue::ForeignFnRef(fid) => {
+                                if fid.index() < ir.foreigns.len() {
+                                    wl.pending_foreigns.push(fid.index());
+                                }
+                            }
+                            Rvalue::Aggregate {
+                                kind: AggregateKind::Closure { def, .. },
+                                ..
+                            } => {
+                                if let Some(&cf_idx) = index.closure_fn_by_id.get(def) {
+                                    wl.pending_ir_fns.push(cf_idx);
+                                }
+                            }
+                            Rvalue::UnsizeDyn { to, .. } | Rvalue::PtrCast { to, .. } => {
+                                enqueue_ty_adts_and_dyns(*to, ir, &mut wl);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Terminator::Call { callee, .. } = &blk.terminator {
+                    match callee {
+                        Callee::Direct(fid) => {
+                            if fid.index() < ir.functions.len() {
+                                wl.pending_ir_fns.push(fid.index());
+                            }
+                        }
+                        Callee::Foreign(for_id) => {
+                            if for_id.index() < ir.foreigns.len() {
+                                wl.pending_foreigns.push(for_id.index());
+                            }
+                        }
+                        Callee::Closure { closure, .. } => {
+                            let mut resolved_closure = false;
+                            if let PlaceRoot::Local(loc) = closure.root
+                                && let Some(ld) = func.body.locals.get(loc.index())
+                                && let Some(TyKind::Closure { def, .. }) = ir.tys.get(ld.ty)
+                                && let Some(&cf_idx) = index.closure_fn_by_id.get(def)
+                            {
+                                wl.pending_ir_fns.push(cf_idx);
+                                resolved_closure = true;
+                            }
+                            if !resolved_closure {
+                                dynamic_markers
+                                    .insert(format!("dynamic_call_dep::closure::{}", func.name));
+                            }
+                        }
+                        Callee::Indirect(op) => {
+                            let ty_hex = match op {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    if let PlaceRoot::Local(loc) = p.root
+                                        && let Some(ld) = func.body.locals.get(loc.index())
+                                    {
+                                        crate::reuse::fp_ty_structural_pub(ld.ty, ir).to_hex()
+                                    } else {
+                                        "unknown".to_owned()
+                                    }
+                                }
+                                _ => "const".to_owned(),
+                            };
+                            dynamic_markers.insert(format!(
+                                "dynamic_call_dep::indirect::{}::{ty_hex}",
+                                func.name
+                            ));
+                        }
+                        Callee::DynSlot { object, slot } => {
+                            let ty_hex = match object {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    if let PlaceRoot::Local(loc) = p.root
+                                        && let Some(ld) = func.body.locals.get(loc.index())
+                                    {
+                                        enqueue_ty_adts_and_dyns(ld.ty, ir, &mut wl);
+                                        crate::reuse::fp_ty_structural_pub(ld.ty, ir).to_hex()
+                                    } else {
+                                        "unknown".to_owned()
+                                    }
+                                }
+                                _ => "const".to_owned(),
+                            };
+                            dynamic_markers.insert(format!(
+                                "dynamic_call_dep::dyn_slot::{}::{slot}::{ty_hex}",
+                                func.name
+                            ));
+                        }
+                        Callee::Intrinsic(_) => {}
+                    }
+                }
+            }
+        }
+
+        // 2e. Process reached foreign declarations.
+        while let Some(for_idx) = wl.pending_foreigns.pop() {
+            if for_idx >= ir.foreigns.len() || !visited_foreigns.insert(for_idx) {
+                continue;
+            }
+            let fd = &ir.foreigns[for_idx];
+            let mut b = FingerprintBuilder::new();
+            fp_len_str(&mut b, "zil.contract_dep.foreign.v1");
+            fp_len_str(
+                &mut b,
+                &crate::reuse::fp_foreign_decl_structural(fd, ir).to_hex(),
+            );
+            let mut ext_specs: Vec<String> = Vec::new();
+            for sp in &spec.specs {
+                let t = sp.target.join(".");
+                let short = sp.target.last().map(String::as_str).unwrap_or("");
+                if t == fd.symbol || short == fd.symbol {
+                    let mut pmap = BTreeMap::new();
+                    if let Some(eparams) = spec.extern_fn_params.get(&t) {
+                        for (idx, pn) in eparams.iter().enumerate() {
+                            if !pn.is_empty() && pn != "result" {
+                                pmap.insert(pn.clone(), canonical_param_name(idx));
+                            }
+                        }
+                    }
+                    let cls: Vec<String> = sp
+                        .clauses
+                        .iter()
+                        .map(|cl| {
+                            format_clause_canonical(&canonicalize_formal_clause_params(cl, &pmap))
+                        })
+                        .collect();
+                    ext_specs.push(format!("pub={}|[{}]", sp.is_public, cls.join(";")));
+                }
+            }
+            ext_specs.sort();
+            b.update(&(ext_specs.len() as u64).to_le_bytes());
+            for es in &ext_specs {
+                fp_len_str(&mut b, es);
+            }
+            entries.insert(("foreign", fd.symbol.clone()), b.digest().to_hex());
+
+            for &p in &fd.params {
+                enqueue_ty_adts_and_dyns(p, ir, &mut wl);
+            }
+            enqueue_ty_adts_and_dyns(fd.result, ir, &mut wl);
+        }
+
+        // 2f. Process reached ADTs and any `#inv` targeting those ADTs.
+        while let Some(adt_id) = wl.pending_adts.pop() {
+            if !visited_adts.insert(adt_id.0) {
+                continue;
+            }
+            let adt = ir.tys.adt(adt_id);
+            let adt_fp = crate::reuse::fp_adt_def_structural(adt_id, ir).to_hex();
+            let mut b = FingerprintBuilder::new();
+            fp_len_str(&mut b, "zil.contract_dep.adt.v1");
+            fp_len_str(&mut b, &adt_fp);
+
+            let adt_short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+            let mut inv_entries: Vec<String> = Vec::new();
+            let empty_pmap = BTreeMap::new();
+            let empty_ty_env = BTreeMap::new();
+            let mut seen_inv_ptrs: BTreeSet<usize> = BTreeSet::new();
+            for key in [adt.name.as_str(), adt_short] {
+                if let Some(invs) = index.invs_by_adt.get(key) {
+                    for inv in invs {
+                        let ptr = (*inv) as *const InvDecl as usize;
+                        if !seen_inv_ptrs.insert(ptr) {
+                            continue;
+                        }
+                        let mut cls = Vec::with_capacity(inv.clauses.len());
+                        for cl in &inv.clauses {
+                            let ccl = canonicalize_formal_clause_params(cl, &empty_pmap);
+                            collect_refs_from_formal_clause(
+                                &ccl,
+                                &empty_ty_env,
+                                ir,
+                                index,
+                                &mut wl,
+                            );
+                            cls.push(format_clause_canonical(&ccl));
+                        }
+                        inv_entries.push(format!("pub={}|[{}]", inv.is_public, cls.join(";")));
+                    }
+                }
+            }
+            inv_entries.sort();
+            b.update(&(inv_entries.len() as u64).to_le_bytes());
+            for ie in &inv_entries {
+                fp_len_str(&mut b, ie);
+            }
+            entries.insert(("adt", adt.name.clone()), b.digest().to_hex());
+
+            for v in &adt.variants {
+                for f in &v.fields {
+                    enqueue_ty_adts_and_dyns(f.ty, ir, &mut wl);
+                }
+            }
+        }
+
+        // 2g. Process reached `dyn` traits and their concrete `DynImpl` method implementations.
+        while let Some(dyn_id) = wl.pending_dyns.pop() {
+            if !visited_dyns.insert(dyn_id.0) {
+                continue;
+            }
+            let dname = ir
+                .tys
+                .get_dyn(dyn_id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| format!("dyn#{}", dyn_id.0));
+            let d_fp = crate::reuse::fp_dyn_def_structural(dyn_id, ir).to_hex();
+            entries.insert(("dyn", dname), d_fp);
+
+            for di in &ir.dyn_impls {
+                if di.dyn_id != dyn_id {
+                    continue;
+                }
+                enqueue_ty_adts_and_dyns(di.concrete_ty, ir, &mut wl);
+                for fid in &di.methods {
+                    if fid.index() < ir.functions.len() {
+                        wl.pending_ir_fns.push(fid.index());
+                    }
+                }
+            }
+        }
+
+        // 2h. Process reached `#protocol` declarations.
+        while let Some(proto_idx) = wl.pending_protocols.pop() {
+            if proto_idx >= spec.protocols.len() || !visited_protocols.insert(proto_idx) {
+                continue;
+            }
+            let p = &spec.protocols[proto_idx];
+            let pmap = build_decl_param_map(&p.params);
+            let p_ty_env = build_decl_ty_env(&p.params, ir, index);
+            for (_, pt) in &p.params {
+                resolve_named_adts_from_ty_str(pt, index, &mut wl.pending_adts);
+            }
+            let mut b = FingerprintBuilder::new();
+            fp_len_str(&mut b, "zil.contract_dep.protocol.v1");
+            fp_len_str(&mut b, &p.name);
+            b.update(&[u8::from(p.is_public)]);
+            b.update(&(p.params.len() as u64).to_le_bytes());
+            for (idx, (_, pt)) in p.params.iter().enumerate() {
+                fp_len_str(&mut b, &canonical_param_name(idx));
+                fp_len_str(&mut b, pt);
+            }
+            b.update(&(p.clauses.len() as u64).to_le_bytes());
+            for cl in &p.clauses {
+                let ccl = canonicalize_formal_clause_params(cl, &pmap);
+                collect_refs_from_formal_clause(&ccl, &p_ty_env, ir, index, &mut wl);
+                fp_len_str(&mut b, &format_clause_canonical(&ccl));
+            }
+            entries.insert(("protocol", p.name.clone()), b.digest().to_hex());
+        }
+    }
+
+    for u in unresolved_callees {
+        entries.insert(("unresolved", u), "unresolved".to_owned());
+    }
+    for dm in dynamic_markers {
+        entries.insert(("dynamic", dm), "dynamic".to_owned());
+    }
+
+    // Step 3: Deterministic sorted SHA-256 digest of THIS obligation's dependency closure.
+    let mut b = FingerprintBuilder::new();
+    fp_len_str(&mut b, "zil.spec.contract_deps.v1");
+    b.update(&(entries.len() as u64).to_le_bytes());
+    for ((kind, id), hash) in &entries {
+        fp_len_str(&mut b, kind);
+        fp_len_str(&mut b, id);
+        fp_len_str(&mut b, hash);
+    }
+    b.digest().to_hex()
 }

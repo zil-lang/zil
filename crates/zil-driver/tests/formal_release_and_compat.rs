@@ -55,6 +55,7 @@ fn make_req(id: &str, target: &str, pw: u32, min_policy: ProofPolicy) -> Require
         min_policy,
         allowed_assumptions: BTreeSet::new(),
         require_non_vacuous: true,
+        contract_deps_fp: None,
         public_contract: None,
     }
 }
@@ -81,6 +82,7 @@ fn make_cand(
         vacuity_checked: true,
         status,
         has_proof_evidence: true,
+        contract_deps_fp: None,
         public_contract: None,
         compat_proof: None,
     }
@@ -2139,6 +2141,827 @@ pub fn main() -> i32 {
         "Boss R3 P0-1 edgefloat-changed MUST NEVER be authorized by fixed release baseline!"
     );
     assert_eq!(rec_changed.local_verdict, ProveVerdict::Refuted);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Boss Round-4 P0-1: Complete Fine-Grained Transitive Semantic Dependency
+// Closure for Public Contracts in the Release Gate
+// ============================================================================
+
+#[test]
+fn boss_r4_p0_1_contract_helper_pre_and_post_changes_must_trigger_needs_review() {
+    let dir = temp_dir("boss-r4-p0-1-pre-post");
+    let opts = strict_hybrid_cli_opts();
+
+    // 1. Boss's exact counterexample: `valid(x)` used in `requires valid(x)` of `pub #spec target`.
+    let orig_src = r#"pub fn valid(x: i32) -> bool {
+    return x < 2147483647;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    let r = target(2147483646);
+    if r == 2147483647 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+    let (orig_path, _, baseline) =
+        prove_and_persist_baseline(&dir, "boss_orig.zil", orig_src, "r4-p0-1-boss-orig");
+
+    // Verify native execution of original `target(2147483646)` returns cleanly (exit 0).
+    let orig_exe = dir.join(format!("boss-orig{}", std::env::consts::EXE_SUFFIX));
+    let build_orig = CompilationSession::new().compile_path(
+        &orig_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            output: Some(orig_exe.clone()),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        build_orig.status,
+        ResultCategory::Success,
+        "orig build failed: {:?}",
+        build_orig.diagnostics
+    );
+    let orig_out = Command::new(&orig_exe).output().expect("run orig exe");
+    assert!(
+        orig_out.status.success(),
+        "original target(2147483646) must return cleanly, got {:?}",
+        orig_out.status
+    );
+
+    // 1a. Simultaneous mutation of `valid(x)` (`< 2147483646`) AND `target(x)` (`x + 2`):
+    //     - Same caller `target(2147483646)` TRAPS at runtime!
+    //     - Candidate proves locally (`ProveVerdict::Proved`)!
+    //     - Fixed release baseline MUST block (`authorized == false`) with `NeedsReview`!
+    let both_mutated_src = r#"pub fn valid(x: i32) -> bool {
+    return x < 2147483646;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 2;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    let r = target(2147483646);
+    if r == 2147483647 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+    let both_path = dir.join("boss_both_mutated.zil");
+    write_file(&both_path, both_mutated_src);
+
+    let both_exe = dir.join(format!("boss-both{}", std::env::consts::EXE_SUFFIX));
+    let build_both = CompilationSession::new().compile_path(
+        &both_path,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            output: Some(both_exe.clone()),
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        build_both.status,
+        ResultCategory::Success,
+        "candidate build failed: {:?}",
+        build_both.diagnostics
+    );
+    let both_out = Command::new(&both_exe).output().expect("run candidate exe");
+    assert!(
+        !both_out.status.success(),
+        "candidate target(2147483646) MUST trap on overflow at runtime!"
+    );
+
+    let rep_both = prove_path(&both_path, &opts);
+    assert!(
+        rep_both.is_proved(),
+        "Boss R4 P0-1 candidate should still prove locally: verdict={:?} failures={:?}",
+        rep_both.verdict(),
+        rep_both.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_both = CandidateReleaseView::from_proved_module(rep_both.proved.as_ref().unwrap(), 64);
+    let rec_both = reconcile_release_set(&baseline, &view_both, true);
+    assert!(
+        !rec_both.authorized,
+        "Boss R4 P0-1: mutating valid(x) + target(x) MUST NOT authorize!"
+    );
+    assert_eq!(rec_both.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_both
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview for Boss R4 P0-1 counterexample, got: {:?}",
+        rec_both.violations
+    );
+
+    // 1b. Mutate ONLY `valid(x)` (keeping `target(x)` identical `return x + 1;`):
+    //     Locally `Proved`, release gate MUST return `authorized == false` (`NeedsReview`)!
+    let helper_only_src = r#"pub fn valid(x: i32) -> bool {
+    return x < 2147483646;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let helper_only_path = dir.join("boss_helper_only.zil");
+    write_file(&helper_only_path, helper_only_src);
+    let rep_ho = prove_path(&helper_only_path, &opts);
+    assert!(rep_ho.is_proved());
+    let view_ho = CandidateReleaseView::from_proved_module(rep_ho.proved.as_ref().unwrap(), 64);
+    let rec_ho = reconcile_release_set(&baseline, &view_ho, true);
+    assert!(
+        !rec_ho.authorized,
+        "mutating ONLY requires-helper valid(x) MUST block release!"
+    );
+    assert_eq!(rec_ho.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_ho
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview when only valid(x) changed, got: {:?}",
+        rec_ho.violations
+    );
+
+    // 2. Helper called in `ensures result == compute(x)`:
+    //    Mutate `compute(x)` from `x + 1` to `x + 2` (and `target` to match).
+    //    Locally `Proved`, release gate MUST return `authorized == false` (`NeedsReview`)!
+    let post_orig_src = r#"pub fn compute(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires 0 <= x && x < 1000
+    ensures result == compute(x)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, post_baseline) = prove_and_persist_baseline(
+        &dir,
+        "post_helper_orig.zil",
+        post_orig_src,
+        "r4-p0-1-post-orig",
+    );
+
+    let post_changed_src = r#"pub fn compute(x: i32) -> i32 {
+    return x + 2;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 2;
+}
+
+pub #spec target {
+    requires 0 <= x && x < 1000
+    ensures result == compute(x)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let post_changed_path = dir.join("post_helper_changed.zil");
+    write_file(&post_changed_path, post_changed_src);
+    let rep_post = prove_path(&post_changed_path, &opts);
+    assert!(
+        rep_post.is_proved(),
+        "post helper candidate must prove locally: {:?}",
+        rep_post.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_post = CandidateReleaseView::from_proved_module(rep_post.proved.as_ref().unwrap(), 64);
+    let rec_post = reconcile_release_set(&post_baseline, &view_post, true);
+    assert!(
+        !rec_post.authorized,
+        "mutating ensures-helper compute(x) MUST block release!"
+    );
+    assert_eq!(rec_post.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_post
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview when ensures-helper changed, got: {:?}",
+        rec_post.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r4_p0_1_transitive_indirect_model_method_and_sig_deps() {
+    let dir = temp_dir("boss-r4-p0-1-transitive");
+    let opts = strict_hybrid_cli_opts();
+
+    // 1a. End-to-end indirect transitive dependency:
+    //     `target` spec -> `#model fn m_valid(x)` -> ordinary `pub fn bound_ok(x)`.
+    //     Mutate ONLY `bound_ok(x)` -> locally `Proved`, release gate `authorized == false` (`NeedsReview`)!
+    let trans_orig_src = r#"pub fn bound_ok(x: i32) -> bool {
+    return x < 2147483647;
+}
+
+#model fn m_valid(x: i32) -> bool {
+    bound_ok(x)
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires m_valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, trans_baseline) =
+        prove_and_persist_baseline(&dir, "trans_orig.zil", trans_orig_src, "r4-p0-1-trans");
+
+    let trans_mut_src = r#"pub fn bound_ok(x: i32) -> bool {
+    return x < 2147483646;
+}
+
+#model fn m_valid(x: i32) -> bool {
+    bound_ok(x)
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires m_valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let trans_mut_path = dir.join("trans_mut.zil");
+    write_file(&trans_mut_path, trans_mut_src);
+    let rep_trans = prove_path(&trans_mut_path, &opts);
+    assert!(
+        rep_trans.is_proved(),
+        "transitive helper candidate must prove locally: {:?}",
+        rep_trans.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_trans =
+        CandidateReleaseView::from_proved_module(rep_trans.proved.as_ref().unwrap(), 64);
+    let rec_trans = reconcile_release_set(&trans_baseline, &view_trans, true);
+    assert!(
+        !rec_trans.authorized,
+        "mutating indirect transitive callee bound_ok(x) MUST block release!"
+    );
+    assert_eq!(rec_trans.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_trans
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview for indirect transitive callee change, got: {:?}",
+        rec_trans.violations
+    );
+
+    // 1b. Direct Body-IR transitive call chain `target` spec -> ordinary `valid(x)` -> ordinary `bound_ok(x)`:
+    //     verify `attach_ir_signatures_and_deps` follows `Callee::Direct` inside `valid(x)` so
+    //     mutating ONLY `bound_ok(x)` changes `target`'s `model_domain_fp` while an unrelated
+    //     function edit leaves `target`'s `model_domain_fp` unchanged!
+    let ir_chain_orig = r#"pub fn unrelated(z: i32) -> i32 {
+    return z + 1;
+}
+
+pub fn bound_ok(x: i32) -> bool {
+    return x < 2147483647;
+}
+
+pub fn valid(x: i32) -> bool {
+    return bound_ok(x);
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let ir_chain_mut = ir_chain_orig.replace("2147483647", "2147483646");
+    let ir_chain_unrel = ir_chain_orig.replace("return z + 1;", "return z + 99;");
+    let p_ir_orig = dir.join("ir_chain_orig.zil");
+    let p_ir_mut = dir.join("ir_chain_mut.zil");
+    let p_ir_unrel = dir.join("ir_chain_unrel.zil");
+    write_file(&p_ir_orig, ir_chain_orig);
+    write_file(&p_ir_mut, &ir_chain_mut);
+    write_file(&p_ir_unrel, &ir_chain_unrel);
+    let fp_ir_orig = prove_path(&p_ir_orig, &opts)
+        .proved
+        .expect("ir_chain_orig proved module")
+        .obligation_meta["spec_clause::target::no_trap"]
+        .model_domain_fp
+        .clone();
+    let fp_ir_mut = prove_path(&p_ir_mut, &opts)
+        .proved
+        .expect("ir_chain_mut proved module")
+        .obligation_meta["spec_clause::target::no_trap"]
+        .model_domain_fp
+        .clone();
+    let fp_ir_unrel = prove_path(&p_ir_unrel, &opts)
+        .proved
+        .expect("ir_chain_unrel proved module")
+        .obligation_meta["spec_clause::target::no_trap"]
+        .model_domain_fp
+        .clone();
+    assert_ne!(
+        fp_ir_orig, fp_ir_mut,
+        "BFS transitive closure over Body IR Callee::Direct MUST detect changes to bound_ok(x) called by valid(x)"
+    );
+    assert_eq!(
+        fp_ir_orig, fp_ir_unrel,
+        "mutating unrelated(z) MUST NOT change target's transitive IR contract dependency fingerprint"
+    );
+
+    // 2. Transitive `#model fn` chain (`m_outer` -> `m_inner`) changed -> locally `Proved`, release gate `NeedsReview`!
+    let model_orig_src = r#"#model fn m_inner(x: i32) -> bool {
+    x < 2147483647
+}
+
+#model fn m_outer(x: i32) -> bool {
+    m_inner(x)
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires m_outer(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, model_baseline) =
+        prove_and_persist_baseline(&dir, "model_orig.zil", model_orig_src, "r4-p0-1-model");
+
+    let model_mut_src = r#"#model fn m_inner(x: i32) -> bool {
+    x < 2147483646
+}
+
+#model fn m_outer(x: i32) -> bool {
+    m_inner(x)
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires m_outer(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let model_mut_path = dir.join("model_mut.zil");
+    write_file(&model_mut_path, model_mut_src);
+    let rep_model = prove_path(&model_mut_path, &opts);
+    assert!(
+        rep_model.is_proved(),
+        "model candidate must prove locally: {:?}",
+        rep_model.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_model =
+        CandidateReleaseView::from_proved_module(rep_model.proved.as_ref().unwrap(), 64);
+    let rec_model = reconcile_release_set(&model_baseline, &view_model, true);
+    assert!(
+        !rec_model.authorized,
+        "mutating referenced #model fn MUST block release!"
+    );
+    assert_eq!(rec_model.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_model
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview when referenced #model fn changed, got: {:?}",
+        rec_model.violations
+    );
+
+    // 3. Referenced method `s.is_ok()` changed -> locally `Proved`, release gate `NeedsReview`!
+    let method_orig_src = r#"pub struct Boxed {
+    pub v: i32,
+}
+
+impl Boxed {
+    pub fn is_ok(self^) -> bool {
+        return self.v < 2147483647;
+    }
+}
+
+pub fn target(s: Boxed^) -> i32 {
+    return s.v + 1;
+}
+
+pub #spec target {
+    requires s.is_ok()
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, method_baseline) =
+        prove_and_persist_baseline(&dir, "method_orig.zil", method_orig_src, "r4-p0-1-method");
+
+    let method_mut_src = r#"pub struct Boxed {
+    pub v: i32,
+}
+
+impl Boxed {
+    pub fn is_ok(self^) -> bool {
+        return self.v < 2147483646;
+    }
+}
+
+pub fn target(s: Boxed^) -> i32 {
+    return s.v + 1;
+}
+
+pub #spec target {
+    requires s.is_ok()
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let method_mut_path = dir.join("method_mut.zil");
+    write_file(&method_mut_path, method_mut_src);
+    let rep_method = prove_path(&method_mut_path, &opts);
+    assert!(
+        rep_method.is_proved(),
+        "method candidate must prove locally: {:?}",
+        rep_method.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_method =
+        CandidateReleaseView::from_proved_module(rep_method.proved.as_ref().unwrap(), 64);
+    let rec_method = reconcile_release_set(&method_baseline, &view_method, true);
+    assert!(
+        !rec_method.authorized,
+        "mutating referenced method s.is_ok() MUST block release!"
+    );
+    assert_eq!(rec_method.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_method
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview when referenced method s.is_ok() changed, got: {:?}",
+        rec_method.violations
+    );
+
+    // 4. Referenced helper's signature changed (`valid(x: i32) -> bool` -> `valid(x: i64) -> bool`):
+    //    MUST be blocked (either locally or by the release gate)!
+    let sig_orig_src = r#"pub fn valid(x: i32) -> bool {
+    return x < 2147483647;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, sig_baseline) =
+        prove_and_persist_baseline(&dir, "sig_orig.zil", sig_orig_src, "r4-p0-1-sig");
+
+    let sig_mut_src = r#"pub fn valid(x: i64) -> bool {
+    return x < 2147483647;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x as i64)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let sig_mut_path = dir.join("sig_mut.zil");
+    write_file(&sig_mut_path, sig_mut_src);
+    let rep_sig = prove_path(&sig_mut_path, &opts);
+    if let Some(proved_sig) = rep_sig.proved.as_ref() {
+        let view_sig = CandidateReleaseView::from_proved_module(proved_sig, 64);
+        let rec_sig = reconcile_release_set(&sig_baseline, &view_sig, true);
+        assert!(
+            !rec_sig.authorized,
+            "changing helper signature valid(i32) -> valid(i64) MUST NOT authorize!"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r4_p0_1_unrelated_and_equivalent_edits_still_authorize() {
+    let dir = temp_dir("boss-r4-p0-1-unrelated-equiv");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"#model fn unused_model(a: i32) -> bool {
+    a > 0
+}
+
+pub struct OtherBox {
+    pub k: i32,
+}
+
+impl OtherBox {
+    pub fn is_ok(self^) -> bool {
+        return self.k > 0;
+    }
+}
+
+pub fn other_fn(a: i32) -> i32 {
+    return a + 10;
+}
+
+pub fn valid(x: i32) -> bool {
+    let ok = x < 2147483647;
+    return ok;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "equiv_orig.zil", orig_src, "r4-p0-1-equiv");
+    let orig_deps_fp = baseline.required_obligations[0]
+        .contract_deps_fp
+        .clone()
+        .expect("v3 baseline must record contract_deps_fp");
+
+    // 1. Mutate UNRELATED `other_fn`, UNRELATED `#model fn unused_model`, UNRELATED `OtherBox.is_ok`,
+    //    AND insert a brand-new unrelated function `brand_new_unrelated()` in the SAME file!
+    //    `target`'s `contract_deps_fp` MUST remain BIT-FOR-BIT IDENTICAL and release MUST authorize!
+    let unrelated_mut_src = r#"#model fn unused_model(a: i32) -> bool {
+    a > 999
+}
+
+pub struct OtherBox {
+    pub k: i32,
+}
+
+impl OtherBox {
+    pub fn is_ok(self^) -> bool {
+        return self.k > 999;
+    }
+}
+
+pub fn brand_new_unrelated(z: i32) -> i32 {
+    return z;
+}
+
+pub fn other_fn(a: i32) -> i32 {
+    return a + 42;
+}
+
+pub fn valid(x: i32) -> bool {
+    let ok = x < 2147483647;
+    return ok;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let unrel_path = dir.join("equiv_unrelated.zil");
+    write_file(&unrel_path, unrelated_mut_src);
+    let rep_unrel = prove_path(&unrel_path, &opts);
+    assert!(rep_unrel.is_proved());
+    let view_unrel =
+        CandidateReleaseView::from_proved_module(rep_unrel.proved.as_ref().unwrap(), 64);
+    let unrel_deps_fp = view_unrel
+        .entries
+        .iter()
+        .find(|e| e.id == baseline.required_obligations[0].id)
+        .and_then(|e| e.contract_deps_fp.clone())
+        .expect("candidate contract_deps_fp");
+    assert_eq!(
+        unrel_deps_fp, orig_deps_fp,
+        "unrelated fn/model/method edits MUST NOT perturb target's contract_deps_fp (zero whole-repo hashing!)"
+    );
+    let rec_unrel = reconcile_release_set(&baseline, &view_unrel, true);
+    assert!(
+        rec_unrel.authorized,
+        "unrelated fn/model/method edits MUST STILL authorize: {:?}",
+        rec_unrel.violations
+    );
+
+    // 2. Alpha-rename parameter & local inside `valid(x)` -> `valid(val)` (`ok` -> `res`):
+    //    `target`'s `contract_deps_fp` MUST remain IDENTICAL and release MUST authorize!
+    let alpha_helper_src = r#"#model fn unused_model(a: i32) -> bool {
+    a > 0
+}
+
+pub struct OtherBox {
+    pub k: i32,
+}
+
+impl OtherBox {
+    pub fn is_ok(self^) -> bool {
+        return self.k > 0;
+    }
+}
+
+pub fn other_fn(a: i32) -> i32 {
+    return a + 10;
+}
+
+pub fn valid(val: i32) -> bool {
+    let res = val < 2147483647;
+    return res;
+}
+
+pub fn target(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let alpha_path = dir.join("equiv_alpha_helper.zil");
+    write_file(&alpha_path, alpha_helper_src);
+    let rep_alpha = prove_path(&alpha_path, &opts);
+    assert!(rep_alpha.is_proved());
+    let view_alpha =
+        CandidateReleaseView::from_proved_module(rep_alpha.proved.as_ref().unwrap(), 64);
+    let alpha_deps_fp = view_alpha
+        .entries
+        .iter()
+        .find(|e| e.id == baseline.required_obligations[0].id)
+        .and_then(|e| e.contract_deps_fp.clone())
+        .expect("candidate contract_deps_fp");
+    assert_eq!(
+        alpha_deps_fp, orig_deps_fp,
+        "alpha-renaming parameter/local inside helper valid(x) -> valid(val) MUST preserve contract_deps_fp"
+    );
+    let rec_alpha = reconcile_release_set(&baseline, &view_alpha, true);
+    assert!(
+        rec_alpha.authorized,
+        "alpha-renaming helper valid(x) -> valid(val) MUST STILL authorize: {:?}",
+        rec_alpha.violations
+    );
+
+    // 3. Semantically equivalent rewrite of `target`'s OWN body (`return x + 1;` -> `let t = x + 1; return t;`)
+    //    with `valid(x)` unchanged -> `target` is NOT in its own contract deps, so release MUST authorize!
+    let target_body_equiv_src = r#"#model fn unused_model(a: i32) -> bool {
+    a > 0
+}
+
+pub struct OtherBox {
+    pub k: i32,
+}
+
+impl OtherBox {
+    pub fn is_ok(self^) -> bool {
+        return self.k > 0;
+    }
+}
+
+pub fn other_fn(a: i32) -> i32 {
+    return a + 10;
+}
+
+pub fn valid(x: i32) -> bool {
+    let ok = x < 2147483647;
+    return ok;
+}
+
+pub fn target(x: i32) -> i32 {
+    let t = x + 1;
+    return t;
+}
+
+pub #spec target {
+    requires valid(x)
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let body_path = dir.join("equiv_target_body.zil");
+    write_file(&body_path, target_body_equiv_src);
+    let rep_body = prove_path(&body_path, &opts);
+    assert!(rep_body.is_proved());
+    let view_body = CandidateReleaseView::from_proved_module(rep_body.proved.as_ref().unwrap(), 64);
+    let body_deps_fp = view_body
+        .entries
+        .iter()
+        .find(|e| e.id == baseline.required_obligations[0].id)
+        .and_then(|e| e.contract_deps_fp.clone())
+        .expect("candidate contract_deps_fp");
+    assert_eq!(
+        body_deps_fp, orig_deps_fp,
+        "rewriting target's own body while valid(x) is unchanged MUST preserve contract_deps_fp"
+    );
+    let rec_body = reconcile_release_set(&baseline, &view_body, true);
+    assert!(
+        rec_body.authorized,
+        "semantically equivalent rewrite of target's own body MUST STILL authorize: {:?}",
+        rec_body.violations
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

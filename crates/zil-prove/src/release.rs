@@ -36,9 +36,13 @@ pub const RELEASE_BASELINE_SCHEMA_VERSION: u32 = 1;
 /// Current binding canonicalization encoding version for serialized [`ReleaseBaseline`] manifests.
 ///
 /// - Version `1` (legacy): pre-disjoint-namespace encoding (raw parameter names or `__zil_param_N`).
-/// - Version `2`: capture-avoiding 3-namespace encoding (`__zil_fp_{i}` parameters, `__zil_qb_{d}`
-///   De Bruijn local binders, `__zil_u_*` escaped reserved identifiers) + explicit `target_visibility`.
-pub const RELEASE_BINDING_ENCODING_VERSION: u32 = 2;
+/// - Version `2` (legacy): capture-avoiding 3-namespace encoding (`__zil_fp_{i}` parameters,
+///   `__zil_qb_{d}` De Bruijn local binders, `__zil_u_*` escaped reserved identifiers) + explicit
+///   `target_visibility`, with coarse whole-module `spec.models` hashing in `model_domain_fp`.
+/// - Version `3`: fine-grained per-obligation exact transitive semantic dependency closure
+///   (ordinary functions, methods, `#model` functions, transitive callees, ADTs + `#inv`, foreign
+///   declarations, dynamic dispatch targets, and protocols) in `model_domain_fp` / `contract_deps_fp`.
+pub const RELEASE_BINDING_ENCODING_VERSION: u32 = 3;
 
 /// Visibility of the specification block owning a required release obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -274,6 +278,7 @@ pub struct RequiredObligation {
     pub min_policy: ProofPolicy,
     pub allowed_assumptions: BTreeSet<String>,
     pub require_non_vacuous: bool,
+    pub contract_deps_fp: Option<String>,
     pub public_contract: Option<PublicContractSummary>,
 }
 
@@ -294,6 +299,15 @@ impl RequiredObligation {
             fp_str(b, a);
         }
         b.update(&[u8::from(self.require_non_vacuous)]);
+        if binding_encoding_version >= 3 {
+            match &self.contract_deps_fp {
+                Some(fp) => {
+                    b.update(&[1]);
+                    fp_str(b, fp);
+                }
+                None => b.update(&[0]),
+            }
+        }
         match &self.public_contract {
             Some(pc) => {
                 b.update(&[1]);
@@ -308,6 +322,10 @@ impl RequiredObligation {
     }
 
     pub fn to_json(&self) -> String {
+        let deps_json = match &self.contract_deps_fp {
+            Some(fp) => json_string(fp),
+            None => "null".to_owned(),
+        };
         let pc_json = match &self.public_contract {
             Some(pc) => pc.to_json(),
             None => "null".to_owned(),
@@ -316,7 +334,7 @@ impl RequiredObligation {
             concat!(
                 "{{\"id\":{},\"target\":{},\"block_visibility\":{},\"target_visibility\":{},\"proposition_fp\":{},",
                 "\"precondition_fp\":{},\"target_pointer_width\":{},\"min_policy\":{},",
-                "\"allowed_assumptions\":[{}],\"require_non_vacuous\":{},\"public_contract\":{}}}"
+                "\"allowed_assumptions\":[{}],\"require_non_vacuous\":{},\"contract_deps_fp\":{},\"public_contract\":{}}}"
             ),
             json_string(&self.id),
             json_string(&self.target),
@@ -328,6 +346,7 @@ impl RequiredObligation {
             json_string(self.min_policy.as_str()),
             json_str_set(&self.allowed_assumptions),
             self.require_non_vacuous,
+            deps_json,
             pc_json,
         )
     }
@@ -356,6 +375,7 @@ impl RequiredObligation {
             .ok_or_else(|| format!("unknown min_policy `{policy_str}`"))?;
         let allowed_assumptions = opt_str_set(obj, "allowed_assumptions")?;
         let require_non_vacuous = opt_bool(obj, "require_non_vacuous")?.unwrap_or(true);
+        let contract_deps_fp = opt_str(obj, "contract_deps_fp")?;
         let public_contract = match obj.get("public_contract") {
             None | Some(JsonValue::Null) => None,
             Some(other) => Some(PublicContractSummary::from_json_value(other)?),
@@ -371,6 +391,7 @@ impl RequiredObligation {
             min_policy,
             allowed_assumptions,
             require_non_vacuous,
+            contract_deps_fp,
             public_contract,
         })
     }
@@ -544,6 +565,7 @@ impl ReleaseBaseline {
                     min_policy,
                     allowed_assumptions: e.used_assumptions,
                     require_non_vacuous: true,
+                    contract_deps_fp: e.contract_deps_fp,
                     public_contract,
                 }
             })
@@ -576,6 +598,7 @@ pub struct CandidateEvidence {
     pub vacuity_checked: bool,
     pub status: ObligationStatus,
     pub has_proof_evidence: bool,
+    pub contract_deps_fp: Option<String>,
     pub public_contract: Option<PublicContractSummary>,
     pub compat_proof: Option<CompatJustification>,
 }
@@ -918,6 +941,7 @@ impl CandidateReleaseView {
                     .unwrap_or(status_discharged && ob.status != ObligationStatus::BoundedOnly)
             };
 
+            let contract_deps_fp = meta_opt.map(|m| m.model_domain_fp.clone());
             let public_contract =
                 meta_opt.and_then(|m| build_public_contract(m, achieved_policy, &used_assumptions));
 
@@ -936,6 +960,7 @@ impl CandidateReleaseView {
                 vacuity_checked,
                 status: ob.status,
                 has_proof_evidence,
+                contract_deps_fp,
                 public_contract,
                 compat_proof: None,
             });
@@ -1277,6 +1302,9 @@ pub fn verify_baseline_unchanged(
                     if req.require_non_vacuous && !c_req.require_non_vacuous {
                         details.push(format!("disabled require_non_vacuous for `{}`", req.id));
                     }
+                    if c_req.contract_deps_fp != req.contract_deps_fp {
+                        details.push(format!("altered contract_deps_fp for `{}`", req.id));
+                    }
                     match (&req.public_contract, &c_req.public_contract) {
                         (Some(r_pc), Some(c_pc)) => {
                             if c_pc.signature_fp != r_pc.signature_fp {
@@ -1568,11 +1596,17 @@ pub fn reconcile_release_set(
             req_failed = true;
         }
 
-        // 6. Exact proposition, precondition, and public contract field match
-        //    OR live §7.3 public compatibility check (NEVER skip signature_fp / contract checks!).
+        // 6. Exact proposition, precondition, contract dependency closure, and public contract
+        //    field match OR live §7.3 public compatibility check (NEVER skip signature_fp or
+        //    transitive contract dependency checks!).
         let prop_matches =
             !req.proposition_fp.is_empty() && entry.proposition_fp == req.proposition_fp;
         let pre_matches = entry.precondition_fp == req.precondition_fp;
+        let deps_match = match (&req.contract_deps_fp, &entry.contract_deps_fp) {
+            (Some(old_fp), Some(new_fp)) => old_fp == new_fp,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
         let contract_fields_match = match (&req.public_contract, &entry.public_contract) {
             (Some(old), Some(new)) => {
                 old.target == new.target
@@ -1592,7 +1626,7 @@ pub fn reconcile_release_set(
             (Some(_), None) => false,
             _ => true,
         };
-        if !(prop_matches && pre_matches && contract_fields_match) {
+        if !(prop_matches && pre_matches && deps_match && contract_fields_match) {
             if let Some(just) = &entry.compat_proof {
                 // If baseline/candidate carry authoritative `public_contract` summaries, verify
                 // the justification matches both endpoints (never trust forged contracts!).
@@ -1618,7 +1652,18 @@ pub fn reconcile_release_set(
                     req_failed = true;
                 } else {
                     match check_public_compatibility(&just.old_contract, &just.new_contract) {
-                        CompatVerdict::Compatible { .. } => {}
+                        CompatVerdict::Compatible { .. } => {
+                            if !deps_match {
+                                violations.push(ReleaseViolationKind::NeedsReview {
+                                    id: req.id.clone(),
+                                    reasons: vec![format!(
+                                        "contract semantic dependency closure changed (expected contract_deps_fp={:?}; got {:?})",
+                                        req.contract_deps_fp, entry.contract_deps_fp
+                                    )],
+                                });
+                                req_failed = true;
+                            }
+                        }
                         CompatVerdict::NeedsReview { reasons } => {
                             violations.push(ReleaseViolationKind::NeedsReview {
                                 id: req.id.clone(),
@@ -1639,7 +1684,18 @@ pub fn reconcile_release_set(
                 (&req.public_contract, &entry.public_contract)
             {
                 match check_public_compatibility(old_pc, new_pc) {
-                    CompatVerdict::Compatible { .. } => {}
+                    CompatVerdict::Compatible { .. } => {
+                        if !deps_match {
+                            violations.push(ReleaseViolationKind::NeedsReview {
+                                id: req.id.clone(),
+                                reasons: vec![format!(
+                                    "contract semantic dependency closure changed (expected contract_deps_fp={:?}; got {:?})",
+                                    req.contract_deps_fp, entry.contract_deps_fp
+                                )],
+                            });
+                            req_failed = true;
+                        }
+                    }
                     CompatVerdict::NeedsReview { reasons } => {
                         violations.push(ReleaseViolationKind::NeedsReview {
                             id: req.id.clone(),
@@ -1656,15 +1712,26 @@ pub fn reconcile_release_set(
                     }
                 }
             } else {
-                violations.push(ReleaseViolationKind::NeedsReview {
-                    id: req.id.clone(),
-                    reasons: vec![format!(
-                        "proposition/precondition/contract changed (expected prop={}, pre={}; got prop={}, pre={}) without public compatibility justification",
+                let reason = if !deps_match && prop_matches && pre_matches && contract_fields_match
+                {
+                    format!(
+                        "contract semantic dependency closure changed (expected contract_deps_fp={:?}; got {:?})",
+                        req.contract_deps_fp, entry.contract_deps_fp
+                    )
+                } else {
+                    format!(
+                        "proposition/precondition/contract changed (expected prop={}, pre={}, deps={:?}; got prop={}, pre={}, deps={:?}) without public compatibility justification",
                         req.proposition_fp,
                         req.precondition_fp,
+                        req.contract_deps_fp,
                         entry.proposition_fp,
-                        entry.precondition_fp
-                    )],
+                        entry.precondition_fp,
+                        entry.contract_deps_fp
+                    )
+                };
+                violations.push(ReleaseViolationKind::NeedsReview {
+                    id: req.id.clone(),
+                    reasons: vec![reason],
                 });
                 req_failed = true;
             }
@@ -2837,6 +2904,7 @@ mod tests {
                 min_policy: ProofPolicy::StrictHybrid,
                 allowed_assumptions: BTreeSet::new(),
                 require_non_vacuous: true,
+                contract_deps_fp: Some("deps_v1".to_owned()),
                 public_contract: Some(sample_contract(&["x >= 0"], &["result > 0"])),
             }],
         }
@@ -2914,6 +2982,7 @@ mod tests {
                 min_policy: ProofPolicy::StrictHybrid,
                 allowed_assumptions: BTreeSet::new(),
                 require_non_vacuous: true,
+                contract_deps_fp: Some("model_v1".to_owned()),
                 public_contract: Some(old_pc),
             }],
         }
@@ -2937,6 +3006,7 @@ mod tests {
                 vacuity_checked: true,
                 status: ObligationStatus::ProvedAlethe,
                 has_proof_evidence: true,
+                contract_deps_fp: Some("model_v1".to_owned()),
                 public_contract: Some(new_pc),
                 compat_proof: None,
             }],
@@ -2970,7 +3040,7 @@ mod tests {
         ));
 
         // Also check verify_baseline_unchanged catches tampering with target_visibility.
-        let mut tampered_vis = baseline;
+        let mut tampered_vis = baseline.clone();
         tampered_vis.required_obligations[0].target_visibility = BlockVisibility::Private;
         tampered_vis = tampered_vis.with_integrity_hash();
         let tampered_vis_bytes = tampered_vis.to_json().into_bytes();
@@ -2978,6 +3048,17 @@ mod tests {
             verify_baseline_unchanged(&reviewed_bytes, &tampered_vis_bytes),
             Err(ReleaseViolationKind::BaselineTampered { ref reason })
                 if reason.contains("downgraded target_visibility")
+        ));
+
+        // Also check verify_baseline_unchanged catches tampering with contract_deps_fp.
+        let mut tampered_deps = baseline;
+        tampered_deps.required_obligations[0].contract_deps_fp = Some("deps_tampered".to_owned());
+        tampered_deps = tampered_deps.with_integrity_hash();
+        let tampered_deps_bytes = tampered_deps.to_json().into_bytes();
+        assert!(matches!(
+            verify_baseline_unchanged(&reviewed_bytes, &tampered_deps_bytes),
+            Err(ReleaseViolationKind::BaselineTampered { ref reason })
+                if reason.contains("altered contract_deps_fp")
         ));
     }
 
@@ -3093,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v1_baseline_triggers_needs_review_not_false_incompatible() {
+    fn legacy_v1_and_v2_baselines_trigger_needs_review_not_false_incompatible() {
         let legacy_json = r#"{
             "schema_version": 1,
             "baseline_id": "legacy-v1-baseline",
@@ -3135,8 +3216,8 @@ mod tests {
                 target: "next".to_owned(),
                 block_visibility: BlockVisibility::Public,
                 target_visibility: BlockVisibility::Public,
-                proposition_fp: "v2_prop".to_owned(),
-                precondition_fp: "v2_pre".to_owned(),
+                proposition_fp: "v3_prop".to_owned(),
+                precondition_fp: "v3_pre".to_owned(),
                 target_pointer_width: 64,
                 achieved_policy: ProofPolicy::StrictHybrid,
                 used_assumptions: BTreeSet::new(),
@@ -3145,6 +3226,7 @@ mod tests {
                 vacuity_checked: true,
                 status: ObligationStatus::ProvedAlethe,
                 has_proof_evidence: true,
+                contract_deps_fp: Some("deps_v3".to_owned()),
                 public_contract: Some(sample_contract(&["__zil_fp_0 < 100"], &[])),
                 compat_proof: None,
             }],
@@ -3166,5 +3248,111 @@ mod tests {
             "legacy v1 baseline must emit NeedsReview, NOT bogus IncompatibleContract: {:?}",
             rec.violations
         );
+
+        // Also check legacy v2 baseline (explicit binding_encoding_version=2 without contract_deps_fp)
+        // verifies integrity hash cleanly and emits NeedsReview migration diagnostic!
+        let mut legacy_v2 = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: 2,
+            baseline_id: "legacy-v2-baseline".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![RequiredObligation {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "v2_prop".to_owned(),
+                precondition_fp: "v2_pre".to_owned(),
+                target_pointer_width: 64,
+                min_policy: ProofPolicy::StrictHybrid,
+                allowed_assumptions: BTreeSet::new(),
+                require_non_vacuous: true,
+                contract_deps_fp: None,
+                public_contract: Some(sample_contract(&["__zil_fp_0 < 100"], &[])),
+            }],
+        }
+        .with_integrity_hash();
+        let v2_json = legacy_v2.to_json();
+        let parsed_v2 = ReleaseBaseline::from_json(&v2_json).expect("parse v2 json");
+        assert_eq!(parsed_v2.binding_encoding_version, 2);
+        assert!(parsed_v2.verify_integrity().is_ok());
+        legacy_v2 = parsed_v2;
+        let rec_v2 = reconcile_release_set(&legacy_v2, &cand, true);
+        assert!(!rec_v2.authorized);
+        assert_eq!(rec_v2.local_verdict, ProveVerdict::Proved);
+        assert!(rec_v2.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, reasons }
+                if id == "legacy-v2-baseline"
+                    && reasons.iter().any(|r| r.contains("legacy binding_encoding_version=2"))
+        )));
+        assert!(
+            !rec_v2
+                .violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::BaselineIntegrityFailed { .. }))
+        );
+    }
+
+    #[test]
+    fn non_auto_compat_contract_deps_change_triggers_needs_review() {
+        let baseline = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
+            baseline_id: "deps-non-auto-v3".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![RequiredObligation {
+                id: "spec_clause::loop_fn::decreases_0".to_owned(),
+                target: "loop_fn".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "same_prop".to_owned(),
+                precondition_fp: "same_pre".to_owned(),
+                target_pointer_width: 64,
+                min_policy: ProofPolicy::StrictHybrid,
+                allowed_assumptions: BTreeSet::new(),
+                require_non_vacuous: true,
+                contract_deps_fp: Some("deps_hash_old".to_owned()),
+                public_contract: None,
+            }],
+        }
+        .with_integrity_hash();
+
+        let cand = CandidateReleaseView {
+            module_name: "m".to_owned(),
+            local_verdict: ProveVerdict::Proved,
+            entries: vec![CandidateEvidence {
+                id: "spec_clause::loop_fn::decreases_0".to_owned(),
+                target: "loop_fn".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "same_prop".to_owned(),
+                precondition_fp: "same_pre".to_owned(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedAlethe,
+                has_proof_evidence: true,
+                contract_deps_fp: Some("deps_hash_new".to_owned()),
+                public_contract: None,
+                compat_proof: None,
+            }],
+        };
+
+        let rec = reconcile_release_set(&baseline, &cand, true);
+        assert!(
+            !rec.authorized,
+            "contract_deps_fp change on non-auto-compat obligation must block release"
+        );
+        assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+        assert!(rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, reasons }
+                if id == "spec_clause::loop_fn::decreases_0"
+                    && reasons.iter().any(|r| r.contains("contract semantic dependency closure changed"))
+        )));
     }
 }
