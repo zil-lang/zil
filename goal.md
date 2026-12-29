@@ -19,11 +19,11 @@
 | **G3** | 所有权、借用与域模型 | ✅ 已就绪 | 隐式移动、`Drop`、`Linear`/`?Linear`、`T@p` + `struct @S`（原生/`: u32`/`: u16`）、`Rvalue::Reserve` 统一两阶段接收者借用（含字段精度与域别名）、并入块 `@g {}`、跨包 `with` 有效签名、`Cell<T>`、TBAA、标量域安置（`0@w`）与 `Pool<T>` 跨任务键来源与异步静止配合（**G3.6 / G1.7 已合入**） | 补充任意复合返回值 `PoolKey` 专项验证 | 更深嵌套投影与放宽 Alpha profile 静态上限 |
 | **G4** | 编译期计算与元编程 | 🟠 部分实现 | `#(expr)`、`#{}` 统一块表达式、常量泛型 `#N: Type`、`#name { ... }` 语法扩展、`#spec`/`#proof` 形式化接口锚点、冻结上下文与独立 CT 核验（**G1.6 / G1.7 已合入**） | 保持稳定 | `#if`/`#for`/`#emit`/`#splice` 完整展开、`#[cfg]`、高级 CT 反射 |
 | **G5** | 动态抽象与异构派发 | ✅ 已就绪 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、无色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**）、一等域动态指针 `dyn Trait@p` 与统一 `ScopeAccessContract`（**G5.5 已合入**） | 保持稳定 | `dyn` 常量泛型实参、可挂起薄函数指针 |
-| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同、按需分离算术证书 `ArithCert`、`serial @w {}` 闭环，以及一等形式化 `zil prove`（严格 Alethe / 外部 Lean 4 / 增量证明重放与信任账本，**G6.4 / G6.5 / G10.11 已合入**） | 保持零错误证明与独立核验不退化；二层形式化底座重构与编辑器证明接入单列推进（与普通 LSP 专项解耦） | 放宽 Alpha profile 上限（64 态/4 层路径等） |
+| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同、按需分离算术证书 `ArithCert`、`serial @w {}` 闭环，以及一等形式化 v3（`#305` `5ab392d`，统一 Body-IR 证明、真实 Lean 4 互递归与超时回收、发布门 v4 与独立公开 `#model`/`#law` 对账、`#302` 隔离形式化 LSP） | 保持零误证与零误授权；含特殊函数名的旧 v4 基线需从原版重建评审 | 放宽 Alpha profile 上限（64 态/4 层路径等）、符号浮点 `%` 与可变规格 `ghost var` |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化诊断与多文件 LSP（C4 / E4–E10）、**G10.16** 普通 LSP 独立收口（`ca04952`，零 `zil-prove` 耦合）与 **G10.17** 开发体验与智能编程支持（`8b673f6`，E12–E16 因果诊断重构、终端渲染器、LLM `compact-json` 不可变快照契约、分层快速修复/骨架辅助与 5 项高频 LSP 能力） | 冻结普通编译器与 LSP 专项；推进 **G10.11** 终签、**G1.8** 查缺补漏、**G9.11** 及后续一等形式化架构重构（参考 [#301](https://github.com/zil-lang/zil/pull/301)） | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/COW 域流/增量恢复/观测依赖与一等形式化（**G10.11**）、统一 `ResourceLimit`/及时取消与工程 `InputView`（**G10.13 / G10.14**）、结构化诊断与多文件 LSP（C4 / E4–E10）、**G10.16** 普通 LSP 独立收口（`ca04952`，零 `zil-prove` 耦合）与 **G10.17** 开发体验与智能编程支持（`8b673f6`，E12–E16 因果诊断重构、终端渲染器、LLM `compact-json` 不可变快照契约、分层快速修复/骨架辅助与 5 项高频 LSP 能力） | N 线数值正确性（`#304` `c67d4c5`）与 F 线一等形式化 v3（`#305` `5ab392d`）已签收合入 `main`；推进 **G10.11** 终签、多平台拓展、**G1.8** 与 **G9.11** | 格式化器、包生态、macOS/ARM64、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -32,8 +32,6 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`），待补 Windows 性能矩阵；外部 Lean 4 实测已可在 #305 共享复核 | 补齐 Windows 性能矩阵并完成终态签收 |
-| **G2 / N** | 编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows UCRT `abort()` 精确陷阱判据+双负对照） | `fix/numeric-correctness` / [#304](https://github.com/zil-lang/zil/pull/304) | ✅ Boss 已单线签收（`b6986dc07`，未改动，可独立进入合入流程） | Boss 合入 `main` |
-| **G6 / F** | 一等形式化 v3 架构（递归类型检查、结构体实参字段映射、`result` 绑定身份统一、规格 `let`/`ghost` 校验、传递契约依赖与独立公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似 havoc 裁决分层、Lean SCC 互递归与超时回收、`#302` 隔离形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🟢 第五次预验收唯一 P0 已补修待终签（`d74bf6890`，特殊函数名依赖过滤清零 + 十专项全通过，联合树 `verify/joint-n-f` `dd061a1a8` / `merge-tree` `1e9d784d0`） | Boss 独立终签并合入 `main` |
 
 ---
 
@@ -52,6 +50,8 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| F 线一等形式化 v3（统一 Body-IR 证明、递归类型与结构体实参映射、`result` 身份、规格 `let`、传递依赖与公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似裁决分层、Lean SCC 互递归与超时回收、隔离形式化 LSP；受影响旧 v4 基线需重建评审） | G6 | [#305](https://github.com/zil-lang/zil/pull/305) | `5ab392d` |
+| N 线编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows UCRT `abort()` 精确陷阱矩阵+双负对照） | G2 | [#304](https://github.com/zil-lang/zil/pull/304) | `c67d4c5` |
 | G10.17 开发体验与智能编程支持（E12–E16 因果诊断重构、终端渲染器、LLM `compact-json` 不可变快照契约、分层快速修复与 5 项 LSP 能力） | G10 | [#303](https://github.com/zil-lang/zil/pull/303) | `8b673f6` |
 | E11 普通 LSP 与错误诊断专项独立收口（引用/安全重命名/快速修复/全家族诊断/特性隔离与并行核验修复，G10.16） | G10 | [#302](https://github.com/zil-lang/zil/pull/302) | `ca04952` |
 | E10 LSP 非阻塞查询、内容一致性修复与普通 CLI 冷路径隔离 | G10 | [#300](https://github.com/zil-lang/zil/pull/300) | `daa032c` |
@@ -60,8 +60,6 @@
 | Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
 | E8 语义补全、实现适用性对齐、EOF 隔离与跨请求快照一致性 | G10 | [#293](https://github.com/zil-lang/zil/pull/293)–[#295](https://github.com/zil-lang/zil/pull/295) | `44f2f39` |
 | E7 语义查询快照、定义跳转与类型悬停（函数级索引复用与一等域实例预算共享） | G10 | [#291](https://github.com/zil-lang/zil/pull/291)–[#292](https://github.com/zil-lang/zil/pull/292) | `ee38489` |
-| 结构化借用/移动诊断与多错误独立输出（C4） | G10 | [#290](https://github.com/zil-lang/zil/pull/290) | `fd5f803` |
-| 多文件未保存联合诊断、文件监听与多入口生命周期（E4–E6.1） | G10 | [#287](https://github.com/zil-lang/zil/pull/287) | `46be14e` |
 
 ---
 
