@@ -11,7 +11,6 @@
 //! - Emitted LLVM IR structural checks (`fcmp une`, `with.overflow`, pre-checked `sdiv`/`srem`/`shl`/`shr`/`fptosi`/`fptoui`)
 //!   and multi-CGU deduplication + CT compile-time error diagnostics.
 
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zil_base::{FileId, ModuleId, ResultCategory, SourceUnit};
@@ -20,6 +19,7 @@ use zil_driver::{
 };
 
 const NUMERIC_HARNESS_C: &str = r#"
+#define _CRT_SECURE_NO_WARNINGS 1
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,7 +55,7 @@ double __zil_arg_f64_bits(int32_t idx) {
 float __zil_arg_f32_bits(int32_t idx) {
     const char *name = idx == 0 ? "ZIL_A0" : "ZIL_A1";
     const char *s = getenv(name);
-    uint32_t bits = s ? (uint32_t)strtoul(s, NULL, 16) : 0;
+    uint32_t bits = s ? (uint32_t)strtoull(s, NULL, 16) : 0;
     float out = 0.0f;
     memcpy(&out, &bits, sizeof(out));
     return out;
@@ -135,9 +135,11 @@ fn zil_out_bool(b: i32) { trust { __zil_out_bool(b); } }
 "#;
 
 #[derive(Debug, PartialEq, Eq)]
-enum NativeOutcome {
-    Exited { code: i32, stdout: String },
-    Trapped { signal: i32, stdout: String },
+struct NativeOutcome {
+    success: bool,
+    code: Option<i32>,
+    signal: Option<i32>,
+    stdout: String,
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -184,7 +186,7 @@ fn build_dual_binaries(
 
     let mut built = Vec::new();
     for (label, backend, opt) in dual_configs() {
-        let exe = dir.join(format!("{name}-{label}"));
+        let exe = dir.join(format!("{name}-{label}{}", std::env::consts::EXE_SUFFIX));
         let emit_dir = dir.join(format!("emit-{label}"));
         std::fs::create_dir_all(&emit_dir).expect("create emit dir");
         let mut session = CompilationSession::new();
@@ -239,7 +241,9 @@ fn build_dual_binaries(
             .artifacts
             .get("llvm")
             .unwrap_or_else(|| panic!("missing llvm IR artifact for {label}"));
-        let ir = std::fs::read_to_string(ir_path).expect("read emitted IR");
+        let ir = std::fs::read_to_string(ir_path)
+            .expect("read emitted IR")
+            .replace("\r\n", "\n");
         built.push(BuiltBinary { label, exe, ir });
     }
     built
@@ -259,39 +263,69 @@ fn run_case(exe: &Path, case_id: i32, a0: Option<&str>, a1: Option<&str>) -> Nat
     let out = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if let Some(sig) = out.status.signal() {
-        NativeOutcome::Trapped {
-            signal: sig,
-            stdout,
-        }
-    } else {
-        NativeOutcome::Exited {
-            code: out.status.code().unwrap_or(-1),
-            stdout,
-        }
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        out.status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+    NativeOutcome {
+        success: out.status.success(),
+        code: out.status.code(),
+        signal,
+        stdout,
     }
 }
 
 fn assert_exited_ok(outcome: &NativeOutcome, expected_stdout: &str, ctx: &str) {
+    assert!(
+        outcome.success && outcome.code == Some(0) && outcome.signal.is_none(),
+        "expected normal exit 0 for {ctx}, got {outcome:?}"
+    );
     assert_eq!(
-        outcome,
-        &NativeOutcome::Exited {
-            code: 0,
-            stdout: expected_stdout.to_string(),
-        },
-        "expected normal exit 0 with stdout {expected_stdout:?} for {ctx}, got {outcome:?}"
+        outcome.stdout, expected_stdout,
+        "expected stdout {expected_stdout:?} for {ctx}, got {outcome:?}"
     );
 }
 
-fn assert_trapped_sigabrt(outcome: &NativeOutcome, expected_stdout: &str, ctx: &str) {
+fn assert_trapped_abort(outcome: &NativeOutcome, expected_stdout: &str, ctx: &str) {
+    assert!(
+        !expected_stdout.is_empty(),
+        "trap assertion must verify a non-empty pre-trap marker for {ctx}"
+    );
+    assert!(
+        !outcome.success,
+        "expected runtime abort trap for {ctx}, but process exited cleanly: {outcome:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            outcome.signal,
+            Some(6), // SIGABRT
+            "expected SIGABRT (6) for {ctx}, got {outcome:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        // Windows UCRT `abort()` terminates abnormally with a non-zero status code
+        // (typically 3, STATUS_STACK_BUFFER_OVERRUN 0xC0000409, or STATUS_ILLEGAL_INSTRUCTION 0xC000001D).
+        assert!(
+            matches!(outcome.code, Some(c) if c != 0 && c != 99),
+            "expected abnormal non-zero abort exit on Windows for {ctx}, got {outcome:?}"
+        );
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        assert!(
+            outcome.code != Some(0),
+            "expected abnormal trap exit for {ctx}, got {outcome:?}"
+        );
+    }
     assert_eq!(
-        outcome,
-        &NativeOutcome::Trapped {
-            signal: 6, // SIGABRT
-            stdout: expected_stdout.to_string(),
-        },
-        "expected SIGABRT (6) with stdout {expected_stdout:?} for {ctx}, got {outcome:?}"
+        outcome.stdout, expected_stdout,
+        "expected pre-trap stdout {expected_stdout:?} (without post-trap marker) for {ctx}, got {outcome:?}"
     );
 }
 
@@ -417,8 +451,8 @@ impl OracleIntTy {
     }
 }
 
-/// Evaluates a single-module ZIL program's `entry` function through the verified Body IR interpreter.
-fn eval_body_ir(src: &str, entry_name: &str) -> Result<zil_interp::Value, zil_interp::EvalError> {
+/// Compiles and verifies a single-module ZIL program for Body IR interpretation.
+fn compile_verified_for_interp(src: &str) -> zil_check::VerifiedModule {
     let unit = SourceUnit::new(FileId(0), ModuleId(0), "interp_oracle.zil", src);
     let parsed = zil_syntax::parse(&unit);
     assert!(
@@ -434,12 +468,18 @@ fn eval_body_ir(src: &str, entry_name: &str) -> Result<zil_interp::Value, zil_in
         .expect("interp source must lower cleanly");
     let cert = zil_solve::solve_module(&lowered.module, zil_solve::Budget { steps: 1_000_000 })
         .expect("interp source must solve cleanly");
-    let verified = zil_check::check_module(
+    zil_check::check_module(
         lowered.module,
         &cert,
         zil_check::CheckBudget { steps: 1_000_000 },
     )
-    .expect("verified module");
+    .expect("verified module")
+}
+
+fn eval_verified_fn(
+    verified: &zil_check::VerifiedModule,
+    entry_name: &str,
+) -> Result<zil_interp::Value, zil_interp::EvalError> {
     let m = verified.module();
     let fn_idx = m
         .functions
@@ -447,7 +487,7 @@ fn eval_body_ir(src: &str, entry_name: &str) -> Result<zil_interp::Value, zil_in
         .position(|f| f.name == entry_name || f.name.ends_with(&format!(".{entry_name}")))
         .unwrap_or_else(|| panic!("missing function {entry_name}"));
     zil_interp::evaluate(
-        &verified,
+        verified,
         zil_ir::body::FnId::from_index(fn_idx),
         Vec::new(),
         zil_interp::EvalBudget {
@@ -836,124 +876,1156 @@ pub fn main() -> i32 {{
                         assert_exited_ok(&outcome, &line, &ctx);
                     }
                     Err(_) => {
-                        assert_trapped_sigabrt(&outcome, "M=1\n", &ctx);
+                        assert_trapped_abort(&outcome, "M=1\n", &ctx);
                     }
                 }
             }
         }
     }
 
-    // Differential check against Body IR interpreter AND CT `#(...)` on identical boundary expressions!
-    let interp_src = r#"
-fn interp_check() -> i32 {
-    if (127i8 +% 1i8) != -128i8 { return 1; }
-    if ((-128i8) % (-1i8)) != 0i8 { return 2; }
-    if (!0u8) != 255u8 { return 3; }
-    if (1i8 << 7i8) != -128i8 { return 4; }
-    if ((-128i8) >> 7i8) != -1i8 { return 5; }
-    if (255u8 +% 1u8) != 0u8 { return 6; }
-    if (0u8 -% 1u8) != 255u8 { return 7; }
-    if (1u64 << 63u64) != 9223372036854775808u64 { return 8; }
-    if ((-9223372036854775808i64) % (-1i64)) != 0i64 { return 9; }
-    if ((-9223372036854775808isize) % (-1isize)) != 0isize { return 10; }
-    let nan = 0.0f64 / 0.0f64;
-    if !(nan != nan) || !(nan != 1.0f64) || (nan == nan) { return 11; }
-    let single_round: f32 = 1.000000178813934326;
-    if single_round != 1.000000178813934326f32 { return 12; }
-    if u8(-0.0f64) != 0u8 || i64(-9223372036854775808.0f64) != -9223372036854775808i64 { return 13; }
-    return 0;
+    let _ = std::fs::remove_dir_all(&dir);
 }
-"#;
-    assert_eq!(
-        eval_body_ir(interp_src, "interp_check"),
-        Ok(zil_interp::Value::Int {
-            ty: zil_ir::body::IntTy::I32,
-            bits: 0
-        })
-    );
-    // Also verify Body IR interpreter traps match independent oracle!
-    let trap_interp_src = r#"
-fn trap_add_ov() -> i8 { return 127i8 + 1i8; }
-fn trap_div_zero() -> i32 { return 1i32 / 0i32; }
-fn trap_min_div_neg1() -> i8 { return (-128i8) / (-1i8); }
-fn trap_shift_oob() -> i8 { return 1i8 << 8i8; }
-fn trap_f2i_frac() -> i32 { return i32(1.5f64); }
-"#;
-    assert!(matches!(
-        eval_body_ir(trap_interp_src, "trap_add_ov"),
-        Err(zil_interp::EvalError::Trap {
-            kind: zil_ir::body::TrapKind::Overflow,
-            ..
-        })
-    ));
-    assert!(matches!(
-        eval_body_ir(trap_interp_src, "trap_div_zero"),
-        Err(zil_interp::EvalError::Trap {
-            kind: zil_ir::body::TrapKind::DivideByZero,
-            ..
-        })
-    ));
-    assert!(matches!(
-        eval_body_ir(trap_interp_src, "trap_min_div_neg1"),
-        Err(zil_interp::EvalError::Trap {
-            kind: zil_ir::body::TrapKind::Overflow,
-            ..
-        })
-    ));
-    assert!(matches!(
-        eval_body_ir(trap_interp_src, "trap_shift_oob"),
-        Err(zil_interp::EvalError::Trap {
-            kind: zil_ir::body::TrapKind::Overflow,
-            ..
-        })
-    ));
-    assert!(matches!(
-        eval_body_ir(trap_interp_src, "trap_f2i_frac"),
-        Err(zil_interp::EvalError::Trap {
-            kind: zil_ir::body::TrapKind::Conversion,
-            ..
-        })
-    ));
 
-    let diff_src = r#"
-fn ct_and_native_check() -> i32 {
-    let ct_vals = #((
-        127i8 +% 1i8,
-        (-128i8) % (-1i8),
-        !0u8,
-        1i8 << 7i8,
-        (-128i8) >> 7i8,
-        255u8 +% 1u8,
-        0u8 -% 1u8,
-        1u64 << 63u64,
-        (-9223372036854775808i64) % (-1i64),
-        (-9223372036854775808isize) % (-1isize)
-    ));
-    if ct_vals.0 != -128i8 { return 1; }
-    if ct_vals.1 != 0i8 { return 2; }
-    if ct_vals.2 != 255u8 { return 3; }
-    if ct_vals.3 != -128i8 { return 4; }
-    if ct_vals.4 != -1i8 { return 5; }
-    if ct_vals.5 != 0u8 { return 6; }
-    if ct_vals.6 != 255u8 { return 7; }
-    if ct_vals.7 != 9223372036854775808u64 { return 8; }
-    if ct_vals.8 != 0i64 { return 9; }
-    if ct_vals.9 != 0isize { return 10; }
-    return 0;
+#[derive(Clone, Debug)]
+enum SharedExpect {
+    Int {
+        ty: zil_ir::body::IntTy,
+        zil_ty: &'static str,
+        bits: u128,
+        zil_lit: String,
+    },
+    Bool(bool),
+    F32Bits(u32),
+    F64Bits(u64),
+    Trap {
+        zil_ty: &'static str,
+        kind: zil_ir::body::TrapKind,
+    },
 }
-fn main() -> i32 { return ct_and_native_check(); }
-"#;
-    let diff_bins = build_dual_binaries(
+
+struct SharedScalarCase {
+    name: String,
+    expr: String,
+    expect: SharedExpect,
+}
+
+fn zil_int_lit(v: i128, tname: &str) -> String {
+    if v < 0 {
+        format!("({v}{tname})")
+    } else {
+        format!("{v}{tname}")
+    }
+}
+
+fn push_shared_int(
+    cases: &mut Vec<SharedScalarCase>,
+    name: impl Into<String>,
+    expr: impl Into<String>,
+    ty: zil_ir::body::IntTy,
+    zil_ty: &'static str,
+    spec: OracleIntTy,
+    val: i128,
+) {
+    cases.push(SharedScalarCase {
+        name: name.into(),
+        expr: expr.into(),
+        expect: SharedExpect::Int {
+            ty,
+            zil_ty,
+            bits: (val as u128) & spec.mask(),
+            zil_lit: zil_int_lit(val, zil_ty),
+        },
+    });
+}
+
+fn push_shared_trap(
+    cases: &mut Vec<SharedScalarCase>,
+    name: impl Into<String>,
+    expr: impl Into<String>,
+    zil_ty: &'static str,
+    kind: zil_ir::body::TrapKind,
+) {
+    cases.push(SharedScalarCase {
+        name: name.into(),
+        expr: expr.into(),
+        expect: SharedExpect::Trap { zil_ty, kind },
+    });
+}
+
+fn build_shared_scalar_cases() -> Vec<SharedScalarCase> {
+    use zil_ir::body::{IntTy, TrapKind};
+
+    let mut cases = Vec::new();
+
+    // 1. All 10 integer widths: checked, wrapping, div/rem (MIN/-1, MIN%-1, /0, %0), shifts (-1/0/N-1/N), bitwise !
+    let int_specs: [(IntTy, &'static str, OracleIntTy); 10] = [
+        (
+            IntTy::I8,
+            "i8",
+            OracleIntTy {
+                signed: true,
+                bits: 8,
+            },
+        ),
+        (
+            IntTy::U8,
+            "u8",
+            OracleIntTy {
+                signed: false,
+                bits: 8,
+            },
+        ),
+        (
+            IntTy::I16,
+            "i16",
+            OracleIntTy {
+                signed: true,
+                bits: 16,
+            },
+        ),
+        (
+            IntTy::U16,
+            "u16",
+            OracleIntTy {
+                signed: false,
+                bits: 16,
+            },
+        ),
+        (
+            IntTy::I32,
+            "i32",
+            OracleIntTy {
+                signed: true,
+                bits: 32,
+            },
+        ),
+        (
+            IntTy::U32,
+            "u32",
+            OracleIntTy {
+                signed: false,
+                bits: 32,
+            },
+        ),
+        (
+            IntTy::I64,
+            "i64",
+            OracleIntTy {
+                signed: true,
+                bits: 64,
+            },
+        ),
+        (
+            IntTy::U64,
+            "u64",
+            OracleIntTy {
+                signed: false,
+                bits: 64,
+            },
+        ),
+        (
+            IntTy::Isize,
+            "isize",
+            OracleIntTy {
+                signed: true,
+                bits: 64,
+            },
+        ),
+        (
+            IntTy::Usize,
+            "usize",
+            OracleIntTy {
+                signed: false,
+                bits: 64,
+            },
+        ),
+    ];
+
+    for (ty, tname, spec) in int_specs {
+        let min = spec.min();
+        let max = spec.max();
+        let n = i128::from(spec.bits);
+        let min_l = zil_int_lit(min, tname);
+        let max_l = zil_int_lit(max, tname);
+        let max_m1_l = zil_int_lit(max - 1, tname);
+        let min_p1_l = zil_int_lit(min + 1, tname);
+
+        // Checked endpoints (value)
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_add_endpoint"),
+            format!("{max_m1_l} + 1{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.add(max - 1, 1).unwrap(),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_sub_endpoint"),
+            format!("{min_p1_l} - 1{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.sub(min + 1, 1).unwrap(),
+        );
+        // Wrapping +% / -% / *% (value)
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_wrap_add"),
+            format!("{max_l} +% 1{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.wrap(max + 1),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_wrap_sub"),
+            format!("{min_l} -% 1{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.wrap(min - 1),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_wrap_mul"),
+            format!("{max_l} *% 2{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.wrap(max.wrapping_mul(2)),
+        );
+        // Normal div/rem (value)
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_div_two"),
+            format!("{max_l} / 2{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.div(max, 2).unwrap(),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_rem_two"),
+            format!("{max_l} % 2{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.rem(max, 2).unwrap(),
+        );
+        // Shifts 0 and N-1 (value)
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_shl_0"),
+            format!("1{tname} << 0{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.shl(1, 0).unwrap(),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_shl_nm1"),
+            format!("1{tname} << {}{tname}", n - 1),
+            ty,
+            tname,
+            spec,
+            spec.shl(1, n - 1).unwrap(),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_shr_0"),
+            format!("{max_l} >> 0{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.shr(max, 0).unwrap(),
+        );
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_shr_nm1"),
+            format!("{max_l} >> {}{tname}", n - 1),
+            ty,
+            tname,
+            spec,
+            spec.shr(max, n - 1).unwrap(),
+        );
+        // Bitwise NOT (value)
+        push_shared_int(
+            &mut cases,
+            format!("{tname}_bitnot_zero"),
+            format!("!0{tname}"),
+            ty,
+            tname,
+            spec,
+            spec.wrap(!0),
+        );
+
+        // Checked arithmetic / div0 / rem0 / shift N traps
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_add_ov"),
+            format!("{max_l} + 1{tname}"),
+            tname,
+            TrapKind::Overflow,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_sub_ov"),
+            format!("{min_l} - 1{tname}"),
+            tname,
+            TrapKind::Overflow,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_mul_ov"),
+            format!("{max_l} * 2{tname}"),
+            tname,
+            TrapKind::Overflow,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_div_zero"),
+            format!("1{tname} / 0{tname}"),
+            tname,
+            TrapKind::DivideByZero,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_rem_zero"),
+            format!("1{tname} % 0{tname}"),
+            tname,
+            TrapKind::DivideByZero,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_shl_n"),
+            format!("1{tname} << {n}{tname}"),
+            tname,
+            TrapKind::Overflow,
+        );
+        push_shared_trap(
+            &mut cases,
+            format!("{tname}_shr_n"),
+            format!("1{tname} >> {n}{tname}"),
+            tname,
+            TrapKind::Overflow,
+        );
+
+        if spec.signed {
+            // Signed MIN % -1 == 0, MIN >> (N-1) == -1, -MAX (value)
+            push_shared_int(
+                &mut cases,
+                format!("{tname}_min_rem_neg1"),
+                format!("{min_l} % (-1{tname})"),
+                ty,
+                tname,
+                spec,
+                spec.rem(min, -1).unwrap(),
+            );
+            push_shared_int(
+                &mut cases,
+                format!("{tname}_min_shr_nm1"),
+                format!("{min_l} >> {}{tname}", n - 1),
+                ty,
+                tname,
+                spec,
+                spec.shr(min, n - 1).unwrap(),
+            );
+            push_shared_int(
+                &mut cases,
+                format!("{tname}_neg_max"),
+                format!("-{max_l}"),
+                ty,
+                tname,
+                spec,
+                spec.neg(max).unwrap(),
+            );
+            // Signed -MIN, MIN / -1, shift by -1 (trap)
+            push_shared_trap(
+                &mut cases,
+                format!("{tname}_neg_min"),
+                format!("-{min_l}"),
+                tname,
+                TrapKind::Overflow,
+            );
+            push_shared_trap(
+                &mut cases,
+                format!("{tname}_min_div_neg1"),
+                format!("{min_l} / (-1{tname})"),
+                tname,
+                TrapKind::Overflow,
+            );
+            push_shared_trap(
+                &mut cases,
+                format!("{tname}_shl_neg1"),
+                format!("1{tname} << (-1{tname})"),
+                tname,
+                TrapKind::Overflow,
+            );
+            push_shared_trap(
+                &mut cases,
+                format!("{tname}_shr_neg1"),
+                format!("1{tname} >> (-1{tname})"),
+                tname,
+                TrapKind::Overflow,
+            );
+        }
+    }
+
+    // 2. IEEE floats: NaN !=, +0.0 == -0.0, +/-Inf reciprocals, f32 midpoint literal, f64->f32, int->float
+    for (name, expr, expected) in [
+        (
+            "nan64_ne_nan64",
+            "(0.0f64 / 0.0f64) != (0.0f64 / 0.0f64)",
+            true,
+        ),
+        ("nan64_ne_one", "(0.0f64 / 0.0f64) != 1.0f64", true),
+        ("one_ne_nan64", "1.0f64 != (0.0f64 / 0.0f64)", true),
+        (
+            "nan64_eq_nan64",
+            "(0.0f64 / 0.0f64) == (0.0f64 / 0.0f64)",
+            false,
+        ),
+        (
+            "nan32_ne_nan32",
+            "(0.0f32 / 0.0f32) != (0.0f32 / 0.0f32)",
+            true,
+        ),
+        ("nan32_ne_one", "(0.0f32 / 0.0f32) != 1.0f32", true),
+        ("pzero64_eq_nzero64", "0.0f64 == -0.0f64", true),
+        ("pzero64_ne_nzero64", "0.0f64 != -0.0f64", false),
+        ("pzero32_eq_nzero32", "0.0f32 == -0.0f32", true),
+        // Short-circuit && and || must skip trapping RHS in CT, interp, and native
+        (
+            "short_circuit_and_div0",
+            "(0i32 != 0i32) && ((1i32 / 0i32) == 0i32)",
+            false,
+        ),
+        (
+            "short_circuit_or_add_ov",
+            "(0i32 == 0i32) || ((2147483647i32 + 1i32) == 0i32)",
+            true,
+        ),
+        (
+            "short_circuit_and_min_div_neg1",
+            "(0i32 == 1i32) && (((-128i8) / (-1i8)) == 0i8)",
+            false,
+        ),
+        (
+            "short_circuit_or_shift_oob",
+            "(1i32 == 1i32) || ((1i8 << 8i8) == 0i8)",
+            true,
+        ),
+    ] {
+        cases.push(SharedScalarCase {
+            name: name.into(),
+            expr: expr.into(),
+            expect: SharedExpect::Bool(expected),
+        });
+    }
+
+    for (name, expr, bits) in [
+        ("recip_pzero32", "1.0f32 / 0.0f32", 0x7f80_0000_u32),
+        ("recip_nzero32", "1.0f32 / (-0.0f32)", 0xff80_0000_u32),
+        (
+            "f32_midpoint_suffixed",
+            "1.000000178813934326f32",
+            0x3f80_0001_u32,
+        ),
+        (
+            "f32_midpoint_unsuffixed",
+            "{ let v: f32 = 1.000000178813934326; v }",
+            0x3f80_0001_u32,
+        ),
+        (
+            "f32_midpoint_neg",
+            "-1.000000178813934326f32",
+            0xbf80_0001_u32,
+        ),
+        (
+            "f64_to_f32_min_subnormal",
+            "f32(1.4012984643248171e-45f64)",
+            0x0000_0001_u32,
+        ),
+        (
+            "f64_to_f32_underflow_zero",
+            "f32(1.0e-60f64)",
+            0x0000_0000_u32,
+        ),
+        ("f64_to_f32_neg_zero", "f32(-0.0f64)", 0x8000_0000_u32),
+        (
+            "i32_to_f32_ties_to_even",
+            "f32(16777217i32)",
+            0x4b80_0000_u32,
+        ),
+    ] {
+        cases.push(SharedScalarCase {
+            name: name.into(),
+            expr: expr.into(),
+            expect: SharedExpect::F32Bits(bits),
+        });
+    }
+
+    for (name, expr, bits) in [
+        (
+            "recip_pzero64",
+            "1.0f64 / 0.0f64",
+            0x7ff0_0000_0000_0000_u64,
+        ),
+        (
+            "recip_nzero64",
+            "1.0f64 / (-0.0f64)",
+            0xfff0_0000_0000_0000_u64,
+        ),
+    ] {
+        cases.push(SharedScalarCase {
+            name: name.into(),
+            expr: expr.into(),
+            expect: SharedExpect::F64Bits(bits),
+        });
+    }
+
+    push_shared_trap(
+        &mut cases,
+        "f64_to_f32_overflow_huge",
+        "f32(1.0e40f64)",
+        "f32",
+        TrapKind::Conversion,
+    );
+    push_shared_trap(
+        &mut cases,
+        "f64_to_f32_overflow_half_ulp",
+        "f32(3.4028235677973366e38f64)",
+        "f32",
+        TrapKind::Conversion,
+    );
+
+    // 3. Float-to-int half-open bounds & tight neighbors (valid + traps)
+    let u8_spec = OracleIntTy {
+        signed: false,
+        bits: 8,
+    };
+    let i8_spec = OracleIntTy {
+        signed: true,
+        bits: 8,
+    };
+    let i32_spec = OracleIntTy {
+        signed: true,
+        bits: 32,
+    };
+    let u32_spec = OracleIntTy {
+        signed: false,
+        bits: 32,
+    };
+    let i64_spec = OracleIntTy {
+        signed: true,
+        bits: 64,
+    };
+    let u64_spec = OracleIntTy {
+        signed: false,
+        bits: 64,
+    };
+
+    push_shared_int(
+        &mut cases,
+        "f2i_u8_neg_zero_f64",
+        "u8(-0.0f64)",
+        IntTy::U8,
+        "u8",
+        u8_spec,
+        0,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i8_neg_zero_f64",
+        "i8(-0.0f64)",
+        IntTy::I8,
+        "i8",
+        i8_spec,
+        0,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_u64_neg_zero_f32",
+        "u64(-0.0f32)",
+        IntTy::U64,
+        "u64",
+        u64_spec,
+        0,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_u8_max_f64",
+        "u8(255.0f64)",
+        IntTy::U8,
+        "u8",
+        u8_spec,
+        255,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i8_min_f64",
+        "i8(-128.0f64)",
+        IntTy::I8,
+        "i8",
+        i8_spec,
+        -128,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i8_max_f64",
+        "i8(127.0f64)",
+        IntTy::I8,
+        "i8",
+        i8_spec,
+        127,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i32_min_f64",
+        "i32(-2147483648.0f64)",
+        IntTy::I32,
+        "i32",
+        i32_spec,
+        -2_147_483_648,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i32_max_f64",
+        "i32(2147483647.0f64)",
+        IntTy::I32,
+        "i32",
+        i32_spec,
+        2_147_483_647,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_u32_max_f64",
+        "u32(4294967295.0f64)",
+        IntTy::U32,
+        "u32",
+        u32_spec,
+        4_294_967_295,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i64_neg_2p63_f64",
+        "i64(-9223372036854775808.0f64)",
+        IntTy::I64,
+        "i64",
+        i64_spec,
+        -9_223_372_036_854_775_808,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i64_neighbor_below_2p63_f64",
+        "i64(9223372036854774784.0f64)",
+        IntTy::I64,
+        "i64",
+        i64_spec,
+        9_223_372_036_854_774_784,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_u64_neighbor_below_2p64_f64",
+        "u64(18446744073709549568.0f64)",
+        IntTy::U64,
+        "u64",
+        u64_spec,
+        18_446_744_073_709_549_568,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_i64_neg_2p63_f32",
+        "i64(-9223372036854775808.0f32)",
+        IntTy::I64,
+        "i64",
+        i64_spec,
+        -9_223_372_036_854_775_808,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_isize_neg_2p63_f64",
+        "isize(-9223372036854775808.0f64)",
+        IntTy::Isize,
+        "isize",
+        i64_spec,
+        -9_223_372_036_854_775_808,
+    );
+    push_shared_int(
+        &mut cases,
+        "f2i_usize_neighbor_below_2p64_f64",
+        "usize(18446744073709549568.0f64)",
+        IntTy::Usize,
+        "usize",
+        u64_spec,
+        18_446_744_073_709_549_568,
+    );
+
+    for (name, ty, expr) in [
+        ("f2i_u8_upper_256", "u8", "u8(256.0f64)"),
+        ("f2i_u8_neg1", "u8", "u8(-1.0f64)"),
+        ("f2i_u8_frac", "u8", "u8(1.5f64)"),
+        ("f2i_u8_nan", "u8", "u8(0.0f64 / 0.0f64)"),
+        ("f2i_u8_pinf", "u8", "u8(1.0f64 / 0.0f64)"),
+        ("f2i_u8_ninf", "u8", "u8((-1.0f64) / 0.0f64)"),
+        ("f2i_i8_upper_128", "i8", "i8(128.0f64)"),
+        ("f2i_i8_lower_neg129", "i8", "i8(-129.0f64)"),
+        ("f2i_i8_frac", "i8", "i8(127.5f64)"),
+        ("f2i_i32_upper_2p31_f64", "i32", "i32(2147483648.0f64)"),
+        ("f2i_i32_frac_f64", "i32", "i32(1.5f64)"),
+        ("f2i_i32_upper_2p31_f32", "i32", "i32(2147483648.0f32)"),
+        ("f2i_u32_upper_2p32", "u32", "u32(4294967296.0f64)"),
+        ("f2i_i64_upper_2p63", "i64", "i64(9223372036854775808.0f64)"),
+        (
+            "f2i_u64_upper_2p64",
+            "u64",
+            "u64(18446744073709551616.0f64)",
+        ),
+        ("f2i_u64_neg1", "u64", "u64(-1.0f64)"),
+    ] {
+        push_shared_trap(&mut cases, name, expr, ty, TrapKind::Conversion);
+    }
+
+    // 4. Int-to-int narrowing & sign conversions (valid + traps)
+    push_shared_int(
+        &mut cases,
+        "i2i_i8_from_i32_min",
+        "i8(-128i32)",
+        IntTy::I8,
+        "i8",
+        i8_spec,
+        -128,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_i8_from_i32_max",
+        "i8(127i32)",
+        IntTy::I8,
+        "i8",
+        i8_spec,
+        127,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_u8_from_i32_zero",
+        "u8(0i32)",
+        IntTy::U8,
+        "u8",
+        u8_spec,
+        0,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_u8_from_i32_max",
+        "u8(255i32)",
+        IntTy::U8,
+        "u8",
+        u8_spec,
+        255,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_i64_from_u64_i64max",
+        "i64(9223372036854775807u64)",
+        IntTy::I64,
+        "i64",
+        i64_spec,
+        9_223_372_036_854_775_807,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_u64_from_i64_i64max",
+        "u64(9223372036854775807i64)",
+        IntTy::U64,
+        "u64",
+        u64_spec,
+        9_223_372_036_854_775_807,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_isize_from_i64_min",
+        "isize(-9223372036854775808i64)",
+        IntTy::Isize,
+        "isize",
+        i64_spec,
+        -9_223_372_036_854_775_808,
+    );
+    push_shared_int(
+        &mut cases,
+        "i2i_usize_from_u64_max",
+        "usize(18446744073709551615u64)",
+        IntTy::Usize,
+        "usize",
+        u64_spec,
+        18_446_744_073_709_551_615,
+    );
+
+    for (name, ty, expr) in [
+        ("i2i_i8_from_i32_128", "i8", "i8(128i32)"),
+        ("i2i_i8_from_i32_neg129", "i8", "i8(-129i32)"),
+        ("i2i_u8_from_i32_neg1", "u8", "u8(-1i32)"),
+        ("i2i_u8_from_i32_256", "u8", "u8(256i32)"),
+        ("i2i_u64_from_i64_neg1", "u64", "u64(-1i64)"),
+        (
+            "i2i_i64_from_u64_2p63",
+            "i64",
+            "i64(9223372036854775808u64)",
+        ),
+        (
+            "i2i_i64_from_u64_max",
+            "i64",
+            "i64(18446744073709551615u64)",
+        ),
+        ("i2i_usize_from_isize_neg1", "usize", "usize(-1isize)"),
+        (
+            "i2i_isize_from_usize_max",
+            "isize",
+            "isize(18446744073709551615usize)",
+        ),
+    ] {
+        push_shared_trap(&mut cases, name, expr, ty, TrapKind::Conversion);
+    }
+
+    // 5. Discarded traps (MUST still trap in CT, Body IR interpreter, and native O0/O2)
+    for (name, expr, kind) in [
+        (
+            "discard_let_add_ov",
+            "{ let _ = 127i8 + 1i8; 0i32 }",
+            TrapKind::Overflow,
+        ),
+        (
+            "discard_stmt_add_ov",
+            "{ 127i8 + 1i8; 0i32 }",
+            TrapKind::Overflow,
+        ),
+        (
+            "discard_neg_min",
+            "{ let _ = -(-128i8); 0i32 }",
+            TrapKind::Overflow,
+        ),
+        (
+            "discard_div_zero",
+            "{ let _ = 1i32 / 0i32; 0i32 }",
+            TrapKind::DivideByZero,
+        ),
+        (
+            "discard_shift_oob",
+            "{ let _ = 1i32 << 32i32; 0i32 }",
+            TrapKind::Overflow,
+        ),
+        (
+            "discard_f2i_frac",
+            "{ let _ = i32(1.5f64); 0i32 }",
+            TrapKind::Conversion,
+        ),
+    ] {
+        push_shared_trap(&mut cases, name, expr, "i32", kind);
+    }
+
+    cases
+}
+
+#[test]
+fn numeric_shared_ct_interp_native_correspondence_matrix() {
+    use std::fmt::Write as _;
+
+    let dir = temp_dir("shared_ct_interp_native");
+    let cases = build_shared_scalar_cases();
+
+    let mut value_cases = Vec::new();
+    let mut trap_cases = Vec::new();
+    for case in &cases {
+        match &case.expect {
+            SharedExpect::Trap { .. } => trap_cases.push(case),
+            _ => value_cases.push(case),
+        }
+    }
+    assert!(
+        !value_cases.is_empty() && !trap_cases.is_empty(),
+        "shared correspondence matrix must contain both value and trap cases"
+    );
+
+    // 1. Body IR interpreter (`zil-interp`): verify ALL value + trap cases in one verified module.
+    let mut interp_src = String::new();
+    for (idx, case) in cases.iter().enumerate() {
+        let ret_ty = match &case.expect {
+            SharedExpect::Int { zil_ty, .. } => *zil_ty,
+            SharedExpect::Bool(_) => "bool",
+            SharedExpect::F32Bits(_) => "f32",
+            SharedExpect::F64Bits(_) => "f64",
+            SharedExpect::Trap { zil_ty, .. } => *zil_ty,
+        };
+        let _ = writeln!(
+            interp_src,
+            "fn shared_case_{idx}() -> {ret_ty} {{ return {}; }}",
+            case.expr
+        );
+    }
+    let verified = compile_verified_for_interp(&interp_src);
+    let mut interp_value_count = 0usize;
+    let mut interp_trap_count = 0usize;
+    for (idx, case) in cases.iter().enumerate() {
+        let fn_name = format!("shared_case_{idx}");
+        let res = eval_verified_fn(&verified, &fn_name);
+        match &case.expect {
+            SharedExpect::Int { ty, bits, .. } => {
+                assert_eq!(
+                    res,
+                    Ok(zil_interp::Value::Int {
+                        ty: *ty,
+                        bits: *bits,
+                    }),
+                    "interp mismatch on value case `{}` ({})",
+                    case.name,
+                    case.expr
+                );
+                interp_value_count += 1;
+            }
+            SharedExpect::Bool(b) => {
+                assert_eq!(
+                    res,
+                    Ok(zil_interp::Value::Bool(*b)),
+                    "interp mismatch on bool case `{}` ({})",
+                    case.name,
+                    case.expr
+                );
+                interp_value_count += 1;
+            }
+            SharedExpect::F32Bits(bits) => {
+                assert_eq!(
+                    res,
+                    Ok(zil_interp::Value::Float {
+                        ty: zil_ir::body::FloatTy::F32,
+                        bits: u64::from(*bits),
+                    }),
+                    "interp mismatch on f32 case `{}` ({})",
+                    case.name,
+                    case.expr
+                );
+                interp_value_count += 1;
+            }
+            SharedExpect::F64Bits(bits) => {
+                assert_eq!(
+                    res,
+                    Ok(zil_interp::Value::Float {
+                        ty: zil_ir::body::FloatTy::F64,
+                        bits: *bits,
+                    }),
+                    "interp mismatch on f64 case `{}` ({})",
+                    case.name,
+                    case.expr
+                );
+                interp_value_count += 1;
+            }
+            SharedExpect::Trap { kind, .. } => {
+                assert!(
+                    matches!(
+                        res,
+                        Err(zil_interp::EvalError::Trap { kind: got, .. }) if got == *kind
+                    ),
+                    "interp expected trap {:?} on `{}` ({}), got {:?}",
+                    kind,
+                    case.name,
+                    case.expr,
+                    res
+                );
+                interp_trap_count += 1;
+            }
+        }
+    }
+
+    // 2. CT `#(...)` + Native Dual-Backend (Clang O0/O2 + LLVM 23 API O0/O2) for ALL value cases.
+    let mut val_src = String::from(HARNESS_EXTERN_DECLS);
+    for (idx, case) in value_cases.iter().enumerate() {
+        let ret_ty = match &case.expect {
+            SharedExpect::Int { zil_ty, .. } => *zil_ty,
+            SharedExpect::Bool(_) => "bool",
+            SharedExpect::F32Bits(_) => "f32",
+            SharedExpect::F64Bits(_) => "f64",
+            SharedExpect::Trap { .. } => unreachable!(),
+        };
+        let _ = writeln!(
+            val_src,
+            "fn rt_val_{idx}() -> {ret_ty} {{ return {}; }}",
+            case.expr
+        );
+    }
+    val_src.push_str("pub fn main() -> i32 {\n    var passed: i32 = 0;\n");
+    for (idx, case) in value_cases.iter().enumerate() {
+        let code = (idx as i32) + 1;
+        match &case.expect {
+            SharedExpect::Int {
+                zil_ty, zil_lit, ..
+            } => {
+                let _ = writeln!(
+                    val_src,
+                    "    {{ let ct_v: {zil_ty} = #({}); let rt_v: {zil_ty} = rt_val_{idx}(); if ct_v != {zil_lit} || rt_v != {zil_lit} {{ return {code}; }} passed = passed + 1; }}",
+                    case.expr
+                );
+            }
+            SharedExpect::Bool(b) => {
+                let b_lit = if *b { "true" } else { "false" };
+                let _ = writeln!(
+                    val_src,
+                    "    {{ let ct_v: bool = #({}); let rt_v: bool = rt_val_{idx}(); if ct_v != {b_lit} || rt_v != {b_lit} {{ return {code}; }} passed = passed + 1; }}",
+                    case.expr
+                );
+            }
+            SharedExpect::F32Bits(bits) => {
+                let _ = writeln!(
+                    val_src,
+                    "    {{ let ct_v: f32 = #({}); let rt_v: f32 = rt_val_{idx}(); if zil_f32_to_bits(ct_v) != 0x{bits:08x}u32 || zil_f32_to_bits(rt_v) != 0x{bits:08x}u32 {{ return {code}; }} passed = passed + 1; }}",
+                    case.expr
+                );
+            }
+            SharedExpect::F64Bits(bits) => {
+                let _ = writeln!(
+                    val_src,
+                    "    {{ let ct_v: f64 = #({}); let rt_v: f64 = rt_val_{idx}(); if zil_f64_to_bits(ct_v) != 0x{bits:016x}u64 || zil_f64_to_bits(rt_v) != 0x{bits:016x}u64 {{ return {code}; }} passed = passed + 1; }}",
+                    case.expr
+                );
+            }
+            SharedExpect::Trap { .. } => unreachable!(),
+        }
+    }
+    val_src.push_str("    zil_out_i64(i64(passed));\n    return 0;\n}\n");
+
+    let val_bins = build_dual_binaries(
         &dir,
-        "ct_interp_diff",
-        diff_src,
-        false,
+        "shared_values",
+        &val_src,
+        true,
         CodegenOptions { units: 1, jobs: 1 },
     );
-    for bin in &diff_bins {
+    let expected_val_stdout = format!("I={}\n", value_cases.len());
+    let mut native_value_counts: Vec<(&'static str, usize)> = Vec::new();
+    for bin in &val_bins {
         let outcome = run_case(&bin.exe, 0, None, None);
-        assert_exited_ok(&outcome, "", &format!("ct_interp_diff on {}", bin.label));
+        assert_exited_ok(
+            &outcome,
+            &expected_val_stdout,
+            &format!("shared value matrix on {}", bin.label),
+        );
+        native_value_counts.push((bin.label, value_cases.len()));
     }
+    let ct_value_count = value_cases.len();
+
+    // 3. CT `#(...)` compile-time rejection for ALL trap cases.
+    let mut ct_trap_count = 0usize;
+    for (idx, case) in trap_cases.iter().enumerate() {
+        let SharedExpect::Trap { zil_ty, .. } = case.expect else {
+            unreachable!()
+        };
+        let src = format!(
+            "fn main() -> i32 {{\n    let _x: {zil_ty} = #({});\n    return 0;\n}}\n",
+            case.expr
+        );
+        let entry = dir.join(format!("ct_trap_{idx}_{}.zil", case.name));
+        std::fs::write(&entry, &src).expect("write ct trap case");
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                ..CompileOptions::default()
+            },
+        );
+        assert_ne!(
+            report.status,
+            ResultCategory::Success,
+            "CT evaluation MUST reject `{}` ({}: {}), but compiled cleanly",
+            case.name,
+            zil_ty,
+            case.expr
+        );
+        assert!(
+            !report.diagnostics.is_empty(),
+            "CT trap rejection `{}` must emit a diagnostic",
+            case.name
+        );
+        ct_trap_count += 1;
+    }
+
+    // 4. Native Dual-Backend (Clang O0/O2 + LLVM 23 API O0/O2) runtime abort for ALL trap cases.
+    let mut trap_src = String::from(HARNESS_EXTERN_DECLS);
+    trap_src.push_str("pub fn main() -> i32 {\n    let cid = zil_case_id();\n");
+    for (idx, case) in trap_cases.iter().enumerate() {
+        let SharedExpect::Trap { zil_ty, .. } = case.expect else {
+            unreachable!()
+        };
+        let _ = writeln!(
+            trap_src,
+            "    if cid == {idx} {{ zil_mark(1); let _v: {zil_ty} = {}; zil_mark(2); return 0; }}",
+            case.expr
+        );
+    }
+    trap_src.push_str("    return 99;\n}\n");
+
+    let trap_bins = build_dual_binaries(
+        &dir,
+        "shared_traps",
+        &trap_src,
+        true,
+        CodegenOptions { units: 1, jobs: 1 },
+    );
+    let mut native_trap_counts: Vec<(&'static str, usize)> = Vec::new();
+    for bin in &trap_bins {
+        let mut bin_traps = 0usize;
+        for (idx, case) in trap_cases.iter().enumerate() {
+            let outcome = run_case(&bin.exe, idx as i32, None, None);
+            assert_trapped_abort(
+                &outcome,
+                "M=1\n",
+                &format!(
+                    "shared trap `{}` ({}) on {}",
+                    case.name, case.expr, bin.label
+                ),
+            );
+            bin_traps += 1;
+        }
+        native_trap_counts.push((bin.label, bin_traps));
+    }
+
+    // 5. Explicit non-zero per-engine correspondence count assertions & report.
+    let total_cases = cases.len();
+    assert_eq!(ct_value_count, value_cases.len());
+    assert_eq!(ct_trap_count, trap_cases.len());
+    assert_eq!(ct_value_count + ct_trap_count, total_cases);
+    assert_eq!(interp_value_count, value_cases.len());
+    assert_eq!(interp_trap_count, trap_cases.len());
+    assert_eq!(interp_value_count + interp_trap_count, total_cases);
+    assert_eq!(native_value_counts.len(), dual_configs().len());
+    assert_eq!(native_trap_counts.len(), dual_configs().len());
+    for ((lbl_v, nv), (lbl_t, nt)) in native_value_counts.iter().zip(native_trap_counts.iter()) {
+        assert_eq!(lbl_v, lbl_t);
+        assert_eq!(*nv, value_cases.len());
+        assert_eq!(*nt, trap_cases.len());
+        assert_eq!(*nv + *nt, total_cases);
+    }
+
+    let native_summary: Vec<String> = native_value_counts
+        .iter()
+        .zip(native_trap_counts.iter())
+        .map(|((lbl, nv), (_, nt))| format!("{lbl}={}+{}={}", nv, nt, nv + nt))
+        .collect();
+    println!(
+        "[numeric-shared-matrix] total={} (values={}, traps={}) | ct={}+{}={} | interp={}+{}={} | native=[{}]",
+        total_cases,
+        value_cases.len(),
+        trap_cases.len(),
+        ct_value_count,
+        ct_trap_count,
+        ct_value_count + ct_trap_count,
+        interp_value_count,
+        interp_trap_count,
+        interp_value_count + interp_trap_count,
+        native_summary.join(", "),
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1058,7 +2130,7 @@ pub fn main() -> i32 {{
             &format!("full i8 grid on {}", bin.label),
         );
         // MIN / -1 traps with SIGABRT (not SIGFPE!)
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 1, Some("-128"), Some("-1")),
             "M=1\n",
             &format!("i8 MIN / -1 on {}", bin.label),
@@ -1071,12 +2143,12 @@ pub fn main() -> i32 {{
         );
         // Division and remainder by 0 trap with SIGABRT!
         for dividend in ["-128", "0", "127"] {
-            assert_trapped_sigabrt(
+            assert_trapped_abort(
                 &run_case(&bin.exe, 1, Some(dividend), Some("0")),
                 "M=1\n",
                 &format!("i8 {dividend} / 0 on {}", bin.label),
             );
-            assert_trapped_sigabrt(
+            assert_trapped_abort(
                 &run_case(&bin.exe, 2, Some(dividend), Some("0")),
                 "M=1\n",
                 &format!("i8 {dividend} % 0 on {}", bin.label),
@@ -1253,27 +2325,27 @@ pub fn main() -> i32 {{
         );
 
         // Discarded results MUST trap with M=1 observed before SIGABRT (and never M=2)!
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 0, Some("2147483647"), Some("1")),
             "M=1\n",
             &format!("discarded let _ = MAX + 1 on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 1, Some("2147483647"), Some("1")),
             "M=1\n",
             &format!("discarded stmt MAX + 1 on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 2, Some("-2147483648"), Some("0")),
             "M=1\n",
             &format!("discarded -MIN on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 3, Some("10"), Some("0")),
             "M=1\n",
             &format!("discarded 10 / 0 on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 4, Some("1"), Some("32")),
             "M=1\n",
             &format!("discarded 1 << 32 on {}", bin.label),
@@ -1297,7 +2369,7 @@ pub fn main() -> i32 {{
             "M=1\nI=77\nM=2\n",
             &format!("cond_write_checked cond=false on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 8, Some("2147483647"), Some("1")),
             "M=1\n",
             &format!("cond_write_checked cond=true overflow on {}", bin.label),
@@ -1494,12 +2566,12 @@ pub fn main() -> i32 {{
         );
 
         // f64 -> f32 overflow trap
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 1, Some(&f64_hex(1e40)), None),
             "M=1\n",
             &format!("f64->f32(1e40) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 1, Some(&f64_hex(3.4028235677973366e38)), None),
             "M=1\n",
             &format!("f64->f32(f32::MAX + half ulp) on {}", bin.label),
@@ -1515,7 +2587,7 @@ pub fn main() -> i32 {{
             f64::INFINITY,
             f64::NEG_INFINITY,
         ] {
-            assert_trapped_sigabrt(
+            assert_trapped_abort(
                 &run_case(&bin.exe, 2, Some(&f64_hex(bad)), None),
                 "M=1\n",
                 &format!("u8({bad}) on {}", bin.label),
@@ -1534,7 +2606,7 @@ pub fn main() -> i32 {{
 
         // f64 -> i8: 128.0, -129.0, 127.5, -128.5 MUST trap
         for bad in [128.0, -129.0, 127.5, -128.5] {
-            assert_trapped_sigabrt(
+            assert_trapped_abort(
                 &run_case(&bin.exe, 3, Some(&f64_hex(bad)), None),
                 "M=1\n",
                 &format!("i8({bad}) on {}", bin.label),
@@ -1542,7 +2614,7 @@ pub fn main() -> i32 {{
         }
 
         // f64 -> i64: 2^63 MUST trap; -2^63 succeeds
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 4, Some(&f64_hex(9223372036854775808.0)), None),
             "M=1\n",
             &format!("i64(2^63) on {}", bin.label),
@@ -1554,12 +2626,12 @@ pub fn main() -> i32 {{
         );
 
         // f64 -> u64: 2^64 and -1.0 MUST trap
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 5, Some(&f64_hex(18446744073709551616.0)), None),
             "M=1\n",
             &format!("u64(2^64) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 5, Some(&f64_hex(-1.0)), None),
             "M=1\n",
             &format!("u64(-1.0) on {}", bin.label),
@@ -1567,7 +2639,7 @@ pub fn main() -> i32 {{
 
         // f32 -> i32: NaN, 1.5, 2^31 MUST trap
         for bad in [f32::NAN, 1.5_f32, 2147483648.0_f32, f32::INFINITY] {
-            assert_trapped_sigabrt(
+            assert_trapped_abort(
                 &run_case(&bin.exe, 6, Some(&f32_hex(bad)), None),
                 "M=1\n",
                 &format!("i32({bad}f32) on {}", bin.label),
@@ -1575,32 +2647,32 @@ pub fn main() -> i32 {{
         }
 
         // Int -> Int narrowing and sign traps
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 7, Some("128"), None),
             "M=1\n",
             &format!("i8(128i32) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 7, Some("-129"), None),
             "M=1\n",
             &format!("i8(-129i32) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 8, Some("-1"), None),
             "M=1\n",
             &format!("u8(-1i32) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 8, Some("256"), None),
             "M=1\n",
             &format!("u8(256i32) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 9, Some("-1"), None),
             "M=1\n",
             &format!("u64(-1i64) on {}", bin.label),
         );
-        assert_trapped_sigabrt(
+        assert_trapped_abort(
             &run_case(&bin.exe, 10, Some("18446744073709551615"), None),
             "M=1\n",
             &format!("i64(u64::MAX) on {}", bin.label),
