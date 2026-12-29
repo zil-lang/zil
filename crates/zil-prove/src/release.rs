@@ -39,10 +39,14 @@ pub const RELEASE_BASELINE_SCHEMA_VERSION: u32 = 1;
 /// - Version `2` (legacy): capture-avoiding 3-namespace encoding (`__zil_fp_{i}` parameters,
 ///   `__zil_qb_{d}` De Bruijn local binders, `__zil_u_*` escaped reserved identifiers) + explicit
 ///   `target_visibility`, with coarse whole-module `spec.models` hashing in `model_domain_fp`.
-/// - Version `3`: fine-grained per-obligation exact transitive semantic dependency closure
+/// - Version `3` (legacy): fine-grained per-obligation exact transitive semantic dependency closure
 ///   (ordinary functions, methods, `#model` functions, transitive callees, ADTs + `#inv`, foreign
 ///   declarations, dynamic dispatch targets, and protocols) in `model_domain_fp` / `contract_deps_fp`.
-pub const RELEASE_BINDING_ENCODING_VERSION: u32 = 3;
+/// - Version `4`: unified context-aware `result` binding identity (lexical binders shadow implicit
+///   return value `result`, `requires` and `old(...)` resolve `result` to positional `__zil_fp_{i}`),
+///   spec-local `let`/`var` canonicalization in fingerprints & dependency closures, independent
+///   public `#model` release contracts (`model::*`), and alpha-canonical model hashing.
+pub const RELEASE_BINDING_ENCODING_VERSION: u32 = 4;
 
 /// Visibility of the specification block owning a required release obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -545,9 +549,14 @@ impl ReleaseBaseline {
             .entries
             .into_iter()
             .filter(|e| {
-                !has_meta
-                    || proved.obligation_meta.contains_key(&e.id)
-                    || e.id.starts_with("unsafe::")
+                if e.id.starts_with("model::") {
+                    e.block_visibility == BlockVisibility::Public
+                        || e.target_visibility == BlockVisibility::Public
+                } else {
+                    !has_meta
+                        || proved.obligation_meta.contains_key(&e.id)
+                        || e.id.starts_with("unsafe::")
+                }
             })
             .map(|e| {
                 let mut public_contract = e.public_contract;
@@ -976,10 +985,13 @@ impl CandidateReleaseView {
 
 fn extract_obligation_target(name: &str) -> String {
     let parts: Vec<&str> = name.split("::").collect();
-    if parts.len() >= 2 {
-        parts[1].to_owned()
-    } else {
-        name.to_owned()
+    match parts.as_slice() {
+        ["model", "trait", trait_name, model_name] => format!("{trait_name}::{model_name}"),
+        ["model", "impl", trait_name, target_type, model_name] => {
+            format!("{trait_name}::{target_type}::{model_name}")
+        }
+        _ if parts.len() >= 2 => parts[1].to_owned(),
+        _ => name.to_owned(),
     }
 }
 
@@ -1404,6 +1416,130 @@ pub fn reconcile_release_set_with_reviewed_baseline(
     rec
 }
 
+fn parse_spec_clause_identity(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix("spec_clause::")?;
+    let parts: Vec<&str> = rest.split("::").collect();
+    let (target, suffix) = match parts.as_slice() {
+        [target, suffix] => (*target, *suffix),
+        [target, blk, suffix]
+            if blk
+                .strip_prefix('b')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            (*target, *suffix)
+        }
+        _ => return None,
+    };
+    let kind = if suffix.starts_with("ensures_cancel_") {
+        "ensures_cancel"
+    } else if suffix.starts_with("ensures_") {
+        "ensures"
+    } else if suffix.starts_with("decreases_") {
+        "decreases"
+    } else if suffix.starts_with("modifies_") {
+        "modifies"
+    } else if suffix.starts_with("after_") {
+        "after"
+    } else if suffix.starts_with("satisfies_") {
+        "satisfies"
+    } else {
+        suffix
+    };
+    Some((target, kind))
+}
+
+fn select_entry_for_id<'a>(
+    matches: &[&'a CandidateEvidence],
+    req_pointer_width: u32,
+) -> &'a CandidateEvidence {
+    // Fail closed if ANY candidate entry for this ID failed/was stale/non-discharged;
+    // otherwise select the entry with exact config match (or first entry to report mismatch).
+    matches
+        .iter()
+        .find(|e| e.status == ObligationStatus::Failed || !e.freshly_verified_or_replayed)
+        .or_else(|| {
+            matches
+                .iter()
+                .find(|e| e.target_pointer_width == req_pointer_width)
+        })
+        .copied()
+        .unwrap_or(matches[0])
+}
+
+fn visibility_preserved(req: &RequiredObligation, entry: &CandidateEvidence) -> bool {
+    !(req.block_visibility == BlockVisibility::Public
+        && entry.block_visibility != BlockVisibility::Public)
+        && !(req.target_visibility == BlockVisibility::Public
+            && entry.target_visibility != BlockVisibility::Public)
+}
+
+fn deps_match_req(req: &RequiredObligation, entry: &CandidateEvidence) -> bool {
+    match (&req.contract_deps_fp, &entry.contract_deps_fp) {
+        (Some(old_fp), Some(new_fp)) => old_fp == new_fp,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+fn contract_fields_match_req(req: &RequiredObligation, entry: &CandidateEvidence) -> bool {
+    match (&req.public_contract, &entry.public_contract) {
+        (Some(old), Some(new)) => {
+            old.target == new.target
+                && !(old.target_visibility == BlockVisibility::Public
+                    && new.target_visibility != BlockVisibility::Public)
+                && old.signature_fp == new.signature_fp
+                && old.model_domain_fp == new.model_domain_fp
+                && old.quantifier_shape_fp == new.quantifier_shape_fp
+                && old.writes == new.writes
+                && old.exits == new.exits
+                && old.env_requires == new.env_requires
+                && old.requires_clauses == new.requires_clauses
+                && old.ensures_clauses == new.ensures_clauses
+                && policy_strength_rank(new.min_policy) >= policy_strength_rank(old.min_policy)
+                && new.assumptions.is_subset(&old.assumptions)
+        }
+        (Some(_), None) => false,
+        _ => true,
+    }
+}
+
+fn contract_exact_match_req(req: &RequiredObligation, entry: &CandidateEvidence) -> bool {
+    !req.proposition_fp.is_empty()
+        && entry.proposition_fp == req.proposition_fp
+        && entry.precondition_fp == req.precondition_fp
+        && deps_match_req(req, entry)
+        && contract_fields_match_req(req, entry)
+}
+
+fn contract_compat_match_req(req: &RequiredObligation, entry: &CandidateEvidence) -> bool {
+    if !deps_match_req(req, entry) {
+        return false;
+    }
+    if let Some(just) = &entry.compat_proof {
+        if let Some(baseline_contract) = &req.public_contract
+            && &just.old_contract != baseline_contract
+        {
+            return false;
+        }
+        if let Some(candidate_contract) = &entry.public_contract
+            && &just.new_contract != candidate_contract
+        {
+            return false;
+        }
+        matches!(
+            check_public_compatibility(&just.old_contract, &just.new_contract),
+            CompatVerdict::Compatible { .. }
+        )
+    } else if let (Some(old_pc), Some(new_pc)) = (&req.public_contract, &entry.public_contract) {
+        matches!(
+            check_public_compatibility(old_pc, new_pc),
+            CompatVerdict::Compatible { .. }
+        )
+    } else {
+        false
+    }
+}
+
 /// Reconciles candidate evidence `C` against required release baseline `B` (`B ⊆ C`).
 ///
 /// Always preserves `candidate.local_verdict` even when release authorization is blocked.
@@ -1468,24 +1604,135 @@ pub fn reconcile_release_set(
         by_id.entry(entry.id.as_str()).or_default().push(entry);
     }
 
-    for req in &baseline.required_obligations {
-        let Some(matches) = by_id.get(req.id.as_str()) else {
+    // Index unique `spec_clause::` candidate IDs by `(target, clause_kind)` to support benign
+    // `#spec` block reordering (`[pub #spec f, #spec f]` <-> `[#spec f, pub #spec f]`) under
+    // strict 1-to-1 injective matching (`used_candidate_ids` prevents any candidate obligation
+    // from ever satisfying two baseline obligations).
+    let mut spec_clause_ids_by_target_kind: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for &cand_id in by_id.keys() {
+        if let Some((target, kind)) = parse_spec_clause_identity(cand_id) {
+            spec_clause_ids_by_target_kind
+                .entry((target, kind))
+                .or_default()
+                .push(cand_id);
+        }
+    }
+
+    let mut matched_entries: Vec<Option<&CandidateEvidence>> =
+        vec![None; baseline.required_obligations.len()];
+    let mut used_candidate_ids: BTreeSet<&str> = BTreeSet::new();
+
+    // Pass 1: exact obligation ID with preserved visibility and exact contract match.
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        if let Some(matches) = by_id.get(req.id.as_str())
+            && !used_candidate_ids.contains(req.id.as_str())
+        {
+            let entry = select_entry_for_id(matches, req.target_pointer_width);
+            if visibility_preserved(req, entry) && contract_exact_match_req(req, entry) {
+                matched_entries[idx] = Some(entry);
+                used_candidate_ids.insert(entry.id.as_str());
+            }
+        }
+    }
+
+    // Pass 2a: reordered `spec_clause::` with exact `(target, clause_kind)`, exact block
+    // visibility, preserved target visibility, and exact contract match.
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        if matched_entries[idx].is_some() {
+            continue;
+        }
+        let Some((target, kind)) = parse_spec_clause_identity(&req.id) else {
+            continue;
+        };
+        let Some(cand_ids) = spec_clause_ids_by_target_kind.get(&(target, kind)) else {
+            continue;
+        };
+        for &cand_id in cand_ids {
+            if used_candidate_ids.contains(cand_id) {
+                continue;
+            }
+            let entry = select_entry_for_id(&by_id[cand_id], req.target_pointer_width);
+            if entry.block_visibility == req.block_visibility
+                && visibility_preserved(req, entry)
+                && contract_exact_match_req(req, entry)
+            {
+                matched_entries[idx] = Some(entry);
+                used_candidate_ids.insert(cand_id);
+                break;
+            }
+        }
+    }
+
+    // Pass 2b: reordered `spec_clause::` allowing visibility widening (`Private` -> `Public`)
+    // with exact contract match.
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        if matched_entries[idx].is_some() {
+            continue;
+        }
+        let Some((target, kind)) = parse_spec_clause_identity(&req.id) else {
+            continue;
+        };
+        let Some(cand_ids) = spec_clause_ids_by_target_kind.get(&(target, kind)) else {
+            continue;
+        };
+        for &cand_id in cand_ids {
+            if used_candidate_ids.contains(cand_id) {
+                continue;
+            }
+            let entry = select_entry_for_id(&by_id[cand_id], req.target_pointer_width);
+            if visibility_preserved(req, entry) && contract_exact_match_req(req, entry) {
+                matched_entries[idx] = Some(entry);
+                used_candidate_ids.insert(cand_id);
+                break;
+            }
+        }
+    }
+
+    // Pass 3: reordered `spec_clause::` with preserved visibility, unchanged dependency closure,
+    // and live §7.3 public compatibility (`CompatVerdict::Compatible`).
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        if matched_entries[idx].is_some() {
+            continue;
+        }
+        let Some((target, kind)) = parse_spec_clause_identity(&req.id) else {
+            continue;
+        };
+        let Some(cand_ids) = spec_clause_ids_by_target_kind.get(&(target, kind)) else {
+            continue;
+        };
+        for &cand_id in cand_ids {
+            if used_candidate_ids.contains(cand_id) {
+                continue;
+            }
+            let entry = select_entry_for_id(&by_id[cand_id], req.target_pointer_width);
+            if visibility_preserved(req, entry) && contract_compat_match_req(req, entry) {
+                matched_entries[idx] = Some(entry);
+                used_candidate_ids.insert(cand_id);
+                break;
+            }
+        }
+    }
+
+    // Pass 4: fallback to exact unused obligation ID so precise violation diagnostics
+    // (`VisibilityReduced`, `IncompatibleContract`, `ConfigMismatch`, etc.) are reported.
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        if matched_entries[idx].is_some() {
+            continue;
+        }
+        if let Some(matches) = by_id.get(req.id.as_str())
+            && !used_candidate_ids.contains(req.id.as_str())
+        {
+            let entry = select_entry_for_id(matches, req.target_pointer_width);
+            matched_entries[idx] = Some(entry);
+            used_candidate_ids.insert(entry.id.as_str());
+        }
+    }
+
+    for (idx, req) in baseline.required_obligations.iter().enumerate() {
+        let Some(entry) = matched_entries[idx] else {
             violations.push(ReleaseViolationKind::MissingRequired { id: req.id.clone() });
             continue;
         };
-
-        // Fail closed if ANY candidate entry for `req.id` failed/was stale/non-discharged;
-        // otherwise select the entry with exact config match (or first entry to report mismatch).
-        let entry = matches
-            .iter()
-            .find(|e| e.status == ObligationStatus::Failed || !e.freshly_verified_or_replayed)
-            .or_else(|| {
-                matches
-                    .iter()
-                    .find(|e| e.target_pointer_width == req.target_pointer_width)
-            })
-            .copied()
-            .unwrap_or(matches[0]);
 
         let mut req_failed = false;
 
@@ -3354,5 +3601,558 @@ mod tests {
                 if id == "spec_clause::loop_fn::decreases_0"
                     && reasons.iter().any(|r| r.contains("contract semantic dependency closure changed"))
         )));
+    }
+
+    #[test]
+    fn legacy_v3_baseline_verifies_integrity_and_emits_needs_review_migration() {
+        let legacy_v3 = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: 3,
+            baseline_id: "legacy-v3-baseline".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![RequiredObligation {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "v3_prop".to_owned(),
+                precondition_fp: "v3_pre".to_owned(),
+                target_pointer_width: 64,
+                min_policy: ProofPolicy::StrictHybrid,
+                allowed_assumptions: BTreeSet::new(),
+                require_non_vacuous: true,
+                contract_deps_fp: Some("deps_v3".to_owned()),
+                public_contract: Some(sample_contract(&["__zil_fp_0 < 100"], &[])),
+            }],
+        }
+        .with_integrity_hash();
+
+        let v3_json = legacy_v3.to_json();
+        let parsed_v3 = ReleaseBaseline::from_json(&v3_json).expect("parse v3 json");
+        assert_eq!(parsed_v3.binding_encoding_version, 3);
+        assert!(parsed_v3.verify_integrity().is_ok());
+
+        let cand = CandidateReleaseView {
+            module_name: "m".to_owned(),
+            local_verdict: ProveVerdict::Proved,
+            entries: vec![CandidateEvidence {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: "v4_prop".to_owned(),
+                precondition_fp: "v4_pre".to_owned(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedAlethe,
+                has_proof_evidence: true,
+                contract_deps_fp: Some("deps_v4".to_owned()),
+                public_contract: Some(sample_contract(&["__zil_fp_0 < 100"], &[])),
+                compat_proof: None,
+            }],
+        };
+
+        let rec = reconcile_release_set(&parsed_v3, &cand, true);
+        assert!(!rec.authorized);
+        assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+        assert!(rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, reasons }
+                if id == "legacy-v3-baseline"
+                    && reasons.iter().any(|r| r.contains("legacy binding_encoding_version=3"))
+        )));
+        assert!(
+            !rec.violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::BaselineIntegrityFailed { .. }))
+        );
+    }
+
+    #[test]
+    fn unified_result_binding_identity_distinguishes_entry_param_and_quantifier_binder() {
+        use crate::spec_ir::{
+            canonical_param_name, canonicalize_formal_expr_params,
+            canonicalize_formal_expr_with_result_mode,
+        };
+        use zil_syntax::formal::FormalQuant;
+
+        // 1. Entry parameter named `result` at index 0 vs index 1.
+        let mut pmap_first = BTreeMap::new();
+        pmap_first.insert("result".to_owned(), canonical_param_name(0));
+        pmap_first.insert("x".to_owned(), canonical_param_name(1));
+
+        let mut pmap_second = BTreeMap::new();
+        pmap_second.insert("x".to_owned(), canonical_param_name(0));
+        pmap_second.insert("result".to_owned(), canonical_param_name(1));
+
+        // Postcondition `result == old(result)`: LHS is return value `result`, RHS is entry param!
+        let post_expr = FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+            rhs: Box::new(FormalExpr::Old(Box::new(FormalExpr::Ident(
+                "result".to_owned(),
+            )))),
+        };
+        let post_first =
+            format_formal_expr(&canonicalize_formal_expr_params(&post_expr, &pmap_first));
+        let post_second =
+            format_formal_expr(&canonicalize_formal_expr_params(&post_expr, &pmap_second));
+        assert_eq!(post_first, "(result == old(__zil_fp_0))");
+        assert_eq!(post_second, "(result == old(__zil_fp_1))");
+        assert_ne!(post_first, post_second);
+
+        // Precondition `result < 100`: `result_is_return_value = false` -> resolves to entry param!
+        let pre_expr = FormalExpr::Binary {
+            op: FormalBinOp::Lt,
+            lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+            rhs: Box::new(FormalExpr::Int(100i64.into())),
+        };
+        let pre_first = format_formal_expr(&canonicalize_formal_expr_with_result_mode(
+            &pre_expr,
+            &pmap_first,
+            false,
+        ));
+        let pre_second = format_formal_expr(&canonicalize_formal_expr_with_result_mode(
+            &pre_expr,
+            &pmap_second,
+            false,
+        ));
+        assert_eq!(pre_first, "(__zil_fp_0 < 100)");
+        assert_eq!(pre_second, "(__zil_fp_1 < 100)");
+        assert_ne!(pre_first, pre_second);
+
+        // 2. Quantifier binder named `result` MUST shadow return value `result` (f21cc367f regression).
+        let q_p = FormalExpr::Quant {
+            kind: FormalQuant::Exists,
+            var: "p".to_owned(),
+            ty: "u8".to_owned(),
+            body: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::Eq,
+                lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+                rhs: Box::new(FormalExpr::Int(7i64.into())),
+            }),
+        };
+        let q_result = FormalExpr::Quant {
+            kind: FormalQuant::Exists,
+            var: "result".to_owned(),
+            ty: "u8".to_owned(),
+            body: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::Eq,
+                lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+                rhs: Box::new(FormalExpr::Int(7i64.into())),
+            }),
+        };
+        let s_p = format_formal_expr(&canonicalize_formal_expr_params(&q_p, &BTreeMap::new()));
+        let s_result = format_formal_expr(&canonicalize_formal_expr_params(
+            &q_result,
+            &BTreeMap::new(),
+        ));
+        assert_eq!(s_p, "(exists __zil_qb_0: u8 => (result == 7))");
+        assert_eq!(s_result, "(exists __zil_qb_0: u8 => (__zil_qb_0 == 7))");
+        assert_ne!(s_p, s_result);
+    }
+
+    #[test]
+    fn independent_public_model_release_contracts_visibility_delete_edit_and_alpha_rename() {
+        use crate::spec_ir::{
+            ImplBinding, SpecModule, TraitContract, collect_obligation_spec_meta,
+        };
+        use zil_base::Span;
+        use zil_syntax::formal::{FormalOrigin, ModelFnDecl};
+
+        let make_model = |name: &str, param: &str, body_ident: &str, is_public: bool| ModelFnDecl {
+            name: name.to_owned(),
+            generics: Vec::new(),
+            params: vec![(param.to_owned(), "i32".to_owned())],
+            return_ty: Some("i32".to_owned()),
+            body: Some(FormalExpr::Ident(body_ident.to_owned())),
+            is_public,
+            origin: FormalOrigin::Inline,
+            span: Span::new(FileId(0), 0, 0),
+        };
+
+        // Check `collect_obligation_spec_meta` emits `model::*`, `model::trait::*`, `model::impl::*`
+        // with alpha-invariant `proposition_fp` and `signature_fp`.
+        let mut spec_a = SpecModule::default();
+        spec_a.item_visibility.insert("T".to_owned(), true);
+        spec_a.item_visibility.insert("S".to_owned(), true);
+        spec_a.models.push(make_model("refval", "x", "x", true));
+        spec_a.models.push(make_model("unused", "a", "a", true));
+        spec_a.trait_contracts.push(TraitContract {
+            trait_name: "T".to_owned(),
+            models: vec![make_model("tm", "x", "x", false)],
+            method_specs: Vec::new(),
+            laws: Vec::new(),
+        });
+        spec_a.impl_bindings.push(ImplBinding {
+            trait_name: "T".to_owned(),
+            target_type: "S".to_owned(),
+            method_names: Vec::new(),
+            models: vec![make_model("tm", "x", "x", false)],
+            proofs: Vec::new(),
+            laws: Vec::new(),
+        });
+
+        let mut spec_alpha = spec_a.clone();
+        spec_alpha.models[0] = make_model("refval", "z", "z", true);
+
+        let meta_a = collect_obligation_spec_meta(&spec_a);
+        let meta_alpha = collect_obligation_spec_meta(&spec_alpha);
+        assert!(meta_a.contains_key("model::refval"));
+        assert!(meta_a.contains_key("model::unused"));
+        assert!(meta_a.contains_key("model::trait::T::tm"));
+        assert!(meta_a.contains_key("model::impl::T::S::tm"));
+        assert!(meta_a["model::trait::T::tm"].is_public);
+        assert!(meta_a["model::impl::T::S::tm"].is_public);
+        assert_eq!(
+            meta_a["model::refval"].proposition_fp, meta_alpha["model::refval"].proposition_fp,
+            "alpha-renaming model param x -> z must preserve proposition_fp"
+        );
+        assert_eq!(
+            meta_a["model::refval"].signature_fp, meta_alpha["model::refval"].signature_fp,
+            "alpha-renaming model param x -> z must preserve signature_fp"
+        );
+
+        // Now verify release reconciliation matrix for `model::refval` and `model::unused`.
+        let req_refval = RequiredObligation {
+            id: "model::refval".to_owned(),
+            target: "refval".to_owned(),
+            block_visibility: BlockVisibility::Public,
+            target_visibility: BlockVisibility::Public,
+            proposition_fp: meta_a["model::refval"].proposition_fp.clone(),
+            precondition_fp: meta_a["model::refval"].precondition_fp.clone(),
+            target_pointer_width: 64,
+            min_policy: ProofPolicy::StrictHybrid,
+            allowed_assumptions: BTreeSet::new(),
+            require_non_vacuous: true,
+            contract_deps_fp: Some("deps_empty".to_owned()),
+            public_contract: None,
+        };
+        let req_unused = RequiredObligation {
+            id: "model::unused".to_owned(),
+            target: "unused".to_owned(),
+            block_visibility: BlockVisibility::Public,
+            target_visibility: BlockVisibility::Public,
+            proposition_fp: meta_a["model::unused"].proposition_fp.clone(),
+            precondition_fp: meta_a["model::unused"].precondition_fp.clone(),
+            target_pointer_width: 64,
+            min_policy: ProofPolicy::StrictHybrid,
+            allowed_assumptions: BTreeSet::new(),
+            require_non_vacuous: true,
+            contract_deps_fp: Some("deps_empty".to_owned()),
+            public_contract: None,
+        };
+        let baseline = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
+            baseline_id: "model-contract-v4".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![req_refval, req_unused],
+        }
+        .with_integrity_hash();
+
+        let make_model_cand =
+            |id: &str, target: &str, vis: BlockVisibility, prop_fp: &str| CandidateEvidence {
+                id: id.to_owned(),
+                target: target.to_owned(),
+                block_visibility: vis,
+                target_visibility: vis,
+                proposition_fp: prop_fp.to_owned(),
+                precondition_fp: meta_a[id].precondition_fp.clone(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedKernel,
+                has_proof_evidence: true,
+                contract_deps_fp: Some("deps_empty".to_owned()),
+                public_contract: None,
+                compat_proof: None,
+            };
+
+        // 1. Alpha-renamed `refval(x -> z)` + unchanged `unused` -> AUTHORIZED!
+        let rec_alpha = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![
+                    make_model_cand(
+                        "model::refval",
+                        "refval",
+                        BlockVisibility::Public,
+                        &meta_alpha["model::refval"].proposition_fp,
+                    ),
+                    make_model_cand(
+                        "model::unused",
+                        "unused",
+                        BlockVisibility::Public,
+                        &meta_a["model::unused"].proposition_fp,
+                    ),
+                ],
+            },
+            true,
+        );
+        assert!(
+            rec_alpha.authorized,
+            "alpha-renamed public #model must authorize: {:?}",
+            rec_alpha.violations
+        );
+
+        // 2. `pub #model refval` narrowed to private `#model refval` -> VisibilityReduced!
+        let rec_vis = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![
+                    make_model_cand(
+                        "model::refval",
+                        "refval",
+                        BlockVisibility::Private,
+                        &meta_a["model::refval"].proposition_fp,
+                    ),
+                    make_model_cand(
+                        "model::unused",
+                        "unused",
+                        BlockVisibility::Public,
+                        &meta_a["model::unused"].proposition_fp,
+                    ),
+                ],
+            },
+            true,
+        );
+        assert!(!rec_vis.authorized);
+        assert!(rec_vis.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced { id, .. } if id == "model::refval"
+        )));
+
+        // 3. Unreferenced public `model::unused` deleted -> MissingRequired!
+        let rec_del = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![make_model_cand(
+                    "model::refval",
+                    "refval",
+                    BlockVisibility::Public,
+                    &meta_a["model::refval"].proposition_fp,
+                )],
+            },
+            true,
+        );
+        assert!(!rec_del.authorized);
+        assert!(rec_del.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::MissingRequired { id } if id == "model::unused"
+        )));
+
+        // 4. `model::refval` body/signature changed -> NeedsReview!
+        let mut spec_mut = spec_a;
+        spec_mut.models[0].body = Some(FormalExpr::Binary {
+            op: FormalBinOp::Add,
+            lhs: Box::new(FormalExpr::Ident("x".to_owned())),
+            rhs: Box::new(FormalExpr::Int(1i64.into())),
+        });
+        let meta_mut = collect_obligation_spec_meta(&spec_mut);
+        assert_ne!(
+            meta_a["model::refval"].proposition_fp,
+            meta_mut["model::refval"].proposition_fp
+        );
+        let rec_mut = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![
+                    make_model_cand(
+                        "model::refval",
+                        "refval",
+                        BlockVisibility::Public,
+                        &meta_mut["model::refval"].proposition_fp,
+                    ),
+                    make_model_cand(
+                        "model::unused",
+                        "unused",
+                        BlockVisibility::Public,
+                        &meta_a["model::unused"].proposition_fp,
+                    ),
+                ],
+            },
+            true,
+        );
+        assert!(!rec_mut.authorized);
+        assert!(rec_mut.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::NeedsReview { id, .. } if id == "model::refval"
+        )));
+    }
+
+    #[test]
+    fn spec_clause_reordering_is_strictly_injective_and_preserves_visibility() {
+        let pc_eq = sample_contract(&[], &["result == __zil_fp_0"]);
+        let pc_ge = sample_contract(&[], &["result >= __zil_fp_0"]);
+
+        let req_pub = RequiredObligation {
+            id: "spec_clause::f::b0::ensures_0".to_owned(),
+            target: "f".to_owned(),
+            block_visibility: BlockVisibility::Public,
+            target_visibility: BlockVisibility::Public,
+            proposition_fp: "prop_eq".to_owned(),
+            precondition_fp: "pre_empty".to_owned(),
+            target_pointer_width: 64,
+            min_policy: ProofPolicy::StrictHybrid,
+            allowed_assumptions: BTreeSet::new(),
+            require_non_vacuous: true,
+            contract_deps_fp: Some("deps_1".to_owned()),
+            public_contract: Some(pc_eq.clone()),
+        };
+        let req_priv = RequiredObligation {
+            id: "spec_clause::f::b1::ensures_0".to_owned(),
+            target: "f".to_owned(),
+            block_visibility: BlockVisibility::Private,
+            target_visibility: BlockVisibility::Public,
+            proposition_fp: "prop_ge".to_owned(),
+            precondition_fp: "pre_empty".to_owned(),
+            target_pointer_width: 64,
+            min_policy: ProofPolicy::StrictHybrid,
+            allowed_assumptions: BTreeSet::new(),
+            require_non_vacuous: true,
+            contract_deps_fp: Some("deps_1".to_owned()),
+            public_contract: Some(pc_ge.clone()),
+        };
+        let baseline = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
+            baseline_id: "reorder-v4".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![req_pub.clone(), req_priv],
+        }
+        .with_integrity_hash();
+
+        let mk_cand = |id: &str, vis: BlockVisibility, prop: &str, pc: PublicContractSummary| {
+            CandidateEvidence {
+                id: id.to_owned(),
+                target: "f".to_owned(),
+                block_visibility: vis,
+                target_visibility: BlockVisibility::Public,
+                proposition_fp: prop.to_owned(),
+                precondition_fp: "pre_empty".to_owned(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedAlethe,
+                has_proof_evidence: true,
+                contract_deps_fp: Some("deps_1".to_owned()),
+                public_contract: Some(pc),
+                compat_proof: None,
+            }
+        };
+
+        // 1. Swapping [pub #spec f, #spec f] -> [#spec f, pub #spec f] -> AUTHORIZED!
+        let rec_swap = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![
+                    mk_cand(
+                        "spec_clause::f::b0::ensures_0",
+                        BlockVisibility::Private,
+                        "prop_ge",
+                        pc_ge.clone(),
+                    ),
+                    mk_cand(
+                        "spec_clause::f::b1::ensures_0",
+                        BlockVisibility::Public,
+                        "prop_eq",
+                        pc_eq.clone(),
+                    ),
+                ],
+            },
+            true,
+        );
+        assert!(
+            rec_swap.authorized,
+            "swapping [pub #spec f, #spec f] <-> [#spec f, pub #spec f] must authorize: {:?}",
+            rec_swap.violations
+        );
+
+        // 2. Narrowing pub #spec f to private (only private remains) -> VisibilityReduced!
+        let rec_narrow = reconcile_release_set(
+            &baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![
+                    mk_cand(
+                        "spec_clause::f::b0::ensures_0",
+                        BlockVisibility::Private,
+                        "prop_eq",
+                        pc_eq.clone(),
+                    ),
+                    mk_cand(
+                        "spec_clause::f::b1::ensures_0",
+                        BlockVisibility::Private,
+                        "prop_ge",
+                        pc_ge,
+                    ),
+                ],
+            },
+            true,
+        );
+        assert!(!rec_narrow.authorized);
+        assert!(rec_narrow.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced { id, .. }
+                if id == "spec_clause::f::b0::ensures_0"
+        )));
+
+        // 3. Deleting one of two `pub #spec f` blocks -> BLOCKED (strict 1-to-1 injective matching!).
+        let mut req_pub_2 = req_pub.clone();
+        req_pub_2.id = "spec_clause::f::b1::ensures_0".to_owned();
+        let two_pub_baseline = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            binding_encoding_version: RELEASE_BINDING_ENCODING_VERSION,
+            baseline_id: "two-pub-v4".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![req_pub, req_pub_2],
+        }
+        .with_integrity_hash();
+        let rec_del_one = reconcile_release_set(
+            &two_pub_baseline,
+            &CandidateReleaseView {
+                module_name: "m".to_owned(),
+                local_verdict: ProveVerdict::Proved,
+                entries: vec![mk_cand(
+                    "spec_clause::f::ensures_0",
+                    BlockVisibility::Public,
+                    "prop_eq",
+                    pc_eq,
+                )],
+            },
+            true,
+        );
+        assert!(
+            !rec_del_one.authorized,
+            "deleting one of two identical pub #spec blocks must be blocked (No Count Substitution)"
+        );
+        assert!(
+            rec_del_one
+                .violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::MissingRequired { .. }))
+        );
     }
 }

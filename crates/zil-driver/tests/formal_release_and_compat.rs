@@ -2965,3 +2965,745 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// Boss 10-Domain Audit: P0-2 Unified `result` Binding Identity, P0-3 Spec-Local `let`,
+// P0-A `S::valid` Method Dependency, and P0-4 `#law`/Model Alpha-Rename/Spec Reorder
+// ============================================================================
+
+#[test]
+fn boss_10d_p0_2_unified_result_binding_identity_e2e() {
+    let dir = temp_dir("boss-10d-p0-2-result");
+    let opts = strict_hybrid_cli_opts();
+
+    // Counterexample A1: Entry parameter named `result` swapped position in `ensures result == old(result)`.
+    let orig_a1 = r#"pub fn f(result: i32, x: i32) -> i32 {
+    return result;
+}
+
+pub #spec f {
+    ensures result == old(result)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, base_a1) = prove_and_persist_baseline(&dir, "a1_orig.zil", orig_a1, "10d-p0-2-a1");
+    let base_a1_pc = base_a1.required_obligations[0]
+        .public_contract
+        .as_ref()
+        .expect("a1 public_contract");
+    assert_eq!(
+        base_a1_pc.ensures_clauses,
+        vec!["(result == old(__zil_fp_0))".to_owned()],
+        "original f(result, x) must canonicalize old(result) to old(__zil_fp_0)"
+    );
+
+    let swap_a1 = r#"pub fn f(x: i32, result: i32) -> i32 {
+    return result;
+}
+
+pub #spec f {
+    ensures result == old(result)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let swap_a1_path = dir.join("a1_swap.zil");
+    write_file(&swap_a1_path, swap_a1);
+    let rep_swap_a1 = prove_path(&swap_a1_path, &opts);
+    assert!(
+        rep_swap_a1.is_proved(),
+        "swapped f(x, result) must prove locally: {:?}",
+        rep_swap_a1
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let view_swap_a1 =
+        CandidateReleaseView::from_proved_module(rep_swap_a1.proved.as_ref().unwrap(), 64);
+    let swap_a1_pc = view_swap_a1.entries[0]
+        .public_contract
+        .as_ref()
+        .expect("swapped a1 public_contract");
+    assert_eq!(
+        swap_a1_pc.ensures_clauses,
+        vec!["(result == old(__zil_fp_1))".to_owned()],
+        "swapped f(x, result) must canonicalize old(result) to old(__zil_fp_1)"
+    );
+    let rec_swap_a1 = reconcile_release_set(&base_a1, &view_swap_a1, true);
+    assert!(
+        !rec_swap_a1.authorized,
+        "P0-2 Counterexample A1: swapping (result, x) -> (x, result) MUST block release!"
+    );
+
+    // Counterexample A2: Entry parameter named `result` swapped position in `requires result < MAX; no_trap`.
+    let orig_a2 = r#"pub fn f(result: i32, x: i32) -> i32 {
+    return result + 1;
+}
+
+pub #spec f {
+    requires result < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, base_a2) = prove_and_persist_baseline(&dir, "a2_orig.zil", orig_a2, "10d-p0-2-a2");
+    let base_a2_pc = base_a2.required_obligations[0]
+        .public_contract
+        .as_ref()
+        .expect("a2 public_contract");
+    assert_eq!(
+        base_a2_pc.requires_clauses,
+        vec!["(__zil_fp_0 < 2147483647)".to_owned()],
+        "requires `result < MAX` on f(result, x) must resolve `result` to __zil_fp_0"
+    );
+
+    let swap_a2 = r#"pub fn f(x: i32, result: i32) -> i32 {
+    return result + 1;
+}
+
+pub #spec f {
+    requires result < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let swap_a2_path = dir.join("a2_swap.zil");
+    write_file(&swap_a2_path, swap_a2);
+    let rep_swap_a2 = prove_path(&swap_a2_path, &opts);
+    assert!(
+        rep_swap_a2.is_proved(),
+        "swapped a2 must prove locally: {:?}",
+        rep_swap_a2
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let view_swap_a2 =
+        CandidateReleaseView::from_proved_module(rep_swap_a2.proved.as_ref().unwrap(), 64);
+    let rec_swap_a2 = reconcile_release_set(&base_a2, &view_swap_a2, true);
+    assert!(
+        !rec_swap_a2.authorized,
+        "P0-2 Counterexample A2: swapping (result, x) -> (x, result) in requires MUST block release!"
+    );
+    assert!(
+        rec_swap_a2
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "expected IncompatibleContract when requires shifts from __zil_fp_0 to __zil_fp_1, got: {:?}",
+        rec_swap_a2.violations
+    );
+
+    // Benign alpha-rename of entry parameter `result -> a`, `x -> b` MUST still authorize!
+    let alpha_a2 = r#"pub fn f(a: i32, b: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec f {
+    requires a < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let alpha_a2_path = dir.join("a2_alpha.zil");
+    write_file(&alpha_a2_path, alpha_a2);
+    let rep_alpha_a2 = prove_path(&alpha_a2_path, &opts);
+    assert!(rep_alpha_a2.is_proved());
+    let view_alpha_a2 =
+        CandidateReleaseView::from_proved_module(rep_alpha_a2.proved.as_ref().unwrap(), 64);
+    let rec_alpha_a2 = reconcile_release_set(&base_a2, &view_alpha_a2, true);
+    assert!(
+        rec_alpha_a2.authorized,
+        "benign alpha-rename of param `result -> a` must authorize: {:?}",
+        rec_alpha_a2.violations
+    );
+
+    // Counterexample B (f21cc367f regression): Quantifier variable named `result` shadows return value!
+    let orig_b = r#"pub fn f() -> i32 {
+    return 7;
+}
+
+pub #spec f {
+    ensures exists p: u8, result == 7
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, base_b) = prove_and_persist_baseline(&dir, "b_orig.zil", orig_b, "10d-p0-2-b");
+    let base_b_pc = base_b.required_obligations[0]
+        .public_contract
+        .as_ref()
+        .expect("b public_contract");
+    assert_eq!(
+        base_b_pc.ensures_clauses,
+        vec!["(exists __zil_qb_0: u8 => (result == 7))".to_owned()]
+    );
+
+    let shadow_b = r#"pub fn f() -> i32 {
+    return 42;
+}
+
+pub #spec f {
+    ensures exists result: u8, result == 7
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let shadow_b_path = dir.join("b_shadow.zil");
+    write_file(&shadow_b_path, shadow_b);
+    let rep_shadow_b = prove_path(&shadow_b_path, &opts);
+    let proved_b = rep_shadow_b
+        .proved
+        .as_ref()
+        .expect("shadow b must produce ProvedModule");
+    let view_b = CandidateReleaseView::from_proved_module(proved_b, 64);
+    let shadow_pc = view_b
+        .entries
+        .iter()
+        .find(|e| e.id == base_b.required_obligations[0].id)
+        .and_then(|e| e.public_contract.as_ref())
+        .expect("shadow b public_contract");
+    assert_eq!(
+        shadow_pc.ensures_clauses,
+        vec!["(exists __zil_qb_0: u8 => (__zil_qb_0 == 7))".to_owned()],
+        "quantifier binder `exists result: u8` MUST shadow return value `result`"
+    );
+    let rec_b = reconcile_release_set(&base_b, &view_b, true);
+    assert!(
+        !rec_b.authorized,
+        "P0-2 Counterexample B (f21cc367f regression): `exists result: u8, result == 7` MUST NOT satisfy `exists p: u8, result == 7`!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_10d_p0_3_spec_local_let_metadata_and_alpha_rename_e2e() {
+    let dir = temp_dir("boss-10d-p0-3-spec-let");
+    let opts = strict_hybrid_cli_opts();
+
+    // Part 1: Spec-local `let` referenced in `ensures result == t` — verify `obligation_meta`
+    // inlines `let` capture-avoidingly, mutating `let t = x + 1` -> `let t = x + 2` changes
+    // `proposition_fp`, `precondition_fp`, and `ensures_clauses`, while alpha-renaming `t -> u`
+    // preserves all fingerprints identically.
+    let orig_src = r#"pub fn f(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec f {
+    let t = x + 1
+    requires 0 <= x && x < 100
+    ensures result == t
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let mut_src = r#"pub fn f(x: i32) -> i32 {
+    return x + 2;
+}
+
+pub #spec f {
+    let t = x + 2
+    requires 0 <= x && x < 100
+    ensures result == t
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let alpha_src = r#"pub fn f(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec f {
+    let u = x + 1
+    requires 0 <= x && x < 100
+    ensures result == u
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let orig_path = dir.join("let_orig.zil");
+    let mut_path = dir.join("let_mut.zil");
+    let alpha_path = dir.join("let_alpha.zil");
+    write_file(&orig_path, orig_src);
+    write_file(&mut_path, mut_src);
+    write_file(&alpha_path, alpha_src);
+
+    let orig_proved = prove_path(&orig_path, &opts)
+        .proved
+        .expect("let_orig proved module");
+    let mut_proved = prove_path(&mut_path, &opts)
+        .proved
+        .expect("let_mut proved module");
+    let alpha_proved = prove_path(&alpha_path, &opts)
+        .proved
+        .expect("let_alpha proved module");
+
+    let orig_meta = &orig_proved.obligation_meta["spec_clause::f::ensures_0"];
+    let mut_meta = &mut_proved.obligation_meta["spec_clause::f::ensures_0"];
+    let alpha_meta = &alpha_proved.obligation_meta["spec_clause::f::ensures_0"];
+
+    assert_ne!(
+        orig_meta.proposition_fp, mut_meta.proposition_fp,
+        "modifying spec-local `let t = x + 1` -> `let t = x + 2` MUST change proposition_fp"
+    );
+    assert_ne!(
+        orig_meta.precondition_fp, mut_meta.precondition_fp,
+        "modifying spec-local `let t = x + 1` -> `let t = x + 2` MUST change precondition_fp"
+    );
+    assert_eq!(
+        orig_meta.proposition_fp, alpha_meta.proposition_fp,
+        "alpha-renaming spec-local `let t -> u` MUST preserve proposition_fp"
+    );
+    assert_eq!(
+        orig_meta.precondition_fp, alpha_meta.precondition_fp,
+        "alpha-renaming spec-local `let t -> u` MUST preserve precondition_fp"
+    );
+    assert_eq!(
+        orig_meta.model_domain_fp, alpha_meta.model_domain_fp,
+        "alpha-renaming spec-local `let t -> u` MUST preserve model_domain_fp"
+    );
+
+    let orig_view = CandidateReleaseView::from_proved_module(&orig_proved, 64);
+    let mut_view = CandidateReleaseView::from_proved_module(&mut_proved, 64);
+    let orig_pc = orig_view.entries[0]
+        .public_contract
+        .as_ref()
+        .expect("orig public_contract");
+    let mut_pc = mut_view.entries[0]
+        .public_contract
+        .as_ref()
+        .expect("mut public_contract");
+    assert_eq!(
+        orig_pc.ensures_clauses,
+        vec!["(result == (__zil_fp_0 + 1))".to_owned()]
+    );
+    assert_eq!(
+        mut_pc.ensures_clauses,
+        vec!["(result == (__zil_fp_0 + 2))".to_owned()]
+    );
+    assert!(matches!(
+        check_public_compatibility(orig_pc, mut_pc),
+        CompatVerdict::Incompatible { .. }
+    ));
+
+    // Part 2: E2E proved baseline with spec-local `let` calling a helper function —
+    // mutating the helper MUST change `contract_deps_fp` and block release (`NeedsReview`),
+    // while alpha-renaming `let t -> let u` MUST authorize cleanly!
+    let dep_orig_src = r#"pub fn helper(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub fn f(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec f {
+    let t = helper(x)
+    requires 0 <= x && x < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, dep_baseline) =
+        prove_and_persist_baseline(&dir, "let_dep_orig.zil", dep_orig_src, "10d-p0-3-let-dep");
+
+    let dep_mut_src = dep_orig_src.replace(
+        "return x + 1;\n}\n\npub fn f",
+        "return x + 2;\n}\n\npub fn f",
+    );
+    let dep_mut_path = dir.join("let_dep_mut.zil");
+    write_file(&dep_mut_path, &dep_mut_src);
+    let rep_dep_mut = prove_path(&dep_mut_path, &opts);
+    assert!(rep_dep_mut.is_proved());
+    let view_dep_mut =
+        CandidateReleaseView::from_proved_module(rep_dep_mut.proved.as_ref().unwrap(), 64);
+    let rec_dep_mut = reconcile_release_set(&dep_baseline, &view_dep_mut, true);
+    assert!(
+        !rec_dep_mut.authorized,
+        "mutating helper referenced by spec-local `let` MUST block release!"
+    );
+    assert!(
+        rec_dep_mut
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview when spec-local `let` helper dependency changes, got: {:?}",
+        rec_dep_mut.violations
+    );
+
+    let dep_alpha_src = dep_orig_src.replace("let t = helper(x)", "let u = helper(x)");
+    let dep_alpha_path = dir.join("let_dep_alpha.zil");
+    write_file(&dep_alpha_path, &dep_alpha_src);
+    let rep_dep_alpha = prove_path(&dep_alpha_path, &opts);
+    assert!(rep_dep_alpha.is_proved());
+    let view_dep_alpha =
+        CandidateReleaseView::from_proved_module(rep_dep_alpha.proved.as_ref().unwrap(), 64);
+    let rec_dep_alpha = reconcile_release_set(&dep_baseline, &view_dep_alpha, true);
+    assert!(
+        rec_dep_alpha.authorized,
+        "alpha-renaming spec-local `let t -> u` MUST authorize cleanly: {:?}",
+        rec_dep_alpha.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_10d_p0_a_method_dependency_s_valid_counterexample_e2e() {
+    let dir = temp_dir("boss-10d-p0-a-s-valid");
+    let opts = strict_hybrid_cli_opts();
+
+    // Boss's exact `S::valid` method-dependency counterexample:
+    // Original: `valid()` always returns `true`, `f` returns `7`.
+    let orig_src = r#"pub struct S {
+    pub v: i32,
+}
+
+impl S {
+    pub fn valid(self^) -> bool {
+        return true;
+    }
+}
+
+pub fn f(x: S^) -> i32 {
+    return 7;
+}
+
+pub #spec f {
+    requires x.valid()
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "s_valid_orig.zil", orig_src, "10d-p0-a-s-valid");
+
+    // Mutated: `valid()` narrowed to `self.v < 2147483647` AND `f` changed to `x.v + 1`.
+    // Candidate proves locally, but fixed release baseline MUST block (`NeedsReview`)!
+    let mut_src = r#"pub struct S {
+    pub v: i32,
+}
+
+impl S {
+    pub fn valid(self^) -> bool {
+        return self.v < 2147483647;
+    }
+}
+
+pub fn f(x: S^) -> i32 {
+    return x.v + 1;
+}
+
+pub #spec f {
+    requires x.valid()
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let mut_path = dir.join("s_valid_mut.zil");
+    write_file(&mut_path, mut_src);
+    let rep_mut = prove_path(&mut_path, &opts);
+    assert!(
+        rep_mut.is_proved(),
+        "S::valid mutated candidate should prove locally: {:?}",
+        rep_mut.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view_mut = CandidateReleaseView::from_proved_module(rep_mut.proved.as_ref().unwrap(), 64);
+    let rec_mut = reconcile_release_set(&baseline, &view_mut, true);
+    assert!(
+        !rec_mut.authorized,
+        "Boss P0-A S::valid counterexample MUST block release authorization!"
+    );
+    assert_eq!(rec_mut.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_mut
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+        "expected NeedsReview for S::valid method dependency change, got: {:?}",
+        rec_mut.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_10d_p0_4_law_visibility_model_alpha_rename_and_spec_reorder_e2e() {
+    let dir = temp_dir("boss-10d-p0-4");
+    let opts = strict_hybrid_cli_opts();
+
+    // 1. `pub #law` -> `#law` MUST block with VisibilityReduced / TargetVisibilityReduced!
+    let law_pub_src = r#"pub #law id_law(x: i32): x == x
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, law_baseline) =
+        prove_and_persist_baseline(&dir, "law_pub.zil", law_pub_src, "10d-p0-4-law");
+    let law_priv_src = r#"#law id_law(x: i32): x == x
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let law_priv_path = dir.join("law_priv.zil");
+    write_file(&law_priv_path, law_priv_src);
+    let rep_law_priv = prove_path(&law_priv_path, &opts);
+    assert!(
+        rep_law_priv.is_proved(),
+        "private #law must still prove locally: {:?}",
+        rep_law_priv
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let view_law_priv =
+        CandidateReleaseView::from_proved_module(rep_law_priv.proved.as_ref().unwrap(), 64);
+    let rec_law = reconcile_release_set(&law_baseline, &view_law_priv, true);
+    assert!(
+        !rec_law.authorized,
+        "narrowing `pub #law` -> `#law` MUST block release!"
+    );
+    assert!(
+        rec_law.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced { .. }
+                | ReleaseViolationKind::TargetVisibilityReduced { .. }
+        )),
+        "expected VisibilityReduced/TargetVisibilityReduced for pub #law -> #law, got: {:?}",
+        rec_law.violations
+    );
+
+    // 2. Model parameter safe alpha-rename `refval(x: i32) -> i32 { x }` -> `refval(z: i32) -> i32 { z }`
+    //    MUST preserve all fingerprints and authorize cleanly (`authorized == true`)!
+    let model_x_src = r#"pub #model fn refval(x: i32) -> i32 {
+    x
+}
+
+pub fn f(a: i32) -> i32 {
+    return a;
+}
+
+pub #spec f {
+    ensures result == refval(a)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, model_baseline) =
+        prove_and_persist_baseline(&dir, "model_x.zil", model_x_src, "10d-p0-4-model-alpha");
+    let model_z_src = r#"pub #model fn refval(z: i32) -> i32 {
+    z
+}
+
+pub fn f(a: i32) -> i32 {
+    return a;
+}
+
+pub #spec f {
+    ensures result == refval(a)
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let model_z_path = dir.join("model_z.zil");
+    write_file(&model_z_path, model_z_src);
+    let rep_model_z = prove_path(&model_z_path, &opts);
+    assert!(
+        rep_model_z.is_proved(),
+        "alpha-renamed model candidate must prove: {:?}",
+        rep_model_z
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let view_model_z =
+        CandidateReleaseView::from_proved_module(rep_model_z.proved.as_ref().unwrap(), 64);
+    let rec_model_z = reconcile_release_set(&model_baseline, &view_model_z, true);
+    assert!(
+        rec_model_z.authorized,
+        "alpha-renaming #model param x -> z MUST authorize cleanly: {:?}",
+        rec_model_z.violations
+    );
+
+    // 3. Spec block reorder `[pub #spec f, #spec f]` <-> `[#spec f, pub #spec f]` MUST authorize!
+    let reorder_orig_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec f {
+    ensures result == x
+}
+
+#spec f {
+    ensures result >= x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, reorder_baseline) = prove_and_persist_baseline(
+        &dir,
+        "reorder_orig.zil",
+        reorder_orig_src,
+        "10d-p0-4-reorder",
+    );
+    let reorder_swapped_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+#spec f {
+    ensures result >= x
+}
+
+pub #spec f {
+    ensures result == x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let reorder_swapped_path = dir.join("reorder_swapped.zil");
+    write_file(&reorder_swapped_path, reorder_swapped_src);
+    let rep_swapped = prove_path(&reorder_swapped_path, &opts);
+    assert!(rep_swapped.is_proved());
+    let view_swapped =
+        CandidateReleaseView::from_proved_module(rep_swapped.proved.as_ref().unwrap(), 64);
+    let rec_swapped = reconcile_release_set(&reorder_baseline, &view_swapped, true);
+    assert!(
+        rec_swapped.authorized,
+        "reordering [pub #spec f, #spec f] <-> [#spec f, pub #spec f] MUST authorize: {:?}",
+        rec_swapped.violations
+    );
+
+    // 3b. Narrowing `pub #spec f` -> `#spec f` in multi-block spec MUST STILL BLOCK!
+    let reorder_hidden_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+#spec f {
+    ensures result == x
+}
+
+#spec f {
+    ensures result >= x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let reorder_hidden_path = dir.join("reorder_hidden.zil");
+    write_file(&reorder_hidden_path, reorder_hidden_src);
+    let rep_hidden = prove_path(&reorder_hidden_path, &opts);
+    assert!(rep_hidden.is_proved());
+    let view_hidden =
+        CandidateReleaseView::from_proved_module(rep_hidden.proved.as_ref().unwrap(), 64);
+    let rec_hidden = reconcile_release_set(&reorder_baseline, &view_hidden, true);
+    assert!(
+        !rec_hidden.authorized,
+        "narrowing pub #spec f to private in multi-block spec MUST block!"
+    );
+    assert!(
+        rec_hidden
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::VisibilityReduced { .. })),
+        "expected VisibilityReduced, got: {:?}",
+        rec_hidden.violations
+    );
+
+    // 4. Deleting one of two `pub #spec f` blocks MUST STILL BLOCK (1-to-1 injectivity)!
+    let two_pub_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec f {
+    ensures result == x
+}
+
+pub #spec f {
+    ensures result >= x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, two_pub_baseline) =
+        prove_and_persist_baseline(&dir, "two_pub.zil", two_pub_src, "10d-p0-4-two-pub");
+    let one_pub_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec f {
+    ensures result == x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let one_pub_path = dir.join("one_pub.zil");
+    write_file(&one_pub_path, one_pub_src);
+    let rep_one_pub = prove_path(&one_pub_path, &opts);
+    assert!(rep_one_pub.is_proved());
+    let view_one_pub =
+        CandidateReleaseView::from_proved_module(rep_one_pub.proved.as_ref().unwrap(), 64);
+    let rec_one_pub = reconcile_release_set(&two_pub_baseline, &view_one_pub, true);
+    assert!(
+        !rec_one_pub.authorized,
+        "deleting one of two pub #spec f blocks MUST be blocked (1-to-1 injectivity)"
+    );
+    assert!(
+        rec_one_pub
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::MissingRequired { .. })),
+        "expected MissingRequired when one of two pub #spec blocks is deleted, got: {:?}",
+        rec_one_pub.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
