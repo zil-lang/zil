@@ -76,6 +76,8 @@ pub(crate) struct PassiveSsaVc {
     pub trap_site: Option<(usize, usize)>,
     /// True if this VC checks a `no_trap` obligation (site-level or call-level).
     pub is_no_trap: bool,
+    /// True if any step along the merged symbolic state used an over-approximation (havoc).
+    pub over_approximated: bool,
 }
 
 /// Output of executing a loop-free function through the Passive SSA DAG engine.
@@ -86,6 +88,11 @@ pub(crate) struct PassiveSsaOutput {
     pub failed_expr_obs: BTreeMap<String, String>,
     pub unsupported_obs: BTreeMap<String, String>,
     pub checked_trap_sites: BTreeSet<(usize, usize)>,
+    /// True when syntactically 0 normal `Return` edges were reached (every path trapped).
+    pub normal_exit_unreachable_static: bool,
+    /// When normal `Return` edges exist under a non-trivial `reach_exit` guard, a premise-SAT
+    /// check VC whose hypotheses include `reach_exit` (UNSAT => vacuous normal exit, Item 07).
+    pub exit_reach_check_vc: Option<SmtVc>,
     #[allow(dead_code)]
     pub metrics: PassiveSsaMetrics,
 }
@@ -166,7 +173,10 @@ pub(crate) fn select_smt_logic(decls: &[String], hyps: &[String], concl: &str) -
         || hyps
             .iter()
             .any(|h| h.contains("int2bv") || h.contains("bv2nat"));
-    let uses_mul = concl.contains("(* ") || hyps.iter().any(|h| h.contains("(* "));
+    let uses_nia = crate::smt::smt_term_uses_nonlinear_int(concl)
+        || hyps
+            .iter()
+            .any(|h| crate::smt::smt_term_uses_nonlinear_int(h));
     let has_int_op = |s: &str| {
         s.contains("(+ ")
             || s.contains("(- ")
@@ -185,11 +195,11 @@ pub(crate) fn select_smt_logic(decls: &[String], hyps: &[String], concl: &str) -
         || decls.iter().any(|d| d.ends_with(" Int)"));
     if uses_fp && !uses_quant && !uses_seq && !uses_bv && !uses_int_arith {
         "QF_FP"
-    } else if uses_quant || uses_fp || uses_bv {
+    } else if uses_quant || uses_fp || uses_bv || (uses_seq && uses_nia) {
         "ALL"
     } else if uses_seq {
         "QF_SLIA"
-    } else if uses_mul {
+    } else if uses_nia {
         "QF_NIA"
     } else {
         "QF_LIA"
@@ -206,6 +216,78 @@ pub(crate) fn vc_uses_floating_point(vc: &SmtVc) -> bool {
             .hypotheses
             .iter()
             .any(|h| h.contains("fp.") || h.contains("(fp ") || h.contains("to_fp"))
+}
+
+/// Independently scans Body IR (NEVER consulting `#spec { no_trap }`) to confirm that a
+/// function has ZERO checked arithmetic/div/rem/shift/neg/convert/index/assert/trap/call
+/// trap sites across all blocks (used for zero-risk structural `no_trap` -> `ProvedKernel`).
+pub(crate) fn fn_body_is_structurally_trap_free(
+    ir: &IrModule,
+    fid_idx: usize,
+    pointer_width: u32,
+    visiting: &mut BTreeSet<usize>,
+) -> bool {
+    if !visiting.insert(fid_idx) {
+        return false;
+    }
+    let Some(f) = ir.functions.get(fid_idx) else {
+        visiting.remove(&fid_idx);
+        return false;
+    };
+    if f.body.blocks.is_empty() {
+        visiting.remove(&fid_idx);
+        return false;
+    }
+    let env = SymEnv::from_function_with_width(f, ir, pointer_width);
+    for blk in &f.body.blocks {
+        for inst in &blk.instructions {
+            if let InstructionKind::Assign { dest, value } = &inst.kind
+                && env.rvalue_normal_guard(dest, value, f, ir).is_some()
+            {
+                visiting.remove(&fid_idx);
+                return false;
+            }
+        }
+        match &blk.terminator {
+            Terminator::Trap(kind) if *kind != zil_ir::body::TrapKind::Cancel => {
+                visiting.remove(&fid_idx);
+                return false;
+            }
+            Terminator::Assert { .. } => {
+                visiting.remove(&fid_idx);
+                return false;
+            }
+            Terminator::Call { callee, .. } => match callee {
+                Callee::Direct(sub_fid) => {
+                    if !fn_body_is_structurally_trap_free(
+                        ir,
+                        sub_fid.index(),
+                        pointer_width,
+                        visiting,
+                    ) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                Callee::Intrinsic(op) => {
+                    if intrinsic_may_trap_under_no_trap(*op) {
+                        visiting.remove(&fid_idx);
+                        return false;
+                    }
+                }
+                Callee::Foreign(_)
+                | Callee::Indirect(_)
+                | Callee::DynSlot { .. }
+                | Callee::Closure { .. } => {
+                    visiting.remove(&fid_idx);
+                    return false;
+                }
+            },
+            _ => {}
+        }
+    }
+    visiting.remove(&fid_idx);
+    true
 }
 
 /// Checks whether a `Function` in `ir` is syntactically/transitively trap-free (no `Trap`,
@@ -843,6 +925,7 @@ fn merge_incoming_edges(
     };
 
     let mut merged = incoming[0].env.clone();
+    merged.over_approximated = incoming.iter().any(|e| e.env.over_approximated);
     ctx.sync_to_env(&mut merged);
 
     // 1. Merge `local_expr` ONLY where values differ across incoming edges.
@@ -1093,6 +1176,7 @@ fn check_stable_yield_pre_domains(
                         vc,
                         trap_site: None,
                         is_no_trap: false,
+                        over_approximated: cur_env.over_approximated,
                     });
                 }
             }
@@ -1465,6 +1549,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                 vc,
                                 trap_site: None,
                                 is_no_trap: false,
+                                over_approximated: cur_env.over_approximated,
                             });
                         }
                         Err(ExprError::NameOrType(msg)) => {
@@ -1511,6 +1596,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                 vc,
                                 trap_site: Some((bi, ii)),
                                 is_no_trap: true,
+                                over_approximated: cur_env.over_approximated,
                             });
                         }
                         // Normal continuation requires `cur_reach ∧ guard_smt` EVEN without `no_trap`!
@@ -1629,6 +1715,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         vc,
                         trap_site: Some((bi, term_idx)),
                         is_no_trap: true,
+                        over_approximated: cur_env.over_approximated,
                     });
                 }
                 let next_reach = ctx.and_reach(&cur_reach, &guard);
@@ -1657,6 +1744,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         vc,
                         trap_site: Some((bi, term_idx)),
                         is_no_trap: true,
+                        over_approximated: cur_env.over_approximated,
                     });
                 }
                 // Trap NEVER routes to normal `Return`!
@@ -1886,6 +1974,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                     vc,
                                     trap_site: Some((bi, term_idx)),
                                     is_no_trap: true,
+                                    over_approximated: cur_env.over_approximated,
                                 });
                             }
                             cur_reach = ctx.and_reach(&cur_reach, &guard);
@@ -1939,6 +2028,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                         vc,
                                         trap_site: Some((bi, term_idx + gi)),
                                         is_no_trap: true,
+                                        over_approximated: cur_env.over_approximated,
                                     });
                                 }
                                 cur_reach = ctx.and_reach(&cur_reach, &gsmt);
@@ -1977,6 +2067,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                     vc,
                                     trap_site: Some((bi, term_idx)),
                                     is_no_trap: true,
+                                    over_approximated: cur_env.over_approximated,
                                 });
                             }
                             havoc_mutable_call_args_passive(
@@ -2025,6 +2116,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                 vc,
                                 trap_site: Some((bi, term_idx)),
                                 is_no_trap: true,
+                                over_approximated: cur_env.over_approximated,
                             });
                         }
                         havoc_mutable_call_args_passive(
@@ -2056,6 +2148,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                                 vc,
                                 trap_site: Some((bi, term_idx)),
                                 is_no_trap: true,
+                                over_approximated: cur_env.over_approximated,
                             });
                         }
                         havoc_mutable_call_args_passive(
@@ -2097,6 +2190,8 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
 
     // Merge all normal `Return` edges into ONE unified Exit state!
     let ret_sort = smt_sort_for_ir_ty(&input.ir.tys, input.func.sig.result);
+    let mut normal_exit_unreachable_static = false;
+    let mut exit_reach_check_vc = None;
     if !return_edges.is_empty() && !input.ensures.is_empty() {
         let (reach_exit, ret_smt, exit_env) = if return_edges.len() == 1 {
             let only = return_edges.into_iter().next().unwrap();
@@ -2163,6 +2258,25 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
             (reach_exit, ret_sym, exit_env)
         };
 
+        if reach_exit == "false" {
+            normal_exit_unreachable_static = true;
+        } else if reach_exit != "true" {
+            let mut reach_vc = ctx.build_vc(
+                format!("{}::exit_reachability", input.func.name),
+                "true".to_owned(),
+                Some(ret_sort),
+                false,
+            );
+            reach_vc.hypotheses.push(reach_exit.clone());
+            reach_vc.logic = select_smt_logic(
+                &reach_vc.declarations,
+                &reach_vc.hypotheses,
+                &reach_vc.conclusion,
+            )
+            .to_owned();
+            exit_reach_check_vc = Some(reach_vc);
+        }
+
         let mut extra = BTreeMap::new();
         extra.insert("result".to_owned(), ret_smt.clone());
         for (ei, (ob, ens)) in input.ensures.iter().enumerate() {
@@ -2196,6 +2310,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         vc,
                         trap_site: None,
                         is_no_trap: false,
+                        over_approximated: exit_env.over_approximated,
                     });
                 }
                 Err(ExprError::NameOrType(msg)) => {
@@ -2209,6 +2324,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
     } else if return_edges.is_empty() && !input.ensures.is_empty() {
         // Every path terminated in `Trap` / `Unreachable` (no normal return exists):
         // normal postcondition holds vacuously on 0 reachable normal exits!
+        normal_exit_unreachable_static = true;
         for (ei, (ob, _)) in input.ensures.iter().enumerate() {
             let vc = ctx.build_vc(
                 format!("{}::spec_ensures_unreachable_exit", input.func.name),
@@ -2224,6 +2340,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 vc,
                 trap_site: None,
                 is_no_trap: false,
+                over_approximated: false,
             });
         }
     }
@@ -2242,6 +2359,8 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
         failed_expr_obs,
         unsupported_obs,
         checked_trap_sites,
+        normal_exit_unreachable_static,
+        exit_reach_check_vc,
         metrics,
     }
 }

@@ -232,6 +232,9 @@ pub struct ObligationEntry {
     pub used_assumptions: BTreeSet<String>,
     /// Owning `#spec` block identifier when originating from a `#spec` declaration.
     pub block_id: Option<usize>,
+    /// Explicitly `true` when the function has NO reachable normal `Return` path so its
+    /// postcondition holds only vacuously on normal exits (Item 07 disclosure).
+    pub vacuous_normal_exit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,13 +273,15 @@ pub struct StabilityAssumption {
 ///
 /// Negative verification tests and external regression harnesses MUST inspect
 /// `FailureKind` so tool/infrastructure errors (`SolverError`, `ToolUnavailable`,
-/// `TruncatedOrUnknown`, `SpecOrInputError`) can NEVER impersonate genuine
-/// semantic/property refutations (`Counterexample`, `KernelViolation`,
-/// `ContractViolation`, `VacuousPremise`, `ProofCheckRejected`).
+/// `TruncatedOrUnknown`, `SpecOrInputError`, `ProofCheckRejected`) and over-approximated
+/// models (`CandidateCounterexample`) can NEVER impersonate genuine semantic/property
+/// refutations (`Counterexample`, `KernelViolation`, `ContractViolation`, `VacuousPremise`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FailureKind {
-    /// Refuted by a concrete solver counterexample (`sat` model).
+    /// Refuted by a concrete solver counterexample (`sat` model) on a non-over-approximated VC.
     Counterexample,
+    /// SAT model found on an over-approximated/havoced or bounded VC (NOT a confirmed concrete refutation).
+    CandidateCounterexample,
     /// Rejected by the internal K1-K8 proof kernel.
     KernelViolation,
     /// Rejected by static/structural contract, ownership, ghost-linear, protocol,
@@ -285,7 +290,7 @@ pub enum FailureKind {
     /// Premise anti-vacuity check proved hypotheses unsatisfiable (`UNSAT(H)`).
     VacuousPremise,
     /// Independent proof-object checker (`--strict` Alethe or Lean 4 Comparator)
-    /// rejected the proof object (fail-closed, non-crash).
+    /// rejected the proof object (fail-closed -> `Incomplete`, NEVER `Refuted`).
     ProofCheckRejected,
     /// External SMT/Lean tool crashed, exited non-zero, timed out, or returned an
     /// SMT-LIB protocol error — NEVER a valid property counterexample.
@@ -302,6 +307,7 @@ impl FailureKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Counterexample => "counterexample",
+            Self::CandidateCounterexample => "candidate_counterexample",
             Self::KernelViolation => "kernel_violation",
             Self::ContractViolation => "contract_violation",
             Self::VacuousPremise => "vacuous_premise",
@@ -317,6 +323,8 @@ impl FailureKind {
         matches!(self, Self::SolverError | Self::ToolUnavailable)
     }
 
+    /// True ONLY for genuine semantic/property refutations (NEVER `ProofCheckRejected`,
+    /// `CandidateCounterexample`, `SolverError`, `ToolUnavailable`, or `TruncatedOrUnknown`).
     pub const fn is_genuine_property_rejection(self) -> bool {
         matches!(
             self,
@@ -324,7 +332,17 @@ impl FailureKind {
                 | Self::KernelViolation
                 | Self::ContractViolation
                 | Self::VacuousPremise
-                | Self::ProofCheckRejected
+        )
+    }
+
+    /// True when the failure represents an incomplete/unverified result rather than a refutation.
+    pub const fn is_incomplete_failure(self) -> bool {
+        matches!(
+            self,
+            Self::ProofCheckRejected
+                | Self::SolverError
+                | Self::ToolUnavailable
+                | Self::TruncatedOrUnknown
         )
     }
 }
@@ -368,6 +386,9 @@ pub struct TrustLedger {
     pub failures: Vec<FailureRecord>,
     /// Proof reuse counters (fresh solves, replayed Alethe/SMT/Lean evidence, rejections, revocations).
     pub reuse_stats: ProofReuseStats,
+    /// Per-obligation `(certificate_bytes, replay_ms)` measurements for checked proof certificates
+    /// (excluded from `semantic_eq` since wall-clock replay time varies across runs).
+    pub proof_cert_metrics: std::collections::BTreeMap<String, (usize, u64)>,
     /// Set to `true` when verification was cancelled via `CancellationToken`.
     pub cancelled: bool,
     /// Set to `true` when the ledger represents a stale snapshot.
@@ -395,6 +416,10 @@ pub struct ProveMetrics {
     pub exported_lean_lines: usize,
     /// Total independently checked semantic Alethe proof steps (kept strictly separate from LOC).
     pub alethe_proof_steps: usize,
+    /// Total independently checked Alethe proof certificate size in bytes (Item 13).
+    pub alethe_certificate_bytes: usize,
+    /// Total wall-clock time in milliseconds spent replaying/verifying Alethe proof certificates (Item 13).
+    pub alethe_replay_ms: u64,
     /// Total internal proof-kernel steps across checked lemmas/laws (kept strictly separate from LOC).
     pub kernel_proof_steps: usize,
     /// 5. Domain-specific verifier adapter LOC — `None` at runtime because verifier source
@@ -440,6 +465,7 @@ impl TrustLedger {
             counterexample: None,
             used_assumptions: BTreeSet::new(),
             block_id,
+            vacuous_normal_exit: false,
         });
     }
 
@@ -493,7 +519,17 @@ impl TrustLedger {
             counterexample,
             used_assumptions: BTreeSet::new(),
             block_id,
+            vacuous_normal_exit: false,
         });
+    }
+
+    /// Explicitly discloses that a postcondition obligation holds vacuously on normal exits
+    /// because the function has NO reachable normal `Return` path (Item 07).
+    pub fn mark_obligation_vacuous_normal_exit(&mut self, name: &str, detail: impl Into<String>) {
+        if let Some(existing) = self.obligations.iter_mut().find(|o| o.name == name) {
+            existing.vacuous_normal_exit = true;
+            existing.detail = detail.into();
+        }
     }
 
     /// Attaches an assumption identifier (e.g. `#axiom`, `ffi_assumption::...`,
@@ -573,6 +609,8 @@ impl TrustLedger {
     /// Computes the fail-closed overall verdict for the requested verification level and strictness.
     ///
     /// - Returns `Cancelled` / `Stale` if flagged.
+    /// - Returns `Incomplete` (NEVER `Refuted`) when failures consist exclusively of proof-object
+    ///   certificate rejections (`ProofCheckRejected`).
     /// - Returns `NoGoals` (NEVER `Proved`) when 0 obligations were registered/verified.
     /// - Returns `ProvedWithAssumptions` (NEVER `Proved`) when any `#axiom`, `TrustedAxiom`,
     ///   `ffi_assumption`, or unclosed `stability_assumption` is present.
@@ -589,6 +627,14 @@ impl TrustLedger {
                 .iter()
                 .any(|o| o.status == ObligationStatus::Failed)
         {
+            if !self.failures.is_empty()
+                && self
+                    .failures
+                    .iter()
+                    .all(|f| f.kind == FailureKind::ProofCheckRejected)
+            {
+                return ProveVerdict::Incomplete;
+            }
             return ProveVerdict::Failed;
         }
         if self.unsafe_obligations.iter().any(|u| !u.proved) {
@@ -620,8 +666,16 @@ impl TrustLedger {
     }
 
     /// Computes the fine-grained v3 verdict under a [`ProofPolicy`], distinguishing
-    /// `SpecError`, `Refuted`, `CandidateCounterexample`, `Failed`, `NoGoals`,
+    /// `SpecError`, `Refuted`, `CandidateCounterexample`, `Incomplete`, `Failed`, `NoGoals`,
     /// `ProvedWithAssumptions`, `StrictLean`, `Cancelled`, and `Stale`.
+    ///
+    /// Accuracy invariants:
+    /// - `ProofCheckRejected`, `SolverError`, `ToolUnavailable`, `TruncatedOrUnknown` yield
+    ///   `Incomplete` (NEVER `Refuted`!).
+    /// - `CandidateCounterexample` (over-approximated/havoced SAT model) yields
+    ///   `CandidateCounterexample` (NEVER `Refuted`!).
+    /// - ONLY genuine non-over-approximated refutations (`Counterexample`, `KernelViolation`,
+    ///   `ContractViolation`, `VacuousPremise`) yield `Refuted`.
     pub fn verdict_for_policy(&self, policy: ProofPolicy) -> ProveVerdict {
         if self.cancelled {
             return ProveVerdict::Cancelled;
@@ -648,18 +702,33 @@ impl TrustLedger {
                 .any(|f| f.kind.is_genuine_property_rejection())
             {
                 if policy == ProofPolicy::Bounded
-                    && self
-                        .failures
-                        .iter()
-                        .all(|f| f.kind == FailureKind::Counterexample)
-                    && self
-                        .failures
-                        .iter()
-                        .any(|f| f.phase.contains("candidate") || f.reason.contains("candidate"))
+                    && self.failures.iter().all(|f| {
+                        matches!(
+                            f.kind,
+                            FailureKind::Counterexample | FailureKind::CandidateCounterexample
+                        )
+                    })
+                    && self.failures.iter().any(|f| {
+                        f.kind == FailureKind::CandidateCounterexample
+                            || f.phase.contains("candidate")
+                            || f.reason.contains("candidate")
+                    })
                 {
                     return ProveVerdict::CandidateCounterexample;
                 }
                 return ProveVerdict::Refuted;
+            }
+            if self
+                .failures
+                .iter()
+                .any(|f| f.kind == FailureKind::CandidateCounterexample)
+            {
+                return ProveVerdict::CandidateCounterexample;
+            }
+            if !self.failures.is_empty()
+                && self.failures.iter().all(|f| f.kind.is_incomplete_failure())
+            {
+                return ProveVerdict::Incomplete;
             }
             return ProveVerdict::Failed;
         }
@@ -821,14 +890,15 @@ impl TrustLedger {
                     None => "null".to_owned(),
                 };
                 format!(
-                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{},\"used_assumptions\":[{}],\"block_id\":{}}}",
+                    "{{\"name\":{},\"phase\":{},\"status\":{},\"detail\":{},\"counterexample\":{},\"used_assumptions\":[{}],\"block_id\":{},\"vacuous_normal_exit\":{}}}",
                     json_string(&o.name),
                     json_string(&o.phase),
                     json_string(o.status.as_str()),
                     json_string(&o.detail),
                     ce,
                     assumptions.join(","),
-                    bid
+                    bid,
+                    o.vacuous_normal_exit
                 )
             })
             .collect();
@@ -882,14 +952,21 @@ impl TrustLedger {
                 ProofOrigin::Replayed => replayed_records += 1,
                 ProofOrigin::Uncovered => uncovered_records += 1,
             }
+            let (cert_bytes, replay_ms) = self
+                .proof_cert_metrics
+                .get(&rec.obligation)
+                .copied()
+                .unwrap_or((0, 0));
             proof_records_json.push(format!(
-                "{{\"obligation\":{},\"engine\":{},\"steps\":{},\"vacuity_checked\":{},\"proof_object_checked\":{},\"origin\":{}}}",
+                "{{\"obligation\":{},\"engine\":{},\"steps\":{},\"vacuity_checked\":{},\"proof_object_checked\":{},\"origin\":{},\"certificate_bytes\":{},\"replay_ms\":{}}}",
                 json_string(&rec.obligation),
                 json_string(&rec.engine),
                 rec.steps,
                 rec.vacuity_checked,
                 rec.proof_object_checked,
                 json_string(rec.origin.as_str()),
+                cert_bytes,
+                replay_ms,
             ));
         }
         let adapter_loc_json = match metrics.verifier_adapter_loc {
@@ -954,6 +1031,8 @@ impl TrustLedger {
                 "\"generated_smt_lines\":{},",
                 "\"exported_lean_lines\":{},",
                 "\"alethe_proof_steps\":{},",
+                "\"alethe_certificate_bytes\":{},",
+                "\"alethe_replay_ms\":{},",
                 "\"kernel_proof_steps\":{},",
                 "\"verifier_adapter_loc\":{},",
                 "\"unproved_obligations\":{},",
@@ -1004,6 +1083,8 @@ impl TrustLedger {
             metrics.generated_smt_lines,
             metrics.exported_lean_lines,
             metrics.alethe_proof_steps,
+            metrics.alethe_certificate_bytes,
+            metrics.alethe_replay_ms,
             metrics.kernel_proof_steps,
             adapter_loc_json,
             metrics.unproved_obligations,

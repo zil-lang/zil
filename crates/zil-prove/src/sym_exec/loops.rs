@@ -1493,6 +1493,7 @@ impl<'a> UnifiedExecutor<'a> {
                     res,
                     origin,
                     goal_key,
+                    over_approximated: st.env.over_approximated,
                 });
             }
             let mut next_st = st;
@@ -1563,6 +1564,7 @@ impl<'a> UnifiedExecutor<'a> {
                 res: sum_res,
                 origin: sum_origin,
                 goal_key: sum_goal_key,
+                over_approximated: st.env.over_approximated,
             });
 
             let pre_dst = st
@@ -1648,6 +1650,7 @@ impl<'a> UnifiedExecutor<'a> {
                         res,
                         origin,
                         goal_key,
+                        over_approximated: init_check_st.env.over_approximated,
                     });
                 }
                 Err(err) => {
@@ -2207,6 +2210,7 @@ impl<'a> UnifiedExecutor<'a> {
                     res,
                     origin,
                     goal_key,
+                    over_approximated: st.env.over_approximated,
                 });
             }
         }

@@ -370,22 +370,7 @@ pub(crate) fn float_smt_sort(fty: FloatTy) -> &'static str {
 }
 
 pub(crate) fn format_ieee_float_const(ty: FloatTy, bits: u128) -> String {
-    match ty {
-        FloatTy::F32 => {
-            let b = bits as u32;
-            let sign = (b >> 31) & 1;
-            let exp = (b >> 23) & 0xff;
-            let sig = b & 0x7f_ffff;
-            format!("(fp #b{sign} #b{exp:08b} #b{sig:023b})")
-        }
-        FloatTy::F64 => {
-            let b = bits as u64;
-            let sign = (b >> 63) & 1;
-            let exp = (b >> 52) & 0x7ff;
-            let sig = b & 0xf_ffff_ffff_ffff;
-            format!("(fp #b{sign} #b{exp:011b} #b{sig:052b})")
-        }
-    }
+    crate::numeric_ops::format_ieee_float_bits(ty, bits)
 }
 
 pub(crate) fn smt_sort_for_ir_ty(tys: &TyTable, ty: TyId) -> &'static str {
@@ -566,6 +551,10 @@ pub(crate) struct SymEnv {
     pub(crate) heap_version: HeapVersion,
     pub(crate) counter: u32,
     pub(crate) pointer_width: u32,
+    /// Set to `true` when an exact operation (e.g. general symbolic bitwise op) was
+    /// over-approximated to a fresh havoc symbol, so SAT models become `CandidateCounterexample`
+    /// rather than false concrete `Refuted` verdicts.
+    pub(crate) over_approximated: bool,
 }
 
 impl Default for SymEnv {
@@ -614,6 +603,7 @@ impl Default for SymEnv {
             heap_version: HeapVersion::default(),
             counter: 0,
             pointer_width: 64,
+            over_approximated: false,
         }
     }
 }
@@ -1501,18 +1491,7 @@ impl SymEnv {
         let dest_int_ty = self.int_ty_for_place_in_ir(dest, func, ir);
         let pw = crate::reuse::normalize_pointer_width(self.pointer_width);
         let op_guard: Option<(String, String)> = match rvalue {
-            Rvalue::Binary { op, lhs, rhs }
-                if matches!(
-                    op,
-                    BinOp::Add
-                        | BinOp::Sub
-                        | BinOp::Mul
-                        | BinOp::Div
-                        | BinOp::Rem
-                        | BinOp::Shl
-                        | BinOp::Shr
-                ) =>
-            {
+            Rvalue::Binary { op, lhs, rhs } => {
                 // Float arithmetic does not trap in IEEE-754.
                 if self.float_ty_for_operand(lhs).is_some()
                     || self.float_ty_for_operand(rhs).is_some()
@@ -1522,56 +1501,28 @@ impl SymEnv {
                 } else if let Some(int_ty) = dest_int_ty
                     .or_else(|| self.int_ty_for_operand(lhs))
                     .or_else(|| self.int_ty_for_operand(rhs))
+                    && let Some(guard) =
+                        crate::numeric_ops::BinOpNormalGuard::for_int_binop(*op, int_ty, pw)
                 {
-                    let (min_b, max_b) = int_ty_bounds(int_ty, pw);
                     let l_smt = self.operand_smt(lhs);
                     let r_smt = self.operand_smt(rhs);
-                    let is_signed = int_ty.signed();
-                    let width = int_ty.bits(pw);
-                    let expr = match op {
-                        BinOp::Add => format!(
-                            "(and (<= {min_b} (+ {l_smt} {r_smt})) (<= (+ {l_smt} {r_smt}) {max_b}))"
-                        ),
-                        BinOp::Sub => format!(
-                            "(and (<= {min_b} (- {l_smt} {r_smt})) (<= (- {l_smt} {r_smt}) {max_b}))"
-                        ),
-                        BinOp::Mul => format!(
-                            "(and (<= {min_b} (* {l_smt} {r_smt})) (<= (* {l_smt} {r_smt}) {max_b}))"
-                        ),
-                        BinOp::Div | BinOp::Rem => {
-                            if is_signed {
-                                format!(
-                                    "(and (not (= {r_smt} 0)) (not (and (= {l_smt} {min_b}) (= {r_smt} (- 1)))))"
-                                )
-                            } else {
-                                format!("(not (= {r_smt} 0))")
-                            }
-                        }
-                        BinOp::Shl | BinOp::Shr => {
-                            format!("(and (<= 0 {r_smt}) (< {r_smt} {width}))")
-                        }
-                        _ => unreachable!(),
-                    };
-                    Some((format!("{op:?}"), expr))
+                    Some((guard.tag().to_owned(), guard.encode_smt(&l_smt, &r_smt)))
                 } else {
                     None
                 }
             }
-            Rvalue::Unary {
-                op: UnOp::Neg,
-                operand,
-            } => {
+            Rvalue::Unary { op, operand } => {
                 if self.float_ty_for_operand(operand).is_some()
                     || self.float_ty_for_place_in_ir(dest, func, ir).is_some()
                 {
                     None
                 } else if let Some(int_ty) =
                     dest_int_ty.or_else(|| self.int_ty_for_operand(operand))
-                    && int_ty.signed()
+                    && let Some(guard) =
+                        crate::numeric_ops::UnOpNormalGuard::for_int_unop(*op, int_ty, pw)
                 {
-                    let (min_b, _) = int_ty_bounds(int_ty, pw);
                     let x_smt = self.operand_smt(operand);
-                    Some(("Neg".to_owned(), format!("(not (= {x_smt} {min_b}))")))
+                    Some((guard.tag().to_owned(), guard.encode_smt(&x_smt)))
                 } else {
                     None
                 }
@@ -1581,26 +1532,16 @@ impl SymEnv {
                     Some(TyKind::Int(ity)) => Some(*ity),
                     _ => dest_int_ty,
                 };
-                if let Some(dst_ity) = target_int {
-                    let (min_b, max_b) = int_ty_bounds(dst_ity, pw);
-                    if self.float_ty_for_operand(operand).is_some() {
-                        let x_smt = self.operand_smt(operand);
-                        let guard = format!(
-                            "(and (not (fp.isNaN {x_smt})) (not (fp.isInfinite {x_smt})) (<= {min_b} (to_int (fp.to_real {x_smt}))) (<= (to_int (fp.to_real {x_smt})) {max_b}))"
-                        );
-                        Some(("Convert".to_owned(), guard))
-                    } else {
-                        let src_ity = self.int_ty_for_operand(operand);
-                        if src_ity != Some(dst_ity) {
-                            let x_smt = self.operand_smt(operand);
-                            Some((
-                                "Convert".to_owned(),
-                                format!("(and (<= {min_b} {x_smt}) (<= {x_smt} {max_b}))"),
-                            ))
-                        } else {
-                            None
-                        }
-                    }
+                if let Some(dst_ity) = target_int
+                    && let Some(guard) = crate::numeric_ops::ConvertNormalGuard::for_int_target(
+                        self.float_ty_for_operand(operand),
+                        self.int_ty_for_operand(operand),
+                        dst_ity,
+                        pw,
+                    )
+                {
+                    let x_smt = self.operand_smt(operand);
+                    Some((guard.tag().to_owned(), guard.encode_smt(&x_smt)))
                 } else {
                     None
                 }
@@ -2474,8 +2415,16 @@ impl SymEnv {
                     (None, Some(_), Some(FloatTy::F64), _) => {
                         format!("((_ to_fp 11 53) RNE (to_real {inner}))")
                     }
-                    (Some(_), _, None, Some(_)) => {
-                        format!("(to_int (fp.to_real {inner}))")
+                    (Some(_), _, None, Some(dst_ity)) => {
+                        if let Some(v) = crate::numeric_ops::eval_float_to_int_const(
+                            &inner,
+                            dst_ity,
+                            self.pointer_width,
+                        ) {
+                            crate::numeric_ops::format_smt_signed(v)
+                        } else {
+                            format!("(to_int (fp.to_real {inner}))")
+                        }
                     }
                     (None, Some(_), None, Some(_)) => {
                         // Checked integer conversion: `rvalue_normal_guard` enforces range on the
@@ -2488,7 +2437,15 @@ impl SymEnv {
             Rvalue::Unary { op, operand } => {
                 let is_flt =
                     dest_float_ty.is_some() || self.float_ty_for_operand(operand).is_some();
-                let sort = if matches!(op, UnOp::Not) {
+                let int_not_ty = if matches!(op, UnOp::Not)
+                    && dest_sort != "Bool"
+                    && !self.is_bool_operand(operand)
+                {
+                    dest_int_ty.or_else(|| self.int_ty_for_operand(operand))
+                } else {
+                    None
+                };
+                let sort = if matches!(op, UnOp::Not) && int_not_ty.is_none() {
                     "Bool"
                 } else if is_flt {
                     dest_sort
@@ -2497,7 +2454,17 @@ impl SymEnv {
                 };
                 let inner = self.eval_operand_with_sort(operand, sort);
                 match op {
-                    UnOp::Not => format!("(not {inner})"),
+                    UnOp::Not => {
+                        if let Some(ity) = int_not_ty {
+                            crate::numeric_ops::encode_int_bitnot_smt(
+                                ity,
+                                self.pointer_width,
+                                &inner,
+                            )
+                        } else {
+                            format!("(not {inner})")
+                        }
+                    }
                     UnOp::Neg => {
                         if is_flt {
                             format!("(fp.neg {inner})")
@@ -2510,6 +2477,7 @@ impl SymEnv {
                         if let Some(ity) = ity {
                             smt_wrap_int_for_width(&format!("(- {inner})"), ity, self.pointer_width)
                         } else {
+                            self.over_approximated = true;
                             self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wneg")
                         }
                     }
@@ -2530,12 +2498,17 @@ impl SymEnv {
                 let is_flt = dest_float_ty.is_some()
                     || self.float_ty_for_operand(lhs).is_some()
                     || self.float_ty_for_operand(rhs).is_some();
+                let is_bool_bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                    && (dest_sort == "Bool"
+                        || (self.is_bool_operand(lhs) && self.is_bool_operand(rhs)));
                 let op_sort = if is_flt {
                     self.float_ty_for_operand(lhs)
                         .or_else(|| self.float_ty_for_operand(rhs))
                         .or(dest_float_ty)
                         .map(float_smt_sort)
                         .unwrap_or(dest_sort)
+                } else if is_bool_bitwise {
+                    "Bool"
                 } else {
                     "Int"
                 };
@@ -2554,7 +2527,18 @@ impl SymEnv {
                         BinOp::Le => format!("(fp.leq {l} {r})"),
                         BinOp::Gt => format!("(fp.gt {l} {r})"),
                         BinOp::Ge => format!("(fp.geq {l} {r})"),
-                        _ => self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "fp_op"),
+                        _ => {
+                            self.over_approximated = true;
+                            self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "fp_op")
+                        }
+                    };
+                }
+                if is_bool_bitwise {
+                    return match op {
+                        BinOp::BitAnd => format!("(and {l} {r})"),
+                        BinOp::BitOr => format!("(or {l} {r})"),
+                        BinOp::BitXor => format!("(xor {l} {r})"),
+                        _ => unreachable!(),
                     };
                 }
                 let dst_int_ty = dest_int_ty
@@ -2570,16 +2554,19 @@ impl SymEnv {
                     BinOp::WrappingAdd => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(+ {l} {r})"), ity, pw))
                         .unwrap_or_else(|| {
+                            self.over_approximated = true;
                             self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wadd")
                         }),
                     BinOp::WrappingSub => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(- {l} {r})"), ity, pw))
                         .unwrap_or_else(|| {
+                            self.over_approximated = true;
                             self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wsub")
                         }),
                     BinOp::WrappingMul => dst_int_ty
                         .map(|ity| smt_wrap_int_for_width(&format!("(* {l} {r})"), ity, pw))
                         .unwrap_or_else(|| {
+                            self.over_approximated = true;
                             self.alloc_fresh_dest_sym(dest_local, None, dest_sort, "wmul")
                         }),
                     BinOp::Eq => format!("(= {l} {r})"),
@@ -2588,9 +2575,45 @@ impl SymEnv {
                     BinOp::Le => format!("(<= {l} {r})"),
                     BinOp::Gt => format!("(> {l} {r})"),
                     BinOp::Ge => format!("(>= {l} {r})"),
-                    // Bitwise ops (`BitAnd`/`BitOr`/`BitXor`/`Shl`/`Shr`) on BOTH local and
-                    // non-local destinations MUST havoc to a fresh bounded symbol (NEVER `"0"`!).
-                    _ => self.alloc_fresh_dest_sym(dest_local, dst_int_ty, dest_sort, "bitop"),
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        if let Some(ity) = dst_int_ty {
+                            if matches!(op, BinOp::Shl | BinOp::Shr)
+                                && crate::numeric_ops::parse_smt_int_const(&r).is_none()
+                            {
+                                let sym = self.alloc_fresh_dest_sym(
+                                    dest_local,
+                                    Some(ity),
+                                    dest_sort,
+                                    "shift",
+                                );
+                                if let Some(axioms) =
+                                    crate::numeric_ops::encode_symbolic_shift_axioms(
+                                        *op, ity, pw, &l, &r, &sym,
+                                    )
+                                {
+                                    self.pending_facts.extend(axioms);
+                                }
+                                sym
+                            } else if let Some(exact) =
+                                crate::numeric_ops::encode_int_bitwise_or_shift_smt(
+                                    *op, ity, pw, &l, &r,
+                                )
+                            {
+                                exact
+                            } else {
+                                // Truly symbolic general bitwise op: havoc to fresh bounded symbol
+                                // AND mark `over_approximated` so SAT yields `CandidateCounterexample`,
+                                // NEVER false concrete `Refuted`!
+                                self.over_approximated = true;
+                                self.alloc_fresh_dest_sym(
+                                    dest_local, dst_int_ty, dest_sort, "bitop",
+                                )
+                            }
+                        } else {
+                            self.over_approximated = true;
+                            self.alloc_fresh_dest_sym(dest_local, dst_int_ty, dest_sort, "bitop")
+                        }
+                    }
                 }
             }
             Rvalue::Len(place) => {
@@ -2693,25 +2716,7 @@ pub(crate) fn resolve_ir_place_ty(func: &Function, place: &Place, tys: &TyTable)
 }
 
 pub(crate) fn int_ty_bounds(ty: IntTy, pointer_width: u32) -> (String, String) {
-    let pw = crate::reuse::normalize_pointer_width(pointer_width);
-    match ty {
-        IntTy::I8 => ("(- 128)".to_owned(), "127".to_owned()),
-        IntTy::I16 => ("(- 32768)".to_owned(), "32767".to_owned()),
-        IntTy::I32 => ("(- 2147483648)".to_owned(), "2147483647".to_owned()),
-        IntTy::I64 => (
-            "(- 9223372036854775808)".to_owned(),
-            "9223372036854775807".to_owned(),
-        ),
-        IntTy::Isize => {
-            let half = 1u128 << (pw - 1);
-            (format!("(- {half})"), (half - 1).to_string())
-        }
-        IntTy::U8 => ("0".to_owned(), "255".to_owned()),
-        IntTy::U16 => ("0".to_owned(), "65535".to_owned()),
-        IntTy::U32 => ("0".to_owned(), "4294967295".to_owned()),
-        IntTy::U64 => ("0".to_owned(), "18446744073709551615".to_owned()),
-        IntTy::Usize => ("0".to_owned(), ((1u128 << pw) - 1).to_string()),
-    }
+    crate::numeric_ops::int_bounds_smt(ty, pointer_width)
 }
 
 fn sign_extend(ty: IntTy, bits: u128, pointer_width: u32) -> i128 {

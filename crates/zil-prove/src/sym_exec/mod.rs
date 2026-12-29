@@ -236,6 +236,7 @@ struct EmittedVc {
     vc: SmtVc,
     goal_key: ProofGoalKey,
     sub_clauses: Vec<LocalizedSubClause>,
+    over_approximated: bool,
 }
 
 pub(super) struct ImmediateVcResult {
@@ -246,6 +247,7 @@ pub(super) struct ImmediateVcResult {
     pub(super) res: VcResult,
     pub(super) origin: ProofOrigin,
     pub(super) goal_key: ProofGoalKey,
+    pub(super) over_approximated: bool,
 }
 
 struct UnifiedExecutor<'a> {
@@ -368,6 +370,7 @@ impl<'a> UnifiedExecutor<'a> {
                                 res,
                                 origin,
                                 goal_key,
+                                over_approximated: st.env.over_approximated,
                             });
                         }
                         Err(err) => {
@@ -441,6 +444,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: cont_st.env.over_approximated,
                                 });
                             }
                         } else if let Some(ref mut col) = loop_collector {
@@ -482,6 +486,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: cont_st.env.over_approximated,
                                 });
                             }
                         } else if let Some(ref mut col) = loop_collector {
@@ -526,6 +531,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: cont_st.env.over_approximated,
                                 });
                             }
                         } else if let Some(ref mut col) = loop_collector {
@@ -567,6 +573,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: cont_st.env.over_approximated,
                                 });
                             }
                         } else if let Some(ref mut col) = loop_collector {
@@ -602,6 +609,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: cont_st.env.over_approximated,
                                 });
                             }
                         } else if let Some(ref mut col) = loop_collector {
@@ -1191,6 +1199,7 @@ impl<'a> UnifiedExecutor<'a> {
                                     res,
                                     origin,
                                     goal_key,
+                                    over_approximated: st.env.over_approximated,
                                 });
                             }
                             st.facts.push(guard);
@@ -1282,6 +1291,7 @@ impl<'a> UnifiedExecutor<'a> {
                                                 res,
                                                 origin,
                                                 goal_key,
+                                                over_approximated: st.env.over_approximated,
                                             });
                                         }
                                         st.facts.push(gsmt.clone());
@@ -1356,6 +1366,7 @@ fn record_vc_outcome(
     origin: ProofOrigin,
     goal_key: &ProofGoalKey,
     owner_slice: &OwnerDependencySlice,
+    over_approximated: bool,
     ledger: &mut TrustLedger,
     auto_proof_lines: &mut usize,
     observed_goals: &mut Vec<ObservedProofGoal>,
@@ -1374,6 +1385,10 @@ fn record_vc_outcome(
                 status,
                 format!("verified {} semantic Alethe steps", alethe.steps),
                 None,
+            );
+            ledger.proof_cert_metrics.insert(
+                ob.to_owned(),
+                (res.alethe_certificate_bytes, res.alethe_replay_ms),
             );
             ledger.smt_checked_proofs.push(ProofRecord {
                 obligation: ob.to_owned(),
@@ -1434,10 +1449,20 @@ fn record_vc_outcome(
         );
         ObligationStatus::Unsupported
     } else {
-        let reason = res
-            .error
-            .clone()
-            .unwrap_or_else(|| format!("VC `{}` refuted with concrete counterexample", vc.name));
+        let mut kind = res.failure_kind();
+        if over_approximated && kind == FailureKind::Counterexample {
+            kind = FailureKind::CandidateCounterexample;
+        }
+        let reason = res.error.clone().unwrap_or_else(|| {
+            if kind == FailureKind::CandidateCounterexample {
+                format!(
+                    "VC `{}` produced candidate counterexample under over-approximated encoding",
+                    vc.name
+                )
+            } else {
+                format!("VC `{}` refuted with concrete counterexample", vc.name)
+            }
+        });
         ledger.record_obligation(
             ob.to_owned(),
             phase,
@@ -1451,7 +1476,7 @@ fn record_vc_outcome(
             clause: Some(clause_id.to_owned()),
             path_id: Some(goal_key.path_id.clone()),
             phase: phase.to_owned(),
-            kind: res.failure_kind(),
+            kind,
             reason,
             counterexample: res.counterexample.clone(),
         });
@@ -2886,6 +2911,8 @@ pub fn verify_module_unified_spec_with_cache(
             exec_visited_inline_obs,
             exec_checked_trap_sites,
             exec_failed_trap_sites,
+            exec_normal_exit_unreachable_static,
+            exec_exit_reach_check_vc,
         ) = if use_passive_ssa {
             let passive_points: BTreeMap<
                 (usize, usize),
@@ -2954,6 +2981,7 @@ pub fn verify_module_unified_spec_with_cache(
                         res,
                         origin,
                         goal_key,
+                        over_approximated: pvc.over_approximated,
                     });
                 } else {
                     p_emitted.push(EmittedVc {
@@ -2963,6 +2991,7 @@ pub fn verify_module_unified_spec_with_cache(
                         vc: pvc.vc,
                         goal_key,
                         sub_clauses: Vec::new(),
+                        over_approximated: pvc.over_approximated,
                     });
                 }
             }
@@ -2975,6 +3004,8 @@ pub fn verify_module_unified_spec_with_cache(
                 p_out.visited_inline_obs,
                 p_out.checked_trap_sites,
                 p_failed_traps,
+                p_out.normal_exit_unreachable_static,
+                p_out.exit_reach_check_vc,
             )
         } else {
             let max_depth = if opts.level == VerificationLevel::Bounded {
@@ -3023,6 +3054,8 @@ pub fn verify_module_unified_spec_with_cache(
                 std::mem::take(&mut exec.visited_inline_obs),
                 std::mem::take(&mut exec.checked_trap_sites),
                 std::mem::take(&mut exec.failed_trap_sites),
+                false,
+                None,
             )
         };
 
@@ -3056,6 +3089,7 @@ pub fn verify_module_unified_spec_with_cache(
                 imm.origin,
                 &imm.goal_key,
                 &owner_slice,
+                imm.over_approximated,
                 ledger,
                 auto_proof_lines,
                 observed_goals,
@@ -3090,27 +3124,11 @@ pub fn verify_module_unified_spec_with_cache(
                 let mut localized_outcomes = Vec::with_capacity(item.sub_clauses.len());
                 let mut any_sub_unproved = false;
                 for sub in &item.sub_clauses {
-                    let uses_quant = sub.concl_smt.contains("(forall ")
-                        || sub.concl_smt.contains("(exists ")
-                        || item
-                            .vc
-                            .hypotheses
-                            .iter()
-                            .any(|h| h.contains("(forall ") || h.contains("(exists "));
-                    let uses_seq = sub.concl_smt.contains("seq.")
-                        || item.vc.hypotheses.iter().any(|h| h.contains("seq."))
-                        || item.vc.declarations.iter().any(|d| d.contains("(Seq Int)"));
-                    let uses_mul = sub.concl_smt.contains("(* ")
-                        || item.vc.hypotheses.iter().any(|h| h.contains("(* "));
-                    let sub_logic = if uses_quant {
-                        "ALL"
-                    } else if uses_seq {
-                        "QF_SLIA"
-                    } else if uses_mul {
-                        "QF_NIA"
-                    } else {
-                        "QF_LIA"
-                    };
+                    let sub_logic = crate::passive_ssa::select_smt_logic(
+                        &item.vc.declarations,
+                        &item.vc.hypotheses,
+                        &sub.concl_smt,
+                    );
                     let sub_vc = SmtVc {
                         name: format!(
                             "{}::{}_{}",
@@ -3157,6 +3175,7 @@ pub fn verify_module_unified_spec_with_cache(
                                 sub_origin,
                                 &sub_goal_key,
                                 &owner_slice,
+                                item.over_approximated,
                                 ledger,
                                 auto_proof_lines,
                                 observed_goals,
@@ -3183,6 +3202,7 @@ pub fn verify_module_unified_spec_with_cache(
                             sub_origin,
                             &sub_goal_key,
                             &owner_slice,
+                            item.over_approximated,
                             ledger,
                             auto_proof_lines,
                             observed_goals,
@@ -3200,6 +3220,7 @@ pub fn verify_module_unified_spec_with_cache(
                         origin,
                         &item.goal_key,
                         &owner_slice,
+                        item.over_approximated,
                         ledger,
                         auto_proof_lines,
                         observed_goals,
@@ -3217,6 +3238,7 @@ pub fn verify_module_unified_spec_with_cache(
                     origin,
                     &item.goal_key,
                     &owner_slice,
+                    item.over_approximated,
                     ledger,
                     auto_proof_lines,
                     observed_goals,
@@ -3273,8 +3295,26 @@ pub fn verify_module_unified_spec_with_cache(
             merge_status(ob, ObligationStatus::Unsupported);
         }
 
-        // Summarize every ordinary `ensures` obligation!
+        // Summarize every ordinary `ensures` obligation (with explicit Item 07 vacuous-normal-exit disclosure)!
         if !work.uses_unsafe_or_ffi {
+            let vacuous_normal_exit = if exec_truncated || work.ensures.is_empty() {
+                false
+            } else if exec_normal_exit_unreachable_static {
+                true
+            } else if let Some(ref reach_vc) = exec_exit_reach_check_vc {
+                let any_proved = work.ensures.iter().any(|(ob, _)| {
+                    ob_worst_status
+                        .get(ob)
+                        .is_some_and(|st| st.satisfies_unbounded(false))
+                });
+                any_proved
+                    && crate::smt::check_premise_sat(reach_vc, opts.solver)
+                        == crate::smt::VacuityStatus::Vacuous
+            } else {
+                false
+            };
+            const VACUOUS_EXIT_DETAIL: &str =
+                "no reachable normal return path; postcondition holds vacuously on normal exits";
             for (ob, _) in &work.ensures {
                 if exec_failed_expr_obs.contains_key(ob) || exec_unsupported_obs.contains_key(ob) {
                     continue;
@@ -3296,6 +3336,9 @@ pub fn verify_module_unified_spec_with_cache(
                         format!("discharged {count} unified CFG VC(s) for `{}`", func.name),
                         None,
                     );
+                    if vacuous_normal_exit {
+                        ledger.mark_obligation_vacuous_normal_exit(ob, VACUOUS_EXIT_DETAIL);
+                    }
                 } else {
                     ledger.record_obligation(
                         ob.clone(),
@@ -3304,6 +3347,20 @@ pub fn verify_module_unified_spec_with_cache(
                         format!("no return path reached for `{}`", func.name),
                         None,
                     );
+                }
+            }
+            if vacuous_normal_exit {
+                for item in &emitted_vcs {
+                    if work
+                        .ensures
+                        .iter()
+                        .any(|(ob, _)| ob == &item.obligation_key)
+                    {
+                        ledger.mark_obligation_vacuous_normal_exit(
+                            &item.vc.name,
+                            VACUOUS_EXIT_DETAIL,
+                        );
+                    }
                 }
             }
         }
@@ -3427,32 +3484,92 @@ pub fn verify_module_unified_spec_with_cache(
         }
 
         // Summarize `no_trap` obligations!
+        let structurally_trap_free = exec_checked_trap_sites.is_empty()
+            && crate::passive_ssa::fn_body_is_structurally_trap_free(
+                ir,
+                *fi,
+                pw,
+                &mut BTreeSet::new(),
+            );
         for ob in &work.no_trap_obs {
             if !exec_truncated && exec_failed_trap_sites.is_empty() {
-                let st = if opts.level == VerificationLevel::Bounded {
-                    ObligationStatus::BoundedOnly
-                } else if opts.strict {
-                    ObligationStatus::ProvedAlethe
+                if structurally_trap_free && opts.level != VerificationLevel::Bounded {
+                    ledger.resolve_preregistered(
+                        ob,
+                        "no-trap-arith",
+                        ObligationStatus::ProvedKernel,
+                        format!(
+                            "structural Body-IR scan independently confirmed 0 trapping sites in `{}`",
+                            func.name
+                        ),
+                    );
+                    ledger.kernel_checked_lemmas.push(ProofRecord {
+                        obligation: ob.clone(),
+                        engine: "structural-ir-scan".to_owned(),
+                        steps: 1,
+                        vacuity_checked: true,
+                        proof_object_checked: true,
+                        origin: ProofOrigin::Fresh,
+                    });
+                    observed_goals.push(ObservedProofGoal {
+                        owner_def: owner_slice.owner_def.clone(),
+                        goal_key: ProofGoalKey {
+                            owner_def: owner_slice.owner_def.clone(),
+                            program_point: "structural_ir_scan".to_owned(),
+                            obligation_kind: ob.clone(),
+                            path_id: "zero_risk_no_trap".to_owned(),
+                            exit_phase: "body".to_owned(),
+                        },
+                        contract_fp: owner_slice.contract_fp,
+                        result_fp: goal_result_fp(ObligationStatus::ProvedKernel, true, 1),
+                        dependency_slice_fp: owner_slice.dependency_slice_fp,
+                        deps: owner_slice.deps.clone(),
+                        status: ObligationStatus::ProvedKernel,
+                        origin: ProofOrigin::Fresh,
+                    });
                 } else {
-                    ObligationStatus::ProvedSmtTrusted
-                };
-                ledger.resolve_preregistered(
-                    ob,
-                    "no-trap-arith",
-                    st,
-                    format!(
-                        "all {} checked arithmetic site(s) in `{}` verified trap-free",
-                        exec_checked_trap_sites.len(),
-                        func.name
-                    ),
-                );
+                    let st = if opts.level == VerificationLevel::Bounded {
+                        ObligationStatus::BoundedOnly
+                    } else if opts.strict {
+                        ObligationStatus::ProvedAlethe
+                    } else {
+                        ObligationStatus::ProvedSmtTrusted
+                    };
+                    ledger.resolve_preregistered(
+                        ob,
+                        "no-trap-arith",
+                        st,
+                        format!(
+                            "all {} checked arithmetic site(s) in `{}` verified trap-free",
+                            exec_checked_trap_sites.len(),
+                            func.name
+                        ),
+                    );
+                }
             } else {
+                let nt_prefix = format!("no_trap::{}::", func.name);
+                let any_site_failed = ob_worst_status
+                    .iter()
+                    .any(|(k, &st)| k.starts_with(&nt_prefix) && st == ObligationStatus::Failed);
+                let any_site_unsupported = ob_worst_status.iter().any(|(k, &st)| {
+                    k.starts_with(&nt_prefix) && st == ObligationStatus::Unsupported
+                });
+                let parent_st = if any_site_failed {
+                    ObligationStatus::Failed
+                } else if exec_truncated {
+                    ObligationStatus::Truncated
+                } else if any_site_unsupported {
+                    ObligationStatus::Unsupported
+                } else {
+                    ObligationStatus::Unknown
+                };
                 ledger.record_obligation_with_block(
                     ob.clone(),
                     "no-trap-arith",
-                    ObligationStatus::Failed,
+                    parent_st,
                     format!(
-                        "checked arithmetic `no_trap` failed or truncated for `{}`",
+                        "checked arithmetic `no_trap` ended with `{}` for `{}`",
+                        parent_st.as_str(),
                         func.name
                     ),
                     None,
