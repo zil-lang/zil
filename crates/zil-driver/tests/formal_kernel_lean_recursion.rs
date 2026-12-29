@@ -2064,3 +2064,152 @@ pub fn main() -> i64 { return 0; }
     let _ = fs::remove_dir_all(&dir_msym);
     let _ = fs::remove_dir_all(&dir_ef);
 }
+
+#[test]
+fn rework_r4_p0_2_strict_lean_recursive_call_type_checking() {
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let expected_lean_ok = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+
+    // 1. StrictLean MUST reject ALL type-mismatched `#spec` / `#lemma` calls as `SpecError`
+    //    (NEVER `Proved`, and 0 Lean receipts!), both WITH and WITHOUT `lean` on `PATH`!
+    let strict_lean_spec_error_cases: &[(&str, &str)] = &[
+        (
+            "arr_len_2_to_3",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_elem_i32_to_bool",
+            r#"
+pub fn k(a: [bool; 2]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "struct_b_to_struct_a",
+            r#"
+pub struct A { pub x: i32 }
+pub struct B { pub x: i32 }
+pub fn k(a: A) -> i32 { return 7i32; }
+pub fn f(b: B) -> i32 { return 7i32; }
+pub #spec f { ensures k(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_seq_bool_to_seq_i32",
+            r#"
+pub #model fn k_seq(xs: Seq<i32>) -> i32 { 7 }
+#lemma bad_seq(xs: Seq<bool>) {
+    ensures k_seq(xs) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "spec_model_u8_to_i32_mismatch",
+            r#"
+pub #model fn id_i32(x: i32) -> i32 { x }
+pub fn f(x: u8) -> u8 { return x; }
+pub #spec f { ensures id_i32(x) == x }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in strict_lean_spec_error_cases {
+        let dir = unique_temp_dir(&format!("r4_p0_2_lean_err_{name}"));
+        let rep = prove_source(
+            &format!("r4_p0_2_lean_err_{name}"),
+            src,
+            None,
+            &opts_strict_lean(dir.clone()),
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::SpecError,
+            "StrictLean `{name}` MUST be SpecError (NEVER Proved)! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+        assert!(
+            p.trust_ledger.lean_checked_theorems.is_empty(),
+            "Lean MUST NOT certify ill-typed `{name}`"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Positive controls: exact matching types prove under StrictLean (with real Lean 4)!
+    let strict_lean_ok_cases: &[(&str, &str)] = &[
+        (
+            "lemma_seq_i32_exact",
+            r#"
+pub #model fn k_seq(xs: Seq<i32>) -> i32 { 7 }
+#lemma ok_seq(xs: Seq<i32>) {
+    ensures k_seq(xs) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "spec_model_i32_exact",
+            r#"
+pub #model fn id_i32(x: i32) -> i32 { x }
+pub fn f(x: i32) -> i32 { return x; }
+pub #spec f { ensures result == id_i32(x) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in strict_lean_ok_cases {
+        let dir = unique_temp_dir(&format!("r4_p0_2_lean_ok_{name}"));
+        let rep = prove_source(
+            &format!("r4_p0_2_lean_ok_{name}"),
+            src,
+            None,
+            &opts_strict_lean(dir.clone()),
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            expected_lean_ok,
+            "StrictLean positive `{name}` mismatch (lean_available={lean_available}): obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+        if lean_available {
+            assert_eq!(rep.verdict(), Some(ProveVerdict::Proved));
+            assert!(
+                p.trust_ledger
+                    .lean_checked_theorems
+                    .iter()
+                    .any(|r| r.proof_object_checked),
+                "expected proof_object_checked Lean receipt for `{name}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -16,7 +16,7 @@
 
 use zil_driver::{
     FailureKind, ObligationStatus, ProveCliOptions, ProveOptions, ProveVerdict, SmtSolver,
-    prove_source,
+    prove_path, prove_source,
 };
 use zil_prove::{
     FailureRecord, PROOF_ENCODER_VERSION, PROOF_SEMANTIC_VERSION, ProofPolicy, SmtVc, TrustLedger,
@@ -1511,6 +1511,649 @@ pub fn main() -> i64 { return 0; }
                 p.policy_verdict(),
                 ProveVerdict::SpecError,
                 "{name} ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Round-4 P0-2: Unified Recursive Type Checking for ALL Spec & Lemma Calls
+// ============================================================================
+
+#[test]
+fn r4_p0_2_unified_recursive_type_checking_arrays_slices_tuples_structs_generics_models() {
+    // 1. ALL ill-typed calls across arrays, nested arrays, literals, slices, Vec, tuples,
+    //    structs, generics, error unions, floats, machine-int widths, methods, models, and
+    //    lemmas MUST fail with `SpecError` (NEVER `Proved`, even on constant-returning callees,
+    //    unused parameters, reflexive `f(a) == f(a)`, short-circuit `false && ...`, or nested calls)!
+    let spec_error_cases: &[(&str, &str)] = &[
+        // --- Fixed-size array length mismatches (Boss exact counterexample!) ---
+        (
+            "arr_len_mismatch_const_callee",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_len_mismatch_unused_param",
+            r#"
+pub fn ignore(x: [i32; 3]) -> i32 { return 0i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 0i32; }
+pub #spec f { ensures ignore(a) == 0 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_len_mismatch_reflexive",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == k(a) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_len_mismatch_short_circuit_and",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures !(false && k(a) == 7) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_len_mismatch_short_circuit_or",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures true || k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_len_mismatch_nested_call",
+            r#"
+pub fn inner(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn outer(x: i32) -> i32 { return x; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures outer(inner(a)) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Fixed-size array element type mismatches (Boss exact counterexample!) ---
+        (
+            "arr_elem_i32_vs_bool",
+            r#"
+pub fn k(a: [bool; 2]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_elem_i32_vs_u8",
+            r#"
+pub fn k(a: [u8; 2]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_elem_i32_vs_i64",
+            r#"
+pub fn k(a: [i64; 2]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Nested array mismatches ---
+        (
+            "nested_arr_dim_swap",
+            r#"
+pub fn k(a: [[i32; 3]; 2]) -> i32 { return 7i32; }
+pub fn f(a: [[i32; 2]; 3]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_elem_mismatch",
+            r#"
+pub fn k(a: [[bool; 2]; 3]) -> i32 { return 7i32; }
+pub fn f(a: [[i32; 2]; 3]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Array / list literals ---
+        (
+            "list_lit_len_mismatch",
+            r#"
+pub fn k(a: [i32; 3]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([1, 2]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "list_lit_elem_mismatch",
+            r#"
+pub fn k(a: [bool; 2]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([1, 2]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "list_lit_heterogeneous",
+            r#"
+pub fn k(a: [i32; 2]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([1, true]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Dynamic slice / Vec vs fixed array ---
+        (
+            "slice_passed_to_fixed_arr",
+            r#"
+pub fn k(a: [i32; 2]) -> i32 { return 7i32; }
+pub fn f(s: [i32]^) -> i32 { return 7i32; }
+pub #spec f { ensures k(s) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "vec_passed_to_fixed_arr",
+            r#"
+pub fn k(a: [i32; 2]) -> i32 { return 7i32; }
+pub fn f(v: Vec<i32>^) -> i32 { return 7i32; }
+pub #spec f { ensures k(v) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "bool_arr_passed_to_i32_slice",
+            r#"
+pub fn k(s: [i32]^) -> i32 { return 7i32; }
+pub fn f(a: [bool; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Struct nominal identity mismatch ---
+        (
+            "struct_nominal_mismatch",
+            r#"
+pub struct A { pub x: i32 }
+pub struct B { pub x: i32 }
+pub fn k(a: A) -> i32 { return 7i32; }
+pub fn f(b: B) -> i32 { return 7i32; }
+pub #spec f { ensures k(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Generic instantiation mismatches ---
+        (
+            "generic_pair_instantiation_mismatch",
+            r#"
+pub struct Pair<T, U> { pub a: T, pub b: U }
+pub fn k(p: Pair<i32, i32>) -> i32 { return 7i32; }
+pub fn f(p: Pair<i32, bool>) -> i32 { return 7i32; }
+pub #spec f { ensures k(p) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "generic_box_instantiation_mismatch",
+            r#"
+pub struct Box<T> { pub val: T }
+pub fn k(b: Box<bool>) -> i32 { return 7i32; }
+pub fn f(b: Box<i32>) -> i32 { return 7i32; }
+pub #spec f { ensures k(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Tuple mismatches ---
+        (
+            "tuple_elem_mismatch",
+            r#"
+pub fn k(t: (i32, i32)) -> i32 { return 7i32; }
+pub fn f(t: (i32, bool)) -> i32 { return 7i32; }
+pub #spec f { ensures k(t) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "tuple_arity_mismatch",
+            r#"
+pub fn k(t: (i32, bool, i32)) -> i32 { return 7i32; }
+pub fn f(t: (i32, bool)) -> i32 { return 7i32; }
+pub #spec f { ensures k(t) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- ErrorUnion mismatches ---
+        (
+            "error_union_ok_mismatch",
+            r#"
+pub struct ErrA { pub code: i32 }
+pub fn k(r: bool!ErrA) -> i32 { return 7i32; }
+pub fn f(r: i32!ErrA) -> i32 { return 7i32; }
+pub #spec f { ensures k(r) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "error_union_err_mismatch",
+            r#"
+pub struct ErrA { pub code: i32 }
+pub struct ErrB { pub code: i32 }
+pub fn k(r: i32!ErrB) -> i32 { return 7i32; }
+pub fn f(r: i32!ErrA) -> i32 { return 7i32; }
+pub #spec f { ensures k(r) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Scalar float & machine integer width mismatches ---
+        (
+            "float_f32_to_f64_mismatch",
+            r#"
+pub fn k(x: f64) -> i32 { return 7i32; }
+pub fn f(x: f32) -> i32 { return 7i32; }
+pub #spec f { ensures k(x) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "scalar_i32_to_u8_mismatch",
+            r#"
+pub fn k(y: u8) -> i32 { return 7i32; }
+pub fn f(x: i32) -> i32 { return 7i32; }
+pub #spec f { ensures k(x) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- Method call & #model fn call mismatches in #spec ---
+        (
+            "method_call_arr_len_mismatch",
+            r#"
+pub struct S { pub v: i32 }
+impl S {
+    pub fn m(self^, a: [i32; 3]) -> i32 { return 7i32; }
+}
+pub fn f(s: S^, a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures s.m(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_call_struct_mismatch",
+            r#"
+pub struct A { pub x: i32 }
+pub struct B { pub x: i32 }
+pub struct S { pub v: i32 }
+impl S {
+    pub fn m(self^, a: A) -> i32 { return 7i32; }
+}
+pub fn f(s: S^, b: B) -> i32 { return 7i32; }
+pub #spec f { ensures s.m(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "spec_model_call_arr_len_mismatch",
+            r#"
+pub #model fn m_arr(a: [i32; 3]) -> i32 { 7 }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures m_arr(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "spec_model_call_struct_mismatch",
+            r#"
+pub struct A { pub x: i32 }
+pub struct B { pub x: i32 }
+pub fn use_a(a: A) -> i32 { return a.x; }
+pub #model fn m_a(a: A) -> i32 { 7 }
+pub fn f(b: B) -> i32 { return 7i32; }
+pub #spec f { ensures m_a(b) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        // --- #lemma calls (smt and refl) with mismatched array / struct / generic / tuple types ---
+        (
+            "lemma_smt_model_arr_len_mismatch",
+            r#"
+pub #model fn m_arr(a: [i32; 3]) -> i32 { 7 }
+#lemma bad_len(a: [i32; 2]) {
+    ensures m_arr(a) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_refl_model_arr_elem_mismatch",
+            r#"
+pub #model fn m_arr(a: [bool; 2]) -> i32 { 7 }
+#lemma bad_elem(a: [i32; 2]) {
+    ensures m_arr(a) == m_arr(a)
+    #proof { refl }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_smt_model_struct_mismatch",
+            r#"
+pub struct A { pub x: i32 }
+pub struct B { pub x: i32 }
+pub fn use_ab(a: A, b: B) -> i32 { return a.x + b.x; }
+pub #model fn m_a(a: A) -> i32 { 7 }
+#lemma bad_struct(b: B) {
+    ensures m_a(b) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_smt_model_generic_mismatch",
+            r#"
+pub struct Pair<T, U> { pub a: T, pub b: U }
+pub fn use_pair(p: Pair<i32, i32>) -> i32 { return 7i32; }
+pub #model fn m_pair(p: Pair<i32, i32>) -> i32 { 7 }
+#lemma bad_pair(p: Pair<i32, bool>) {
+    ensures m_pair(p) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_smt_model_tuple_mismatch",
+            r#"
+pub #model fn m_tup(t: (i32, i32)) -> i32 { 7 }
+#lemma bad_tup(t: (i32, bool)) {
+    ensures m_tup(t) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_smt_slice_to_fixed_arr_mismatch",
+            r#"
+pub #model fn m_arr(a: [i32; 2]) -> i32 { 7 }
+#lemma bad_seq(xs: Seq<i32>) {
+    ensures m_arr(xs) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in spec_error_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r4_p0_2_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::SpecError,
+                "{name} ({tag}) MUST be SpecError (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+            assert!(
+                p.trust_ledger
+                    .failures
+                    .iter()
+                    .all(|f| !f.reason.contains("unknown formal type")),
+                "{name} ({tag}) failed with unknown formal type instead of a genuine type mismatch: {:?}",
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 2. Out-of-range array literal element (`[256, 0]` -> `[u8; 2]`): MUST be rejected (NEVER Proved)!
+    let oob_arr_lit_spec = r#"
+pub fn k(a: [u8; 2]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([256, 0]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(
+            &format!("boss_r4_p0_2_oob_arr_lit_{tag}"),
+            oob_arr_lit_spec,
+            None,
+            &opts,
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("oob_arr_lit/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::Refuted,
+            "oob array literal [256, 0] -> [u8; 2] ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+    }
+
+    let oob_arr_lit_lemma = r#"
+pub #model fn k(a: [u8; 2]) -> i32 { 7 }
+#lemma bad_lit() {
+    ensures k([256, 0]) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#;
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_source(
+            &format!("boss_r4_p0_2_oob_arr_lit_lemma_{tag}"),
+            oob_arr_lit_lemma,
+            None,
+            &opts,
+        );
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("oob_arr_lit_lemma/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::SpecError,
+            "oob array literal in #lemma ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+    }
+
+    // 3. Multi-module nominal identity: `m1.Item` passed to `fn k(x: m2.Item)` MUST be `SpecError`!
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zil_r4_p0_2_multimod_adt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    std::fs::write(tmp_dir.join("m1.zil"), "pub struct Item { pub x: i32 }\n").unwrap();
+    std::fs::write(tmp_dir.join("m2.zil"), "pub struct Item { pub x: i32 }\n").unwrap();
+    let entry_path = tmp_dir.join("main.zil");
+    std::fs::write(
+        &entry_path,
+        r#"
+import m1;
+import m2;
+pub fn k(x: m2.Item) -> i32 { return 7i32; }
+pub fn f(x: m1.Item) -> i32 { return 7i32; }
+pub #spec f { ensures k(x) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+    )
+    .unwrap();
+    for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+        let rep = prove_path(&entry_path, &opts);
+        let p = rep
+            .proved
+            .as_ref()
+            .unwrap_or_else(|| panic!("multimod_adt/{tag} diags={:?}", rep.diagnostics));
+        assert_eq!(
+            p.policy_verdict(),
+            ProveVerdict::SpecError,
+            "m1.Item passed to m2.Item ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+            p.trust_ledger.obligations,
+            p.trust_ledger.failures
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. Positive controls: exact composite/generic/method/model matches MUST ALL `Proved`!
+    let proved_cases: &[(&str, &str)] = &[
+        (
+            "arr_exact_match",
+            r#"
+pub fn k(a: [i32; 2]) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "nested_arr_exact_match",
+            r#"
+pub fn k(a: [[i32; 2]; 3]) -> i32 { return 7i32; }
+pub fn f(a: [[i32; 2]; 3]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "list_lit_exact_match",
+            r#"
+pub fn k(a: [i32; 2]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([1, 2]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "list_lit_u8_in_range",
+            r#"
+pub fn k(a: [u8; 2]) -> i32 { return 7i32; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures k([255, 0]) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "arr_to_matching_slice",
+            r#"
+pub fn k(s: [i32]^) -> i32 { return 7i32; }
+pub fn f(a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "struct_exact_match",
+            r#"
+pub struct A { pub x: i32 }
+pub fn k(a: A) -> i32 { return 7i32; }
+pub fn f(a: A) -> i32 { return 7i32; }
+pub #spec f { ensures k(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "generic_pair_exact_match",
+            r#"
+pub struct Pair<T, U> { pub a: T, pub b: U }
+pub fn k(p: Pair<i32, i32>) -> i32 { return 7i32; }
+pub fn f(p: Pair<i32, i32>) -> i32 { return 7i32; }
+pub #spec f { ensures k(p) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "tuple_exact_match",
+            r#"
+pub fn k(t: (i32, i32)) -> i32 { return 7i32; }
+pub fn f(t: (i32, i32)) -> i32 { return 7i32; }
+pub #spec f { ensures k(t) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "error_union_exact_match",
+            r#"
+pub struct ErrA { pub code: i32 }
+pub fn k(r: i32!ErrA) -> i32 { return 7i32; }
+pub fn f(r: i32!ErrA) -> i32 { return 7i32; }
+pub #spec f { ensures k(r) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_exact_arr_match",
+            r#"
+pub struct S { pub v: i32 }
+impl S {
+    pub fn m(self^, a: [i32; 2]) -> i32 { return 7i32; }
+}
+pub fn f(s: S^, a: [i32; 2]) -> i32 { return 7i32; }
+pub #spec f { ensures s.m(a) == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "model_exact_arr_and_u8_to_math_int",
+            r#"
+pub #model fn m_arr(a: [i32; 2]) -> i32 { 7 }
+pub #model fn m_int(n: Int) -> Int { n + 1 }
+pub fn f(a: [i32; 2], x: u8) -> i32 { return 7i32; }
+pub #spec f { ensures m_arr(a) == 7 && m_int(x) == x + 1 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "lemma_exact_arr_and_pair",
+            r#"
+pub struct Pair<T, U> { pub a: T, pub b: U }
+pub fn use_pair(p: Pair<i32, i32>) -> i32 { return 7i32; }
+pub #model fn m_arr(a: [i32; 2]) -> i32 { 7 }
+pub #model fn m_pair(p: Pair<i32, i32>) -> i32 { 7 }
+#lemma ok_all(a: [i32; 2], p: Pair<i32, i32>) {
+    ensures m_arr(a) == 7 && m_pair(p) == 7
+    #proof { smt }
+}
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in proved_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r4_p0_2_ok_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("ok_{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "positive control {name} ({tag}) MUST Prove! obs={:?} failures={:?}",
                 p.trust_ledger.obligations,
                 p.trust_ledger.failures
             );

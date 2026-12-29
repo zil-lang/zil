@@ -152,11 +152,28 @@ pub enum LogicTy {
         len: u64,
     },
     Str,
-    Adt(String),
+    Adt {
+        name: String,
+        type_args: Vec<LogicTy>,
+    },
+    Tuple(Vec<LogicTy>),
+    ErrorUnion {
+        ok: Box<LogicTy>,
+        err: Box<LogicTy>,
+    },
+    FnPtr {
+        params: Vec<LogicTy>,
+        result: Box<LogicTy>,
+    },
+    Opaque(String),
     Unit,
     /// Only produced for genuinely untyped standalone free variables or unsupported IR types;
     /// NEVER silently accepted as compatible with `Bool`/`Int`/`Seq`/`Eq` in typed contexts!
     Unknown,
+}
+
+pub(crate) fn is_string_adt_name(name: &str) -> bool {
+    name == "String" || name.ends_with(".String") || name.ends_with("::String")
 }
 
 impl LogicTy {
@@ -166,7 +183,14 @@ impl LogicTy {
             LogicTy::Float(fw) => fw.smt_sort(),
             LogicTy::Seq(_) | LogicTy::Array { .. } => "(Seq Int)",
             LogicTy::Str => "String",
-            LogicTy::Int(_) | LogicTy::Adt(_) | LogicTy::Unit | LogicTy::Unknown => "Int",
+            LogicTy::Int(_)
+            | LogicTy::Adt { .. }
+            | LogicTy::Tuple(_)
+            | LogicTy::ErrorUnion { .. }
+            | LogicTy::FnPtr { .. }
+            | LogicTy::Opaque(_)
+            | LogicTy::Unit
+            | LogicTy::Unknown => "Int",
         }
     }
 
@@ -199,24 +223,261 @@ impl LogicTy {
             || (allow_unknown && matches!(self, LogicTy::Unknown))
     }
 
-    fn is_eq_compat(&self, other: &LogicTy, allow_unknown: bool) -> bool {
+    /// Strict recursive equality compatibility for composite elements, fields, and generic type args.
+    /// Rejects fixed-array length mismatches (`[i32; 2]` vs `[i32; 3]`), element width/type mismatches
+    /// (`[i32; 2]` vs `[bool; 2]`, `[i32; 2]` vs `[u8; 2]`), tuple mismatches, and distinct ADTs.
+    pub(crate) fn is_eq_compat_composite(&self, other: &LogicTy, allow_unknown: bool) -> bool {
         if allow_unknown && (matches!(self, LogicTy::Unknown) || matches!(other, LogicTy::Unknown))
         {
             return true;
         }
         match (self, other) {
             (LogicTy::Bool, LogicTy::Bool) => true,
-            (LogicTy::Int(_), LogicTy::Int(_)) => true,
+            (LogicTy::Int(a), LogicTy::Int(b)) => {
+                a == b || *a == IntWidth::MathInt || *b == IntWidth::MathInt
+            }
             (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
-            (LogicTy::Seq(_) | LogicTy::Array { .. }, LogicTy::Seq(_) | LogicTy::Array { .. }) => {
-                true
+            (LogicTy::Array { elem: a, len: la }, LogicTy::Array { elem: b, len: lb }) => {
+                la == lb
+                    && a.is_eq_compat_composite(
+                        b,
+                        allow_unknown
+                            || (*la == 0 && matches!(a.as_ref(), LogicTy::Unknown))
+                            || (*lb == 0 && matches!(b.as_ref(), LogicTy::Unknown)),
+                    )
+            }
+            (LogicTy::Array { elem: a, len: la }, LogicTy::Seq(b))
+            | (LogicTy::Seq(b), LogicTy::Array { elem: a, len: la }) => {
+                matches!(b.as_ref(), LogicTy::Unknown)
+                    || (*la == 0 && matches!(a.as_ref(), LogicTy::Unknown))
+                    || a.is_eq_compat_composite(b, allow_unknown)
+            }
+            (LogicTy::Seq(a), LogicTy::Seq(b)) => {
+                matches!(a.as_ref(), LogicTy::Unknown)
+                    || matches!(b.as_ref(), LogicTy::Unknown)
+                    || a.is_eq_compat_composite(b, allow_unknown)
+            }
+            (LogicTy::Tuple(as_), LogicTy::Tuple(bs)) => {
+                as_.len() == bs.len()
+                    && as_
+                        .iter()
+                        .zip(bs)
+                        .all(|(a, b)| a.is_eq_compat_composite(b, allow_unknown))
             }
             (LogicTy::Str, LogicTy::Str) => true,
+            (LogicTy::Str, LogicTy::Adt { name, type_args })
+            | (LogicTy::Adt { name, type_args }, LogicTy::Str) => {
+                type_args.is_empty() && is_string_adt_name(name)
+            }
             (LogicTy::Unit, LogicTy::Unit) => true,
-            (LogicTy::Adt(a), LogicTy::Adt(b)) => a == b,
-            // Opaque ADT values are represented as Int identities when compared to Int terms.
-            (LogicTy::Adt(_), LogicTy::Int(_)) | (LogicTy::Int(_), LogicTy::Adt(_)) => true,
+            (
+                LogicTy::Adt {
+                    name: na,
+                    type_args: aa,
+                },
+                LogicTy::Adt {
+                    name: nb,
+                    type_args: ab,
+                },
+            ) => {
+                na == nb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab)
+                        .all(|(a, b)| a.is_eq_compat_composite(b, allow_unknown))
+            }
+            (LogicTy::ErrorUnion { ok: oa, err: ea }, LogicTy::ErrorUnion { ok: ob, err: eb }) => {
+                oa.is_eq_compat_composite(ob, allow_unknown)
+                    && ea.is_eq_compat_composite(eb, allow_unknown)
+            }
+            (
+                LogicTy::FnPtr {
+                    params: pa,
+                    result: ra,
+                },
+                LogicTy::FnPtr {
+                    params: pb,
+                    result: rb,
+                },
+            ) => {
+                pa.len() == pb.len()
+                    && pa
+                        .iter()
+                        .zip(pb)
+                        .all(|(a, b)| a.is_eq_compat_composite(b, allow_unknown))
+                    && ra.is_eq_compat_composite(rb, allow_unknown)
+            }
+            (LogicTy::Opaque(a), LogicTy::Opaque(b)) => a == b,
             _ => false,
+        }
+    }
+
+    pub(crate) fn is_eq_compat(&self, other: &LogicTy, allow_unknown: bool) -> bool {
+        if allow_unknown && (matches!(self, LogicTy::Unknown) || matches!(other, LogicTy::Unknown))
+        {
+            return true;
+        }
+        match (self, other) {
+            (LogicTy::Int(_), LogicTy::Int(_)) => true,
+            // Opaque ADT values (e.g. unit enums / protocol states) may be compared to Int terms
+            // at top-level equality, but NEVER inside composites or typed call arguments.
+            (LogicTy::Adt { .. }, LogicTy::Int(_)) | (LogicTy::Int(_), LogicTy::Adt { .. }) => true,
+            _ => self.is_eq_compat_composite(other, allow_unknown),
+        }
+    }
+}
+
+/// Unifies two element types inside an array/list literal (`[e0, e1, ...]`).
+/// Rejects heterogeneous elements (e.g. `[1, true]`, `[a_i32, b_u8]`, `[[1, 2], [3, 4, 5]]`).
+pub(crate) fn unify_list_elem_tys(
+    a: &LogicTy,
+    b: &LogicTy,
+    allow_unknown: bool,
+) -> Result<LogicTy, String> {
+    if a == b {
+        return Ok(a.clone());
+    }
+    if matches!(a, LogicTy::Unknown) {
+        return if allow_unknown {
+            Ok(b.clone())
+        } else {
+            Err(format!(
+                "cannot unify unknown type with concrete element type `{b:?}`"
+            ))
+        };
+    }
+    if matches!(b, LogicTy::Unknown) {
+        return if allow_unknown {
+            Ok(a.clone())
+        } else {
+            Err(format!(
+                "cannot unify concrete element type `{a:?}` with unknown type"
+            ))
+        };
+    }
+    match (a, b) {
+        (LogicTy::Int(IntWidth::MathInt), LogicTy::Int(w))
+        | (LogicTy::Int(w), LogicTy::Int(IntWidth::MathInt)) => Ok(LogicTy::Int(*w)),
+        (LogicTy::Array { elem: ea, len: la }, LogicTy::Array { elem: eb, len: lb }) => {
+            if la != lb {
+                return Err(format!(
+                    "heterogeneous nested array literal lengths: {la} vs {lb}"
+                ));
+            }
+            let elem = unify_list_elem_tys(
+                ea,
+                eb,
+                allow_unknown
+                    || (*la == 0 && matches!(ea.as_ref(), LogicTy::Unknown))
+                    || (*lb == 0 && matches!(eb.as_ref(), LogicTy::Unknown)),
+            )?;
+            Ok(LogicTy::Array {
+                elem: Box::new(elem),
+                len: *la,
+            })
+        }
+        (LogicTy::Seq(ea), LogicTy::Seq(eb)) => {
+            let elem = unify_list_elem_tys(ea, eb, allow_unknown)?;
+            Ok(LogicTy::Seq(Box::new(elem)))
+        }
+        (LogicTy::Tuple(as_), LogicTy::Tuple(bs)) if as_.len() == bs.len() => {
+            let mut out = Vec::with_capacity(as_.len());
+            for (x, y) in as_.iter().zip(bs) {
+                out.push(unify_list_elem_tys(x, y, allow_unknown)?);
+            }
+            Ok(LogicTy::Tuple(out))
+        }
+        (LogicTy::Str, LogicTy::Adt { name, type_args })
+        | (LogicTy::Adt { name, type_args }, LogicTy::Str)
+            if type_args.is_empty() && is_string_adt_name(name) =>
+        {
+            Ok(LogicTy::Str)
+        }
+        _ => Err(format!(
+            "heterogeneous array/list literal element types: `{a:?}` vs `{b:?}`"
+        )),
+    }
+}
+
+fn infer_list_lit_elem_ty(xs: &[LogicExpr]) -> LogicTy {
+    let mut acc: Option<LogicTy> = None;
+    for x in xs {
+        let t = x.ty();
+        acc = Some(match acc {
+            None => t,
+            Some(prev) => unify_list_elem_tys(&prev, &t, true).unwrap_or(prev),
+        });
+    }
+    acc.unwrap_or(LogicTy::Unknown)
+}
+
+/// Unifies the types of `then` and `else` branches of an `if` expression across `expr.rs` and `kernel.rs`.
+pub(crate) fn unify_if_branch_tys(
+    tt: &LogicTy,
+    et: &LogicTy,
+    allow_unknown: bool,
+) -> Result<LogicTy, String> {
+    if allow_unknown && matches!(tt, LogicTy::Unknown) {
+        return Ok(et.clone());
+    }
+    if allow_unknown && matches!(et, LogicTy::Unknown) {
+        return Ok(tt.clone());
+    }
+    match (tt, et) {
+        (LogicTy::Array { elem: ea, len: la }, LogicTy::Array { elem: eb, len: lb }) => {
+            if la == lb {
+                let elem = if matches!(ea.as_ref(), LogicTy::Unknown) {
+                    (**eb).clone()
+                } else if matches!(eb.as_ref(), LogicTy::Unknown) {
+                    (**ea).clone()
+                } else {
+                    unify_list_elem_tys(ea, eb, allow_unknown)?
+                };
+                return Ok(LogicTy::Array {
+                    elem: Box::new(elem),
+                    len: *la,
+                });
+            }
+            // Empty list literal `[]` paired with a non-empty array literal `[x]` produces a `Seq`.
+            if *la == 0 && matches!(ea.as_ref(), LogicTy::Unknown) {
+                return Ok(LogicTy::Seq(eb.clone()));
+            }
+            if *lb == 0 && matches!(eb.as_ref(), LogicTy::Unknown) {
+                return Ok(LogicTy::Seq(ea.clone()));
+            }
+            Err(format!("`if` branch type mismatch: `{tt:?}` vs `{et:?}`"))
+        }
+        (LogicTy::Seq(ea), LogicTy::Array { elem: eb, len: lb })
+        | (LogicTy::Array { elem: eb, len: lb }, LogicTy::Seq(ea)) => {
+            let elem = if matches!(ea.as_ref(), LogicTy::Unknown) {
+                (**eb).clone()
+            } else if *lb == 0 && matches!(eb.as_ref(), LogicTy::Unknown) {
+                (**ea).clone()
+            } else {
+                unify_list_elem_tys(ea, eb, allow_unknown)?
+            };
+            Ok(LogicTy::Seq(Box::new(elem)))
+        }
+        (LogicTy::Seq(ea), LogicTy::Seq(eb)) => {
+            let elem = if matches!(ea.as_ref(), LogicTy::Unknown) {
+                (**eb).clone()
+            } else if matches!(eb.as_ref(), LogicTy::Unknown) {
+                (**ea).clone()
+            } else {
+                unify_list_elem_tys(ea, eb, allow_unknown)?
+            };
+            Ok(LogicTy::Seq(Box::new(elem)))
+        }
+        _ => {
+            if !tt.is_eq_compat(et, allow_unknown) {
+                return Err(format!("`if` branch type mismatch: `{tt:?}` vs `{et:?}`"));
+            }
+            if matches!(tt, LogicTy::Unknown) {
+                Ok(et.clone())
+            } else {
+                Ok(tt.clone())
+            }
         }
     }
 }
@@ -365,9 +626,11 @@ impl LogicExpr {
             LogicExpr::Str(_) => LogicTy::Str,
             LogicExpr::Old(inner) => inner.ty(),
             LogicExpr::Cast { target_ty, .. } => target_ty.clone(),
-            LogicExpr::EmptySeq | LogicExpr::ListLit(_) => {
-                LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))
-            }
+            LogicExpr::EmptySeq => LogicTy::Seq(Box::new(LogicTy::Unknown)),
+            LogicExpr::ListLit(xs) => LogicTy::Array {
+                elem: Box::new(infer_list_lit_elem_ty(xs)),
+                len: xs.len() as u64,
+            },
             LogicExpr::SeqSlice { base, .. } => match base.ty() {
                 LogicTy::Seq(elem) | LogicTy::Array { elem, .. } => LogicTy::Seq(elem),
                 _ => LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt))),
@@ -638,16 +901,178 @@ impl LogicExpr {
     }
 }
 
-/// Strictly resolves a surface formal type string against built-in types and module ADTs.
-/// Rejects any unknown/unlisted type (e.g., `UnlistedType`) — NEVER silently degrades to `Int`.
-pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, String> {
-    let mut t = ty.trim();
-    // Strip trailing borrow/scope annotations (`T^`, `T~`) if written on formal types.
-    while t.ends_with('^') || t.ends_with('~') {
-        t = t[..t.len() - 1].trim();
+fn strip_outer_delim(s: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != open || bytes[bytes.len() - 1] != close {
+        return None;
     }
-    if let Some((base, _)) = t.split_once('@') {
-        t = base.trim();
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    let mut angle = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => brack += 1,
+            b']' => brack = brack.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+        if idx + 1 < bytes.len() && paren == 0 && brack == 0 && angle == 0 {
+            return None;
+        }
+    }
+    if paren == 0 && brack == 0 && angle == 0 {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn find_top_level_char(s: &str, target: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    let mut angle = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if paren == 0 && brack == 0 && angle == 0 && b == target {
+            return Some(idx);
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => brack += 1,
+            b']' => brack = brack.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    let mut angle = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if paren == 0 && brack == 0 && angle == 0 && b == sep {
+            parts.push(s[start..idx].trim());
+            start = idx + 1;
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => brack += 1,
+            b']' => brack = brack.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn strip_top_level_borrow_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut paren = 0usize;
+    let mut brack = 0usize;
+    let mut angle = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if paren == 0 && brack == 0 && angle == 0 && (b == b'^' || b == b'~' || b == b'@') {
+            return s[..idx].trim();
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => brack += 1,
+            b']' => brack = brack.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            _ => {}
+        }
+    }
+    s.trim()
+}
+
+/// Strictly resolves a surface formal type string against built-in types, optional generic
+/// parameters / `Self`, and module ADTs. Rejects unknown/unlisted or ambiguous types — NEVER
+/// silently degrades to `Int`.
+pub(crate) fn resolve_formal_ty_with_generics(
+    ty: &str,
+    generics: &[String],
+    self_ty: Option<&str>,
+    ir: Option<&IrModule>,
+) -> Result<LogicTy, String> {
+    let raw = ty.trim();
+    if raw.is_empty() {
+        return Err("missing type annotation".to_owned());
+    }
+    // Error union `OkTy!ErrTy` at top level.
+    if let Some(bang_idx) = find_top_level_char(raw, b'!') {
+        let ok_s = raw[..bang_idx].trim();
+        let err_s = raw[bang_idx + 1..].trim();
+        if !ok_s.is_empty() && !err_s.is_empty() {
+            let ok = resolve_formal_ty_with_generics(ok_s, generics, self_ty, ir)?;
+            let err = resolve_formal_ty_with_generics(err_s, generics, self_ty, ir)?;
+            return Ok(LogicTy::ErrorUnion {
+                ok: Box::new(ok),
+                err: Box::new(err),
+            });
+        }
+    }
+    // Strip top-level trailing borrow/scope annotations (`T^`, `T~`, `T^a`, `T@s`).
+    let t = strip_top_level_borrow_suffix(raw);
+    if t.is_empty() {
+        return Err(format!("unknown formal type `{ty}`"));
+    }
+    // Option shorthand `T?` when `Option` ADT exists in IR (or canonical `Option<T>`).
+    if let Some(inner_opt) = t.strip_suffix('?') {
+        let inner_ty = resolve_formal_ty_with_generics(inner_opt, generics, self_ty, ir)?;
+        let opt_name = ir
+            .and_then(|ir_mod| {
+                (0..ir_mod.tys.adt_count())
+                    .map(|idx| ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32)))
+                    .find(|a| a.name == "Option" || callee_short_name(&a.name) == "Option")
+                    .map(|a| a.name.clone())
+            })
+            .unwrap_or_else(|| "Option".to_owned());
+        return Ok(LogicTy::Adt {
+            name: opt_name,
+            type_args: vec![inner_ty],
+        });
+    }
+    if t == "Self" {
+        if let Some(target) = self_ty {
+            if target == "Self" {
+                return Ok(LogicTy::Adt {
+                    name: "Self".to_owned(),
+                    type_args: Vec::new(),
+                });
+            }
+            return resolve_formal_ty_with_generics(target, generics, None, ir).or_else(|_| {
+                Ok(LogicTy::Adt {
+                    name: target.to_owned(),
+                    type_args: Vec::new(),
+                })
+            });
+        }
+        return Ok(LogicTy::Adt {
+            name: "Self".to_owned(),
+            type_args: Vec::new(),
+        });
+    }
+    if generics.iter().any(|g| g == t) {
+        return Ok(LogicTy::Adt {
+            name: t.to_owned(),
+            type_args: Vec::new(),
+        });
     }
     match t {
         "bool" | "Bool" => return Ok(LogicTy::Bool),
@@ -668,19 +1093,32 @@ pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, Str
         "()" | "unit" => return Ok(LogicTy::Unit),
         _ => {}
     }
-    if let Some(inner) = t.strip_prefix("Seq<").and_then(|s| s.strip_suffix('>')) {
-        let inner_ty = resolve_formal_ty(inner, ir)?;
-        return Ok(LogicTy::Seq(Box::new(inner_ty)));
+    // Tuple `(T1, T2, ...)` or parenthesized `(T)`.
+    if let Some(inner) = strip_outer_delim(t, b'(', b')') {
+        let trimmed_inner = inner.trim();
+        if trimmed_inner.is_empty() {
+            return Ok(LogicTy::Unit);
+        }
+        let parts = split_top_level(trimmed_inner, b',');
+        if parts.len() == 1 && !trimmed_inner.ends_with(',') {
+            return resolve_formal_ty_with_generics(parts[0], generics, self_ty, ir);
+        }
+        let mut elems = Vec::with_capacity(parts.len());
+        for p in parts {
+            if p.is_empty() {
+                continue;
+            }
+            elems.push(resolve_formal_ty_with_generics(p, generics, self_ty, ir)?);
+        }
+        return Ok(LogicTy::Tuple(elems));
     }
-    if let Some(inner) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-        let inner_ty = resolve_formal_ty(inner, ir)?;
-        return Ok(LogicTy::Seq(Box::new(inner_ty)));
-    }
-    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Some((elem_s, len_s)) = inner.rsplit_once(';') {
-            let elem_ty = resolve_formal_ty(elem_s, ir)?;
+    // Array `[T; N]` or slice `[T]`.
+    if let Some(inner) = strip_outer_delim(t, b'[', b']') {
+        if let Some(semi_idx) = find_top_level_char(inner, b';') {
+            let elem_s = inner[..semi_idx].trim();
+            let len_s = inner[semi_idx + 1..].trim();
+            let elem_ty = resolve_formal_ty_with_generics(elem_s, generics, self_ty, ir)?;
             let len = len_s
-                .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid array length `{len_s}` in formal type `{ty}`"))?;
             return Ok(LogicTy::Array {
@@ -688,25 +1126,133 @@ pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, Str
                 len,
             });
         }
-        let inner_ty = resolve_formal_ty(inner, ir)?;
+        let inner_ty = resolve_formal_ty_with_generics(inner, generics, self_ty, ir)?;
         return Ok(LogicTy::Seq(Box::new(inner_ty)));
     }
-    if let Some(ir_mod) = ir {
-        let short = t.rsplit(['.', ':']).next().unwrap_or(t);
-        for idx in 0..ir_mod.tys.adt_count() {
-            let adt = ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32));
-            let adt_short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
-            if adt.name == t || adt_short == short {
-                return Ok(LogicTy::Adt(adt.name.clone()));
+    // Generic application `Base<A, B, ...>` (including `Seq<T>`, `Vec<T>`, and generic ADTs).
+    if let Some(lt_idx) = find_top_level_char(t, b'<')
+        && t.ends_with('>')
+        && strip_outer_delim(&t[lt_idx..], b'<', b'>').is_some()
+    {
+        let base_name = t[..lt_idx].trim();
+        let arg_inner = &t[lt_idx + 1..t.len() - 1];
+        let raw_args = split_top_level(arg_inner, b',');
+        let mut type_args = Vec::new();
+        for a in raw_args {
+            let trimmed_a = a.trim();
+            if trimmed_a.is_empty() || trimmed_a.starts_with('@') {
+                // Skip region arguments (`@s`, `@a`).
+                continue;
             }
+            type_args.push(resolve_formal_ty_with_generics(
+                trimmed_a, generics, self_ty, ir,
+            )?);
         }
+        if matches!(base_name, "Seq" | "Vec") {
+            if type_args.len() != 1 {
+                return Err(format!(
+                    "`{base_name}` expects 1 type argument, got {} in `{ty}`",
+                    type_args.len()
+                ));
+            }
+            return Ok(LogicTy::Seq(Box::new(type_args.remove(0))));
+        }
+        if let Some(ir_mod) = ir {
+            let adt_def = resolve_ir_adt_name(ir_mod, base_name, ty)?;
+            if adt_def.type_params as usize != type_args.len() {
+                return Err(format!(
+                    "type `{}` expects {} type argument(s), got {} in `{ty}`",
+                    adt_def.name,
+                    adt_def.type_params,
+                    type_args.len()
+                ));
+            }
+            return Ok(LogicTy::Adt {
+                name: adt_def.name.clone(),
+                type_args,
+            });
+        }
+        return Err(format!("unknown formal type `{ty}`"));
+    }
+    if let Some(ir_mod) = ir {
+        let adt_def = resolve_ir_adt_name(ir_mod, t, ty)?;
+        if adt_def.type_params > 0 {
+            return Err(format!(
+                "generic type `{}` requires {} type argument(s) in `{ty}`",
+                adt_def.name, adt_def.type_params
+            ));
+        }
+        return Ok(LogicTy::Adt {
+            name: adt_def.name.clone(),
+            type_args: Vec::new(),
+        });
     }
     Err(format!("unknown formal type `{ty}`"))
 }
 
-/// Converts a Body-IR `TyId` to its exact `LogicTy`.
-pub(crate) fn logic_ty_from_ir(ir: &IrModule, mut ty: TyId) -> LogicTy {
-    for _ in 0..4 {
+fn resolve_ir_adt_name<'a>(
+    ir_mod: &'a IrModule,
+    name: &str,
+    full_ty: &str,
+) -> Result<&'a zil_ir::body::AdtDef, String> {
+    let exact: Vec<&zil_ir::body::AdtDef> = (0..ir_mod.tys.adt_count())
+        .map(|idx| ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32)))
+        .filter(|a| a.name == name)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(format!("ambiguous formal type `{full_ty}`"));
+    }
+    // If `name` is module-qualified (contains `.` or `::`), ONLY allow an exact suffix match
+    // on the full qualified path — NEVER fall back to stripping the module qualifier!
+    let is_qualified = name.contains('.') || name.contains("::");
+    let matches: Vec<&zil_ir::body::AdtDef> = if is_qualified {
+        let dot_suffix = format!(".{name}");
+        let colon_suffix = format!("::{name}");
+        (0..ir_mod.tys.adt_count())
+            .map(|idx| ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32)))
+            .filter(|a| a.name.ends_with(&dot_suffix) || a.name.ends_with(&colon_suffix))
+            .collect()
+    } else {
+        (0..ir_mod.tys.adt_count())
+            .map(|idx| ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32)))
+            .filter(|a| callee_short_name(&a.name) == name)
+            .collect()
+    };
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!("unknown formal type `{full_ty}`")),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|a| a.name.as_str()).collect();
+            Err(format!(
+                "ambiguous formal type `{full_ty}` matches multiple ADTs: {}",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Strictly resolves a surface formal type string against built-in types and module ADTs.
+/// Rejects any unknown/unlisted type (e.g., `UnlistedType`) — NEVER silently degrades to `Int`.
+pub fn resolve_formal_ty(ty: &str, ir: Option<&IrModule>) -> Result<LogicTy, String> {
+    resolve_formal_ty_with_generics(ty, &[], None, ir)
+}
+
+/// Converts a Body-IR `TyId` to its exact `LogicTy`, preserving arrays, slices/Vec, tuples,
+/// nominal ADTs with concrete generic type arguments, error unions, function pointers, and
+/// distinct opaque types.
+pub(crate) fn logic_ty_from_ir(ir: &IrModule, ty: TyId) -> LogicTy {
+    logic_ty_from_ir_with_subst(ir, ty, &[])
+}
+
+pub(crate) fn logic_ty_from_ir_with_subst(
+    ir: &IrModule,
+    mut ty: TyId,
+    subst: &[LogicTy],
+) -> LogicTy {
+    for _ in 0..8 {
         match ir.tys.get(ty) {
             Some(
                 TyKind::Ref { pointee, .. }
@@ -714,6 +1260,7 @@ pub(crate) fn logic_ty_from_ir(ir: &IrModule, mut ty: TyId) -> LogicTy {
                 | TyKind::RawPtr { pointee, .. },
             ) => ty = *pointee,
             Some(TyKind::Bool) => return LogicTy::Bool,
+            Some(TyKind::Never) => return LogicTy::Opaque("never".to_owned()),
             Some(TyKind::Int(ity)) => {
                 let w = match ity {
                     IntTy::U8 => IntWidth::U8,
@@ -738,18 +1285,134 @@ pub(crate) fn logic_ty_from_ir(ir: &IrModule, mut ty: TyId) -> LogicTy {
             }
             Some(TyKind::Array { element, length }) => {
                 return LogicTy::Array {
-                    elem: Box::new(logic_ty_from_ir(ir, *element)),
+                    elem: Box::new(logic_ty_from_ir_with_subst(ir, *element, subst)),
                     len: u64::from(*length),
                 };
             }
             Some(TyKind::Opaque(OpaqueTy::Vec { element }) | TyKind::Slice(element)) => {
-                return LogicTy::Seq(Box::new(logic_ty_from_ir(ir, *element)));
+                return LogicTy::Seq(Box::new(logic_ty_from_ir_with_subst(ir, *element, subst)));
             }
-            Some(TyKind::Adt { adt, .. }) => {
-                return LogicTy::Adt(ir.tys.adt(*adt).name.clone());
+            Some(TyKind::Adt { adt, args }) => {
+                let name = ir.tys.adt(*adt).name.clone();
+                let type_args = ir
+                    .tys
+                    .get_args(*args)
+                    .map(|ga| {
+                        ga.tys
+                            .iter()
+                            .map(|t| logic_ty_from_ir_with_subst(ir, *t, subst))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return LogicTy::Adt { name, type_args };
+            }
+            Some(TyKind::Tuple(elems)) => {
+                return LogicTy::Tuple(
+                    elems
+                        .iter()
+                        .map(|t| logic_ty_from_ir_with_subst(ir, *t, subst))
+                        .collect(),
+                );
+            }
+            Some(TyKind::ErrorUnion { ok, err }) => {
+                return LogicTy::ErrorUnion {
+                    ok: Box::new(logic_ty_from_ir_with_subst(ir, *ok, subst)),
+                    err: Box::new(logic_ty_from_ir_with_subst(ir, *err, subst)),
+                };
+            }
+            Some(TyKind::FnPtr { params, result }) => {
+                return LogicTy::FnPtr {
+                    params: params
+                        .iter()
+                        .map(|t| logic_ty_from_ir_with_subst(ir, *t, subst))
+                        .collect(),
+                    result: Box::new(logic_ty_from_ir_with_subst(ir, *result, subst)),
+                };
+            }
+            Some(TyKind::Closure { def, args }) => {
+                let arg_str: Vec<String> = ir
+                    .tys
+                    .get_args(*args)
+                    .map(|ga| {
+                        ga.tys
+                            .iter()
+                            .map(|t| format!("{:?}", logic_ty_from_ir_with_subst(ir, *t, subst)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return LogicTy::Opaque(format!("closure:{}:[{}]", def.0, arg_str.join(",")));
+            }
+            Some(TyKind::Dyn { def, .. }) => {
+                return LogicTy::Opaque(format!("dyn:{}", def.0));
+            }
+            Some(TyKind::BoxDyn { def, context, .. }) => {
+                let ctx_s = context
+                    .map(|c| format!("{:?}", logic_ty_from_ir_with_subst(ir, c, subst)))
+                    .unwrap_or_default();
+                return LogicTy::Opaque(format!("box_dyn:{}:{ctx_s}", def.0));
+            }
+            Some(TyKind::Param(idx)) => {
+                if let Some(sub) = subst.get(*idx as usize) {
+                    return sub.clone();
+                }
+                return LogicTy::Opaque(format!("param:{idx}"));
+            }
+            Some(TyKind::Opaque(op)) => {
+                let desc = match op {
+                    OpaqueTy::Mutex { payload } => format!(
+                        "Mutex<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *payload, subst)
+                    ),
+                    OpaqueTy::MutexGuard { payload, .. } => format!(
+                        "MutexGuard<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *payload, subst)
+                    ),
+                    OpaqueTy::ForeignHandle => "ForeignHandle".to_owned(),
+                    OpaqueTy::CWideString => "CWideString".to_owned(),
+                    OpaqueTy::CVoid => "CVoid".to_owned(),
+                    OpaqueTy::ForeignCallback { params, result } => {
+                        let ps: Vec<String> = params
+                            .iter()
+                            .map(|t| format!("{:?}", logic_ty_from_ir_with_subst(ir, *t, subst)))
+                            .collect();
+                        let r = logic_ty_from_ir_with_subst(ir, *result, subst);
+                        format!("ForeignCallback({})->{:?}", ps.join(","), r)
+                    }
+                    OpaqueTy::SyncCell(k) => format!("SyncCell<{k:?}>"),
+                    OpaqueTy::ScopeArena { addr } => format!("ScopeArena<{addr:?}>"),
+                    OpaqueTy::Pool { element } => format!(
+                        "Pool<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *element, subst)
+                    ),
+                    OpaqueTy::PoolKey { .. } => "PoolKey".to_owned(),
+                    OpaqueTy::Cell { inner } => {
+                        format!("Cell<{:?}>", logic_ty_from_ir_with_subst(ir, *inner, subst))
+                    }
+                    OpaqueTy::Vec { element } => {
+                        return LogicTy::Seq(Box::new(logic_ty_from_ir_with_subst(
+                            ir, *element, subst,
+                        )));
+                    }
+                    OpaqueTy::VecIntoIter { element } => format!(
+                        "VecIntoIter<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *element, subst)
+                    ),
+                    OpaqueTy::AsyncTaskScope { .. } => "AsyncTaskScope".to_owned(),
+                    OpaqueTy::AsyncTask { result, .. } => format!(
+                        "AsyncTask<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *result, subst)
+                    ),
+                    OpaqueTy::AsyncTaskGroup => "AsyncTaskGroup".to_owned(),
+                    OpaqueTy::AsyncTaskReservation { result, .. } => format!(
+                        "AsyncTaskReservation<{:?}>",
+                        logic_ty_from_ir_with_subst(ir, *result, subst)
+                    ),
+                    OpaqueTy::SerialExec => "SerialExec".to_owned(),
+                };
+                return LogicTy::Opaque(desc);
             }
             Some(TyKind::Unit) => return LogicTy::Unit,
-            _ => return LogicTy::Unknown,
+            None => return LogicTy::Unknown,
         }
     }
     LogicTy::Unknown
@@ -914,13 +1577,28 @@ pub(crate) fn field_name_for_adt_idx(ir: &IrModule, ty: TyId, fi: FieldIdx) -> O
         .map(|f| f.name.clone())
 }
 
-pub(crate) fn field_ty_for_adt_idx(ir: &IrModule, ty: TyId, fi: FieldIdx) -> Option<TyId> {
-    let adt_id = peel_adt_id(&ir.tys, ty)?;
-    let adt = ir.tys.adt(adt_id);
-    adt.variants
-        .first()
-        .and_then(|v| v.fields.get(fi.0 as usize))
-        .map(|f| f.ty)
+pub(crate) fn field_ty_for_adt_idx(ir: &IrModule, mut ty: TyId, fi: FieldIdx) -> Option<TyId> {
+    for _ in 0..8 {
+        match ir.tys.get(ty) {
+            Some(
+                TyKind::Ref { pointee, .. }
+                | TyKind::ScopePtr { pointee, .. }
+                | TyKind::RawPtr { pointee, .. },
+            ) => ty = *pointee,
+            Some(TyKind::Adt { adt, args }) => {
+                let f_ty = ir
+                    .tys
+                    .adt(*adt)
+                    .variants
+                    .first()
+                    .and_then(|v| v.fields.get(fi.0 as usize))
+                    .map(|f| f.ty)?;
+                return Some(ir.tys.subst_lookup(f_ty, *args).unwrap_or(f_ty));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub(crate) fn param_local_by_name(func: &Function, name: &str) -> Option<Local> {
@@ -1301,13 +1979,20 @@ impl<'a> FormalEvalCtx<'a> {
             FormalExpr::EmptySeq => Ok(LogicExpr::EmptySeq),
             FormalExpr::ListLit(xs) => {
                 let mut items = Vec::with_capacity(xs.len());
-                for x in xs {
-                    items.push(self.lower_inner_with_models(
-                        x,
-                        use_entry,
-                        models,
-                        visiting_models,
-                    )?);
+                let mut elem_ty: Option<LogicTy> = None;
+                for (i, x) in xs.iter().enumerate() {
+                    let lowered =
+                        self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
+                    let t = lowered.ty();
+                    elem_ty = Some(match elem_ty {
+                        None => t,
+                        Some(prev) => unify_list_elem_tys(&prev, &t, allow_unk).map_err(|msg| {
+                            ExprError::NameOrType(format!(
+                                "type mismatch in array/list literal at element #{i}: {msg}"
+                            ))
+                        })?,
+                    });
+                    items.push(lowered);
                 }
                 Ok(LogicExpr::ListLit(items))
             }
@@ -1480,7 +2165,7 @@ impl<'a> FormalEvalCtx<'a> {
                     || self.smt_mentions_bound_qvar(&b)
                 {
                     // Validate unknown fields on quantified ADT first for clear diagnostics.
-                    if let LogicTy::Adt(adt_name) = base_logic.ty()
+                    if let LogicTy::Adt { name: adt_name, .. } = base_logic.ty()
                         && let Some(ir) = self.ir
                     {
                         let exists = (0..ir.tys.adt_count())
@@ -1500,7 +2185,10 @@ impl<'a> FormalEvalCtx<'a> {
                         "field projection `.{name}` on quantifier-bound expression `{b}` is not yet supported"
                     )));
                 }
-                let field_ty = if let LogicTy::Adt(adt_name) = base_logic.ty()
+                let field_ty = if let LogicTy::Adt {
+                    name: adt_name,
+                    type_args,
+                } = base_logic.ty()
                     && let Some(ir) = self.ir
                 {
                     if let Some(f) = (0..ir.tys.adt_count())
@@ -1509,7 +2197,7 @@ impl<'a> FormalEvalCtx<'a> {
                         .and_then(|a| a.variants.first())
                         .and_then(|v| v.fields.iter().find(|f| f.name == *name))
                     {
-                        logic_ty_from_ir(ir, f.ty)
+                        logic_ty_from_ir_with_subst(ir, f.ty, &type_args)
                     } else {
                         return Err(ExprError::NameOrType(format!(
                             "unknown field `{name}` on `{adt_name}` in formal expression"
@@ -1673,7 +2361,26 @@ impl<'a> FormalEvalCtx<'a> {
                                 "type mismatch in `++`: `{lt:?}` vs `{rt:?}`"
                             )));
                         }
-                        LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))
+                        let l_elem = match &lt {
+                            LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
+                            _ => LogicTy::Unknown,
+                        };
+                        let r_elem = match &rt {
+                            LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
+                            _ => LogicTy::Unknown,
+                        };
+                        let elem = if matches!(l_elem, LogicTy::Unknown) {
+                            r_elem
+                        } else if matches!(r_elem, LogicTy::Unknown) {
+                            l_elem
+                        } else {
+                            unify_list_elem_tys(&l_elem, &r_elem, allow_unk).map_err(|msg| {
+                                ExprError::NameOrType(format!(
+                                    "type mismatch in `++` elements: {msg}"
+                                ))
+                            })?
+                        };
+                        LogicTy::Seq(Box::new(elem))
                     }
                     FormalBinOp::Eq | FormalBinOp::Ne => {
                         if !lt.is_eq_compat(&rt, allow_unk) {
@@ -1707,18 +2414,8 @@ impl<'a> FormalEvalCtx<'a> {
                     self.lower_inner_with_models(then_br, use_entry, models, visiting_models)?;
                 let e =
                     self.lower_inner_with_models(else_br, use_entry, models, visiting_models)?;
-                if !t.ty().is_eq_compat(&e.ty(), allow_unk) {
-                    return Err(ExprError::NameOrType(format!(
-                        "type mismatch between `if` branches: `{:?}` vs `{:?}`",
-                        t.ty(),
-                        e.ty()
-                    )));
-                }
-                let ty = if matches!(t.ty(), LogicTy::Unknown) {
-                    e.ty()
-                } else {
-                    t.ty()
-                };
+                let ty = unify_if_branch_tys(&t.ty(), &e.ty(), allow_unk)
+                    .map_err(ExprError::NameOrType)?;
                 Ok(LogicExpr::If {
                     cond: Box::new(c),
                     then_br: Box::new(t),
@@ -2034,11 +2731,17 @@ impl<'a> FormalEvalCtx<'a> {
         let exact: Vec<&ModelFnDecl> = models.iter().filter(|m| m.name == callee).collect();
         let candidates: Vec<&ModelFnDecl> = if !exact.is_empty() {
             exact
-        } else {
-            let short = callee_short_name(callee);
+        } else if !callee.contains('.') && !callee.contains("::") {
             models
                 .iter()
-                .filter(|m| callee_short_name(&m.name) == short)
+                .filter(|m| callee_short_name(&m.name) == callee)
+                .collect()
+        } else {
+            let dot_suffix = format!(".{callee}");
+            let colon_suffix = format!("::{callee}");
+            models
+                .iter()
+                .filter(|m| m.name.ends_with(&dot_suffix) || m.name.ends_with(&colon_suffix))
                 .collect()
         };
         if candidates.len() != 1 {
@@ -2062,7 +2765,7 @@ impl<'a> FormalEvalCtx<'a> {
                 args.len()
             )));
         }
-        let allow_unk = self.allow_unknown_ty();
+        let allow_unk = self.allow_standalone_idents;
         let pw = self.cur.pointer_width;
         let mut lowered_args = Vec::with_capacity(args.len());
         let mut param_tys = Vec::with_capacity(args.len());
@@ -2070,21 +2773,20 @@ impl<'a> FormalEvalCtx<'a> {
         for (i, (a, (_, pty_str))) in args.iter().zip(model.params.iter()).enumerate() {
             let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
             let param_ty = resolve_formal_ty(pty_str, self.ir).map_err(ExprError::NameOrType)?;
-            if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
-                return Err(ExprError::NameOrType(format!(
-                    "type mismatch in call to `#model fn {}` argument #{i}: expected `{param_ty:?}`, got `{:?}`",
-                    model.name,
-                    arg_logic.ty()
-                )));
-            }
-            if let LogicTy::Int(w) = param_ty
-                && w.is_machine()
-            {
-                let arg_smt = arg_logic.emit_smt_for_width(pw);
-                if let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw) {
-                    guard_parts.push(rg);
-                }
-            }
+            check_logic_call_arg_and_guards(
+                &arg_logic,
+                &param_ty,
+                allow_unk,
+                true,
+                pw,
+                &mut guard_parts,
+            )
+            .map_err(|detail| {
+                ExprError::NameOrType(format!(
+                    "type mismatch in call to `#model fn {}` argument #{i}: {detail}",
+                    model.name
+                ))
+            })?;
             lowered_args.push(arg_logic);
             param_tys.push(param_ty);
         }
@@ -2142,21 +2844,20 @@ impl<'a> FormalEvalCtx<'a> {
         let body_logic = body_res?;
         if let Some(rt) = &model.return_ty {
             let ret_ty = resolve_formal_ty(rt, self.ir).map_err(ExprError::NameOrType)?;
-            if !is_call_arg_ty_compat(&body_logic.ty(), &ret_ty, false) {
-                return Err(ExprError::NameOrType(format!(
-                    "type mismatch in `#model fn {}` return value: declared `{ret_ty:?}`, body has `{:?}`",
-                    model.name,
-                    body_logic.ty()
-                )));
-            }
-            if let LogicTy::Int(w) = ret_ty
-                && w.is_machine()
-            {
-                let body_smt = body_logic.emit_smt_for_width(pw);
-                if let Some(rg) = mk_range_guard_for_int_width(&body_smt, body_logic.ty(), w, pw) {
-                    guard_parts.push(rg);
-                }
-            }
+            check_logic_call_arg_and_guards(
+                &body_logic,
+                &ret_ty,
+                false,
+                true,
+                pw,
+                &mut guard_parts,
+            )
+            .map_err(|detail| {
+                ExprError::NameOrType(format!(
+                    "type mismatch in `#model fn {}` return value: {detail}",
+                    model.name
+                ))
+            })?;
         }
         let guard = conjoin_logic_exprs(guard_parts);
         Ok(Some(LogicExpr::InlinedCall {
@@ -2178,53 +2879,115 @@ impl<'a> FormalEvalCtx<'a> {
         let Some(ir) = self.ir else {
             return Ok(None);
         };
-        let env = if use_entry { self.entry } else { self.cur };
-        let recv_name = match receiver {
-            FormalExpr::Ident(n) => n.as_str(),
-            FormalExpr::Deref(inner) => match inner.as_ref() {
-                FormalExpr::Ident(n) => n.as_str(),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
-        if self.bound_vars.contains_key(recv_name) {
-            return Ok(None);
+        let mut recv_expr = receiver;
+        let mut recv_use_entry = use_entry;
+        loop {
+            match recv_expr {
+                FormalExpr::Deref(inner) => recv_expr = inner,
+                FormalExpr::Old(inner) => {
+                    recv_use_entry = true;
+                    recv_expr = inner;
+                }
+                _ => break,
+            }
         }
-        let Some(&recv_loc) = env.name_to_local.get(recv_name) else {
+        let recv_env = if recv_use_entry { self.entry } else { self.cur };
+        let mut live_root_loc: Option<Local> = None;
+        let recv_ty = if let FormalExpr::Ident(recv_name) = recv_expr
+            && !self.bound_vars.contains_key(recv_name)
+            && let Some(&recv_loc) = recv_env.name_to_local.get(recv_name)
+        {
+            let root = recv_env
+                .ref_alias
+                .get(&recv_loc)
+                .map(|(r, _)| *r)
+                .unwrap_or(recv_loc);
+            if recv_env.local_adt.contains_key(&root) {
+                live_root_loc = Some(root);
+            }
+            self.local_logic_ty(root)
+        } else {
+            self.lower_inner_with_models(receiver, use_entry, models, visiting_models)?
+                .ty()
+        };
+        let LogicTy::Adt { name: adt_name, .. } = &recv_ty else {
             return Ok(None);
         };
-        let root_loc = env
-            .ref_alias
-            .get(&recv_loc)
-            .map(|(r, _)| *r)
-            .unwrap_or(recv_loc);
-        let Some(&adt_id) = env.local_adt.get(&root_loc) else {
-            return Ok(None);
+        let exact_dot = format!("{adt_name}.{method}");
+        let exact_colon = format!("{adt_name}::{method}");
+        let exact: Vec<&Function> = ir
+            .functions
+            .iter()
+            .filter(|f| f.name == exact_dot || f.name == exact_colon)
+            .collect();
+        let candidates: Vec<&Function> = if !exact.is_empty() {
+            exact
+        } else {
+            let dot_suffix = format!(".{adt_name}.{method}");
+            let colon_suffix = format!(".{adt_name}::{method}");
+            let suffixed: Vec<&Function> = ir
+                .functions
+                .iter()
+                .filter(|f| f.name.ends_with(&dot_suffix) || f.name.ends_with(&colon_suffix))
+                .collect();
+            if !suffixed.is_empty() {
+                suffixed
+            } else {
+                // Fallback to short ADT name ONLY when the method's `self` parameter actually
+                // has the exact same qualified ADT name (`adt_name`)!
+                let adt_short = callee_short_name(adt_name);
+                ir.functions
+                    .iter()
+                    .filter(|f| {
+                        let segs: Vec<&str> =
+                            f.name.split(['.', ':']).filter(|s| !s.is_empty()).collect();
+                        let name_matches = segs.len() >= 2
+                            && segs[segs.len() - 1] == method
+                            && (segs[segs.len() - 2] == adt_short
+                                || segs[segs.len() - 2] == adt_name);
+                        if !name_matches {
+                            return false;
+                        }
+                        let self_ty_id = f
+                            .sig
+                            .params
+                            .first()
+                            .copied()
+                            .or_else(|| f.body.locals.first().map(|l| l.ty));
+                        match self_ty_id.map(|tid| logic_ty_from_ir(ir, tid)) {
+                            Some(LogicTy::Adt { name: self_adt, .. }) => self_adt == *adt_name,
+                            _ => false,
+                        }
+                    })
+                    .collect()
+            }
         };
-        let adt_name = &ir.tys.adt(adt_id).name;
-        let adt_short = adt_name.rsplit(['.', ':']).next().unwrap_or(adt_name);
-        let matches_fn = |f: &Function| {
-            let segs: Vec<&str> = f.name.split(['.', ':']).filter(|s| !s.is_empty()).collect();
-            segs.len() >= 2
-                && segs[segs.len() - 1] == method
-                && (segs[segs.len() - 2] == adt_short || segs[segs.len() - 2] == adt_name)
-        };
-        let candidates: Vec<&Function> = ir.functions.iter().filter(|f| matches_fn(f)).collect();
         if candidates.len() != 1 {
             return Ok(None);
         }
         let callee_fn = candidates[0];
         let expected_non_self = (callee_fn.body.param_count as usize).saturating_sub(1);
         if callee_fn.body.param_count as usize != args.len() + 1 {
-            if self.allow_uninterpreted_calls {
-                return Ok(None);
-            }
             return Err(ExprError::NameOrType(format!(
-                "arity mismatch in method call `.{method}(...)` on `{adt_short}`: expected {expected_non_self} argument(s), got {}",
+                "arity mismatch in method call `.{method}(...)` on `{adt_name}`: expected {expected_non_self} argument(s), got {}",
                 args.len()
             )));
         }
-        let allow_unk = self.allow_unknown_ty();
+        let allow_unk = self.allow_standalone_idents;
+        if let Some(self_ty_id) = callee_fn
+            .sig
+            .params
+            .first()
+            .copied()
+            .or_else(|| callee_fn.body.locals.first().map(|l| l.ty))
+        {
+            let self_param_ty = logic_ty_from_ir(ir, self_ty_id);
+            if !is_call_arg_ty_compat(&recv_ty, &self_param_ty, allow_unk, false) {
+                return Err(ExprError::NameOrType(format!(
+                    "type mismatch in method call `.{method}(...)` receiver: expected `{self_param_ty:?}`, got `{recv_ty:?}`"
+                )));
+            }
+        }
         let pw = self.cur.pointer_width;
         let mut lowered_args = Vec::with_capacity(args.len());
         let mut arg_smts = Vec::with_capacity(args.len());
@@ -2240,30 +3003,37 @@ impl<'a> FormalEvalCtx<'a> {
                 .or_else(|| callee_fn.body.locals.get(param_idx).map(|l| l.ty))
             {
                 let param_ty = logic_ty_from_ir(ir, param_ty_id);
-                if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
-                    if self.allow_uninterpreted_calls {
-                        return Ok(None);
-                    }
-                    return Err(ExprError::NameOrType(format!(
-                        "type mismatch in method call `.{method}(...)` argument #{idx}: expected `{param_ty:?}`, got `{:?}`",
-                        arg_logic.ty()
-                    )));
-                }
-                let arg_smt = arg_logic.emit_smt_for_width(pw);
-                if let LogicTy::Int(w) = param_ty
-                    && w.is_machine()
-                    && let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw)
-                {
-                    guard_parts.push(rg);
-                }
-                arg_smts.push(arg_smt);
+                check_logic_call_arg_and_guards(
+                    &arg_logic,
+                    &param_ty,
+                    allow_unk,
+                    false,
+                    pw,
+                    &mut guard_parts,
+                )
+                .map_err(|detail| {
+                    ExprError::NameOrType(format!(
+                        "type mismatch in method call `.{method}(...)` argument #{idx}: {detail}"
+                    ))
+                })?;
+                arg_smts.push(arg_logic.emit_smt_for_width(pw));
             } else {
                 arg_smts.push(arg_logic.emit_smt_for_width(pw));
             }
             lowered_args.push(arg_logic);
         }
+        let Some(root_loc) = live_root_loc else {
+            return Ok(None);
+        };
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        match inline_pure_method_guarded(ir, callee_fn, env, root_loc, &arg_smts, self.declared) {
+        match inline_pure_method_guarded(
+            ir,
+            callee_fn,
+            recv_env,
+            root_loc,
+            &arg_smts,
+            self.declared,
+        ) {
             Ok(inlined) => {
                 if inlined.normal_guard_smt == "false" {
                     guard_parts.push(LogicExpr::Bool(false));
@@ -2302,32 +3072,34 @@ impl<'a> FormalEvalCtx<'a> {
         models: &[ModelFnDecl],
         visiting_models: &mut BTreeSet<String>,
     ) -> Result<Option<LogicExpr>, ExprError> {
-        let candidates: Vec<&Function> = ir
-            .functions
-            .iter()
-            .filter(|f| {
-                f.name == callee
-                    || f.name
-                        .split(['.', ':'])
-                        .next_back()
-                        .is_some_and(|s| s == callee)
-            })
-            .collect();
+        let exact: Vec<&Function> = ir.functions.iter().filter(|f| f.name == callee).collect();
+        let candidates: Vec<&Function> = if !exact.is_empty() {
+            exact
+        } else if !callee.contains('.') && !callee.contains("::") {
+            ir.functions
+                .iter()
+                .filter(|f| callee_short_name(&f.name) == callee)
+                .collect()
+        } else {
+            let dot_suffix = format!(".{callee}");
+            let colon_suffix = format!("::{callee}");
+            ir.functions
+                .iter()
+                .filter(|f| f.name.ends_with(&dot_suffix) || f.name.ends_with(&colon_suffix))
+                .collect()
+        };
         if candidates.len() != 1 {
             return Ok(None);
         }
         let callee_fn = candidates[0];
         if callee_fn.body.param_count as usize != args.len() {
-            if self.allow_uninterpreted_calls {
-                return Ok(None);
-            }
             return Err(ExprError::NameOrType(format!(
                 "arity mismatch in call to `{callee}`: expected {} argument(s), got {}",
                 callee_fn.body.param_count,
                 args.len()
             )));
         }
-        let allow_unk = self.allow_unknown_ty();
+        let allow_unk = self.allow_standalone_idents;
         let pw = self.cur.pointer_width;
         let mut lowered_args = Vec::with_capacity(args.len());
         let mut arg_smts = Vec::with_capacity(args.len());
@@ -2342,23 +3114,20 @@ impl<'a> FormalEvalCtx<'a> {
                 .or_else(|| callee_fn.body.locals.get(idx).map(|l| l.ty))
             {
                 let param_ty = logic_ty_from_ir(ir, param_ty_id);
-                if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
-                    if self.allow_uninterpreted_calls {
-                        return Ok(None);
-                    }
-                    return Err(ExprError::NameOrType(format!(
-                        "type mismatch in call to `{callee}` argument #{idx}: expected `{param_ty:?}`, got `{:?}`",
-                        arg_logic.ty()
-                    )));
-                }
-                let arg_smt = arg_logic.emit_smt_for_width(pw);
-                if let LogicTy::Int(w) = param_ty
-                    && w.is_machine()
-                    && let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw)
-                {
-                    guard_parts.push(rg);
-                }
-                arg_smts.push(arg_smt);
+                check_logic_call_arg_and_guards(
+                    &arg_logic,
+                    &param_ty,
+                    allow_unk,
+                    false,
+                    pw,
+                    &mut guard_parts,
+                )
+                .map_err(|detail| {
+                    ExprError::NameOrType(format!(
+                        "type mismatch in call to `{callee}` argument #{idx}: {detail}"
+                    ))
+                })?;
+                arg_smts.push(arg_logic.emit_smt_for_width(pw));
             } else {
                 arg_smts.push(arg_logic.emit_smt_for_width(pw));
             }
@@ -2396,28 +3165,230 @@ impl<'a> FormalEvalCtx<'a> {
     }
 }
 
-fn callee_short_name(name: &str) -> &str {
+pub(crate) fn callee_short_name(name: &str) -> &str {
     let after_dot = name.rsplit('.').next().unwrap_or(name);
     after_dot.rsplit("::").next().unwrap_or(after_dot)
 }
 
-fn is_call_arg_ty_compat(arg_ty: &LogicTy, param_ty: &LogicTy, allow_unknown: bool) -> bool {
+/// Strict recursive compatibility for composite elements, tuple slots, generic type arguments,
+/// error union payloads, and function pointer signatures:
+/// - Fixed-size arrays `[T; N]` require EXACT length equality (`la == lb`) AND recursive element match.
+/// - Dynamic slices/Seq `[T]` / `Vec<T>` / `Seq<T>` NEVER coerce to fixed-size arrays `[T; N]`.
+/// - Fixed-size arrays `[T; N]` coerce to `[T]` / `Seq<T>` ONLY IF element types match recursively.
+/// - Machine integer widths inside composites MUST match EXACTLY (`[i32; 2]` != `[u8; 2]` != `[i64; 2]`),
+///   except untyped mathematical integer literals (`MathInt`, guarded elementwise) or embedding into
+///   mathematical `Int` on `#model` parameters.
+/// - Nominal ADTs compare FULL qualified identity (`na == nb`, NEVER short name!) AND recursive `type_args`.
+pub(crate) fn is_exact_composite_ty_compat(
+    arg_ty: &LogicTy,
+    param_ty: &LogicTy,
+    allow_unknown: bool,
+    allow_math_int_lit_to_machine: bool,
+    is_model_call: bool,
+) -> bool {
     if allow_unknown && (matches!(arg_ty, LogicTy::Unknown) || matches!(param_ty, LogicTy::Unknown))
     {
         return true;
     }
     match (arg_ty, param_ty) {
         (LogicTy::Bool, LogicTy::Bool) => true,
-        (LogicTy::Int(_), LogicTy::Int(_)) => true,
-        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
-        (LogicTy::Seq(_) | LogicTy::Array { .. }, LogicTy::Seq(_) | LogicTy::Array { .. }) => true,
-        (LogicTy::Str, LogicTy::Str) => true,
-        (LogicTy::Unit, LogicTy::Unit) => true,
-        (LogicTy::Adt(a), LogicTy::Adt(b)) => {
-            a == b || callee_short_name(a) == callee_short_name(b)
+        (LogicTy::Int(a), LogicTy::Int(b)) => {
+            a == b
+                || (is_model_call && *b == IntWidth::MathInt)
+                || (allow_math_int_lit_to_machine && *a == IntWidth::MathInt && b.is_machine())
         }
+        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
+        (LogicTy::Array { elem: a, len: la }, LogicTy::Array { elem: b, len: lb }) => {
+            la == lb
+                && is_exact_composite_ty_compat(
+                    a,
+                    b,
+                    allow_unknown || (*la == 0 && matches!(a.as_ref(), LogicTy::Unknown)),
+                    allow_math_int_lit_to_machine,
+                    is_model_call,
+                )
+        }
+        (LogicTy::Array { elem: a, len: la }, LogicTy::Seq(b)) => is_exact_composite_ty_compat(
+            a,
+            b,
+            allow_unknown || (*la == 0 && matches!(a.as_ref(), LogicTy::Unknown)),
+            allow_math_int_lit_to_machine,
+            is_model_call,
+        ),
+        // Dynamic slice/Seq/Vec MUST NEVER coerce to a fixed-size array `[T; N]`.
+        (LogicTy::Seq(_), LogicTy::Array { .. }) => false,
+        (LogicTy::Seq(a), LogicTy::Seq(b)) => {
+            matches!(a.as_ref(), LogicTy::Unknown)
+                || (allow_unknown && matches!(b.as_ref(), LogicTy::Unknown))
+                || is_exact_composite_ty_compat(
+                    a,
+                    b,
+                    allow_unknown,
+                    allow_math_int_lit_to_machine,
+                    is_model_call,
+                )
+        }
+        (LogicTy::Tuple(as_), LogicTy::Tuple(bs)) => {
+            as_.len() == bs.len()
+                && as_.iter().zip(bs).all(|(a, b)| {
+                    is_exact_composite_ty_compat(
+                        a,
+                        b,
+                        allow_unknown,
+                        allow_math_int_lit_to_machine,
+                        is_model_call,
+                    )
+                })
+        }
+        (LogicTy::Str, LogicTy::Str) => true,
+        (LogicTy::Str, LogicTy::Adt { name, type_args })
+        | (LogicTy::Adt { name, type_args }, LogicTy::Str) => {
+            type_args.is_empty() && is_string_adt_name(name)
+        }
+        (LogicTy::Unit, LogicTy::Unit) => true,
+        (
+            LogicTy::Adt {
+                name: na,
+                type_args: aa,
+            },
+            LogicTy::Adt {
+                name: nb,
+                type_args: ab,
+            },
+        ) => {
+            na == nb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab).all(|(a, b)| {
+                    is_exact_composite_ty_compat(a, b, allow_unknown, false, is_model_call)
+                })
+        }
+        (LogicTy::ErrorUnion { ok: oa, err: ea }, LogicTy::ErrorUnion { ok: ob, err: eb }) => {
+            is_exact_composite_ty_compat(
+                oa,
+                ob,
+                allow_unknown,
+                allow_math_int_lit_to_machine,
+                is_model_call,
+            ) && is_exact_composite_ty_compat(
+                ea,
+                eb,
+                allow_unknown,
+                allow_math_int_lit_to_machine,
+                is_model_call,
+            )
+        }
+        (
+            LogicTy::FnPtr {
+                params: pa,
+                result: ra,
+            },
+            LogicTy::FnPtr {
+                params: pb,
+                result: rb,
+            },
+        ) => {
+            pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(a, b)| {
+                    is_exact_composite_ty_compat(a, b, allow_unknown, false, is_model_call)
+                })
+                && is_exact_composite_ty_compat(ra, rb, allow_unknown, false, is_model_call)
+        }
+        (LogicTy::Opaque(a), LogicTy::Opaque(b)) => a == b,
         _ => false,
     }
+}
+
+/// Unified, strict, recursive, fail-closed call argument type compatibility checker used across
+/// `#spec` free-function calls, method calls, `#model` calls, `#lemma` kernel checks, and Lean export.
+pub(crate) fn is_call_arg_ty_compat(
+    arg_ty: &LogicTy,
+    param_ty: &LogicTy,
+    allow_unknown: bool,
+    is_model_call: bool,
+) -> bool {
+    if allow_unknown && (matches!(arg_ty, LogicTy::Unknown) || matches!(param_ty, LogicTy::Unknown))
+    {
+        return true;
+    }
+    match (arg_ty, param_ty) {
+        // Scalar integers:
+        // - Exact machine-width match (`i32 -> i32`, `u8 -> u8`)
+        // - Any machine integer embeds into mathematical `Int` (`param == MathInt`)
+        // - Mathematical integer literal/expression (`arg == MathInt`) coerces to machine int `w`
+        //   (guarded by `lo(w) <= val <= hi(w)` at the call site).
+        // - Mismatched concrete machine integer variables (`i32 -> u8`, `i32 -> i64`) are REJECTED!
+        (LogicTy::Int(a), LogicTy::Int(b)) => {
+            a == b || *b == IntWidth::MathInt || (*a == IntWidth::MathInt && b.is_machine())
+        }
+        _ => is_exact_composite_ty_compat(arg_ty, param_ty, allow_unknown, false, is_model_call),
+    }
+}
+
+/// Checks a lowered call argument `LogicExpr` against `param_ty`, recursively handling `ListLit`
+/// length/element checks AND emitting exact machine-integer range guards (both scalar and per-element
+/// inside array/list literals).
+fn check_logic_call_arg_and_guards(
+    arg: &LogicExpr,
+    param_ty: &LogicTy,
+    allow_unknown: bool,
+    is_model_call: bool,
+    pointer_width: u32,
+    guard_parts: &mut Vec<LogicExpr>,
+) -> Result<(), String> {
+    if let LogicExpr::ListLit(elems) = arg {
+        match param_ty {
+            LogicTy::Array { elem, len } => {
+                if elems.len() as u64 != *len {
+                    return Err(format!(
+                        "expected `{param_ty:?}` (length {len}), got array literal of length {}",
+                        elems.len()
+                    ));
+                }
+                for (ei, e) in elems.iter().enumerate() {
+                    check_logic_call_arg_and_guards(
+                        e,
+                        elem,
+                        allow_unknown,
+                        is_model_call,
+                        pointer_width,
+                        guard_parts,
+                    )
+                    .map_err(|msg| format!("array literal element #{ei}: {msg}"))?;
+                }
+                return Ok(());
+            }
+            LogicTy::Seq(elem) => {
+                for (ei, e) in elems.iter().enumerate() {
+                    check_logic_call_arg_and_guards(
+                        e,
+                        elem,
+                        allow_unknown,
+                        is_model_call,
+                        pointer_width,
+                        guard_parts,
+                    )
+                    .map_err(|msg| format!("list literal element #{ei}: {msg}"))?;
+                }
+                return Ok(());
+            }
+            _ => {
+                return Err(format!("expected `{param_ty:?}`, got `{:?}`", arg.ty()));
+            }
+        }
+    }
+    let arg_ty = arg.ty();
+    if !is_call_arg_ty_compat(&arg_ty, param_ty, allow_unknown, is_model_call) {
+        return Err(format!("expected `{param_ty:?}`, got `{arg_ty:?}`"));
+    }
+    if let LogicTy::Int(w) = param_ty
+        && w.is_machine()
+    {
+        let arg_smt = arg.emit_smt_for_width(pointer_width);
+        if let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_ty, *w, pointer_width) {
+            guard_parts.push(rg);
+        }
+    }
+    Ok(())
 }
 
 fn mk_range_guard_for_int_width(
@@ -2665,6 +3636,39 @@ pub(crate) fn inline_pure_fn_with_args_for_width(
     Some(guarded.value_smt)
 }
 
+fn is_trivially_droppable_ir_ty(ir: &IrModule, ty: TyId, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ir.tys.get(ty) {
+        Some(
+            TyKind::Int(_)
+            | TyKind::Bool
+            | TyKind::Float(_)
+            | TyKind::Unit
+            | TyKind::Ref { .. }
+            | TyKind::ScopePtr { .. }
+            | TyKind::RawPtr { .. }
+            | TyKind::FnPtr { .. },
+        ) => true,
+        Some(TyKind::Array { element, .. }) => {
+            is_trivially_droppable_ir_ty(ir, *element, depth + 1)
+        }
+        Some(TyKind::Tuple(elems)) => elems
+            .iter()
+            .all(|t| is_trivially_droppable_ir_ty(ir, *t, depth + 1)),
+        Some(TyKind::ErrorUnion { ok, err }) => {
+            is_trivially_droppable_ir_ty(ir, *ok, depth + 1)
+                && is_trivially_droppable_ir_ty(ir, *err, depth + 1)
+        }
+        Some(TyKind::Adt { adt, .. }) => {
+            let def = ir.tys.adt(*adt);
+            !def.user_drop && !def.is_linear
+        }
+        _ => false,
+    }
+}
+
 fn eval_pure_ir_block(
     ir: &IrModule,
     func: &Function,
@@ -2752,19 +3756,7 @@ fn eval_pure_ir_block(
                     .body
                     .locals
                     .get(loc.index())
-                    .and_then(|ld| ir.tys.get(ld.ty))
-                    .is_some_and(|tk| match tk {
-                        TyKind::Int(_)
-                        | TyKind::Bool
-                        | TyKind::Float(_)
-                        | TyKind::Unit
-                        | TyKind::Ref { .. } => true,
-                        TyKind::Adt { adt, .. } => {
-                            let def = ir.tys.adt(*adt);
-                            !def.user_drop && !def.is_linear
-                        }
-                        _ => false,
-                    });
+                    .is_some_and(|ld| is_trivially_droppable_ir_ty(ir, ld.ty, 0));
                 if !trivially_droppable {
                     visiting.remove(&bi);
                     return Err(ExprError::Unsupported(format!(
@@ -3389,5 +4381,119 @@ mod tests {
                 "{label} must be rejected by eval_pure_ir_block"
             );
         }
+    }
+
+    #[test]
+    fn r4_p0_2_recursive_type_resolution_and_compat_matrix() {
+        use zil_ir::body::{AdtDef, AdtKind, TyTable};
+
+        // 1. Nested arrays, slices of arrays `[[i32; 2]]`, tuples, and error unions parse cleanly.
+        let nested_arr = resolve_formal_ty("[[i32; 2]; 3]", None).expect("nested array");
+        assert_eq!(
+            nested_arr,
+            LogicTy::Array {
+                elem: Box::new(LogicTy::Array {
+                    elem: Box::new(LogicTy::Int(IntWidth::I32)),
+                    len: 2,
+                }),
+                len: 3,
+            }
+        );
+        let slice_of_arr = resolve_formal_ty("[[i32; 2]]", None).expect("slice of fixed array");
+        assert_eq!(
+            slice_of_arr,
+            LogicTy::Seq(Box::new(LogicTy::Array {
+                elem: Box::new(LogicTy::Int(IntWidth::I32)),
+                len: 2,
+            }))
+        );
+        let tup = resolve_formal_ty("(i32, bool)", None).expect("tuple");
+        assert_eq!(
+            tup,
+            LogicTy::Tuple(vec![LogicTy::Int(IntWidth::I32), LogicTy::Bool])
+        );
+
+        // 2. Multi-module same-short-name ADTs (`m1.Item` vs `m2.Item`) reject unqualified ambiguity
+        //    and NEVER compare equal via short name!
+        let mut tys = TyTable::default();
+        tys.add_adt(AdtDef {
+            name: "m1.Item".to_owned(),
+            kind: AdtKind::Record,
+            type_params: 0,
+            region_params: 0,
+            variants: Vec::new(),
+            user_drop: false,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+        });
+        tys.add_adt(AdtDef {
+            name: "m2.Item".to_owned(),
+            kind: AdtKind::Record,
+            type_params: 0,
+            region_params: 0,
+            variants: Vec::new(),
+            user_drop: false,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+        });
+        tys.add_adt(AdtDef {
+            name: "Pair".to_owned(),
+            kind: AdtKind::Record,
+            type_params: 2,
+            region_params: 0,
+            variants: Vec::new(),
+            user_drop: false,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+        });
+        let ir = IrModule {
+            tys,
+            functions: Vec::new(),
+            foreigns: Vec::new(),
+            statics: Vec::new(),
+            dyn_impls: Vec::new(),
+        };
+        assert!(
+            resolve_formal_ty("Item", Some(&ir)).is_err(),
+            "ambiguous unqualified `Item` MUST be rejected"
+        );
+        let m1_item = resolve_formal_ty("m1.Item", Some(&ir)).expect("m1.Item");
+        let m2_item = resolve_formal_ty("m2.Item", Some(&ir)).expect("m2.Item");
+        assert!(!is_call_arg_ty_compat(&m1_item, &m2_item, false, false));
+        assert!(is_call_arg_ty_compat(&m1_item, &m1_item, false, false));
+
+        // 3. Generic instantiations preserve concrete type args and reject mismatches.
+        let pair_ib = resolve_formal_ty("Pair<i32, bool>", Some(&ir)).expect("Pair<i32, bool>");
+        let pair_ii = resolve_formal_ty("Pair<i32, i32>", Some(&ir)).expect("Pair<i32, i32>");
+        assert!(!is_call_arg_ty_compat(&pair_ib, &pair_ii, false, false));
+        assert!(is_call_arg_ty_compat(&pair_ii, &pair_ii, false, false));
+
+        // 4. Fixed-size array / slice / equality compatibility matrix.
+        let arr_i32_2 = resolve_formal_ty("[i32; 2]", None).unwrap();
+        let arr_i32_3 = resolve_formal_ty("[i32; 3]", None).unwrap();
+        let arr_bool_2 = resolve_formal_ty("[bool; 2]", None).unwrap();
+        let arr_u8_2 = resolve_formal_ty("[u8; 2]", None).unwrap();
+        let seq_i32 = resolve_formal_ty("[i32]", None).unwrap();
+
+        assert!(!is_call_arg_ty_compat(&arr_i32_2, &arr_i32_3, false, false));
+        assert!(!is_call_arg_ty_compat(
+            &arr_i32_2,
+            &arr_bool_2,
+            false,
+            false
+        ));
+        assert!(!is_call_arg_ty_compat(&arr_i32_2, &arr_u8_2, false, false));
+        assert!(!is_call_arg_ty_compat(&seq_i32, &arr_i32_2, false, false));
+        assert!(!is_call_arg_ty_compat(&arr_bool_2, &seq_i32, false, false));
+        assert!(is_call_arg_ty_compat(&arr_i32_2, &seq_i32, false, false));
+        assert!(!arr_i32_2.is_eq_compat(&arr_i32_3, false));
+        assert!(!arr_i32_2.is_eq_compat(&arr_bool_2, false));
+        assert!(!arr_i32_2.is_eq_compat(&arr_u8_2, false));
     }
 }
