@@ -1,6 +1,6 @@
 # ZIL 实时任务看板与功能全景（Goal）
 
-> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-28
+> 当前版本：**`0.10.0`**（规范 `ZIL-0.10`） · 更新：2026-12-29
 >
 > - **规范与源码（`main`）**：[`_zil_design.md`](https://github.com/zil-lang/zil/blob/main/_zil_design.md) · [`spec/README.md`](https://github.com/zil-lang/zil/blob/main/spec/README.md) · [`docs/guide/supported-language.md`](https://github.com/zil-lang/zil/blob/main/docs/guide/supported-language.md) · [`validation/product-gates.json`](https://github.com/zil-lang/zil/blob/main/validation/product-gates.json)
 > - **工作流与协调**：[`workflow.md`](workflow.md) · [`coordination/README.md`](coordination/README.md) · [`AGENTS.md`](AGENTS.md)
@@ -19,7 +19,7 @@
 | **G3** | 所有权、借用与域模型 | ✅ 已就绪 | 隐式移动、`Drop`、`Linear`/`?Linear`、`T@p` + `struct @S`（原生/`: u32`/`: u16`）、`Rvalue::Reserve` 统一两阶段接收者借用（含字段精度与域别名）、并入块 `@g {}`、跨包 `with` 有效签名、`Cell<T>`、TBAA、标量域安置（`0@w`）与 `Pool<T>` 跨任务键来源与异步静止配合（**G3.6 / G1.7 已合入**） | 补充任意复合返回值 `PoolKey` 专项验证 | 更深嵌套投影与放宽 Alpha profile 静态上限 |
 | **G4** | 编译期计算与元编程 | 🟠 部分实现 | `#(expr)`、`#{}` 统一块表达式、常量泛型 `#N: Type`、`#name { ... }` 语法扩展、`#spec`/`#proof` 形式化接口锚点、冻结上下文与独立 CT 核验（**G1.6 / G1.7 已合入**） | 保持稳定 | `#if`/`#for`/`#emit`/`#splice` 完整展开、`#[cfg]`、高级 CT 反射 |
 | **G5** | 动态抽象与异构派发 | ✅ 已就绪 | 借入 `dyn Trait^`/`~`、`Box<dyn Trait>`（`box_new`）、无色可挂起 `dyn` 派发与实现见证核验、三层方法级 `dyn` 兼容（无 `?Sized`，**G5.4 已合入**）、一等域动态指针 `dyn Trait@p` 与统一 `ScopeAccessContract`（**G5.5 已合入**） | 保持稳定 | `dyn` 常量泛型实参、可挂起薄函数指针 |
-| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同、按需分离算术证书 `ArithCert`、`serial @w {}` 闭环，以及一等形式化 v3（`#305` `5ab392d`，统一 Body-IR 证明、真实 Lean 4 互递归与超时回收、发布门 v4 与独立公开 `#model`/`#law` 对账、`#302` 隔离形式化 LSP） | 保持零误证与零误授权；含特殊函数名的旧 v4 基线需从原版重建评审 | 放宽 Alpha profile 上限（64 态/4 层路径等）、符号浮点 `%` 与可变规格 `ghost var` |
+| **G6** | 语义内核与独立安全核验 | ✅ 已就绪 | `zil-semantics` 单一规则源 + `zil-check` 独立证书/保真/CT 原定义核验；状态协议、`Replace`/`Store`/`Task`/`Cancel`、`dyn Trait@p` 域权限合同、按需分离算术证书 `ArithCert`、`serial @w {}` 闭环、一等域内存安全 Lean 4.37.1 机械化证明（`validation/lean/`，`#306` `51691fa`），以及一等形式化 v3（`#305` `5ab392d`，统一 Body-IR 证明、真实 Lean 4 互递归与超时回收、发布门 v4 与独立公开 `#model`/`#law` 对账、`#302` 隔离形式化 LSP） | 保持零误证与零误授权；含特殊函数名的旧 v4 基线需从原版重建评审 | 放宽 Alpha profile 上限（64 态/4 层路径等）、符号浮点 `%` 与可变规格 `ghost var` |
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
@@ -50,6 +50,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| 一等域内存安全 Lean 4.37.1 机械化证明合入（`validation/lean/`，零 `sorry` 与公理审计）+ `research-llvm` CI 补齐 `z3`/`cvc5` 与分支清理 | G6 | [#306](https://github.com/zil-lang/zil/pull/306) | `51691fa` |
 | F 线一等形式化 v3（统一 Body-IR 证明、递归类型与结构体实参映射、`result` 身份、规格 `let`、传递依赖与公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似裁决分层、Lean SCC 互递归与超时回收、隔离形式化 LSP；受影响旧 v4 基线需重建评审） | G6 | [#305](https://github.com/zil-lang/zil/pull/305) | `5ab392d` |
 | N 线编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows UCRT `abort()` 精确陷阱矩阵+双负对照） | G2 | [#304](https://github.com/zil-lang/zil/pull/304) | `c67d4c5` |
 | G10.17 开发体验与智能编程支持（E12–E16 因果诊断重构、终端渲染器、LLM `compact-json` 不可变快照契约、分层快速修复与 5 项 LSP 能力） | G10 | [#303](https://github.com/zil-lang/zil/pull/303) | `8b673f6` |
@@ -59,7 +60,6 @@
 | E9 显式 LSP 双平台 CI 与 fail-closed 真实进程 `zil-lsp` 产品门 | G10 | [#296](https://github.com/zil-lang/zil/pull/296) | `3db1ad4` |
 | Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
 | E8 语义补全、实现适用性对齐、EOF 隔离与跨请求快照一致性 | G10 | [#293](https://github.com/zil-lang/zil/pull/293)–[#295](https://github.com/zil-lang/zil/pull/295) | `44f2f39` |
-| E7 语义查询快照、定义跳转与类型悬停（函数级索引复用与一等域实例预算共享） | G10 | [#291](https://github.com/zil-lang/zil/pull/291)–[#292](https://github.com/zil-lang/zil/pull/292) | `ee38489` |
 
 ---
 
