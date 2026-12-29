@@ -49,9 +49,11 @@ pub use kernel::{
 pub use lean_comparator::{
     ComparatorError, ExportedLeanTheorem, LeanProofReceipt, LeanStrictExport, export_lean_module,
     export_lean_module_for_strict, export_lean_module_with_width, lean_cache_key,
-    live_lean_version, resolve_lean_binary, run_lean_verifier, run_lean_verifier_with_bin,
-    run_lean_verifier_with_bin_and_cache, run_lean_verifier_with_cache,
-    run_lean_verifier_with_policy_and_cache, verify_lean_disk_receipt_live, verify_lean_receipt,
+    live_lean_version, resolve_lean_binary, resolve_lean_timeout_ms, run_lean_verifier,
+    run_lean_verifier_with_bin, run_lean_verifier_with_bin_and_cache,
+    run_lean_verifier_with_bin_timeout_and_cancel, run_lean_verifier_with_cache,
+    run_lean_verifier_with_policy_and_cache, run_lean_verifier_with_policy_cache_and_cancel,
+    verify_lean_disk_receipt_live, verify_lean_receipt,
 };
 pub use ledger::{
     AxiomEntry, FailureKind, FailureRecord, ObligationEntry, ObligationStatus, ProofPolicy,
@@ -494,6 +496,25 @@ pub fn prove_program_with_cache(
                 match export_lean_module_for_strict(&spec, Some(verified), dir, pw, &illegal_models)
                 {
                     Ok(strict_exp) => {
+                        for (err_ob, reason) in strict_exp.spec_errors {
+                            ledger.record_obligation(
+                                err_ob.clone(),
+                                "lean-export",
+                                ObligationStatus::Failed,
+                                reason.clone(),
+                                None,
+                            );
+                            ledger.failures.push(FailureRecord {
+                                obligation: err_ob.clone(),
+                                owner: Some(module_name.to_owned()),
+                                clause: Some(err_ob),
+                                path_id: None,
+                                phase: "lean-export".to_owned(),
+                                kind: FailureKind::SpecOrInputError,
+                                reason,
+                                counterexample: None,
+                            });
+                        }
                         strict_skipped_roots = strict_exp.skipped_unsupported;
                         strict_exp.exported
                     }
@@ -576,12 +597,13 @@ pub fn prove_program_with_cache(
                     path_id: thm.name.clone(),
                     exit_phase: "lean4-comparator".to_owned(),
                 };
-                match run_lean_verifier_with_policy_and_cache(
+                match run_lean_verifier_with_policy_cache_and_cancel(
                     thm,
                     None,
                     cache,
                     Some(&mut reuse_stats),
                     is_strict_lean,
+                    opts.cancellation.as_ref(),
                 ) {
                     Ok((_, rec)) => {
                         let origin = rec.origin;
@@ -597,6 +619,32 @@ pub fn prove_program_with_cache(
                             detail.clone(),
                             None,
                         );
+                        // Promote faithfully exported `model::*` legality obligations to
+                        // `ProvedLeanExternal` once real `lean` typechecks & proves termination
+                        // of the exported `#model` definitions (P0-4 + StrictLean).
+                        if explicit_lean_policy && rec.proof_object_checked {
+                            for mob in &thm.exported_model_obligations {
+                                let has_model_failure = ledger.failures.iter().any(|f| {
+                                    f.obligation == *mob
+                                        || f.clause.as_deref() == Some(mob.as_str())
+                                });
+                                let already_failed = ledger.obligations.iter().any(|o| {
+                                    o.name == *mob && o.status == ObligationStatus::Failed
+                                });
+                                if !has_model_failure
+                                    && !already_failed
+                                    && ledger.obligations.iter().any(|o| o.name == *mob)
+                                {
+                                    ledger.record_obligation(
+                                        mob.clone(),
+                                        "lean4-comparator",
+                                        ObligationStatus::ProvedLeanExternal,
+                                        detail.clone(),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
                         if explicit_lean_policy
                             && !thm.root_obligation.is_empty()
                             && ledger
@@ -690,6 +738,43 @@ pub fn prove_program_with_cache(
                             origin,
                         });
                     }
+                    Err(ComparatorError::Cancelled) => {
+                        ledger.cancelled = true;
+                        break;
+                    }
+                    Err(ComparatorError::Timeout { timeout_ms, detail }) => {
+                        let ob = format!("lean::{}", thm.name);
+                        let msg = format!(
+                            "[Lean Comparator Check 4] external Lean checker timed out after {timeout_ms}ms: {detail}"
+                        );
+                        ledger.record_obligation(
+                            ob.clone(),
+                            "lean4-comparator",
+                            ObligationStatus::Unknown,
+                            msg.clone(),
+                            None,
+                        );
+                        ledger.failures.push(FailureRecord {
+                            obligation: ob.clone(),
+                            owner: Some(thm.name.clone()),
+                            clause: Some(ob),
+                            path_id: None,
+                            phase: "lean4-comparator".to_owned(),
+                            kind: FailureKind::TruncatedOrUnknown,
+                            reason: msg,
+                            counterexample: None,
+                        });
+                        observed_goals.push(ObservedProofGoal {
+                            owner_def: lean_slice.owner_def,
+                            goal_key: lean_goal,
+                            contract_fp: lean_slice.contract_fp,
+                            result_fp: goal_result_fp(ObligationStatus::Unknown, false, 0),
+                            dependency_slice_fp: lean_slice.dependency_slice_fp,
+                            deps: lean_slice.deps,
+                            status: ObligationStatus::Unknown,
+                            origin: ProofOrigin::Uncovered,
+                        });
+                    }
                     Err(ComparatorError::LeanBinaryNotFound { detail }) => {
                         ledger.record_obligation(
                             format!("lean::{}", thm.name),
@@ -717,6 +802,7 @@ pub fn prove_program_with_cache(
                             ComparatorError::LeanBinaryNotFound { .. } => {
                                 FailureKind::ToolUnavailable
                             }
+                            ComparatorError::Timeout { .. } => FailureKind::TruncatedOrUnknown,
                             ComparatorError::NonZeroExit { .. } => FailureKind::SolverError,
                             _ => FailureKind::ProofCheckRejected,
                         };

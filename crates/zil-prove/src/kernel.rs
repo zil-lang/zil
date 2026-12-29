@@ -97,6 +97,10 @@ pub enum KernelViolation {
         lemma: String,
         reason: String,
     },
+    K8PropertyRefuted {
+        lemma: String,
+        reason: String,
+    },
     SmtBackendFailed {
         lemma: String,
         kind: FailureKind,
@@ -111,6 +115,8 @@ impl KernelViolation {
             Self::K2IllegalRecursiveModel { .. }
             | Self::K2IllegalModelBody { .. }
             | Self::K2DomainViolation { .. } => FailureKind::SpecOrInputError,
+            Self::K8ProofStepFailed { .. } => FailureKind::ProofCheckRejected,
+            Self::K8PropertyRefuted { .. } => FailureKind::KernelViolation,
             _ => FailureKind::KernelViolation,
         }
     }
@@ -170,7 +176,10 @@ impl std::fmt::Display for KernelViolation {
                 "[K7] linear ghost resource `{linear_type}` cannot be wrapped or duplicated in `Proof<...>` ({context})"
             ),
             KernelViolation::K8ProofStepFailed { lemma, reason } => {
-                write!(f, "[K8] proof check failed for `{lemma}`: {reason}")
+                write!(f, "[K8] proof step could not discharge `{lemma}`: {reason}")
+            }
+            KernelViolation::K8PropertyRefuted { lemma, reason } => {
+                write!(f, "[K8] property refuted for `{lemma}`: {reason}")
             }
             KernelViolation::SmtBackendFailed { lemma, reason, .. } => {
                 write!(f, "[K8-SMT] proof backend error for `{lemma}`: {reason}")
@@ -422,19 +431,25 @@ pub fn check_proof_kernel_with_cache(
     // Invoked BEFORE any `#model` definition equation is registered, unfolded, or used!
     let (illegal_models, verified_recursive_models, model_domains, model_violations) =
         check_model_recursion_legality_full(spec, ir_mod, solver, strict, pw);
+    let mut model_failure_info: BTreeMap<String, (FailureKind, String)> = BTreeMap::new();
     for mv in model_violations {
         let bad_models: Vec<String> = match &mv {
             KernelViolation::K2IllegalRecursiveModel { models, .. } => models.clone(),
             KernelViolation::K2IllegalModelBody { model, .. } => vec![model.clone()],
             _ => Vec::new(),
         };
+        let mv_kind = mv.failure_kind();
+        let mv_reason = mv.to_string();
         for mname in &bad_models {
+            model_failure_info
+                .entry(mname.clone())
+                .or_insert_with(|| (mv_kind, mv_reason.clone()));
             let ob = format!("model_wf::{mname}");
             ledger.record_obligation(
                 ob.clone(),
                 "model-wf",
                 ObligationStatus::Failed,
-                mv.to_string(),
+                mv_reason.clone(),
                 None,
             );
             ledger.failures.push(FailureRecord {
@@ -443,12 +458,83 @@ pub fn check_proof_kernel_with_cache(
                 clause: Some(ob),
                 path_id: None,
                 phase: "model-wf".to_owned(),
-                kind: mv.failure_kind(),
-                reason: mv.to_string(),
+                kind: mv_kind,
+                reason: mv_reason.clone(),
                 counterexample: None,
             });
         }
         violations.push(mv);
+    }
+
+    // P0-4: Emit canonical `model::*` legality obligations for EVERY `#model fn`
+    // (top-level, trait, and impl) using the exact shared obligation ID contract.
+    let mut record_model_obligation = |m: &ModelFnDecl, model_ob_id: String| {
+        if illegal_models.contains(&m.name) || model_failure_info.contains_key(&m.name) {
+            let (kind, reason) = model_failure_info.get(&m.name).cloned().unwrap_or_else(|| {
+                (
+                    FailureKind::SpecOrInputError,
+                    format!(
+                        "[F4] `#model {}` failed legality, totality, or type-domain checks",
+                        m.name
+                    ),
+                )
+            });
+            ledger.record_obligation(
+                model_ob_id.clone(),
+                "model-wf",
+                ObligationStatus::Failed,
+                reason.clone(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: model_ob_id.clone(),
+                owner: Some(m.name.clone()),
+                clause: Some(model_ob_id),
+                path_id: None,
+                phase: "model-wf".to_owned(),
+                kind,
+                reason,
+                counterexample: None,
+            });
+        } else {
+            ledger.record_obligation(
+                model_ob_id.clone(),
+                "model-wf",
+                ObligationStatus::ProvedKernel,
+                format!(
+                    "model `{}` passed legality, totality, and type-domain checks",
+                    m.name
+                ),
+                None,
+            );
+            ledger.kernel_checked_lemmas.push(ProofRecord {
+                obligation: model_ob_id,
+                engine: "zil-kernel-model-legality".to_owned(),
+                steps: 1,
+                vacuity_checked: true,
+                proof_object_checked: true,
+                origin: ProofOrigin::Fresh,
+            });
+        }
+    };
+    for m in &spec.models {
+        record_model_obligation(m, format!("model::{}", m.name));
+    }
+    for tc in &spec.trait_contracts {
+        for m in &tc.models {
+            record_model_obligation(m, format!("model::trait::{}::{}", tc.trait_name, m.name));
+        }
+    }
+    for ib in &spec.impl_bindings {
+        for m in &ib.models {
+            record_model_obligation(
+                m,
+                format!(
+                    "model::impl::{}::{}::{}",
+                    ib.trait_name, ib.target_type, m.name
+                ),
+            );
+        }
     }
 
     // Build valid model map EXCLUDING every unverified/illegal recursive `#model`!
@@ -636,10 +722,16 @@ pub fn check_proof_kernel_with_cache(
                                 },
                             );
                             let ob = format!("lemma::{}", lemma.name);
+                            let fkind = v.failure_kind();
+                            let ob_status = if fkind.is_incomplete_failure() {
+                                ObligationStatus::Unknown
+                            } else {
+                                ObligationStatus::Failed
+                            };
                             ledger.record_obligation(
                                 ob.clone(),
                                 "proof-kernel",
-                                ObligationStatus::Failed,
+                                ob_status,
                                 v.to_string(),
                                 None,
                             );
@@ -649,7 +741,7 @@ pub fn check_proof_kernel_with_cache(
                                 clause: Some(ob),
                                 path_id: Some(goal_key.path_id.clone()),
                                 phase: "proof-kernel".to_owned(),
-                                kind: v.failure_kind(),
+                                kind: fkind,
                                 reason: v.to_string(),
                                 counterexample: None,
                             });
@@ -657,11 +749,15 @@ pub fn check_proof_kernel_with_cache(
                                 owner_def: owner_slice.owner_def,
                                 goal_key,
                                 contract_fp,
-                                result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                                result_fp: goal_result_fp(ob_status, false, 0),
                                 dependency_slice_fp: owner_slice.dependency_slice_fp,
                                 deps: owner_slice.deps,
-                                status: ObligationStatus::Failed,
-                                origin: ProofOrigin::Fresh,
+                                status: ob_status,
+                                origin: if ob_status == ObligationStatus::Unknown {
+                                    ProofOrigin::Uncovered
+                                } else {
+                                    ProofOrigin::Fresh
+                                },
                             });
                             violations.push(v);
                         }
@@ -746,10 +842,16 @@ pub fn check_proof_kernel_with_cache(
                                 },
                             );
                             let law_ob = format!("lemma::{}", synthetic.name);
+                            let fkind = v.failure_kind();
+                            let ob_status = if fkind.is_incomplete_failure() {
+                                ObligationStatus::Unknown
+                            } else {
+                                ObligationStatus::Failed
+                            };
                             ledger.record_obligation(
                                 law_ob.clone(),
                                 "trait-law",
-                                ObligationStatus::Failed,
+                                ob_status,
                                 v.to_string(),
                                 None,
                             );
@@ -759,7 +861,7 @@ pub fn check_proof_kernel_with_cache(
                                 clause: Some(law_ob),
                                 path_id: Some(goal_key.path_id.clone()),
                                 phase: "trait-law".to_owned(),
-                                kind: v.failure_kind(),
+                                kind: fkind,
                                 reason: v.to_string(),
                                 counterexample: None,
                             });
@@ -767,11 +869,15 @@ pub fn check_proof_kernel_with_cache(
                                 owner_def: owner_slice.owner_def,
                                 goal_key,
                                 contract_fp,
-                                result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                                result_fp: goal_result_fp(ob_status, false, 0),
                                 dependency_slice_fp: owner_slice.dependency_slice_fp,
                                 deps: owner_slice.deps,
-                                status: ObligationStatus::Failed,
-                                origin: ProofOrigin::Fresh,
+                                status: ob_status,
+                                origin: if ob_status == ObligationStatus::Unknown {
+                                    ProofOrigin::Uncovered
+                                } else {
+                                    ProofOrigin::Fresh
+                                },
                             });
                             violations.push(v);
                         }
@@ -809,6 +915,7 @@ pub fn check_proof_kernel_with_cache(
 
             let mut scc_results = Vec::new();
             let mut scc_failed = false;
+            let mut scc_only_incomplete = true;
             for n in &scc {
                 let TheoremItem::Lemma(lemma) = theorem_map[n] else {
                     unreachable!()
@@ -856,6 +963,15 @@ pub fn check_proof_kernel_with_cache(
                     }
                     Err(v) => {
                         scc_failed = true;
+                        let fkind = v.failure_kind();
+                        if !fkind.is_incomplete_failure() {
+                            scc_only_incomplete = false;
+                        }
+                        let ob_status = if fkind.is_incomplete_failure() {
+                            ObligationStatus::Unknown
+                        } else {
+                            ObligationStatus::Failed
+                        };
                         lemma_summaries.insert(
                             lemma.name.clone(),
                             LemmaDepSummary {
@@ -868,7 +984,7 @@ pub fn check_proof_kernel_with_cache(
                         ledger.record_obligation(
                             ob.clone(),
                             "proof-kernel",
-                            ObligationStatus::Failed,
+                            ob_status,
                             v.to_string(),
                             None,
                         );
@@ -878,7 +994,7 @@ pub fn check_proof_kernel_with_cache(
                             clause: Some(ob),
                             path_id: Some(goal_key.path_id.clone()),
                             phase: "proof-kernel".to_owned(),
-                            kind: v.failure_kind(),
+                            kind: fkind,
                             reason: v.to_string(),
                             counterexample: None,
                         });
@@ -886,11 +1002,15 @@ pub fn check_proof_kernel_with_cache(
                             owner_def: owner_slice.owner_def,
                             goal_key,
                             contract_fp,
-                            result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                            result_fp: goal_result_fp(ob_status, false, 0),
                             dependency_slice_fp: owner_slice.dependency_slice_fp,
                             deps: owner_slice.deps,
-                            status: ObligationStatus::Failed,
-                            origin: ProofOrigin::Fresh,
+                            status: ob_status,
+                            origin: if ob_status == ObligationStatus::Unknown {
+                                ProofOrigin::Uncovered
+                            } else {
+                                ProofOrigin::Fresh
+                            },
                         });
                         violations.push(v);
                     }
@@ -899,6 +1019,16 @@ pub fn check_proof_kernel_with_cache(
 
             if scc_failed {
                 // Soundness: if ANY member of a mutually recursive SCC failed, reject ALL members!
+                let sib_status = if scc_only_incomplete {
+                    ObligationStatus::Unknown
+                } else {
+                    ObligationStatus::Failed
+                };
+                let sib_kind = if scc_only_incomplete {
+                    FailureKind::ProofCheckRejected
+                } else {
+                    FailureKind::KernelViolation
+                };
                 for (lemma, contract_fp, owner_slice, goal_key, _, _, _) in scc_results {
                     lemma_summaries.insert(
                         lemma.name.clone(),
@@ -916,7 +1046,7 @@ pub fn check_proof_kernel_with_cache(
                     ledger.record_obligation(
                         ob.clone(),
                         "proof-kernel",
-                        ObligationStatus::Failed,
+                        sib_status,
                         reason.clone(),
                         None,
                     );
@@ -926,7 +1056,7 @@ pub fn check_proof_kernel_with_cache(
                         clause: Some(ob),
                         path_id: Some(goal_key.path_id.clone()),
                         phase: "proof-kernel".to_owned(),
-                        kind: FailureKind::KernelViolation,
+                        kind: sib_kind,
                         reason,
                         counterexample: None,
                     });
@@ -934,11 +1064,15 @@ pub fn check_proof_kernel_with_cache(
                         owner_def: owner_slice.owner_def,
                         goal_key,
                         contract_fp,
-                        result_fp: goal_result_fp(ObligationStatus::Failed, false, 0),
+                        result_fp: goal_result_fp(sib_status, false, 0),
                         dependency_slice_fp: owner_slice.dependency_slice_fp,
                         deps: owner_slice.deps,
-                        status: ObligationStatus::Failed,
-                        origin: ProofOrigin::Fresh,
+                        status: sib_status,
+                        origin: if sib_status == ObligationStatus::Unknown {
+                            ProofOrigin::Uncovered
+                        } else {
+                            ProofOrigin::Fresh
+                        },
                     });
                 }
             } else {
@@ -1627,6 +1761,14 @@ fn check_proof_steps(
                 )? {
                     return Ok(());
                 }
+                if local_hyps.is_empty()
+                    && eval_closed_const_formal(&norm) == FormalExpr::Bool(false)
+                {
+                    return Err(KernelViolation::K8PropertyRefuted {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!("`refl` refuted ground false proposition ({norm:?})"),
+                    });
+                }
                 return Err(KernelViolation::K8ProofStepFailed {
                     lemma: lemma_name.to_owned(),
                     reason: format!("`refl` failed: sides are not definitionally equal ({norm:?})"),
@@ -2039,6 +2181,16 @@ fn check_proof_steps(
                     exprs_equiv(&inst_ens, &cur_goal, models, ind_ctx)
                 });
                 if !matched {
+                    if local_hyps.is_empty()
+                        && eval_closed_const_formal(&cur_goal) == FormalExpr::Bool(false)
+                    {
+                        return Err(KernelViolation::K8PropertyRefuted {
+                            lemma: lemma_name.to_owned(),
+                            reason: format!(
+                                "`apply {lemma}` failed on ground false goal `{cur_goal:?}`"
+                            ),
+                        });
+                    }
                     return Err(KernelViolation::K8ProofStepFailed {
                         lemma: lemma_name.to_owned(),
                         reason: format!(
@@ -4428,7 +4580,7 @@ fn discharge_lemma_smt_goal(
                 }),
             });
         }
-        return Err(KernelViolation::K8ProofStepFailed {
+        return Err(KernelViolation::K8PropertyRefuted {
             lemma: lemma_name.to_owned(),
             reason: res.error.unwrap_or_else(|| {
                 format!(
@@ -4463,7 +4615,7 @@ fn verify_requires_domains(
     let mut range_hyps: Vec<String> = Vec::new();
     for (p, ty) in params {
         let logic_ty = resolve_kernel_ty(ty, kstate.generics, kstate.ir).map_err(|reason| {
-            KernelViolation::K8ProofStepFailed {
+            KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason,
             }
@@ -4508,7 +4660,7 @@ fn verify_requires_domains(
         };
         let logic =
             ctx.lower_to_logic(&unfolded)
-                .map_err(|err| KernelViolation::K8ProofStepFailed {
+                .map_err(|err| KernelViolation::K2DomainViolation {
                     lemma: lemma_name.to_owned(),
                     reason: format!("invalid `requires` clause: {}", err.into_string()),
                 })?;
@@ -4533,7 +4685,7 @@ fn verify_requires_domains(
                 allow_uninterpreted_calls: true,
             };
             let cd_logic = cd_ctx.lower_to_logic(&unfolded_cd).map_err(|err| {
-                KernelViolation::K8ProofStepFailed {
+                KernelViolation::K2DomainViolation {
                     lemma: lemma_name.to_owned(),
                     reason: format!("invalid `requires` call-site domain: {}", err.into_string()),
                 }
@@ -5265,7 +5417,7 @@ fn check_refl_sound(
     let mut var_tys: BTreeMap<String, LogicTy> = BTreeMap::new();
     for (p, ty) in params {
         let lt = resolve_kernel_ty(ty, kstate.generics, kstate.ir).map_err(|err| {
-            KernelViolation::K8ProofStepFailed {
+            KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason: format!("`refl` rejected: invalid parameter type `{ty}`: {err}"),
             }
@@ -5289,12 +5441,12 @@ fn check_refl_sound(
 
     // 2. Type-check BOTH unsimplified `orig_goal` AND `norm_goal`!
     let _orig_ty = infer_kernel_expr_ty(orig_goal, &var_tys, models, kstate.generics, kstate.ir)
-        .map_err(|err| KernelViolation::K8ProofStepFailed {
+        .map_err(|err| KernelViolation::K2DomainViolation {
             lemma: lemma_name.to_owned(),
             reason: format!("`refl` rejected ill-typed expression: {err}"),
         })?;
     let _norm_ty = infer_kernel_expr_ty(norm_goal, &var_tys, models, kstate.generics, kstate.ir)
-        .map_err(|err| KernelViolation::K8ProofStepFailed {
+        .map_err(|err| KernelViolation::K2DomainViolation {
             lemma: lemma_name.to_owned(),
             reason: format!("`refl` rejected ill-typed normalized expression: {err}"),
         })?;
@@ -5302,13 +5454,13 @@ fn check_refl_sound(
     // 3. Check IEEE-754 floating-point non-reflexivity (Item 05): `NaN == NaN` is FALSE!
     if let Some((lhs, _rhs)) = eq_sides {
         let lhs_ty = infer_kernel_expr_ty(lhs, &var_tys, models, kstate.generics, kstate.ir)
-            .map_err(|err| KernelViolation::K8ProofStepFailed {
+            .map_err(|err| KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason: format!("`refl` rejected ill-typed equality operand: {err}"),
             })?;
         if matches!(lhs_ty, LogicTy::Float(FloatWidth::F32 | FloatWidth::F64)) {
             // Check whether `(not (fp.isNaN lhs))` is provable under current `local_hyps`!
-            let not_nan_ok = check_float_not_nan_under_hyps(
+            match check_float_not_nan_under_hyps(
                 lemma_name,
                 params,
                 kstate.generics,
@@ -5320,14 +5472,24 @@ fn check_refl_sound(
                 kstate.pointer_width,
                 kstate.solver,
                 kstate.strict,
-            );
-            if !not_nan_ok {
-                return Err(KernelViolation::K8ProofStepFailed {
-                    lemma: lemma_name.to_owned(),
-                    reason: format!(
-                        "`refl` rejected on IEEE float (`{lhs_ty:?}`): `x == x` is NOT reflexive without proving `!is_nan(x)`"
-                    ),
-                });
+            ) {
+                Ok(()) => {}
+                Err(true) => {
+                    return Err(KernelViolation::K8PropertyRefuted {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`refl` refuted on IEEE float (`{lhs_ty:?}`): `x == x` is FALSE for NaN without `!is_nan(x)`"
+                        ),
+                    });
+                }
+                Err(false) => {
+                    return Err(KernelViolation::K8ProofStepFailed {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`refl` inconclusive on IEEE float (`{lhs_ty:?}`): could not verify `!is_nan(x)`"
+                        ),
+                    });
+                }
             }
         }
     }
@@ -5504,7 +5666,7 @@ fn check_float_not_nan_under_hyps(
     pointer_width: u32,
     solver: SmtSolver,
     strict: bool,
-) -> bool {
+) -> Result<(), bool> {
     let pw = normalize_pointer_width(pointer_width);
     let mut env = crate::verify::SymEnv {
         pointer_width: pw,
@@ -5514,7 +5676,7 @@ fn check_float_not_nan_under_hyps(
     let mut hyps = Vec::new();
     for (p, ty) in params {
         let Ok(lt) = resolve_kernel_ty(ty, generics, ir) else {
-            return false;
+            return Err(false);
         };
         let sym = env.alloc_sym(lt.smt_sort(), p.clone());
         if let Some(guard) = lt.range_guard_for_width(&sym, pw) {
@@ -5548,11 +5710,11 @@ fn check_float_not_nan_under_hyps(
         Some(l)
     };
     let Some(lhs_logic) = lower(lhs) else {
-        return false;
+        return Err(false);
     };
     for h in local_hyps {
         let Some(hl) = lower(h) else {
-            return false;
+            return Err(false);
         };
         hyps.push(hl.emit_smt_for_width(pw));
     }
@@ -5565,7 +5727,12 @@ fn check_float_not_nan_under_hyps(
         conclusion: concl,
         allow_vacuous: false,
     };
-    check_vc(&vc, solver, strict).is_proved(strict)
+    let res = check_vc(&vc, solver, strict);
+    if res.is_proved(strict) {
+        Ok(())
+    } else {
+        Err(res.failure_kind().is_genuine_property_rejection())
+    }
 }
 
 // ---- Equational Normalizer for Structural Sequence Induction ----------------
@@ -6540,7 +6707,11 @@ fn collect_proof_step_expr_call_deps(
     }
 }
 
-fn collect_expr_call_deps(expr: &FormalExpr, known: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_expr_call_deps(
+    expr: &FormalExpr,
+    known: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     match expr {
         FormalExpr::Call { callee, args } => {
             if known.contains(callee) {
@@ -6618,7 +6789,10 @@ fn step_calls_self(step: &ProofStep, self_name: &str) -> bool {
 /// Deterministic Tarjan's strongly connected components algorithm.
 /// For a dependency graph where `u -> v` means "`u` depends on `v`", returns SCCs in
 /// reverse topological order (dependencies BEFORE dependents).
-fn tarjan_sccs(nodes: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+pub(crate) fn tarjan_sccs(
+    nodes: &[String],
+    edges: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<Vec<String>> {
     struct State<'a> {
         edges: &'a BTreeMap<String, BTreeSet<String>>,
         index: usize,
@@ -6693,7 +6867,7 @@ fn tarjan_sccs(nodes: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> 
     st.sccs
 }
 
-fn is_cyclic_scc(scc: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
+pub(crate) fn is_cyclic_scc(scc: &[String], edges: &BTreeMap<String, BTreeSet<String>>) -> bool {
     if scc.len() > 1 {
         return true;
     }
@@ -8041,6 +8215,159 @@ pub(crate) fn check_formal_statement_domain_for_lean(
     Ok(())
 }
 
+/// Validates a non-boolean or boolean formal expression (such as a `#spec`-local `let` /
+/// `ghost let` initializer) for strict name binding, recursive type safety, and
+/// pre-simplification Domain of Definition `D(expr)` (including `#model` parameter ranges
+/// and div/mod-by-zero guards) under parameter ranges and prior `requires` clauses.
+pub(crate) fn check_formal_expr_for_lean(
+    tag: &str,
+    var_tys: &BTreeMap<String, LogicTy>,
+    requires: &[FormalExpr],
+    expr: &FormalExpr,
+    models: &[ModelFnDecl],
+    ir: Option<&IrModule>,
+    pw: u32,
+) -> Result<(), String> {
+    let pw = normalize_pointer_width(pw);
+    let model_map: BTreeMap<String, &ModelFnDecl> =
+        models.iter().map(|m| (m.name.clone(), m)).collect();
+
+    // 1. Strict name binding & recursive type checking (rejects `missing`, `1 + true`, etc.).
+    let _ty = infer_kernel_expr_ty(expr, var_tys, &model_map, &[], ir)
+        .map_err(|err| format!("type/binding error in `{tag}`: {err}"))?;
+
+    // 2. Pre-simplification Domain of Definition `D(expr)` (rejects `1 / 0`, out-of-range model args, etc.).
+    let mut param_intervals: BTreeMap<String, IntInterval> = BTreeMap::new();
+    for (vname, vty) in var_tys {
+        if let LogicTy::Int(w) = vty
+            && w.is_machine()
+            && let Some(bounds) = w.bounds(pw)
+        {
+            param_intervals.insert(vname.clone(), bounds);
+        }
+    }
+    let model_ret_intervals = model_ret_intervals_from_map(&model_map, pw);
+    let cd = extract_model_call_domain_formal(
+        expr,
+        &model_map,
+        &param_intervals,
+        &model_ret_intervals,
+        pw,
+    );
+    let has_partial = formal_has_partial_ops_only(expr);
+    if cd == FormalExpr::Bool(true) && !has_partial {
+        return Ok(());
+    }
+
+    let dom_env = domain_env_for_models(models, pw);
+    let empty_recursive: BTreeSet<String> = BTreeSet::new();
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut cur_hyps: Vec<String> = Vec::new();
+    let mut uses_seq = false;
+    let mut uses_fp_or_bv = false;
+    for (vname, vty) in var_tys {
+        if matches!(vty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+            uses_seq = true;
+        }
+        if matches!(vty, LogicTy::Float(_)) {
+            uses_fp_or_bv = true;
+        }
+        let sym = env.alloc_sym(vty.smt_sort(), vname.clone());
+        if let Some(guard) = vty.range_guard_for_width(&sym, pw) {
+            cur_hyps.push(guard);
+        }
+        bound_params.insert(vname.clone(), (sym, vty.clone()));
+    }
+
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut qvar_counter = 0usize;
+    let lower_expr = |e: &FormalExpr,
+                      env: &mut crate::verify::SymEnv,
+                      qvar_counter: &mut usize|
+     -> Result<LogicExpr, String> {
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_env,
+            entry: &empty_env,
+            func: None,
+            ir,
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut env.declared,
+            bound_vars: bound_params.clone(),
+            qvar_counter: *qvar_counter,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: true,
+        };
+        let logic = ctx.lower_to_logic(e).map_err(|err| err.into_string())?;
+        *qvar_counter = ctx.qvar_counter;
+        Ok(logic)
+    };
+
+    for req in requires {
+        let unfolded_req = unfold_smt_models(req, &model_map, &empty_recursive);
+        if let Ok(req_logic) = lower_expr(&unfolded_req, &mut env, &mut qvar_counter) {
+            cur_hyps.push(req_logic.emit_smt_for_width(pw));
+        }
+    }
+
+    let mut dom = LogicExpr::Bool(true);
+    if cd != FormalExpr::Bool(true) {
+        let unfolded_cd = unfold_smt_models(&cd, &model_map, &empty_recursive);
+        dom = conjoin_domain(dom, lower_expr(&unfolded_cd, &mut env, &mut qvar_counter)?);
+    }
+    if has_partial {
+        let unfolded_e = unfold_smt_models(expr, &model_map, &empty_recursive);
+        let e_logic = lower_expr(&unfolded_e, &mut env, &mut qvar_counter)?;
+        dom = conjoin_domain(dom, domain_of_definition(&e_logic, &dom_env));
+    }
+    if is_trivially_true(&dom) {
+        return Ok(());
+    }
+
+    let dom_smt = dom.emit_smt_for_width(pw);
+    let logic = if dom_smt.contains("(forall ")
+        || dom_smt.contains("(exists ")
+        || dom_smt.contains("fp.")
+        || uses_fp_or_bv
+        || cur_hyps
+            .iter()
+            .any(|h| h.contains("(forall ") || h.contains("fp."))
+    {
+        "ALL"
+    } else if dom_smt.contains("seq.")
+        || uses_seq
+        || cur_hyps.iter().any(|h| h.contains("seq."))
+        || env.declared.values().any(|s| s.contains("Seq"))
+    {
+        "QF_SLIA"
+    } else {
+        "QF_LIA"
+    };
+    let vc = SmtVc {
+        name: format!("{tag}::lean_let_domain"),
+        logic: logic.to_owned(),
+        declarations: env.declarations(),
+        hypotheses: cur_hyps,
+        conclusion: dom_smt,
+        allow_vacuous: false,
+    };
+    let res = check_vc(&vc, SmtSolver::Z3, false);
+    if !res.is_proved(false) {
+        return Err(format!(
+            "pre-simplification domain of definition `D(let)` failed for `{tag}` (undefined operation such as div/mod by zero or out-of-range `#model` argument)"
+        ));
+    }
+    Ok(())
+}
+
 type ModelLegalityOutput = (
     BTreeSet<String>,
     BTreeSet<String>,
@@ -8370,6 +8697,75 @@ mod tests {
         assert!(
             vg2.is_empty() && lg2.is_clean(),
             "good_renamed failed: {vg2:?}"
+        );
+    }
+
+    #[test]
+    fn p1_2_inapplicable_proof_method_is_incomplete_and_p0_4_model_obligations() {
+        use crate::ledger::{ProofPolicy, ProveVerdict};
+
+        // 1. Boss P1-2: `#lemma eq(x: u8) { ensures x <= 255 #proof { refl } }` is TRUE;
+        //    `refl` simply cannot close it -> MUST be Incomplete (NEVER Refuted!).
+        let (v_inc, l_inc) = run_kernel("#lemma eq(x: u8) { ensures x <= 255 #proof { refl } }\n");
+        assert_eq!(v_inc.len(), 1);
+        assert!(matches!(
+            v_inc[0],
+            KernelViolation::K8ProofStepFailed { .. }
+        ));
+        assert_eq!(v_inc[0].failure_kind(), FailureKind::ProofCheckRejected);
+        assert_eq!(
+            l_inc.verdict_for_policy(ProofPolicy::StrictHybrid),
+            ProveVerdict::Incomplete,
+            "inapplicable refl on true `x <= 255` MUST be Incomplete (NEVER Refuted): {:?}",
+            l_inc.failures
+        );
+
+        // 2. Ground falsehood `#lemma bad() { ensures 1 == 2 #proof { refl } }` -> Refuted!
+        let (v_ref, l_ref) = run_kernel("#lemma bad() { ensures 1 == 2 #proof { refl } }\n");
+        assert_eq!(v_ref.len(), 1);
+        assert!(matches!(
+            v_ref[0],
+            KernelViolation::K8PropertyRefuted { .. }
+        ));
+        assert_eq!(
+            l_ref.verdict_for_policy(ProofPolicy::StrictHybrid),
+            ProveVerdict::Refuted,
+            "ground false `1 == 2` must be Refuted: {:?}",
+            l_ref.failures
+        );
+
+        // 3. P0-4: valid `#model` emits `model::<name>` as ProvedKernel + kernel_checked_lemmas;
+        //    illegal `#model` emits `model::<name>` as Failed + SpecError.
+        let (v_m_ok, l_m_ok) = run_kernel("#model fn id_u8(x: u8) -> u8 { x }\n");
+        assert!(v_m_ok.is_empty(), "valid model violations: {v_m_ok:?}");
+        assert!(
+            l_m_ok.obligations.iter().any(|o| {
+                o.name == "model::id_u8" && o.status == ObligationStatus::ProvedKernel
+            }),
+            "expected ProvedKernel `model::id_u8`: {:?}",
+            l_m_ok.obligations
+        );
+        assert!(
+            l_m_ok.kernel_checked_lemmas.iter().any(|r| {
+                r.obligation == "model::id_u8" && r.engine == "zil-kernel-model-legality"
+            }),
+            "expected ProofRecord for `model::id_u8`: {:?}",
+            l_m_ok.kernel_checked_lemmas
+        );
+
+        let (v_m_bad, l_m_bad) = run_kernel("#model fn bad_u8(x: u8) -> u8 { 256 }\n");
+        assert!(!v_m_bad.is_empty());
+        assert!(
+            l_m_bad
+                .obligations
+                .iter()
+                .any(|o| o.name == "model::bad_u8" && o.status == ObligationStatus::Failed),
+            "expected Failed `model::bad_u8`: {:?}",
+            l_m_bad.obligations
+        );
+        assert_eq!(
+            l_m_bad.verdict_for_policy(ProofPolicy::StrictHybrid),
+            ProveVerdict::SpecError
         );
     }
 }
