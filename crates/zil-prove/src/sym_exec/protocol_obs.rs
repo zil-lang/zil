@@ -564,6 +564,7 @@ impl<'a> UnifiedExecutor<'a> {
             vc,
             goal_key,
             sub_clauses,
+            over_approximated: st.env.over_approximated,
         });
     }
 
@@ -786,6 +787,7 @@ impl<'a> UnifiedExecutor<'a> {
             res,
             origin,
             goal_key,
+            over_approximated: st.env.over_approximated,
         });
         Some(obligation_expr)
     }
@@ -825,6 +827,7 @@ impl<'a> UnifiedExecutor<'a> {
             res,
             origin,
             goal_key,
+            over_approximated: st.env.over_approximated,
         });
     }
 
@@ -855,6 +858,7 @@ impl<'a> UnifiedExecutor<'a> {
             res,
             origin,
             goal_key,
+            over_approximated: st.env.over_approximated,
         });
     }
 
@@ -921,6 +925,7 @@ impl<'a> UnifiedExecutor<'a> {
             res,
             origin,
             goal_key,
+            over_approximated: st.env.over_approximated,
         });
     }
 

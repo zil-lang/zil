@@ -1012,9 +1012,20 @@ fn item13_passive_ssa_branch_scaling_7_to_64_cvc5_strict() {
             p_neg.trust_ledger.failures
         );
 
+        assert!(
+            p_pos.metrics.alethe_certificate_bytes > 0,
+            "branches_{n} strict Alethe proof must report non-zero cert_bytes"
+        );
         eprintln!(
-            "[Item 13] n={n:>2}: nodes={:>3} edges={:>3} merges={:>2} vcs={} pos={}ms neg={}ms",
-            m.nodes, m.edges, m.merge_points, m.vc_count, pos_ms, neg_ms
+            "[Item 13] n={n:>2}: nodes={:>3} edges={:>3} merges={:>2} vcs={} pos={}ms neg={}ms cert_bytes={} replay_ms={}",
+            m.nodes,
+            m.edges,
+            m.merge_points,
+            m.vc_count,
+            pos_ms,
+            neg_ms,
+            p_pos.metrics.alethe_certificate_bytes,
+            p_pos.metrics.alethe_replay_ms
         );
     }
 }

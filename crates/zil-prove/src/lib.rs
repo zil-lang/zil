@@ -19,6 +19,7 @@ pub mod expr;
 pub mod kernel;
 pub mod lean_comparator;
 pub mod ledger;
+pub mod numeric_ops;
 pub mod passive_ssa;
 pub mod protocol;
 pub mod release;
@@ -872,6 +873,8 @@ pub fn prove_program_with_cache(
         generated_smt_lines,
         exported_lean_lines,
         alethe_proof_steps,
+        alethe_certificate_bytes: vc_metrics.alethe_certificate_bytes,
+        alethe_replay_ms: vc_metrics.alethe_replay_ms,
         kernel_proof_steps,
         // Never hardcode `0usize` at runtime: adapter-free verifier invariants are
         // verified by explicit static source audits instead of a runtime constant.
