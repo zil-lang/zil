@@ -1151,6 +1151,25 @@ pub fn verify_baseline_unchanged(
                     if req.require_non_vacuous && !c_req.require_non_vacuous {
                         details.push(format!("disabled require_non_vacuous for `{}`", req.id));
                     }
+                    match (&req.public_contract, &c_req.public_contract) {
+                        (Some(r_pc), Some(c_pc)) => {
+                            if c_pc.signature_fp != r_pc.signature_fp {
+                                details.push(format!(
+                                    "altered public_contract.signature_fp for `{}`",
+                                    req.id
+                                ));
+                            } else if c_pc != r_pc {
+                                details.push(format!("altered public_contract for `{}`", req.id));
+                            }
+                        }
+                        (Some(_), None) => {
+                            details.push(format!("stripped public_contract for `{}`", req.id));
+                        }
+                        (None, Some(_)) => {
+                            details.push(format!("altered public_contract for `{}`", req.id));
+                        }
+                        (None, None) => {}
+                    }
                 }
             }
         }
@@ -1363,11 +1382,29 @@ pub fn reconcile_release_set(
             req_failed = true;
         }
 
-        // 6. Exact proposition & precondition match OR live §7.3 public compatibility check.
+        // 6. Exact proposition, precondition, and public contract field match
+        //    OR live §7.3 public compatibility check (NEVER skip signature_fp / contract checks!).
         let prop_matches =
             !req.proposition_fp.is_empty() && entry.proposition_fp == req.proposition_fp;
         let pre_matches = entry.precondition_fp == req.precondition_fp;
-        if !(prop_matches && pre_matches) {
+        let contract_fields_match = match (&req.public_contract, &entry.public_contract) {
+            (Some(old), Some(new)) => {
+                old.target == new.target
+                    && old.signature_fp == new.signature_fp
+                    && old.model_domain_fp == new.model_domain_fp
+                    && old.quantifier_shape_fp == new.quantifier_shape_fp
+                    && old.writes == new.writes
+                    && old.exits == new.exits
+                    && old.env_requires == new.env_requires
+                    && old.requires_clauses == new.requires_clauses
+                    && old.ensures_clauses == new.ensures_clauses
+                    && policy_strength_rank(new.min_policy) >= policy_strength_rank(old.min_policy)
+                    && new.assumptions.is_subset(&old.assumptions)
+            }
+            (Some(_), None) => false,
+            _ => true,
+        };
+        if !(prop_matches && pre_matches && contract_fields_match) {
             if let Some(just) = &entry.compat_proof {
                 // If baseline/candidate carry authoritative `public_contract` summaries, verify
                 // the justification matches both endpoints (never trust forged contracts!).
@@ -1434,7 +1471,7 @@ pub fn reconcile_release_set(
                 violations.push(ReleaseViolationKind::NeedsReview {
                     id: req.id.clone(),
                     reasons: vec![format!(
-                        "proposition/precondition fingerprint changed (expected prop={}, pre={}; got prop={}, pre={}) without public compatibility justification",
+                        "proposition/precondition/contract changed (expected prop={}, pre={}; got prop={}, pre={}) without public compatibility justification",
                         req.proposition_fp,
                         req.precondition_fp,
                         entry.proposition_fp,
@@ -2644,5 +2681,124 @@ mod tests {
             check_public_compatibility(&old, &model_changed),
             CompatVerdict::NeedsReview { .. }
         ));
+    }
+
+    #[test]
+    fn reconcile_never_skips_signature_or_contract_checks_when_prop_and_pre_match() {
+        let old_pc = sample_contract(&["__zil_param_0 < 2147483647"], &[]);
+        let mut new_pc = old_pc.clone();
+        new_pc.signature_fp = "sig_fp_v2_i8".to_owned();
+
+        let baseline = ReleaseBaseline {
+            schema_version: RELEASE_BASELINE_SCHEMA_VERSION,
+            baseline_id: "sig-check-v1".to_owned(),
+            baseline_sha256: None,
+            required_obligations: vec![RequiredObligation {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                proposition_fp: "same_prop_fp".to_owned(),
+                precondition_fp: "same_pre_fp".to_owned(),
+                target_pointer_width: 64,
+                min_policy: ProofPolicy::StrictHybrid,
+                allowed_assumptions: BTreeSet::new(),
+                require_non_vacuous: true,
+                public_contract: Some(old_pc),
+            }],
+        }
+        .with_integrity_hash();
+
+        let cand = CandidateReleaseView {
+            module_name: "m".to_owned(),
+            local_verdict: ProveVerdict::Proved,
+            entries: vec![CandidateEvidence {
+                id: "spec_clause::next::no_trap".to_owned(),
+                target: "next".to_owned(),
+                block_visibility: BlockVisibility::Public,
+                proposition_fp: "same_prop_fp".to_owned(),
+                precondition_fp: "same_pre_fp".to_owned(),
+                target_pointer_width: 64,
+                achieved_policy: ProofPolicy::StrictHybrid,
+                used_assumptions: BTreeSet::new(),
+                freshly_verified_or_replayed: true,
+                dependency_closure_valid: true,
+                vacuity_checked: true,
+                status: ObligationStatus::ProvedAlethe,
+                has_proof_evidence: true,
+                public_contract: Some(new_pc),
+                compat_proof: None,
+            }],
+        };
+
+        let rec = reconcile_release_set(&baseline, &cand, true);
+        assert!(
+            !rec.authorized,
+            "signature_fp mismatch must block even when proposition_fp and precondition_fp match"
+        );
+        assert!(rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::IncompatibleContract { reasons, .. }
+                if reasons.iter().any(|r| r.contains("signature/type fingerprint changed"))
+        )));
+
+        // Also check verify_baseline_unchanged catches tampering with public_contract.signature_fp.
+        let reviewed_bytes = baseline.to_json().into_bytes();
+        let mut tampered = baseline;
+        tampered.required_obligations[0]
+            .public_contract
+            .as_mut()
+            .unwrap()
+            .signature_fp = "sig_fp_tampered".to_owned();
+        tampered = tampered.with_integrity_hash();
+        let tampered_bytes = tampered.to_json().into_bytes();
+        assert!(matches!(
+            verify_baseline_unchanged(&reviewed_bytes, &tampered_bytes),
+            Err(ReleaseViolationKind::BaselineTampered { ref reason })
+                if reason.contains("altered public_contract.signature_fp")
+        ));
+    }
+
+    #[test]
+    fn canonicalize_formal_expr_params_respects_shadowing_and_non_param_names() {
+        use crate::spec_ir::{canonical_param_name, canonicalize_formal_expr_params};
+        use zil_syntax::formal::FormalQuant;
+
+        let mut pmap = BTreeMap::new();
+        pmap.insert("a".to_owned(), canonical_param_name(0));
+        pmap.insert("b".to_owned(), canonical_param_name(1));
+
+        // Free `a` becomes `__zil_param_0`, `result` stays `result`, field `.a` stays `.a`,
+        // callee `a(...)` stays `a(...)`, and bound `forall a: i32 => a == b` keeps bound `a`
+        // while substituting free `b` -> `__zil_param_1`.
+        let expr = FormalExpr::Binary {
+            op: FormalBinOp::And,
+            lhs: Box::new(FormalExpr::Binary {
+                op: FormalBinOp::Eq,
+                lhs: Box::new(FormalExpr::Ident("result".to_owned())),
+                rhs: Box::new(FormalExpr::Call {
+                    callee: "a".to_owned(),
+                    args: vec![FormalExpr::Field {
+                        base: Box::new(FormalExpr::Ident("a".to_owned())),
+                        name: "a".to_owned(),
+                    }],
+                }),
+            }),
+            rhs: Box::new(FormalExpr::Quant {
+                kind: FormalQuant::Forall,
+                var: "a".to_owned(),
+                ty: "i32".to_owned(),
+                body: Box::new(FormalExpr::Binary {
+                    op: FormalBinOp::Eq,
+                    lhs: Box::new(FormalExpr::Ident("a".to_owned())),
+                    rhs: Box::new(FormalExpr::Ident("b".to_owned())),
+                }),
+            }),
+        };
+        let canon = canonicalize_formal_expr_params(&expr, &pmap);
+        let formatted = format_formal_expr(&canon);
+        assert_eq!(
+            formatted,
+            "((result == a((__zil_param_0.a))) && (forall a: i32 => (a == __zil_param_1)))"
+        );
     }
 }
