@@ -20,8 +20,10 @@
 //!    authorization is blocked because `B` is missing).
 
 use crate::ProvedModule;
+use crate::classify::FnSemanticProfile;
 use crate::ledger::{ObligationStatus, ProofPolicy, ProveMetrics, ProveVerdict};
-use crate::reuse::ProofOrigin;
+use crate::reuse::{ObservedProofGoal, ProofOrigin};
+use crate::spec_ir::{ObligationSpecMeta, format_formal_expr};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_base::{FileId, Fingerprint, FingerprintBuilder, ModuleId, SourceUnit, json_string};
 use zil_syntax::formal::{
@@ -426,6 +428,11 @@ impl ReleaseBaseline {
     }
 
     /// Constructs a [`ReleaseBaseline`] snapshot from a cleanly verified [`ProvedModule`].
+    ///
+    /// Captures authoritative root obligations (from `proved.obligation_meta` plus `unsafe::*`
+    /// obligations) with their REAL `block_visibility`, REAL `proposition_fp`, REAL
+    /// `precondition_fp`, and populated `public_contract` (never hardcoding `Public` or leaving
+    /// `public_contract` empty).
     pub fn from_proved_module(
         proved: &ProvedModule,
         baseline_id: impl Into<String>,
@@ -433,20 +440,32 @@ impl ReleaseBaseline {
         min_policy: ProofPolicy,
     ) -> Self {
         let view = CandidateReleaseView::from_proved_module(proved, target_pointer_width);
+        let has_meta = !proved.obligation_meta.is_empty();
         let required_obligations = view
             .entries
             .into_iter()
-            .map(|e| RequiredObligation {
-                id: e.id,
-                target: e.target,
-                block_visibility: BlockVisibility::Public,
-                proposition_fp: e.proposition_fp,
-                precondition_fp: e.precondition_fp,
-                target_pointer_width,
-                min_policy,
-                allowed_assumptions: e.used_assumptions,
-                require_non_vacuous: true,
-                public_contract: None,
+            .filter(|e| {
+                !has_meta
+                    || proved.obligation_meta.contains_key(&e.id)
+                    || e.id.starts_with("unsafe::")
+            })
+            .map(|e| {
+                let mut public_contract = e.public_contract;
+                if let Some(ref mut pc) = public_contract {
+                    pc.min_policy = min_policy;
+                }
+                RequiredObligation {
+                    id: e.id,
+                    target: e.target,
+                    block_visibility: e.block_visibility,
+                    proposition_fp: e.proposition_fp,
+                    precondition_fp: e.precondition_fp,
+                    target_pointer_width,
+                    min_policy,
+                    allowed_assumptions: e.used_assumptions,
+                    require_non_vacuous: true,
+                    public_contract,
+                }
             })
             .collect();
         Self {
@@ -464,6 +483,7 @@ impl ReleaseBaseline {
 pub struct CandidateEvidence {
     pub id: String,
     pub target: String,
+    pub block_visibility: BlockVisibility,
     pub proposition_fp: String,
     pub precondition_fp: String,
     pub target_pointer_width: u32,
@@ -473,6 +493,8 @@ pub struct CandidateEvidence {
     pub dependency_closure_valid: bool,
     pub vacuity_checked: bool,
     pub status: ObligationStatus,
+    pub has_proof_evidence: bool,
+    pub public_contract: Option<PublicContractSummary>,
     pub compat_proof: Option<CompatJustification>,
 }
 
@@ -484,24 +506,73 @@ pub struct CandidateReleaseView {
     pub entries: Vec<CandidateEvidence>,
 }
 
+fn build_public_contract(
+    meta: &ObligationSpecMeta,
+    policy: ProofPolicy,
+    assumptions: &BTreeSet<String>,
+) -> Option<PublicContractSummary> {
+    if !meta.supports_auto_compat {
+        return None;
+    }
+    let requires_clauses: Vec<String> = meta.requires.iter().map(format_formal_expr).collect();
+    let ensures_clauses: Vec<String> = meta.ensures.iter().map(format_formal_expr).collect();
+    let env_requires: BTreeSet<String> = meta
+        .stables
+        .iter()
+        .map(|s| format!("stable {}", format_formal_expr(s)))
+        .collect();
+    let writes: BTreeSet<String> = meta.modifies.iter().map(format_formal_expr).collect();
+    let mut exits = BTreeSet::new();
+    if !meta.has_no_trap {
+        exits.insert("may_trap".to_owned());
+    }
+    Some(PublicContractSummary {
+        target: meta.target.clone(),
+        signature_fp: meta.signature_fp.clone(),
+        requires_clauses,
+        ensures_clauses,
+        env_requires,
+        writes,
+        exits,
+        min_policy: policy,
+        assumptions: assumptions.clone(),
+        model_domain_fp: meta.model_domain_fp.clone(),
+        quantifier_shape_fp: meta.quantifier_shape_fp.clone(),
+    })
+}
+
+fn lookup_profile<'a>(
+    exact: &BTreeMap<&'a str, &'a FnSemanticProfile>,
+    short_counts: &BTreeMap<&'a str, usize>,
+    short: &BTreeMap<&'a str, &'a FnSemanticProfile>,
+    target: &str,
+) -> Option<&'a FnSemanticProfile> {
+    exact.get(target).copied().or_else(|| {
+        if short_counts.get(target) == Some(&1) {
+            short.get(target).copied()
+        } else {
+            None
+        }
+    })
+}
+
 impl CandidateReleaseView {
     /// Builds a [`CandidateReleaseView`] strictly from a freshly verified or fully replayed
-    /// [`ProvedModule`], never trusting raw cache hit counts or obligation counts alone.
+    /// [`ProvedModule`], never trusting raw cache hit counts, bare obligation names, or
+    /// unbacked status enums alone.
     pub fn from_proved_module(proved: &ProvedModule, target_pointer_width: u32) -> Self {
         let ledger = &proved.trust_ledger;
         let local_verdict = proved.policy_verdict();
         let ledger_fresh = !ledger.stale && !ledger.cancelled;
 
-        // Index observed goal contract fingerprints & origins by obligation name / owner.
+        // Index observed goals by obligation_kind for freshness/origin and child VC linkage.
         let mut contract_fp_by_ob: BTreeMap<String, String> = BTreeMap::new();
         let mut goal_origin_by_ob: BTreeMap<String, ProofOrigin> = BTreeMap::new();
+        let mut observed_by_kind: BTreeMap<&str, Vec<&ObservedProofGoal>> = BTreeMap::new();
         for g in &proved.observed_goals {
             let fp_hex = g.contract_fp.to_hex();
             contract_fp_by_ob
                 .entry(g.goal_key.obligation_kind.clone())
-                .or_insert_with(|| fp_hex.clone());
-            contract_fp_by_ob
-                .entry(g.owner_def.clone())
                 .or_insert(fp_hex);
             goal_origin_by_ob
                 .entry(g.goal_key.obligation_kind.clone())
@@ -511,22 +582,77 @@ impl CandidateReleaseView {
                     }
                 })
                 .or_insert(g.origin);
+            observed_by_kind
+                .entry(g.goal_key.obligation_kind.as_str())
+                .or_default()
+                .push(g);
         }
 
-        // Index vacuity checks from proof records by obligation name.
+        // Index real ProofRecord entries from TrustLedger (never trust status enum alone!).
+        let mut direct_strict_records: BTreeSet<&str> = BTreeSet::new();
+        let mut direct_lean_records: BTreeSet<&str> = BTreeSet::new();
+        let mut direct_any_records: BTreeSet<&str> = BTreeSet::new();
         let mut vacuity_by_ob: BTreeMap<&str, bool> = BTreeMap::new();
-        for rec in ledger
-            .kernel_checked_lemmas
-            .iter()
-            .chain(ledger.smt_checked_proofs.iter())
-            .chain(ledger.smt_trusted_vcs.iter())
-            .chain(ledger.bounded_checks.iter())
-            .chain(ledger.lean_checked_theorems.iter())
-        {
+
+        for rec in &ledger.kernel_checked_lemmas {
+            direct_strict_records.insert(rec.obligation.as_str());
+            direct_any_records.insert(rec.obligation.as_str());
             vacuity_by_ob
                 .entry(rec.obligation.as_str())
                 .and_modify(|v| *v = *v && rec.vacuity_checked)
                 .or_insert(rec.vacuity_checked);
+        }
+        for rec in &ledger.smt_checked_proofs {
+            if rec.proof_object_checked {
+                direct_strict_records.insert(rec.obligation.as_str());
+            }
+            direct_any_records.insert(rec.obligation.as_str());
+            vacuity_by_ob
+                .entry(rec.obligation.as_str())
+                .and_modify(|v| *v = *v && rec.vacuity_checked)
+                .or_insert(rec.vacuity_checked);
+        }
+        for rec in &ledger.lean_checked_theorems {
+            if rec.proof_object_checked {
+                direct_strict_records.insert(rec.obligation.as_str());
+                direct_lean_records.insert(rec.obligation.as_str());
+            }
+            direct_any_records.insert(rec.obligation.as_str());
+            vacuity_by_ob
+                .entry(rec.obligation.as_str())
+                .and_modify(|v| *v = *v && rec.vacuity_checked)
+                .or_insert(rec.vacuity_checked);
+        }
+        for rec in ledger
+            .smt_trusted_vcs
+            .iter()
+            .chain(ledger.bounded_checks.iter())
+        {
+            direct_any_records.insert(rec.obligation.as_str());
+            vacuity_by_ob
+                .entry(rec.obligation.as_str())
+                .and_modify(|v| *v = *v && rec.vacuity_checked)
+                .or_insert(rec.vacuity_checked);
+        }
+
+        // Map Lean root obligations (`spec_clause::...`, `lemma::...`) to `lean::<thm.name>`.
+        let mut lean_root_to_ob: BTreeMap<&str, String> = BTreeMap::new();
+        for thm in &proved.exported_lean {
+            if !thm.root_obligation.is_empty() {
+                lean_root_to_ob.insert(thm.root_obligation.as_str(), format!("lean::{}", thm.name));
+            }
+        }
+
+        // Index semantic IR profiles for structural 0-risk-op verification checks.
+        let mut profile_exact: BTreeMap<&str, &FnSemanticProfile> = BTreeMap::new();
+        let mut profile_short_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut profile_short: BTreeMap<&str, &FnSemanticProfile> = BTreeMap::new();
+        for p in &proved.profiles {
+            profile_exact.insert(p.name.as_str(), p);
+            if let Some(short) = p.name.split(['.', ':']).next_back() {
+                *profile_short_counts.entry(short).or_insert(0) += 1;
+                profile_short.insert(short, p);
+            }
         }
 
         let global_axioms: Vec<String> = ledger
@@ -537,15 +663,39 @@ impl CandidateReleaseView {
 
         let mut entries = Vec::with_capacity(ledger.obligations.len());
         for ob in &ledger.obligations {
-            let target = extract_obligation_target(&ob.name);
-            let proposition_fp = contract_fp_by_ob
-                .get(&ob.name)
-                .or_else(|| contract_fp_by_ob.get(&target))
-                .cloned()
-                .unwrap_or_else(|| Fingerprint::of(ob.name.as_bytes()).to_hex());
-            let precondition_fp =
-                Fingerprint::of(format!("pre::{target}::{}", ob.block_id.unwrap_or(0)).as_bytes())
-                    .to_hex();
+            let meta_opt = proved.obligation_meta.get(&ob.name);
+            let target = meta_opt
+                .map(|m| m.target.clone())
+                .unwrap_or_else(|| extract_obligation_target(&ob.name));
+            let block_visibility = match meta_opt {
+                Some(m) if m.is_public => BlockVisibility::Public,
+                _ => BlockVisibility::Private,
+            };
+            let proposition_fp = match meta_opt {
+                Some(m) => m.proposition_fp.clone(),
+                None => {
+                    let mut b = FingerprintBuilder::new();
+                    fp_str(&mut b, "zil.release.unbacked_prop.v1");
+                    fp_str(&mut b, &ob.name);
+                    if let Some(cfp) = contract_fp_by_ob.get(&ob.name) {
+                        fp_str(&mut b, cfp);
+                    } else {
+                        fp_str(&mut b, &ob.phase);
+                        fp_str(&mut b, &ob.detail);
+                    }
+                    b.digest().to_hex()
+                }
+            };
+            let precondition_fp = match meta_opt {
+                Some(m) => m.precondition_fp.clone(),
+                None => {
+                    let mut b = FingerprintBuilder::new();
+                    fp_str(&mut b, "zil.release.unbacked_pre.v1");
+                    fp_str(&mut b, &ob.name);
+                    b.update(&(ob.block_id.unwrap_or(usize::MAX) as u64).to_le_bytes());
+                    b.digest().to_hex()
+                }
+            };
 
             let mut used_assumptions = ob.used_assumptions.clone();
             for ax in &global_axioms {
@@ -570,14 +720,120 @@ impl CandidateReleaseView {
             let status_discharged = achieved_policy_from_status(ob.status).is_some();
             let freshly_verified_or_replayed =
                 ledger_fresh && status_discharged && !origin_uncovered;
-            let vacuity_checked = vacuity_by_ob
-                .get(ob.name.as_str())
-                .copied()
-                .unwrap_or(status_discharged && ob.status != ObligationStatus::BoundedOnly);
+
+            let target_prefix = format!("{target}::");
+            let no_trap_prefix = format!("no_trap::{target}::");
+            let profile = lookup_profile(
+                &profile_exact,
+                &profile_short_counts,
+                &profile_short,
+                &target,
+            );
+            let zero_trap_structural_ok = ob.phase == "no-trap-arith"
+                && ob.detail.contains("all 0 checked arithmetic site(s)")
+                && profile.is_some_and(|p| p.no_arith_trap && p.arith_trap_sites.is_empty());
+            let no_cancel_edge_ok = ob.phase == "async-protocol"
+                && ob.detail.contains("no cancel edge reachable")
+                && profile.is_some_and(|p| !p.is_async_suspending);
+
+            let has_proof_evidence = match ob.status {
+                ObligationStatus::ProvedLeanExternal => {
+                    direct_lean_records.contains(ob.name.as_str())
+                        || lean_root_to_ob
+                            .get(ob.name.as_str())
+                            .is_some_and(|ln| direct_lean_records.contains(ln.as_str()))
+                }
+                ObligationStatus::ProvedKernel => direct_strict_records.contains(ob.name.as_str()),
+                ObligationStatus::ProvedAlethe => {
+                    direct_strict_records.contains(ob.name.as_str())
+                        || observed_by_kind.get(ob.name.as_str()).is_some_and(|gs| {
+                            gs.iter().any(|g| {
+                                g.status == ObligationStatus::ProvedAlethe
+                                    && g.origin != ProofOrigin::Uncovered
+                                    && ledger.smt_checked_proofs.iter().any(|r| {
+                                        r.proof_object_checked
+                                            && (r.obligation == ob.name
+                                                || r.obligation
+                                                    .starts_with(&format!("{}::", g.owner_def))
+                                                || r.obligation.starts_with(&target_prefix))
+                                    })
+                            })
+                        })
+                        || (ob.phase == "no-trap-arith"
+                            && (ledger.smt_checked_proofs.iter().any(|r| {
+                                r.proof_object_checked && r.obligation.starts_with(&no_trap_prefix)
+                            }) || zero_trap_structural_ok))
+                        || no_cancel_edge_ok
+                }
+                ObligationStatus::ProvedSmtTrusted => {
+                    direct_any_records.contains(ob.name.as_str())
+                        || observed_by_kind.get(ob.name.as_str()).is_some_and(|gs| {
+                            gs.iter().any(|g| {
+                                g.status.satisfies_unbounded(false)
+                                    && g.origin != ProofOrigin::Uncovered
+                                    && ledger
+                                        .smt_trusted_vcs
+                                        .iter()
+                                        .chain(ledger.smt_checked_proofs.iter())
+                                        .any(|r| {
+                                            r.obligation == ob.name
+                                                || r.obligation
+                                                    .starts_with(&format!("{}::", g.owner_def))
+                                                || r.obligation.starts_with(&target_prefix)
+                                        })
+                            })
+                        })
+                        || (ob.phase == "no-trap-arith"
+                            && (ledger
+                                .smt_trusted_vcs
+                                .iter()
+                                .chain(ledger.smt_checked_proofs.iter())
+                                .any(|r| r.obligation.starts_with(&no_trap_prefix))
+                                || zero_trap_structural_ok))
+                        || no_cancel_edge_ok
+                }
+                ObligationStatus::BoundedOnly => {
+                    direct_any_records.contains(ob.name.as_str())
+                        || observed_by_kind.get(ob.name.as_str()).is_some_and(|gs| {
+                            gs.iter().any(|g| {
+                                g.status == ObligationStatus::BoundedOnly
+                                    && g.origin != ProofOrigin::Uncovered
+                            })
+                        })
+                        || zero_trap_structural_ok
+                }
+                _ => false,
+            };
+
+            let child_vacuity_failed = ledger
+                .smt_checked_proofs
+                .iter()
+                .chain(ledger.smt_trusted_vcs.iter())
+                .chain(ledger.kernel_checked_lemmas.iter())
+                .chain(ledger.lean_checked_theorems.iter())
+                .any(|r| {
+                    !r.vacuity_checked
+                        && (r.obligation == ob.name
+                            || r.obligation.starts_with(&target_prefix)
+                            || (ob.phase == "no-trap-arith"
+                                && r.obligation.starts_with(&no_trap_prefix)))
+                });
+            let vacuity_checked = if child_vacuity_failed {
+                false
+            } else {
+                vacuity_by_ob
+                    .get(ob.name.as_str())
+                    .copied()
+                    .unwrap_or(status_discharged && ob.status != ObligationStatus::BoundedOnly)
+            };
+
+            let public_contract =
+                meta_opt.and_then(|m| build_public_contract(m, achieved_policy, &used_assumptions));
 
             entries.push(CandidateEvidence {
                 id: ob.name.clone(),
                 target,
+                block_visibility,
                 proposition_fp,
                 precondition_fp,
                 target_pointer_width,
@@ -587,6 +843,8 @@ impl CandidateReleaseView {
                 dependency_closure_valid: ledger_fresh,
                 vacuity_checked,
                 status: ob.status,
+                has_proof_evidence,
+                public_contract,
                 compat_proof: None,
             });
         }
@@ -622,6 +880,11 @@ pub enum ReleaseViolationKind {
     MissingRequired {
         id: String,
     },
+    VisibilityReduced {
+        id: String,
+        required: BlockVisibility,
+        actual: BlockVisibility,
+    },
     ConfigMismatch {
         id: String,
         expected_pointer_width: u32,
@@ -635,6 +898,10 @@ pub enum ReleaseViolationKind {
         id: String,
         required: ProofPolicy,
         achieved: ProofPolicy,
+        status: ObligationStatus,
+    },
+    MissingProofEvidence {
+        id: String,
         status: ObligationStatus,
     },
     UnauthorizedAssumptions {
@@ -665,9 +932,11 @@ impl ReleaseViolationKind {
             Self::BaselineTampered { .. } => "BaselineTampered",
             Self::BaselineIntegrityFailed { .. } => "BaselineIntegrityFailed",
             Self::MissingRequired { .. } => "MissingRequired",
+            Self::VisibilityReduced { .. } => "VisibilityReduced",
             Self::ConfigMismatch { .. } => "ConfigMismatch",
             Self::StaleEvidence { .. } => "StaleEvidence",
             Self::EvidenceDowngraded { .. } => "EvidenceDowngraded",
+            Self::MissingProofEvidence { .. } => "MissingProofEvidence",
             Self::UnauthorizedAssumptions { .. } => "UnauthorizedAssumptions",
             Self::VacuityUnchecked { .. } => "VacuityUnchecked",
             Self::NeedsReview { .. } => "NeedsReview",
@@ -695,6 +964,16 @@ impl ReleaseViolationKind {
                 "{{\"kind\":\"MissingRequired\",\"id\":{}}}",
                 json_string(id)
             ),
+            Self::VisibilityReduced {
+                id,
+                required,
+                actual,
+            } => format!(
+                "{{\"kind\":\"VisibilityReduced\",\"id\":{},\"required\":{},\"actual\":{}}}",
+                json_string(id),
+                json_string(required.as_str()),
+                json_string(actual.as_str())
+            ),
             Self::ConfigMismatch {
                 id,
                 expected_pointer_width,
@@ -720,6 +999,11 @@ impl ReleaseViolationKind {
                 json_string(id),
                 json_string(required.as_str()),
                 json_string(achieved.as_str()),
+                json_string(status.as_str())
+            ),
+            Self::MissingProofEvidence { id, status } => format!(
+                "{{\"kind\":\"MissingProofEvidence\",\"id\":{},\"status\":{}}}",
+                json_string(id),
                 json_string(status.as_str())
             ),
             Self::UnauthorizedAssumptions { id, unauthorized } => format!(
@@ -757,6 +1041,8 @@ pub struct ReleaseReconciliation {
     /// Candidate's local verdict preserved unchanged even when release authorization is blocked.
     pub local_verdict: ProveVerdict,
     pub baseline_id: String,
+    pub baseline_source_path: Option<String>,
+    pub baseline_sha256: Option<String>,
     pub required_count: usize,
     pub satisfied_ids: Vec<String>,
     pub violations: Vec<ReleaseViolationKind>,
@@ -769,14 +1055,25 @@ impl ReleaseReconciliation {
             .iter()
             .map(ReleaseViolationKind::to_json)
             .collect();
+        let src_path_json = match &self.baseline_source_path {
+            Some(p) => json_string(p),
+            None => "null".to_owned(),
+        };
+        let sha_json = match &self.baseline_sha256 {
+            Some(s) => json_string(s),
+            None => "null".to_owned(),
+        };
         format!(
             concat!(
                 "{{\"authorized\":{},\"local_verdict\":{},\"baseline_id\":{},",
+                "\"baseline_source_path\":{},\"baseline_sha256\":{},",
                 "\"required_count\":{},\"satisfied_ids\":[{}],\"violations\":[{}]}}"
             ),
             self.authorized,
             json_string(self.local_verdict.as_str()),
             json_string(&self.baseline_id),
+            src_path_json,
+            sha_json,
             self.required_count,
             json_str_list(&self.satisfied_ids),
             viols.join(","),
@@ -833,6 +1130,18 @@ pub fn verify_baseline_unchanged(
                     if c_req.proposition_fp != req.proposition_fp {
                         details.push(format!("altered proposition_fp for `{}`", req.id));
                     }
+                    if c_req.precondition_fp != req.precondition_fp {
+                        details.push(format!("altered precondition_fp for `{}`", req.id));
+                    }
+                    if req.block_visibility == BlockVisibility::Public
+                        && c_req.block_visibility != BlockVisibility::Public
+                    {
+                        details.push(format!(
+                            "downgraded block_visibility for `{}` from `public` to `{}`",
+                            req.id,
+                            c_req.block_visibility.as_str()
+                        ));
+                    }
                     if !c_req
                         .allowed_assumptions
                         .is_subset(&req.allowed_assumptions)
@@ -867,6 +1176,7 @@ pub fn reconcile_release_set_with_reviewed_baseline(
     candidate: &CandidateReleaseView,
     require_non_empty: bool,
 ) -> ReleaseReconciliation {
+    let reviewed_sha = Fingerprint::of(reviewed_baseline_bytes).to_hex();
     let reviewed_str = match std::str::from_utf8(reviewed_baseline_bytes) {
         Ok(s) => s,
         Err(e) => {
@@ -874,6 +1184,8 @@ pub fn reconcile_release_set_with_reviewed_baseline(
                 authorized: false,
                 local_verdict: candidate.local_verdict,
                 baseline_id: "<unreadable>".to_owned(),
+                baseline_source_path: None,
+                baseline_sha256: Some(reviewed_sha),
                 required_count: 0,
                 satisfied_ids: Vec::new(),
                 violations: vec![ReleaseViolationKind::BaselineTampered {
@@ -889,6 +1201,8 @@ pub fn reconcile_release_set_with_reviewed_baseline(
                 authorized: false,
                 local_verdict: candidate.local_verdict,
                 baseline_id: "<invalid>".to_owned(),
+                baseline_source_path: None,
+                baseline_sha256: Some(reviewed_sha),
                 required_count: 0,
                 satisfied_ids: Vec::new(),
                 violations: vec![ReleaseViolationKind::BaselineTampered {
@@ -899,6 +1213,7 @@ pub fn reconcile_release_set_with_reviewed_baseline(
     };
 
     let mut rec = reconcile_release_set(&baseline, candidate, require_non_empty);
+    rec.baseline_sha256 = Some(reviewed_sha);
     if let Some(cand_bytes) = candidate_baseline_bytes
         && let Err(v) = verify_baseline_unchanged(reviewed_baseline_bytes, cand_bytes)
     {
@@ -955,6 +1270,19 @@ pub fn reconcile_release_set(
 
         let mut req_failed = false;
 
+        // 0. Public visibility preservation: a public required obligation MUST NOT be hidden
+        //    behind a private `#spec` / `#lemma` / `#protocol` block!
+        if req.block_visibility == BlockVisibility::Public
+            && entry.block_visibility != BlockVisibility::Public
+        {
+            violations.push(ReleaseViolationKind::VisibilityReduced {
+                id: req.id.clone(),
+                required: req.block_visibility,
+                actual: entry.block_visibility,
+            });
+            req_failed = true;
+        }
+
         // 1. Exact target pointer width / configuration match.
         if entry.target_pointer_width != req.target_pointer_width {
             violations.push(ReleaseViolationKind::ConfigMismatch {
@@ -979,7 +1307,7 @@ pub fn reconcile_release_set(
             req_failed = true;
         }
 
-        // 3. Discharged status & evidence strength meets or exceeds `req.min_policy`.
+        // 3. Discharged status, real ProofRecord evidence, and policy strength >= `req.min_policy`.
         let Some(status_policy) = achieved_policy_from_status(entry.status) else {
             violations.push(ReleaseViolationKind::StatusNotDischarged {
                 id: req.id.clone(),
@@ -992,6 +1320,13 @@ pub fn reconcile_release_set(
             }
             unreachable!()
         };
+        if !entry.has_proof_evidence {
+            violations.push(ReleaseViolationKind::MissingProofEvidence {
+                id: req.id.clone(),
+                status: entry.status,
+            });
+            req_failed = true;
+        }
         let effective_achieved =
             if policy_strength_rank(entry.achieved_policy) < policy_strength_rank(status_policy) {
                 entry.achieved_policy
@@ -1029,57 +1364,84 @@ pub fn reconcile_release_set(
         }
 
         // 6. Exact proposition & precondition match OR live §7.3 public compatibility check.
-        let prop_matches = entry.proposition_fp == req.proposition_fp;
-        let pre_matches =
-            req.precondition_fp.is_empty() || entry.precondition_fp == req.precondition_fp;
+        let prop_matches =
+            !req.proposition_fp.is_empty() && entry.proposition_fp == req.proposition_fp;
+        let pre_matches = entry.precondition_fp == req.precondition_fp;
         if !(prop_matches && pre_matches) {
-            match &entry.compat_proof {
-                Some(just) => {
-                    // If the baseline carries an authoritative `public_contract`, ensure the
-                    // justification's `old_contract` actually matches the baseline's contract!
-                    if let Some(baseline_contract) = &req.public_contract
-                        && &just.old_contract != baseline_contract
-                    {
-                        violations.push(ReleaseViolationKind::IncompatibleContract {
-                            id: req.id.clone(),
-                            reasons: vec![
-                                "compatibility justification old_contract does not match baseline public_contract".to_owned(),
-                            ],
-                        });
-                        req_failed = true;
-                    } else {
-                        match check_public_compatibility(&just.old_contract, &just.new_contract) {
-                            CompatVerdict::Compatible { .. } => {}
-                            CompatVerdict::NeedsReview { reasons } => {
-                                violations.push(ReleaseViolationKind::NeedsReview {
-                                    id: req.id.clone(),
-                                    reasons,
-                                });
-                                req_failed = true;
-                            }
-                            CompatVerdict::Incompatible { reasons } => {
-                                violations.push(ReleaseViolationKind::IncompatibleContract {
-                                    id: req.id.clone(),
-                                    reasons,
-                                });
-                                req_failed = true;
-                            }
+            if let Some(just) = &entry.compat_proof {
+                // If baseline/candidate carry authoritative `public_contract` summaries, verify
+                // the justification matches both endpoints (never trust forged contracts!).
+                if let Some(baseline_contract) = &req.public_contract
+                    && &just.old_contract != baseline_contract
+                {
+                    violations.push(ReleaseViolationKind::IncompatibleContract {
+                        id: req.id.clone(),
+                        reasons: vec![
+                            "compatibility justification old_contract does not match baseline public_contract".to_owned(),
+                        ],
+                    });
+                    req_failed = true;
+                } else if let Some(candidate_contract) = &entry.public_contract
+                    && &just.new_contract != candidate_contract
+                {
+                    violations.push(ReleaseViolationKind::IncompatibleContract {
+                        id: req.id.clone(),
+                        reasons: vec![
+                            "compatibility justification new_contract does not match candidate public_contract".to_owned(),
+                        ],
+                    });
+                    req_failed = true;
+                } else {
+                    match check_public_compatibility(&just.old_contract, &just.new_contract) {
+                        CompatVerdict::Compatible { .. } => {}
+                        CompatVerdict::NeedsReview { reasons } => {
+                            violations.push(ReleaseViolationKind::NeedsReview {
+                                id: req.id.clone(),
+                                reasons,
+                            });
+                            req_failed = true;
+                        }
+                        CompatVerdict::Incompatible { reasons } => {
+                            violations.push(ReleaseViolationKind::IncompatibleContract {
+                                id: req.id.clone(),
+                                reasons,
+                            });
+                            req_failed = true;
                         }
                     }
                 }
-                None => {
-                    violations.push(ReleaseViolationKind::NeedsReview {
-                        id: req.id.clone(),
-                        reasons: vec![format!(
-                            "proposition/precondition fingerprint changed (expected prop={}, pre={}; got prop={}, pre={}) without public compatibility justification",
-                            req.proposition_fp,
-                            req.precondition_fp,
-                            entry.proposition_fp,
-                            entry.precondition_fp
-                        )],
-                    });
-                    req_failed = true;
+            } else if let (Some(old_pc), Some(new_pc)) =
+                (&req.public_contract, &entry.public_contract)
+            {
+                match check_public_compatibility(old_pc, new_pc) {
+                    CompatVerdict::Compatible { .. } => {}
+                    CompatVerdict::NeedsReview { reasons } => {
+                        violations.push(ReleaseViolationKind::NeedsReview {
+                            id: req.id.clone(),
+                            reasons,
+                        });
+                        req_failed = true;
+                    }
+                    CompatVerdict::Incompatible { reasons } => {
+                        violations.push(ReleaseViolationKind::IncompatibleContract {
+                            id: req.id.clone(),
+                            reasons,
+                        });
+                        req_failed = true;
+                    }
                 }
+            } else {
+                violations.push(ReleaseViolationKind::NeedsReview {
+                    id: req.id.clone(),
+                    reasons: vec![format!(
+                        "proposition/precondition fingerprint changed (expected prop={}, pre={}; got prop={}, pre={}) without public compatibility justification",
+                        req.proposition_fp,
+                        req.precondition_fp,
+                        entry.proposition_fp,
+                        entry.precondition_fp
+                    )],
+                });
+                req_failed = true;
             }
         }
 
@@ -1088,10 +1450,18 @@ pub fn reconcile_release_set(
         }
     }
 
+    let baseline_sha256 = Some(
+        baseline
+            .baseline_sha256
+            .clone()
+            .unwrap_or_else(|| baseline.canonical_payload_sha256()),
+    );
     ReleaseReconciliation {
         authorized: violations.is_empty(),
         local_verdict: candidate.local_verdict,
         baseline_id: baseline.baseline_id.clone(),
+        baseline_source_path: None,
+        baseline_sha256,
         required_count: baseline.required_obligations.len(),
         satisfied_ids,
         violations,
@@ -1313,37 +1683,50 @@ fn normalize_atom(expr: FormalExpr) -> FormalExpr {
         FormalExpr::Binary { op, lhs, rhs } => {
             let l = normalize_atom(*lhs);
             let r = normalize_atom(*rhs);
-            match (op, &l, &r) {
-                (FormalBinOp::Lt, FormalExpr::Int(_), FormalExpr::Ident(_)) => FormalExpr::Binary {
-                    op: FormalBinOp::Gt,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                },
-                (FormalBinOp::Le, FormalExpr::Int(_), FormalExpr::Ident(_)) => FormalExpr::Binary {
-                    op: FormalBinOp::Ge,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                },
-                (FormalBinOp::Gt, FormalExpr::Int(_), FormalExpr::Ident(_)) => FormalExpr::Binary {
-                    op: FormalBinOp::Lt,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                },
-                (FormalBinOp::Ge, FormalExpr::Int(_), FormalExpr::Ident(_)) => FormalExpr::Binary {
-                    op: FormalBinOp::Le,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                },
-                (FormalBinOp::Eq, FormalExpr::Int(_), FormalExpr::Ident(_)) => FormalExpr::Binary {
-                    op: FormalBinOp::Eq,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                },
-                _ => FormalExpr::Binary {
+            if eval_const_int(&l).is_some() && matches!(r, FormalExpr::Ident(_)) {
+                match op {
+                    FormalBinOp::Lt => FormalExpr::Binary {
+                        op: FormalBinOp::Gt,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    FormalBinOp::Le => FormalExpr::Binary {
+                        op: FormalBinOp::Ge,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    FormalBinOp::Gt => FormalExpr::Binary {
+                        op: FormalBinOp::Lt,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    FormalBinOp::Ge => FormalExpr::Binary {
+                        op: FormalBinOp::Le,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    FormalBinOp::Eq => FormalExpr::Binary {
+                        op: FormalBinOp::Eq,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    FormalBinOp::Ne => FormalExpr::Binary {
+                        op: FormalBinOp::Ne,
+                        lhs: Box::new(r),
+                        rhs: Box::new(l),
+                    },
+                    _ => FormalExpr::Binary {
+                        op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    },
+                }
+            } else {
+                FormalExpr::Binary {
                     op,
                     lhs: Box::new(l),
                     rhs: Box::new(r),
-                },
+                }
             }
         }
         other => other,
@@ -1656,12 +2039,17 @@ fn find_counterexample(premises: &[FormalExpr], goal: &FormalExpr) -> Option<Str
     if var_list.len() > 4 {
         return None;
     }
-    let mut vals: BTreeSet<i128> = [-10, -1, 0, 1, 2, 10].into_iter().collect();
-    collect_interesting_consts(goal, &mut vals);
+    let mut formula_vals: BTreeSet<i128> = BTreeSet::new();
+    collect_interesting_consts(goal, &mut formula_vals);
     for p in premises {
-        collect_interesting_consts(p, &mut vals);
+        collect_interesting_consts(p, &mut formula_vals);
     }
-    let candidates: Vec<i128> = vals.into_iter().take(12).collect();
+    let mut candidates: Vec<i128> = formula_vals.iter().copied().take(14).collect();
+    for v in [-10, -1, 0, 1, 2, 10] {
+        if !formula_vals.contains(&v) && candidates.len() < 20 {
+            candidates.push(v);
+        }
+    }
 
     fn search(
         idx: usize,
@@ -1795,7 +2183,16 @@ pub fn render_prove_cli_json(
     };
 
     let release_field = match reconciliation {
-        Some(r) => format!(",\"release_reconciliation\":{}", r.to_json()),
+        Some(r) => {
+            let mut extra = format!(",\"release_reconciliation\":{}", r.to_json());
+            if let Some(path) = &r.baseline_source_path {
+                extra.push_str(&format!(",\"baseline_source_path\":{}", json_string(path)));
+            }
+            if let Some(sha) = &r.baseline_sha256 {
+                extra.push_str(&format!(",\"baseline_sha256\":{}", json_string(sha)));
+            }
+            extra
+        }
         None => String::new(),
     };
     format!(

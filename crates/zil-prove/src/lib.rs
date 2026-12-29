@@ -29,7 +29,7 @@ pub mod sym_exec;
 pub mod unsafe_drop;
 pub mod verify;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 use zil_base::Fingerprint;
@@ -83,8 +83,10 @@ pub use smt::{
     check_vc_with_context, live_solver_version, smt_wrap_int, smt_wrap_int_for_width,
 };
 pub use spec_ir::{
-    SpecError, SpecModule, check_spec_fidelity, check_spec_fidelity_with_source, lower_spec_module,
-    lower_spec_module_with_source, preregister_spec_obligations, spec_clause_key,
+    ObligationSpecMeta, SpecError, SpecModule, attach_ir_signatures, check_spec_fidelity,
+    check_spec_fidelity_with_source, collect_obligation_spec_meta, format_formal_expr,
+    lower_spec_module, lower_spec_module_with_source, preregister_spec_obligations,
+    spec_clause_key,
 };
 pub use verify::{
     BorrowId, DomainHeap, GhostAllocId, LogicPlacePath, ProphecyStore, VerifyOptions,
@@ -157,6 +159,7 @@ pub struct ProvedModule {
     pub metrics: ProveMetrics,
     pub reuse_stats: ProofReuseStats,
     pub observed_goals: Vec<ObservedProofGoal>,
+    pub obligation_meta: BTreeMap<String, ObligationSpecMeta>,
 }
 
 impl ProvedModule {
@@ -881,6 +884,9 @@ pub fn prove_program_with_cache(
         prove_ms: start.elapsed().as_millis() as u64,
     };
 
+    let mut obligation_meta = collect_obligation_spec_meta(&spec);
+    attach_ir_signatures(&mut obligation_meta, verified.module());
+
     ProvedModule {
         module_name: module_name.to_owned(),
         level: eff_level,
@@ -892,5 +898,6 @@ pub fn prove_program_with_cache(
         metrics,
         reuse_stats,
         observed_goals,
+        obligation_meta,
     }
 }

@@ -11,14 +11,15 @@
 //!    exact 1-to-1 correspondence with `SpecModule` (no silently dropped specs or hidden axioms).
 
 use std::collections::{BTreeMap, BTreeSet};
-use zil_base::Span;
+use zil_base::{FingerprintBuilder, Span};
 use zil_syntax::ast::{
     self, FormalItem, FormalItemKind, FunctionBody, ItemKind, MetaStatement, Module, StmtKind,
 };
 use zil_syntax::formal::{
-    AxiomDecl, FormalDecl, FormalOrigin, FormalStmtNode, GhostStructDecl, InvDecl, LawDecl,
-    LemmaDecl, ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl, meta_item_to_formal_item_with_meta,
-    parse_formal_item, parse_formal_stmt,
+    AfterClause, AfterPhase, AxiomDecl, FormalBinOp, FormalClause, FormalDecl, FormalExpr,
+    FormalOrigin, FormalQuant, FormalStmtNode, FormalUnOp, GhostStmt, GhostStructDecl, InvDecl,
+    LawDecl, LemmaDecl, ModelFnDecl, ProofDecl, ProtocolDecl, SpecDecl,
+    meta_item_to_formal_item_with_meta, parse_formal_item, parse_formal_stmt,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1456,7 +1457,6 @@ pub fn spec_clause_key(spec: &SpecModule, sp: &SpecDecl, suffix: &str) -> String
 /// - Extern FFI detection matches exact qualified target names only (no short-name shadowing).
 pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledger::TrustLedger) {
     use crate::ledger::{FailureKind, FailureRecord, ObligationStatus};
-    use zil_syntax::formal::{FormalClause, GhostStmt};
 
     fn ghost_has_assert(stmts: &[GhostStmt]) -> bool {
         stmts.iter().any(|s| match s {
@@ -1755,6 +1755,959 @@ pub fn preregister_spec_obligations(spec: &SpecModule, ledger: &mut crate::ledge
                 }
                 FormalStmtNode::Ghost(_) | FormalStmtNode::Reason(_) => {}
             }
+        }
+    }
+}
+
+/// Authoritative, AST-bound metadata for one root formal obligation derived directly from
+/// [`SpecModule`].
+///
+/// Used by the immutable release gate (`B ⊆ C`) and §7.3 public compatibility checker so
+/// visibility, proposition fingerprints, precondition fingerprints, and public contracts
+/// NEVER fall back to obligation names or synthetic defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObligationSpecMeta {
+    pub obligation_id: String,
+    pub target: String,
+    pub block_id: Option<usize>,
+    pub is_public: bool,
+    /// SHA-256 of canonical clause AST (NEVER bare obligation name!).
+    pub proposition_fp: String,
+    /// SHA-256 of canonical sorted `requires` + `stable` ASTs.
+    pub precondition_fp: String,
+    pub requires: Vec<FormalExpr>,
+    pub ensures: Vec<FormalExpr>,
+    pub stables: Vec<FormalExpr>,
+    pub modifies: Vec<FormalExpr>,
+    pub has_no_trap: bool,
+    pub clause_kind: String,
+    pub signature_fp: String,
+    pub model_domain_fp: String,
+    pub quantifier_shape_fp: String,
+    pub supports_auto_compat: bool,
+}
+
+/// Formats a [`FormalExpr`] into canonical, unambiguous ZIL formal expression syntax that
+/// round-trips cleanly through `zil_syntax::formal::parse_formal_item`.
+pub fn format_formal_expr(expr: &FormalExpr) -> String {
+    match expr {
+        FormalExpr::Bool(true) => "true".to_owned(),
+        FormalExpr::Bool(false) => "false".to_owned(),
+        FormalExpr::Int(fi) => fi.to_string(),
+        FormalExpr::Str(s) => format!("{s:?}"),
+        FormalExpr::Ident(n) => n.clone(),
+        FormalExpr::EmptySeq => "[]".to_owned(),
+        FormalExpr::ListLit(xs) => {
+            let parts: Vec<String> = xs.iter().map(format_formal_expr).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        FormalExpr::Unary { op, expr } => {
+            let inner = format_formal_expr(expr);
+            let sym = match op {
+                FormalUnOp::Not => "!",
+                FormalUnOp::Neg => "-",
+                FormalUnOp::WrappingNeg => "-%",
+                FormalUnOp::BitNot => "~",
+            };
+            format!("({sym}{inner})")
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let l = format_formal_expr(lhs);
+            let r = format_formal_expr(rhs);
+            let sym = match op {
+                FormalBinOp::Add => "+",
+                FormalBinOp::Sub => "-",
+                FormalBinOp::Mul => "*",
+                FormalBinOp::Div => "/",
+                FormalBinOp::Mod => "%",
+                FormalBinOp::WrappingAdd => "+%",
+                FormalBinOp::WrappingSub => "-%",
+                FormalBinOp::WrappingMul => "*%",
+                FormalBinOp::BitAnd => "&",
+                FormalBinOp::BitOr => "|",
+                FormalBinOp::BitXor => "^",
+                FormalBinOp::Shl => "<<",
+                FormalBinOp::Shr => ">>",
+                FormalBinOp::Concat => "++",
+                FormalBinOp::Eq => "==",
+                FormalBinOp::Ne => "!=",
+                FormalBinOp::Lt => "<",
+                FormalBinOp::Le => "<=",
+                FormalBinOp::Gt => ">",
+                FormalBinOp::Ge => ">=",
+                FormalBinOp::And => "&&",
+                FormalBinOp::Or => "||",
+                FormalBinOp::Implies => "==>",
+                FormalBinOp::Iff => "<=>",
+            };
+            format!("({l} {sym} {r})")
+        }
+        FormalExpr::Cast { expr, ty } => format!("({} as {ty})", format_formal_expr(expr)),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => format!(
+            "(if {} {{ {} }} else {{ {} }})",
+            format_formal_expr(cond),
+            format_formal_expr(then_br),
+            format_formal_expr(else_br),
+        ),
+        FormalExpr::Field { base, name } => format!("({}.{name})", format_formal_expr(base)),
+        FormalExpr::Deref(inner) => format!("({}.*)", format_formal_expr(inner)),
+        FormalExpr::Index { base, index } => {
+            format!(
+                "({}[{}])",
+                format_formal_expr(base),
+                format_formal_expr(index)
+            )
+        }
+        FormalExpr::Slice { base, start, end } => {
+            let s = start.as_deref().map(format_formal_expr).unwrap_or_default();
+            let e = end.as_deref().map(format_formal_expr).unwrap_or_default();
+            format!("({}[{s}..{e}])", format_formal_expr(base))
+        }
+        FormalExpr::Call { callee, args } => {
+            let parts: Vec<String> = args.iter().map(format_formal_expr).collect();
+            format!("{callee}({})", parts.join(", "))
+        }
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let parts: Vec<String> = args.iter().map(format_formal_expr).collect();
+            format!(
+                "({}).{method}({})",
+                format_formal_expr(receiver),
+                parts.join(", ")
+            )
+        }
+        FormalExpr::Lambda { params, body } => {
+            if params.len() == 1 {
+                format!("({} => {})", params[0], format_formal_expr(body))
+            } else {
+                format!("(({}) => {})", params.join(", "), format_formal_expr(body))
+            }
+        }
+        FormalExpr::Old(inner) => format!("old({})", format_formal_expr(inner)),
+        FormalExpr::Final(inner) => format!("final({})", format_formal_expr(inner)),
+        FormalExpr::Contribution(inner) => format!("contribution({})", format_formal_expr(inner)),
+        FormalExpr::Quant {
+            kind,
+            var,
+            ty,
+            body,
+        } => {
+            let kw = match kind {
+                FormalQuant::Forall => "forall",
+                FormalQuant::Exists => "exists",
+            };
+            format!("({kw} {var}: {ty} => {})", format_formal_expr(body))
+        }
+    }
+}
+
+fn fp_len_str(b: &mut FingerprintBuilder, s: &str) {
+    b.update(&(s.len() as u64).to_le_bytes());
+    b.update(s.as_bytes());
+}
+
+fn format_ghost_stmt(st: &GhostStmt) -> String {
+    match st {
+        GhostStmt::Assign { target, value } => {
+            format!("{target} := {}", format_formal_expr(value))
+        }
+        GhostStmt::OrAssign { target, value } => {
+            format!("{target} |= {}", format_formal_expr(value))
+        }
+        GhostStmt::AddAssign { target, value } => {
+            format!("{target} += {}", format_formal_expr(value))
+        }
+        GhostStmt::Assert(e) => format!("assert({})", format_formal_expr(e)),
+        GhostStmt::Consume(e) => format!("consume({})", format_formal_expr(e)),
+        GhostStmt::If {
+            cond,
+            then_stmts,
+            else_stmts,
+        } => {
+            let t: Vec<String> = then_stmts.iter().map(format_ghost_stmt).collect();
+            let e: Vec<String> = else_stmts.iter().map(format_ghost_stmt).collect();
+            format!(
+                "if({}) {{ {} }} else {{ {} }}",
+                format_formal_expr(cond),
+                t.join("; "),
+                e.join("; ")
+            )
+        }
+    }
+}
+
+fn format_after_clause(ac: &AfterClause) -> String {
+    let phase = match ac.phase {
+        AfterPhase::Body => "body",
+        AfterPhase::Cleanup => "cleanup",
+        AfterPhase::All => "all",
+    };
+    let ret = ac.ret.as_deref().unwrap_or("_");
+    let stmts: Vec<String> = ac.stmts.iter().map(format_ghost_stmt).collect();
+    format!(
+        "after({phase},{}({}),ret={ret}) {{ {} }}",
+        ac.callee,
+        ac.args.join(","),
+        stmts.join("; ")
+    )
+}
+
+fn format_clause_canonical(cl: &FormalClause) -> String {
+    match cl {
+        FormalClause::Requires(e) => format!("requires {}", format_formal_expr(e)),
+        FormalClause::Ensures(e) => format!("ensures {}", format_formal_expr(e)),
+        FormalClause::EnsuresCancel(e) => format!("ensures_cancel {}", format_formal_expr(e)),
+        FormalClause::Invariant(e) => format!("invariant {}", format_formal_expr(e)),
+        FormalClause::Decreases(e) => format!("decreases {}", format_formal_expr(e)),
+        FormalClause::Terminates => "terminates".to_owned(),
+        FormalClause::Modifies(e) => format!("modifies {}", format_formal_expr(e)),
+        FormalClause::NoTrap => "no_trap".to_owned(),
+        FormalClause::NoAlloc => "no_alloc".to_owned(),
+        FormalClause::NoOom => "no_oom".to_owned(),
+        FormalClause::Stable(e) => format!("stable {}", format_formal_expr(e)),
+        FormalClause::Reason(r) => format!("reason {r:?}"),
+        FormalClause::GhostLet { name, value } => {
+            format!("ghost_let {name} = {}", format_formal_expr(value))
+        }
+        FormalClause::GhostVar { name, value } => {
+            format!("ghost_var {name} = {}", format_formal_expr(value))
+        }
+        FormalClause::After(ac) => format_after_clause(ac),
+        FormalClause::Satisfies {
+            target,
+            protocol,
+            args,
+        } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|(k, v)| format!("{k}={}", format_formal_expr(v)))
+                .collect();
+            format!("satisfies {target}:{protocol}({})", a.join(", "))
+        }
+        FormalClause::ProofBlock(steps) => format!("proof_block({steps:?})"),
+    }
+}
+
+fn collect_quantifier_shape(expr: &FormalExpr, depth: usize, out: &mut Vec<String>) {
+    match expr {
+        FormalExpr::Quant { kind, ty, body, .. } => {
+            let kw = match kind {
+                FormalQuant::Forall => "forall",
+                FormalQuant::Exists => "exists",
+            };
+            out.push(format!("{depth}:{kw}:{ty}"));
+            collect_quantifier_shape(body, depth + 1, out);
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Lambda { body: expr, .. } => {
+            collect_quantifier_shape(expr, depth, out);
+        }
+        FormalExpr::Binary { lhs, rhs, .. }
+        | FormalExpr::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_quantifier_shape(lhs, depth, out);
+            collect_quantifier_shape(rhs, depth, out);
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_quantifier_shape(cond, depth, out);
+            collect_quantifier_shape(then_br, depth, out);
+            collect_quantifier_shape(else_br, depth, out);
+        }
+        FormalExpr::Slice { base, start, end } => {
+            collect_quantifier_shape(base, depth, out);
+            if let Some(s) = start {
+                collect_quantifier_shape(s, depth, out);
+            }
+            if let Some(e) = end {
+                collect_quantifier_shape(e, depth, out);
+            }
+        }
+        FormalExpr::Call { args, .. } | FormalExpr::ListLit(args) => {
+            for a in args {
+                collect_quantifier_shape(a, depth, out);
+            }
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            collect_quantifier_shape(receiver, depth, out);
+            for a in args {
+                collect_quantifier_shape(a, depth, out);
+            }
+        }
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => {}
+    }
+}
+
+fn compute_quantifier_shape_fp(requires: &[FormalExpr], ensures: &[FormalExpr]) -> String {
+    let mut b = FingerprintBuilder::new();
+    fp_len_str(&mut b, "zil.spec.quant.v1");
+    let mut req_shapes = Vec::new();
+    for r in requires {
+        collect_quantifier_shape(r, 0, &mut req_shapes);
+    }
+    req_shapes.sort();
+    b.update(&(req_shapes.len() as u64).to_le_bytes());
+    for s in &req_shapes {
+        fp_len_str(&mut b, s);
+    }
+    let mut ens_shapes = Vec::new();
+    for e in ensures {
+        collect_quantifier_shape(e, 0, &mut ens_shapes);
+    }
+    ens_shapes.sort();
+    b.update(&(ens_shapes.len() as u64).to_le_bytes());
+    for s in &ens_shapes {
+        fp_len_str(&mut b, s);
+    }
+    b.digest().to_hex()
+}
+
+fn compute_model_domain_fp(spec: &SpecModule) -> String {
+    let mut all_models: Vec<&ModelFnDecl> = spec.models.iter().collect();
+    for tc in &spec.trait_contracts {
+        all_models.extend(tc.models.iter());
+    }
+    for ib in &spec.impl_bindings {
+        all_models.extend(ib.models.iter());
+    }
+    all_models.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut b = FingerprintBuilder::new();
+    fp_len_str(&mut b, "zil.spec.models.v1");
+    b.update(&(all_models.len() as u64).to_le_bytes());
+    for m in all_models {
+        fp_len_str(&mut b, &m.name);
+        b.update(&(m.generics.len() as u64).to_le_bytes());
+        for g in &m.generics {
+            fp_len_str(&mut b, g);
+        }
+        b.update(&(m.params.len() as u64).to_le_bytes());
+        for (pn, pt) in &m.params {
+            fp_len_str(&mut b, pn);
+            fp_len_str(&mut b, pt);
+        }
+        fp_len_str(&mut b, m.return_ty.as_deref().unwrap_or(""));
+        match &m.body {
+            Some(body) => {
+                b.update(&[1]);
+                fp_len_str(&mut b, &format_formal_expr(body));
+            }
+            None => b.update(&[0]),
+        }
+    }
+    b.digest().to_hex()
+}
+
+fn canonical_precondition_fp(requires: &[FormalExpr], stables: &[FormalExpr]) -> String {
+    let mut req_strs: Vec<String> = requires.iter().map(format_formal_expr).collect();
+    req_strs.sort();
+    let mut stable_strs: Vec<String> = stables.iter().map(format_formal_expr).collect();
+    stable_strs.sort();
+
+    let mut b = FingerprintBuilder::new();
+    fp_len_str(&mut b, "zil.spec.pre.v1");
+    b.update(&(req_strs.len() as u64).to_le_bytes());
+    for r in &req_strs {
+        fp_len_str(&mut b, r);
+    }
+    b.update(&(stable_strs.len() as u64).to_le_bytes());
+    for s in &stable_strs {
+        fp_len_str(&mut b, s);
+    }
+    b.digest().to_hex()
+}
+
+fn canonical_proposition_fp(kind: &str, payload: &str) -> String {
+    let mut b = FingerprintBuilder::new();
+    fp_len_str(&mut b, "zil.spec.prop.v1");
+    fp_len_str(&mut b, kind);
+    fp_len_str(&mut b, payload);
+    b.digest().to_hex()
+}
+
+/// Collects authoritative AST-bound [`ObligationSpecMeta`] for every root obligation declared
+/// in `spec`, using the exact same obligation keys as [`preregister_spec_obligations`].
+pub fn collect_obligation_spec_meta(spec: &SpecModule) -> BTreeMap<String, ObligationSpecMeta> {
+    fn ghost_has_assert(stmts: &[GhostStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            GhostStmt::Assert(_) => true,
+            GhostStmt::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => ghost_has_assert(then_stmts) || ghost_has_assert(else_stmts),
+            _ => false,
+        })
+    }
+
+    let model_domain_fp = compute_model_domain_fp(spec);
+    let empty_pre_fp = canonical_precondition_fp(&[], &[]);
+    let mut out = BTreeMap::new();
+
+    for l in &spec.lemmas {
+        let id = format!("lemma::{}", l.name);
+        let params_str: Vec<String> = l.params.iter().map(|(n, t)| format!("{n}:{t}")).collect();
+        let ens_strs: Vec<String> = l.ensures.iter().map(format_formal_expr).collect();
+        let dec_str = l
+            .decreases
+            .as_ref()
+            .map(format_formal_expr)
+            .unwrap_or_default();
+        let body_str = l
+            .body_expr
+            .as_ref()
+            .map(format_formal_expr)
+            .unwrap_or_default();
+        let payload = format!(
+            "params=[{}]|ret={}|dec={dec_str}|ens=[{}]|body={body_str}",
+            params_str.join(","),
+            l.return_ty.as_deref().unwrap_or(""),
+            ens_strs.join(";")
+        );
+        let sig_payload = format!(
+            "lemma::{}({})->{}",
+            l.name,
+            params_str.join(","),
+            l.return_ty.as_deref().unwrap_or("")
+        );
+        let proposition_fp = canonical_proposition_fp("lemma", &payload);
+        let precondition_fp = canonical_precondition_fp(&l.requires, &[]);
+        let quantifier_shape_fp = compute_quantifier_shape_fp(&l.requires, &l.ensures);
+        out.insert(
+            id.clone(),
+            ObligationSpecMeta {
+                obligation_id: id,
+                target: l.name.clone(),
+                block_id: None,
+                is_public: l.is_public,
+                proposition_fp,
+                precondition_fp,
+                requires: l.requires.clone(),
+                ensures: l.ensures.clone(),
+                stables: Vec::new(),
+                modifies: Vec::new(),
+                has_no_trap: false,
+                clause_kind: "lemma".to_owned(),
+                signature_fp: canonical_proposition_fp("sig", &sig_payload),
+                model_domain_fp: model_domain_fp.clone(),
+                quantifier_shape_fp,
+                supports_auto_compat: l.decreases.is_none() && l.body_expr.is_none(),
+            },
+        );
+    }
+
+    for law in &spec.laws {
+        let id = format!("lemma::law::{}", law.name);
+        let params_str: Vec<String> = law.params.iter().map(|(n, t)| format!("{n}:{t}")).collect();
+        let payload = format!(
+            "params=[{}]|prop={}",
+            params_str.join(","),
+            format_formal_expr(&law.prop)
+        );
+        let proposition_fp = canonical_proposition_fp("law", &payload);
+        let ensures = vec![law.prop.clone()];
+        let quantifier_shape_fp = compute_quantifier_shape_fp(&[], &ensures);
+        out.insert(
+            id.clone(),
+            ObligationSpecMeta {
+                obligation_id: id,
+                target: law.name.clone(),
+                block_id: None,
+                is_public: law.is_public,
+                proposition_fp,
+                precondition_fp: empty_pre_fp.clone(),
+                requires: Vec::new(),
+                ensures,
+                stables: Vec::new(),
+                modifies: Vec::new(),
+                has_no_trap: false,
+                clause_kind: "law".to_owned(),
+                signature_fp: canonical_proposition_fp("sig", &format!("law::{}", law.name)),
+                model_domain_fp: model_domain_fp.clone(),
+                quantifier_shape_fp,
+                supports_auto_compat: false,
+            },
+        );
+    }
+
+    for p in &spec.protocols {
+        let id = format!("protocol::{}", p.name);
+        let params_str: Vec<String> = p.params.iter().map(|(n, t)| format!("{n}:{t}")).collect();
+        let clauses_str: Vec<String> = p.clauses.iter().map(format_clause_canonical).collect();
+        let payload = format!(
+            "params=[{}]|clauses=[{}]",
+            params_str.join(","),
+            clauses_str.join(";")
+        );
+        let mut reqs = Vec::new();
+        let mut stables = Vec::new();
+        for cl in &p.clauses {
+            match cl {
+                FormalClause::Requires(e) => reqs.push(e.clone()),
+                FormalClause::Stable(e) => stables.push(e.clone()),
+                _ => {}
+            }
+        }
+        let precondition_fp = canonical_precondition_fp(&reqs, &stables);
+        let quantifier_shape_fp = compute_quantifier_shape_fp(&reqs, &[]);
+        out.insert(
+            id.clone(),
+            ObligationSpecMeta {
+                obligation_id: id,
+                target: p.name.clone(),
+                block_id: None,
+                is_public: p.is_public,
+                proposition_fp: canonical_proposition_fp("protocol", &payload),
+                precondition_fp,
+                requires: reqs,
+                ensures: Vec::new(),
+                stables,
+                modifies: Vec::new(),
+                has_no_trap: false,
+                clause_kind: "protocol".to_owned(),
+                signature_fp: canonical_proposition_fp("sig", &format!("protocol::{}", p.name)),
+                model_domain_fp: model_domain_fp.clone(),
+                quantifier_shape_fp,
+                supports_auto_compat: false,
+            },
+        );
+    }
+
+    for inv in &spec.invs {
+        let target = inv.target.join(".");
+        let id = format!("inv::{target}");
+        let clauses_str: Vec<String> = inv.clauses.iter().map(format_clause_canonical).collect();
+        let quantifier_shape_fp = compute_quantifier_shape_fp(&[], &[]);
+        out.insert(
+            id.clone(),
+            ObligationSpecMeta {
+                obligation_id: id,
+                target: target.clone(),
+                block_id: None,
+                is_public: inv.is_public,
+                proposition_fp: canonical_proposition_fp("inv", &clauses_str.join(";")),
+                precondition_fp: empty_pre_fp.clone(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                stables: Vec::new(),
+                modifies: Vec::new(),
+                has_no_trap: false,
+                clause_kind: "inv".to_owned(),
+                signature_fp: canonical_proposition_fp("sig", &format!("inv::{target}")),
+                model_domain_fp: model_domain_fp.clone(),
+                quantifier_shape_fp,
+                supports_auto_compat: false,
+            },
+        );
+    }
+
+    for (idx, pf) in spec.proofs.iter().enumerate() {
+        let target = pf.target.join(".");
+        let id = format!("proof::{target}::{idx}");
+        let clauses_str: Vec<String> = pf.clauses.iter().map(format_clause_canonical).collect();
+        out.insert(
+            id.clone(),
+            ObligationSpecMeta {
+                obligation_id: id,
+                target: target.clone(),
+                block_id: None,
+                is_public: false,
+                proposition_fp: canonical_proposition_fp(
+                    "proof",
+                    &format!("clauses=[{}]|steps={:?}", clauses_str.join(";"), pf.steps),
+                ),
+                precondition_fp: empty_pre_fp.clone(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                stables: Vec::new(),
+                modifies: Vec::new(),
+                has_no_trap: false,
+                clause_kind: "proof".to_owned(),
+                signature_fp: canonical_proposition_fp("sig", &format!("proof::{target}")),
+                model_domain_fp: model_domain_fp.clone(),
+                quantifier_shape_fp: compute_quantifier_shape_fp(&[], &[]),
+                supports_auto_compat: false,
+            },
+        );
+    }
+
+    for ib in &spec.impl_bindings {
+        if let Some(tc) = spec
+            .trait_contracts
+            .iter()
+            .find(|t| t.trait_name == ib.trait_name)
+        {
+            let id = format!("trait_impl::{}::{}", ib.trait_name, ib.target_type);
+            let spec_strs: Vec<String> = tc
+                .method_specs
+                .iter()
+                .map(|sp| {
+                    let cls: Vec<String> = sp.clauses.iter().map(format_clause_canonical).collect();
+                    format!("{}[{}]", sp.target.join("."), cls.join(";"))
+                })
+                .collect();
+            let law_strs: Vec<String> = tc
+                .laws
+                .iter()
+                .map(|lw| format!("{}:{}", lw.name, format_formal_expr(&lw.prop)))
+                .collect();
+            let payload = format!(
+                "trait={}|type={}|specs=[{}]|laws=[{}]",
+                ib.trait_name,
+                ib.target_type,
+                spec_strs.join(";"),
+                law_strs.join(";")
+            );
+            out.insert(
+                id.clone(),
+                ObligationSpecMeta {
+                    obligation_id: id,
+                    target: ib.trait_name.clone(),
+                    block_id: None,
+                    is_public: false,
+                    proposition_fp: canonical_proposition_fp("trait_impl", &payload),
+                    precondition_fp: empty_pre_fp.clone(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    stables: Vec::new(),
+                    modifies: Vec::new(),
+                    has_no_trap: false,
+                    clause_kind: "trait_impl".to_owned(),
+                    signature_fp: canonical_proposition_fp(
+                        "sig",
+                        &format!("trait_impl::{}::{}", ib.trait_name, ib.target_type),
+                    ),
+                    model_domain_fp: model_domain_fp.clone(),
+                    quantifier_shape_fp: compute_quantifier_shape_fp(&[], &[]),
+                    supports_auto_compat: false,
+                },
+            );
+        }
+    }
+
+    for sp in &spec.specs {
+        let target = sp.target.join(".");
+        let mut requires = Vec::new();
+        let mut stables = Vec::new();
+        let mut modifies = Vec::new();
+        let mut block_has_no_trap = false;
+        for cl in &sp.clauses {
+            match cl {
+                FormalClause::Requires(e) => requires.push(e.clone()),
+                FormalClause::Stable(e) => stables.push(e.clone()),
+                FormalClause::Modifies(e) => modifies.push(e.clone()),
+                FormalClause::NoTrap => block_has_no_trap = true,
+                _ => {}
+            }
+        }
+        let precondition_fp = canonical_precondition_fp(&requires, &stables);
+
+        if spec.extern_fns.contains(&target) {
+            let id = format!("ffi_assumption::{target}");
+            let cls: Vec<String> = sp.clauses.iter().map(format_clause_canonical).collect();
+            out.insert(
+                id.clone(),
+                ObligationSpecMeta {
+                    obligation_id: id,
+                    target: target.clone(),
+                    block_id: Some(sp.block_id),
+                    is_public: sp.is_public,
+                    proposition_fp: canonical_proposition_fp("ffi_assumption", &cls.join(";")),
+                    precondition_fp,
+                    requires,
+                    ensures: Vec::new(),
+                    stables,
+                    modifies,
+                    has_no_trap: block_has_no_trap,
+                    clause_kind: "ffi_assumption".to_owned(),
+                    signature_fp: canonical_proposition_fp(
+                        "sig",
+                        &format!("ffi_assumption::{target}"),
+                    ),
+                    model_domain_fp: model_domain_fp.clone(),
+                    quantifier_shape_fp: compute_quantifier_shape_fp(&[], &[]),
+                    supports_auto_compat: false,
+                },
+            );
+            continue;
+        }
+
+        let mut push_clause = |id: String,
+                               clause_kind: &str,
+                               prop_payload: &str,
+                               clause_ensures: Vec<FormalExpr>,
+                               has_no_trap: bool,
+                               supports_auto_compat: bool| {
+            let proposition_fp = canonical_proposition_fp(clause_kind, prop_payload);
+            let quantifier_shape_fp = compute_quantifier_shape_fp(&requires, &clause_ensures);
+            let signature_fp = format!("{clause_kind}::{target}");
+            out.insert(
+                id.clone(),
+                ObligationSpecMeta {
+                    obligation_id: id,
+                    target: target.clone(),
+                    block_id: Some(sp.block_id),
+                    is_public: sp.is_public,
+                    proposition_fp,
+                    precondition_fp: precondition_fp.clone(),
+                    requires: requires.clone(),
+                    ensures: clause_ensures,
+                    stables: stables.clone(),
+                    modifies: modifies.clone(),
+                    has_no_trap,
+                    clause_kind: clause_kind.to_owned(),
+                    signature_fp,
+                    model_domain_fp: model_domain_fp.clone(),
+                    quantifier_shape_fp,
+                    supports_auto_compat,
+                },
+            );
+        };
+
+        let mut ens_idx = 0usize;
+        let mut cancel_idx = 0usize;
+        let mut after_idx = 0usize;
+        let mut dec_idx = 0usize;
+        let mut mod_idx = 0usize;
+        for cl in &sp.clauses {
+            match cl {
+                FormalClause::NoTrap => {
+                    push_clause(
+                        spec_clause_key(spec, sp, "no_trap"),
+                        "spec_clause::no_trap",
+                        "no_trap",
+                        Vec::new(),
+                        true,
+                        true,
+                    );
+                }
+                FormalClause::NoAlloc => {
+                    push_clause(
+                        spec_clause_key(spec, sp, "no_alloc"),
+                        "spec_clause::no_alloc",
+                        "no_alloc",
+                        Vec::new(),
+                        block_has_no_trap,
+                        true,
+                    );
+                }
+                FormalClause::NoOom => {
+                    push_clause(
+                        spec_clause_key(spec, sp, "no_oom"),
+                        "spec_clause::no_oom",
+                        "no_oom",
+                        Vec::new(),
+                        block_has_no_trap,
+                        true,
+                    );
+                }
+                FormalClause::Ensures(expr) => {
+                    let formatted = format_formal_expr(expr);
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("ensures_{ens_idx}")),
+                        "spec_clause::ensures",
+                        &formatted,
+                        vec![expr.clone()],
+                        block_has_no_trap,
+                        true,
+                    );
+                    ens_idx += 1;
+                }
+                FormalClause::EnsuresCancel(expr) => {
+                    let formatted = format_formal_expr(expr);
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("ensures_cancel_{cancel_idx}")),
+                        "spec_clause::ensures_cancel",
+                        &formatted,
+                        vec![expr.clone()],
+                        block_has_no_trap,
+                        true,
+                    );
+                    cancel_idx += 1;
+                }
+                FormalClause::Satisfies {
+                    target: cb,
+                    protocol,
+                    args,
+                } => {
+                    let a: Vec<String> = args
+                        .iter()
+                        .map(|(k, v)| format!("{k}={}", format_formal_expr(v)))
+                        .collect();
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("satisfies_{cb}_{protocol}")),
+                        "spec_clause::satisfies",
+                        &format!("{cb}:{protocol}({})", a.join(", ")),
+                        Vec::new(),
+                        block_has_no_trap,
+                        false,
+                    );
+                }
+                FormalClause::After(ac) => {
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("after_{after_idx}")),
+                        "spec_clause::after",
+                        &format_after_clause(ac),
+                        Vec::new(),
+                        block_has_no_trap,
+                        false,
+                    );
+                    after_idx += 1;
+                }
+                FormalClause::Decreases(expr) => {
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("decreases_{dec_idx}")),
+                        "spec_clause::decreases",
+                        &format_formal_expr(expr),
+                        Vec::new(),
+                        block_has_no_trap,
+                        false,
+                    );
+                    dec_idx += 1;
+                }
+                FormalClause::Terminates => {
+                    push_clause(
+                        spec_clause_key(spec, sp, "terminates"),
+                        "spec_clause::terminates",
+                        "terminates",
+                        Vec::new(),
+                        block_has_no_trap,
+                        true,
+                    );
+                }
+                FormalClause::Modifies(expr) => {
+                    push_clause(
+                        spec_clause_key(spec, sp, &format!("modifies_{mod_idx}")),
+                        "spec_clause::modifies",
+                        &format_formal_expr(expr),
+                        Vec::new(),
+                        block_has_no_trap,
+                        false,
+                    );
+                    mod_idx += 1;
+                }
+                FormalClause::Requires(_)
+                | FormalClause::Invariant(_)
+                | FormalClause::Stable(_)
+                | FormalClause::Reason(_)
+                | FormalClause::GhostLet { .. }
+                | FormalClause::GhostVar { .. }
+                | FormalClause::ProofBlock(_) => {}
+            }
+        }
+    }
+
+    for (fn_name, recs) in &spec.fn_stmt_records {
+        for (idx, rec) in recs.iter().enumerate() {
+            let entry = match &rec.node {
+                FormalStmtNode::Assert(e) => Some((
+                    format!("stmt::{fn_name}::assert_{idx}"),
+                    "stmt::assert",
+                    format_formal_expr(e),
+                )),
+                FormalStmtNode::Invariant(e) => Some((
+                    format!("stmt::{fn_name}::invariant_{idx}"),
+                    "stmt::invariant",
+                    format_formal_expr(e),
+                )),
+                FormalStmtNode::Proof(steps) => Some((
+                    format!("stmt::{fn_name}::proof_{idx}"),
+                    "stmt::proof",
+                    format!("{steps:?}"),
+                )),
+                FormalStmtNode::Decreases(e) => Some((
+                    format!("stmt::{fn_name}::decreases_{idx}"),
+                    "stmt::decreases",
+                    format_formal_expr(e),
+                )),
+                FormalStmtNode::Ghost(gs) if ghost_has_assert(gs) => {
+                    let s: Vec<String> = gs.iter().map(format_ghost_stmt).collect();
+                    Some((
+                        format!("stmt::{fn_name}::ghost_assert_{idx}"),
+                        "stmt::ghost_assert",
+                        s.join("; "),
+                    ))
+                }
+                FormalStmtNode::Ghost(_) | FormalStmtNode::Reason(_) => None,
+            };
+            if let Some((id, kind, payload)) = entry {
+                out.insert(
+                    id.clone(),
+                    ObligationSpecMeta {
+                        obligation_id: id,
+                        target: fn_name.clone(),
+                        block_id: None,
+                        is_public: false,
+                        proposition_fp: canonical_proposition_fp(kind, &payload),
+                        precondition_fp: empty_pre_fp.clone(),
+                        requires: Vec::new(),
+                        ensures: Vec::new(),
+                        stables: Vec::new(),
+                        modifies: Vec::new(),
+                        has_no_trap: false,
+                        clause_kind: kind.to_owned(),
+                        signature_fp: format!("{kind}::{fn_name}"),
+                        model_domain_fp: model_domain_fp.clone(),
+                        quantifier_shape_fp: compute_quantifier_shape_fp(&[], &[]),
+                        supports_auto_compat: false,
+                    },
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// Binds real Layer-1 Body-IR function signature fingerprints onto [`ObligationSpecMeta`] entries
+/// so §7.3 public compatibility detects parameter/return type changes automatically.
+pub fn attach_ir_signatures(
+    meta: &mut BTreeMap<String, ObligationSpecMeta>,
+    ir: &zil_ir::body::Module,
+) {
+    let mut exact_sigs: BTreeMap<&str, String> = BTreeMap::new();
+    let mut short_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut short_sigs: BTreeMap<&str, String> = BTreeMap::new();
+    for func in &ir.functions {
+        let sig_hex = crate::reuse::fp_ir_fn_sig(func, ir).to_hex();
+        exact_sigs.insert(func.name.as_str(), sig_hex.clone());
+        if let Some(short) = func.name.split(['.', ':']).next_back() {
+            *short_counts.entry(short).or_insert(0) += 1;
+            short_sigs.insert(short, sig_hex);
+        }
+    }
+    for m in meta.values_mut() {
+        let sig_opt = exact_sigs.get(m.target.as_str()).or_else(|| {
+            if short_counts.get(m.target.as_str()) == Some(&1) {
+                short_sigs.get(m.target.as_str())
+            } else {
+                None
+            }
+        });
+        if let Some(sig_hex) = sig_opt {
+            m.signature_fp = format!("{}::{sig_hex}", m.clause_kind);
         }
     }
 }

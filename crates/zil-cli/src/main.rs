@@ -1352,21 +1352,20 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
     };
 
     let release_baseline = if let Some(baseline_path) = &release_baseline_path {
-        let raw = match std::fs::read_to_string(baseline_path) {
-            Ok(s) => s,
+        let source_path_str = baseline_path.display().to_string();
+        let raw_bytes = match std::fs::read(baseline_path) {
+            Ok(b) => b,
             Err(e) => {
                 let diag = Diagnostic::error(
                     Phase::Driver,
                     "E-PROVE-BASELINE-IO",
                     None,
-                    format!(
-                        "cannot read release baseline {}: {e}",
-                        baseline_path.display()
-                    ),
+                    format!("cannot read release baseline {source_path_str}: {e}"),
                 );
                 if json {
                     println!(
-                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"diagnostics\":[{}]}}",
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
                         diag.to_json()
                     );
                 } else {
@@ -1375,18 +1374,21 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match ReleaseBaseline::from_json(&raw) {
-            Ok(b) => Some(b),
+        let file_sha256 = Fingerprint::of(&raw_bytes).to_hex();
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
             Err(e) => {
                 let diag = Diagnostic::error(
                     Phase::Driver,
                     "E-PROVE-BASELINE-PARSE",
                     None,
-                    format!("invalid release baseline {}: {e}", baseline_path.display()),
+                    format!("invalid UTF-8 in release baseline {source_path_str}: {e}"),
                 );
                 if json {
                     println!(
-                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"diagnostics\":[{}]}}",
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
+                        json_string(&file_sha256),
                         diag.to_json()
                     );
                 } else {
@@ -1394,7 +1396,53 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 }
                 return ExitCode::from(1);
             }
+        };
+        let baseline = match ReleaseBaseline::from_json(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                let diag = Diagnostic::error(
+                    Phase::Driver,
+                    "E-PROVE-BASELINE-PARSE",
+                    None,
+                    format!("invalid release baseline {source_path_str}: {e}"),
+                );
+                if json {
+                    println!(
+                        "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"diagnostics\":[{}]}}",
+                        json_string(&source_path_str),
+                        json_string(&file_sha256),
+                        diag.to_json()
+                    );
+                } else {
+                    eprintln!("error[{}]: {}", diag.code, diag.message);
+                }
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(v) = baseline.verify_integrity() {
+            let diag = Diagnostic::error(
+                Phase::Driver,
+                "E-PROVE-BASELINE-INTEGRITY",
+                None,
+                format!(
+                    "release baseline integrity check failed for {source_path_str}: {}",
+                    v.to_json()
+                ),
+            );
+            if json {
+                println!(
+                    "{{\"status\":\"SafeReject\",\"phase\":\"driver\",\"baseline_source_path\":{},\"baseline_sha256\":{},\"violation\":{},\"diagnostics\":[{}]}}",
+                    json_string(&source_path_str),
+                    json_string(&file_sha256),
+                    v.to_json(),
+                    diag.to_json()
+                );
+            } else {
+                eprintln!("error[{}]: {}", diag.code, diag.message);
+            }
+            return ExitCode::from(1);
         }
+        Some((baseline, source_path_str, file_sha256))
     } else {
         None
     };
@@ -1417,10 +1465,15 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
         } else {
             opts.prove.pointer_width
         };
-        let reconciliation = release_baseline.as_ref().map(|baseline| {
-            let candidate = CandidateReleaseView::from_proved_module(proved, pw);
-            reconcile_release_set(baseline, &candidate, true)
-        });
+        let reconciliation = release_baseline
+            .as_ref()
+            .map(|(baseline, src_path, file_sha256)| {
+                let candidate = CandidateReleaseView::from_proved_module(proved, pw);
+                let mut rec = reconcile_release_set(baseline, &candidate, true);
+                rec.baseline_source_path = Some(src_path.clone());
+                rec.baseline_sha256 = Some(file_sha256.clone());
+                rec
+            });
 
         if json {
             println!(
@@ -1509,8 +1562,10 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
             }
             if let Some(rec) = &reconciliation {
                 println!(
-                    "  ReleaseReconciliation [{}]: authorized={} satisfied={}/{} violations={}",
+                    "  ReleaseReconciliation [{} | source={} | sha256={}]: authorized={} satisfied={}/{} violations={}",
                     rec.baseline_id,
+                    rec.baseline_source_path.as_deref().unwrap_or("<in-memory>"),
+                    rec.baseline_sha256.as_deref().unwrap_or("<none>"),
                     rec.authorized,
                     rec.satisfied_ids.len(),
                     rec.required_count,

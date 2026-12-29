@@ -19,7 +19,7 @@ use zil_driver::{
     RELEASE_BASELINE_SCHEMA_VERSION, ReleaseBaseline, ReleaseViolationKind, RequiredObligation,
     SmtSolver, VerificationLevel, check_public_compatibility, prove_input_view,
     prove_input_view_report, prove_path, reconcile_release_set,
-    reconcile_release_set_with_reviewed_baseline, verify_baseline_unchanged,
+    reconcile_release_set_with_reviewed_baseline, render_prove_cli_json, verify_baseline_unchanged,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +67,7 @@ fn make_cand(
     CandidateEvidence {
         id: id.to_owned(),
         target: target.to_owned(),
+        block_visibility: BlockVisibility::Public,
         proposition_fp: format!("prop_fp::{id}"),
         precondition_fp: format!("pre_fp::{id}"),
         target_pointer_width: pw,
@@ -76,6 +77,8 @@ fn make_cand(
         dependency_closure_valid: true,
         vacuity_checked: true,
         status,
+        has_proof_evidence: true,
+        public_contract: None,
         compat_proof: None,
     }
 }
@@ -658,6 +661,402 @@ pub fn main() -> i32 {
     cancel_opts.prove.level = VerificationLevel::Smt;
     let rep_cancel = prove_input_view_report(&main_zil, &overlay_only_a, &cancel_opts, None);
     assert_eq!(rep_cancel.status, ResultCategory::Cancelled);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Boss P0 Release Gate Soundness Counterexamples (Disk-Persisted JSON Baselines)
+// ============================================================================
+
+fn strict_hybrid_cli_opts() -> ProveCliOptions {
+    let mut cli_opts = ProveCliOptions::default();
+    cli_opts.prove.policy = Some(ProofPolicy::StrictHybrid);
+    cli_opts.prove.solver = SmtSolver::Cvc5;
+    cli_opts.prove.strict = true;
+    cli_opts
+}
+
+fn prove_and_persist_baseline(
+    dir: &Path,
+    file_name: &str,
+    src: &str,
+    baseline_id: &str,
+) -> (PathBuf, PathBuf, ReleaseBaseline) {
+    let zil_path = dir.join(file_name);
+    write_file(&zil_path, src);
+    let opts = strict_hybrid_cli_opts();
+    let rep = prove_path(&zil_path, &opts);
+    assert!(
+        rep.is_proved(),
+        "baseline source `{file_name}` must prove cleanly under StrictHybrid: verdict={:?} failures={:?}",
+        rep.verdict(),
+        rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let proved = rep.proved.as_ref().expect("proved baseline module");
+    let baseline =
+        ReleaseBaseline::from_proved_module(proved, baseline_id, 64, ProofPolicy::StrictHybrid);
+    assert!(
+        !baseline.required_obligations.is_empty(),
+        "baseline `{baseline_id}` must capture at least one required obligation"
+    );
+    let baseline_path = dir.join(format!("{baseline_id}.baseline.json"));
+    write_file(&baseline_path, &baseline.to_json());
+    let reloaded_json = fs::read_to_string(&baseline_path).expect("read persisted baseline JSON");
+    let reloaded = ReleaseBaseline::from_json(&reloaded_json).expect("reload persisted baseline");
+    assert_eq!(reloaded, baseline);
+    assert!(reloaded.verify_integrity().is_ok());
+    (zil_path, baseline_path, reloaded)
+}
+
+#[test]
+fn boss_release_gate_post_hidden_visibility_reduction_must_block() {
+    let dir = temp_dir("boss-post-hidden");
+    let orig_src = r#"pub fn f() -> i32 {
+    return 42;
+}
+
+pub #spec f {
+    ensures result == 42
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (zil_path, baseline_path, baseline) =
+        prove_and_persist_baseline(&dir, "main.zil", orig_src, "post-hidden-v1");
+    assert_eq!(
+        baseline.required_obligations[0].block_visibility,
+        BlockVisibility::Public,
+        "pub #spec must be recorded as Public in baseline"
+    );
+
+    // Same-program unchanged -> AUTHORIZED!
+    let opts = strict_hybrid_cli_opts();
+    let rep_same = prove_path(&zil_path, &opts);
+    let proved_same = rep_same.proved.as_ref().expect("proved unchanged");
+    let view_same = CandidateReleaseView::from_proved_module(proved_same, 64);
+    let mut rec_same = reconcile_release_set(&baseline, &view_same, true);
+    rec_same.baseline_source_path = Some(baseline_path.display().to_string());
+    assert!(
+        rec_same.authorized,
+        "unchanged program must be authorized: {:?}",
+        rec_same.violations
+    );
+    let cli_json = render_prove_cli_json(proved_same, Some(1), None, true, Some(&rec_same));
+    assert!(cli_json.contains("\"baseline_source_path\":"));
+    assert!(cli_json.contains("\"baseline_sha256\":"));
+
+    // Mutate ONLY `pub #spec` -> private `#spec` (keeping `pub fn f` public) -> MUST BLOCK!
+    let hidden_src = r#"pub fn f() -> i32 {
+    return 42;
+}
+
+#spec f {
+    ensures result == 42
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let hidden_path = dir.join("hidden.zil");
+    write_file(&hidden_path, hidden_src);
+    let rep_hidden = prove_path(&hidden_path, &opts);
+    assert!(rep_hidden.is_proved());
+    let proved_hidden = rep_hidden.proved.as_ref().expect("proved hidden");
+    let view_hidden = CandidateReleaseView::from_proved_module(proved_hidden, 64);
+    let rec_hidden = reconcile_release_set(&baseline, &view_hidden, true);
+    assert!(
+        !rec_hidden.authorized,
+        "hiding `pub #spec` behind private `#spec` MUST NOT be authorized"
+    );
+    assert_eq!(rec_hidden.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_hidden.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::VisibilityReduced {
+                required: BlockVisibility::Public,
+                actual: BlockVisibility::Private,
+                ..
+            }
+        )),
+        "expected VisibilityReduced violation, got: {:?}",
+        rec_hidden.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_release_gate_no_trap_precondition_strengthen_blocks_and_weaken_authorizes() {
+    let dir = temp_dir("boss-no-trap-pre");
+    let opts = strict_hybrid_cli_opts();
+
+    // Case 2 (`no-trap-pre`): unconditional `pub #spec id { no_trap }` -> adding `requires x == 0` MUST BLOCK!
+    let uncond_src = r#"pub fn id(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec id {
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let cond_src = r#"pub fn id(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec id {
+    requires x == 0
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+
+    let (uncond_path, _, baseline_uncond) =
+        prove_and_persist_baseline(&dir, "uncond.zil", uncond_src, "no-trap-uncond-v1");
+
+    // Same program unchanged -> AUTHORIZED!
+    let rep_same = prove_path(&uncond_path, &opts);
+    let rec_same = reconcile_release_set(
+        &baseline_uncond,
+        &CandidateReleaseView::from_proved_module(rep_same.proved.as_ref().unwrap(), 64),
+        true,
+    );
+    assert!(
+        rec_same.authorized,
+        "unchanged unconditional no_trap must authorize: {:?}",
+        rec_same.violations
+    );
+
+    // Mutate to `requires x == 0; no_trap` -> MUST BLOCK as IncompatibleContract!
+    let cond_path = dir.join("cond.zil");
+    write_file(&cond_path, cond_src);
+    let rep_cond = prove_path(&cond_path, &opts);
+    assert!(rep_cond.is_proved());
+    let view_cond = CandidateReleaseView::from_proved_module(rep_cond.proved.as_ref().unwrap(), 64);
+    let rec_strengthen = reconcile_release_set(&baseline_uncond, &view_cond, true);
+    assert!(
+        !rec_strengthen.authorized,
+        "strengthening unconditional `no_trap` with `requires x == 0` MUST BLOCK"
+    );
+    assert!(
+        rec_strengthen
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "expected IncompatibleContract when adding requires x == 0, got: {:?}",
+        rec_strengthen.violations
+    );
+
+    // Case 3 (`no-trap-weaken-pre-ok`): baseline has `requires x == 0; no_trap`, candidate weakens
+    // to unconditional `no_trap` -> Compatible & AUTHORIZED!
+    let (_, _, baseline_cond) =
+        prove_and_persist_baseline(&dir, "cond_base.zil", cond_src, "no-trap-cond-v1");
+    let view_uncond =
+        CandidateReleaseView::from_proved_module(rep_same.proved.as_ref().unwrap(), 64);
+    let rec_weaken = reconcile_release_set(&baseline_cond, &view_uncond, true);
+    assert!(
+        rec_weaken.authorized,
+        "weakening `requires x == 0; no_trap` to unconditional `no_trap` MUST be compatible & authorized: {:?}",
+        rec_weaken.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_release_gate_post_changed_twofunc_only_a_narrow_unsafe_and_forged_evidence() {
+    let dir = temp_dir("boss-release-matrix");
+    let opts = strict_hybrid_cli_opts();
+
+    // Case 4 (`post-changed`): constant return & ensures changed `7 -> 42` -> BLOCKED!
+    let post7_src = r#"pub fn c() -> i32 {
+    return 7;
+}
+
+pub #spec c {
+    ensures result == 7
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let post42_src = r#"pub fn c() -> i32 {
+    return 42;
+}
+
+pub #spec c {
+    ensures result == 42
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, baseline_post7) =
+        prove_and_persist_baseline(&dir, "post7.zil", post7_src, "post-7-v1");
+    let post42_path = dir.join("post42.zil");
+    write_file(&post42_path, post42_src);
+    let rep_post42 = prove_path(&post42_path, &opts);
+    assert!(rep_post42.is_proved());
+    let rec_post_changed = reconcile_release_set(
+        &baseline_post7,
+        &CandidateReleaseView::from_proved_module(rep_post42.proved.as_ref().unwrap(), 64),
+        true,
+    );
+    assert!(
+        !rec_post_changed.authorized,
+        "changing ensures result == 7 to result == 42 MUST BLOCK"
+    );
+    assert!(
+        rec_post_changed
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "expected IncompatibleContract for post-changed, got: {:?}",
+        rec_post_changed.violations
+    );
+
+    // Case 5 (`twofunc-onlyA`): delete `B` -> `A` remains locally `Proved`, release BLOCKED!
+    let twofunc_src = r#"pub fn fn_a() -> i32 {
+    return 1;
+}
+
+pub fn fn_b() -> i32 {
+    return 2;
+}
+
+pub #spec fn_a {
+    ensures result == 1
+}
+
+pub #spec fn_b {
+    ensures result == 2
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let only_a_src = r#"pub fn fn_a() -> i32 {
+    return 1;
+}
+
+pub #spec fn_a {
+    ensures result == 1
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, baseline_two) =
+        prove_and_persist_baseline(&dir, "twofunc.zil", twofunc_src, "twofunc-v1");
+    let only_a_path = dir.join("only_a.zil");
+    write_file(&only_a_path, only_a_src);
+    let rep_only_a = prove_path(&only_a_path, &opts);
+    assert!(rep_only_a.is_proved());
+    let rec_only_a = reconcile_release_set(
+        &baseline_two,
+        &CandidateReleaseView::from_proved_module(rep_only_a.proved.as_ref().unwrap(), 64),
+        true,
+    );
+    assert!(!rec_only_a.authorized);
+    assert_eq!(rec_only_a.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec_only_a.violations.iter().any(
+            |v| matches!(v, ReleaseViolationKind::MissingRequired { id } if id.contains("fn_b"))
+        ),
+        "expected MissingRequired for deleted fn_b, got: {:?}",
+        rec_only_a.violations
+    );
+
+    // Case 6 (`narrow-unsafe`): change body to `x + 1` and strengthen precondition -> BLOCKED!
+    let safe_id_src = r#"pub fn f(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec f {
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let narrow_add_src = r#"pub fn f(x: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec f {
+    requires 0 <= x && x < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let (_, _, baseline_safe) =
+        prove_and_persist_baseline(&dir, "safe_id.zil", safe_id_src, "narrow-unsafe-v1");
+    let narrow_path = dir.join("narrow_add.zil");
+    write_file(&narrow_path, narrow_add_src);
+    let rep_narrow = prove_path(&narrow_path, &opts);
+    assert!(rep_narrow.is_proved());
+    let rec_narrow = reconcile_release_set(
+        &baseline_safe,
+        &CandidateReleaseView::from_proved_module(rep_narrow.proved.as_ref().unwrap(), 64),
+        true,
+    );
+    assert!(
+        !rec_narrow.authorized,
+        "narrowing unconditional no_trap to requires 0 <= x && x < 100 on x + 1 MUST BLOCK"
+    );
+    assert!(
+        rec_narrow
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "expected IncompatibleContract for narrow-unsafe, got: {:?}",
+        rec_narrow.violations
+    );
+
+    // Case 7 (Real ProofRecord evidence verification): forged `ProvedAlethe` status with NO
+    // backing ProofRecord in TrustLedger MUST be rejected with MissingProofEvidence!
+    let mut forged_proved = rep_post42.proved.clone().expect("proved post42");
+    let baseline_post42 = ReleaseBaseline::from_proved_module(
+        &forged_proved,
+        "forged-evidence-v1",
+        64,
+        ProofPolicy::StrictHybrid,
+    );
+    forged_proved.trust_ledger.smt_checked_proofs.clear();
+    forged_proved.trust_ledger.kernel_checked_lemmas.clear();
+    forged_proved.trust_ledger.lean_checked_theorems.clear();
+    let forged_view = CandidateReleaseView::from_proved_module(&forged_proved, 64);
+    let rec_forged = reconcile_release_set(&baseline_post42, &forged_view, true);
+    assert!(
+        !rec_forged.authorized,
+        "status=ProvedAlethe with zero backing ProofRecords MUST BLOCK"
+    );
+    assert!(
+        rec_forged
+            .violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::MissingProofEvidence { .. })),
+        "expected MissingProofEvidence violation, got: {:?}",
+        rec_forged.violations
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
