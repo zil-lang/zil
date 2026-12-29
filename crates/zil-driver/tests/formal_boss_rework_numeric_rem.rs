@@ -1068,3 +1068,452 @@ pub fn main() -> i64 { return 0; }
         );
     }
 }
+
+// ============================================================================
+// Round-3 P0-1: Spec Calls to Program Functions & Methods Soundness
+// ============================================================================
+
+#[test]
+fn r3_p0_1_spec_calls_to_program_fns_and_methods_soundness() {
+    // Cache version bump invalidates all pre-Round-3 cached proofs.
+    const {
+        assert!(PROOF_ENCODER_VERSION >= 4);
+        assert!(PROOF_SEMANTIC_VERSION >= 4);
+    }
+
+    // 1. Exact Boss negative counterexamples: ALL MUST be Refuted (NEVER Proved)!
+    let refuted_cases: &[(&str, &str)] = &[
+        (
+            "edgefloat_changed",
+            r#"
+pub fn helper() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "edgefloat_negative",
+            r#"
+pub fn helper() -> i32 {
+    let y = f32(-1.0e40f64);
+    return 7i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "edgeadd_changed",
+            r#"
+pub fn helper() -> i32 {
+    let y: i32 = 2147483647i32 + 1i32;
+    return y - 2147483641i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "edgediv_changed",
+            r#"
+pub fn helper(x: i32) -> i32 {
+    return 1i32 / x;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures helper(0) == helper(0) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "fn_body_oob",
+            r#"
+pub fn foo(x: u8) -> u8 { return x; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(256) == 256 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "fn_body_undef",
+            r#"
+pub fn foo(x: u8) -> u8 { return x; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(1 / 0) == foo(1 / 0) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "edgeadd_wrong",
+            r#"
+pub fn helper() -> i32 {
+    let y: i32 = 100i32 + 1i32;
+    return y - 93i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_trap_float",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn trap_val(self^) -> i32 {
+        let y = f32(1.0e40f64);
+        return self.v;
+    }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures result == b.trap_val() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_trap_div0",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn div_val(self^, d: i32) -> i32 {
+        return self.v / d;
+    }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures b.div_val(0) == b.div_val(0) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_oob_arg",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn take_u8(self^, x: u8) -> u8 { return x; }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures b.take_u8(256) == 256 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_undef_arg",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn take_u8(self^, x: u8) -> u8 { return x; }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures b.take_u8(1 / 0) == b.take_u8(1 / 0) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in refuted_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "{name} ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 2. Arg type mismatches (`fn-typed` and method equivalent): MUST be SpecError!
+    let type_error_cases: &[(&str, &str)] = &[
+        (
+            "fn_typed",
+            r#"
+pub fn foo(x: u8) -> u8 { return x; }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(true) == foo(true) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_typed",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn take_u8(self^, x: u8) -> u8 { return x; }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures b.take_u8(true) == b.take_u8(true) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in type_error_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::SpecError,
+                "{name} ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 3. Positive controls & short-circuit unevaluated branches: MUST all Prove!
+    let proved_cases: &[(&str, &str)] = &[
+        (
+            "edgefloat_original",
+            r#"
+pub fn helper() -> i32 {
+    let y = f32(1.0f64);
+    return 7i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "edgeadd_safe",
+            r#"
+pub fn helper() -> i32 {
+    let y: i32 = 100i32 + 1i32;
+    return y - 94i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "short_circuit_implies_trapping_helper",
+            r#"
+pub fn helper() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures false ==> helper() == 7 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "short_circuit_and_trapping_helper",
+            r#"
+pub fn helper(x: i32) -> i32 {
+    return 1i32 / x;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures !(false && helper(0) == 7) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_safe_val",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn safe_val(self^) -> i32 { return self.v; }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures result == b.safe_val() }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "method_safe_u8_arg",
+            r#"
+pub struct Boxed { pub v: i32 }
+impl Boxed {
+    pub fn take_u8(self^, x: u8) -> u8 { return x; }
+}
+pub fn f(b: Boxed^) -> i32 { return b.v; }
+pub #spec f { ensures b.take_u8(255) == 255 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in proved_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Round-3 P1: `#model fn` Resolution in Function `#spec`
+// ============================================================================
+
+#[test]
+fn r3_p1_spec_calls_to_model_fns_soundness() {
+    // 1. Positive cases: public `#model`, private `#model`, and symbolic `u8` parameter -> Proved!
+    let proved_cases: &[(&str, &str)] = &[
+        (
+            "pub_model_255",
+            r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(255) == 255 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "priv_model_255",
+            r#"
+#model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(255) == 255 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "model_symbolic_u8",
+            r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn g(x: u8) -> u8 { return x; }
+pub #spec g { ensures result == foo(x) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in proved_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_p1_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Proved,
+                "{name} ({tag}) MUST Prove! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 2. Out-of-range / undefined argument to `#model fn` -> Refuted (NEVER Proved)!
+    let refuted_cases: &[(&str, &str)] = &[
+        (
+            "pub_model_256",
+            r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(256) == 256 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "priv_model_256",
+            r#"
+#model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(256) == 256 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "model_div0_arg",
+            r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(1 / 0) == foo(1 / 0) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in refuted_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_p1_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::Refuted,
+                "{name} ({tag}) MUST be Refuted (NEVER Proved)! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+
+    // 3. Invalid `#model` bodies and ill-typed `#model` calls -> SpecError (NEVER Proved)!
+    let spec_error_cases: &[(&str, &str)] = &[
+        (
+            "illegal_model_ret_oob",
+            r#"
+pub #model fn bad(x: u8) -> u8 { 256 }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures bad(1) == 256 }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "illegal_model_div0",
+            r#"
+pub #model fn bad(x: u8) -> u8 { x / 0 }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures bad(1) == bad(1) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+        (
+            "model_arg_type_mismatch",
+            r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(true) == foo(true) }
+pub fn main() -> i64 { return 0; }
+"#,
+        ),
+    ];
+
+    for (name, src) in spec_error_cases {
+        for (tag, opts) in [("z3", opts_z3()), ("cvc5_strict", opts_cvc5_strict())] {
+            let rep = prove_source(&format!("boss_r3_p1_{name}_{tag}"), src, None, &opts);
+            let p = rep
+                .proved
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}/{tag} diags={:?}", rep.diagnostics));
+            assert_eq!(
+                p.policy_verdict(),
+                ProveVerdict::SpecError,
+                "{name} ({tag}) MUST be SpecError! obs={:?} failures={:?}",
+                p.trust_ledger.obligations,
+                p.trust_ledger.failures
+            );
+        }
+    }
+}

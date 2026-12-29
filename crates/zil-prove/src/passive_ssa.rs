@@ -1182,6 +1182,7 @@ fn eval_formal_with_domain(
     declared: &mut BTreeMap<String, String>,
     pointer_width: u32,
     domain_env: &crate::domain::DomainEnv,
+    models: &[zil_syntax::formal::ModelFnDecl],
 ) -> Result<String, ExprError> {
     let mut ctx = FormalEvalCtx {
         cur: cur_env,
@@ -1196,7 +1197,7 @@ fn eval_formal_with_domain(
         allow_standalone_idents: false,
         allow_uninterpreted_calls: false,
     };
-    let logic = ctx.lower_to_logic(expr)?;
+    let logic = ctx.lower_to_logic_with_models(expr, models)?;
     let dom = crate::domain::domain_of_definition(&logic, domain_env);
     let val_smt = logic.emit_smt_for_width(pointer_width);
     if crate::domain::is_trivially_true(&dom) {
@@ -1256,7 +1257,7 @@ fn check_stable_yield_pre_domains(
             "stable_yield_pre::{}::s{sidx}_{point_label}",
             input.func.name
         );
-        match fctx.lower_to_logic(sexpr) {
+        match fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
             Ok(logic) => {
                 let model_dom_env =
                     crate::domain::domain_env_for_models(&input.spec.models, input.pointer_width);
@@ -1333,7 +1334,7 @@ fn apply_suspend_with_stable_exprs(
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        if let Ok(logic) = fctx.lower_to_logic(sexpr) {
+        if let Ok(logic) = fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
             pre_evals.push((sexpr, logic.emit_smt_for_width(input.pointer_width)));
         }
     }
@@ -1363,7 +1364,7 @@ fn apply_suspend_with_stable_exprs(
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        if let Ok(post_logic) = fctx.lower_to_logic(sexpr) {
+        if let Ok(post_logic) = fctx.lower_to_logic_with_models(sexpr, &input.spec.models) {
             let post_smt = post_logic.emit_smt_for_width(input.pointer_width);
             if post_smt != pre_smt {
                 let model_dom_env =
@@ -1632,6 +1633,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                         &mut ctx.declared,
                         pw,
                         &model_dom_env,
+                        &input.spec.models,
                     ) {
                         Ok(concl_raw) => {
                             let concl = if cur_reach == "true" {
@@ -2413,6 +2415,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 &ctx_hyps,
                 format!("{}::spec_ensures_exists_dom_{ei}", input.func.name),
                 pw,
+                &input.spec.models,
             ) {
                 Ok(Some(witness)) => {
                     let premise_check_vc = if witness.domain_vc.is_none() && !ctx_hyps.is_empty() {
@@ -2455,6 +2458,7 @@ pub(crate) fn execute_passive_ssa(input: &PassiveSsaInput<'_>) -> PassiveSsaOutp
                 &mut ctx.declared,
                 pw,
                 &model_dom_env,
+                &input.spec.models,
             ) {
                 Ok(concl_raw) => {
                     let concl = if reach_exit == "true" {

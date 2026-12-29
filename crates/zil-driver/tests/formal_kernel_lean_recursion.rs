@@ -1914,3 +1914,153 @@ pub fn main() -> i64 { return 0; }
     let _ = fs::remove_dir_all(&dir_255);
     let _ = fs::remove_dir_all(&dir_256);
 }
+
+#[test]
+fn rework_r3_p1_strict_lean_spec_calls_model_and_p0_1_float_helper() {
+    let lean_available = resolve_lean_binary().is_some();
+    if std::env::var_os("ZIL_REQUIRE_LEAN").is_some() {
+        assert!(lean_available, "ZIL_REQUIRE_LEAN set but `lean` not found");
+    }
+    let expected_lean_ok = if lean_available {
+        ProveVerdict::Proved
+    } else {
+        ProveVerdict::Incomplete
+    };
+
+    // 1. P1: `#spec` calling `pub #model fn foo(x: u8) -> u8 { x }` with 255 -> Proved under StrictLean!
+    let model_255_src = r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(255) == 255 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_m255 = unique_temp_dir("r3_p1_lean_model_255");
+    let rep_m255 = prove_source(
+        "r3_p1_lean_model_255",
+        model_255_src,
+        None,
+        &opts_strict_lean(dir_m255.clone()),
+    );
+    let p_m255 = rep_m255.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_m255.policy_verdict(),
+        expected_lean_ok,
+        "StrictLean `#spec f {{ ensures foo(255) == 255 }}` policy_verdict mismatch (lean_available={lean_available}): failures={:?}, obs={:?}",
+        p_m255.trust_ledger.failures,
+        p_m255.trust_ledger.obligations
+    );
+    if lean_available {
+        assert_eq!(rep_m255.verdict(), Some(ProveVerdict::Proved));
+        assert!(
+            p_m255
+                .trust_ledger
+                .lean_checked_theorems
+                .iter()
+                .any(|r| r.proof_object_checked),
+            "expected proof_object_checked Lean receipt for foo(255)"
+        );
+    }
+
+    // 2. P1: `#spec` calling `pub #model fn foo(x: u8) -> u8 { x }` with 256 -> REJECTED under StrictLean!
+    let model_256_src = r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures foo(256) == 256 }
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_m256 = unique_temp_dir("r3_p1_lean_model_256");
+    let rep_m256 = prove_source(
+        "r3_p1_lean_model_256",
+        model_256_src,
+        None,
+        &opts_strict_lean(dir_m256.clone()),
+    );
+    let p_m256 = rep_m256.proved.as_ref().expect("proved");
+    assert_ne!(
+        p_m256.policy_verdict(),
+        ProveVerdict::Proved,
+        "StrictLean `#spec f {{ ensures foo(256) == 256 }}` MUST NOT be Proved!"
+    );
+    assert_eq!(
+        rep_m256.verdict(),
+        Some(ProveVerdict::Failed),
+        "StrictLean `#spec f {{ ensures foo(256) == 256 }}` MUST fail!"
+    );
+    assert!(
+        p_m256.trust_ledger.lean_checked_theorems.is_empty(),
+        "Lean MUST NOT prove foo(256) == 256"
+    );
+
+    // 3. P1: Symbolic `u8` parameter calling `#model fn foo` -> Proved under StrictLean!
+    let model_sym_src = r#"
+pub #model fn foo(x: u8) -> u8 { x }
+pub fn g(x: u8) -> u8 { return x; }
+pub #spec g { ensures result == foo(x) }
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_msym = unique_temp_dir("r3_p1_lean_model_sym");
+    let rep_msym = prove_source(
+        "r3_p1_lean_model_sym",
+        model_sym_src,
+        None,
+        &opts_strict_lean(dir_msym.clone()),
+    );
+    let p_msym = rep_msym.proved.as_ref().expect("proved");
+    assert_eq!(
+        p_msym.policy_verdict(),
+        expected_lean_ok,
+        "StrictLean `g(x: u8)` with `ensures result == foo(x)` mismatch (lean_available={lean_available}): failures={:?}, obs={:?}",
+        p_msym.trust_ledger.failures,
+        p_msym.trust_ledger.obligations
+    );
+    if lean_available {
+        assert_eq!(rep_msym.verdict(), Some(ProveVerdict::Proved));
+        assert!(
+            p_msym
+                .trust_ledger
+                .lean_checked_theorems
+                .iter()
+                .any(|r| r.proof_object_checked),
+            "expected proof_object_checked Lean receipt for symbolic foo(x)"
+        );
+    }
+
+    // 4. P0-1: `edgefloat-changed` (`ensures result == helper()`) under StrictLean -> NOT Proved!
+    let edgefloat_src = r#"
+pub fn helper() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7i32;
+}
+pub fn f() -> i32 { return 7i32; }
+pub #spec f { ensures result == helper() }
+pub fn main() -> i64 { return 0; }
+"#;
+    let dir_ef = unique_temp_dir("r3_p0_1_lean_edgefloat");
+    let rep_ef = prove_source(
+        "r3_p0_1_lean_edgefloat",
+        edgefloat_src,
+        None,
+        &opts_strict_lean(dir_ef.clone()),
+    );
+    let p_ef = rep_ef.proved.as_ref().expect("proved");
+    assert_ne!(
+        p_ef.policy_verdict(),
+        ProveVerdict::Proved,
+        "StrictLean `edgefloat-changed` MUST NOT be Proved! obs={:?}",
+        p_ef.trust_ledger.obligations
+    );
+    assert_ne!(
+        rep_ef.verdict(),
+        Some(ProveVerdict::Proved),
+        "StrictLean `edgefloat-changed` overall verdict MUST NOT be Proved!"
+    );
+    assert!(
+        p_ef.trust_ledger.lean_checked_theorems.is_empty(),
+        "Lean MUST NOT certify trapping program helper call `edgefloat-changed`"
+    );
+
+    let _ = fs::remove_dir_all(&dir_m255);
+    let _ = fs::remove_dir_all(&dir_m256);
+    let _ = fs::remove_dir_all(&dir_msym);
+    let _ = fs::remove_dir_all(&dir_ef);
+}

@@ -360,6 +360,11 @@ fn subst_expr(expr: &LogicExpr, map: &BTreeMap<String, LogicExpr>) -> LogicExpr 
             args: args.iter().map(|a| subst_expr(a, map)).collect(),
             ty: ty.clone(),
         },
+        LogicExpr::InlinedCall { args, guard, value } => LogicExpr::InlinedCall {
+            args: args.iter().map(|a| subst_expr(a, map)).collect(),
+            guard: Box::new(subst_expr(guard, map)),
+            value: Box::new(subst_expr(value, map)),
+        },
     }
 }
 
@@ -560,6 +565,16 @@ pub fn domain_of_definition(expr: &LogicExpr, env: &DomainEnv) -> LogicExpr {
             } else {
                 d_args
             }
+        }
+
+        // Inlined pure program function/method or `#model` call:
+        // `D(args) ∧ guard ∧ D(value)` so argument undefinedness, parameter ranges,
+        // callee trap/assert guards, and unfolded model body domains are NEVER dropped
+        // while still respecting outer short-circuit connectives (`&&`, `||`, `==>`, `if`).
+        LogicExpr::InlinedCall { args, guard, value } => {
+            let d_args = mk_and_all(args.iter().map(|a| domain_of_definition(a, env)));
+            let d_val = domain_of_definition(value, env);
+            mk_and_all([d_args, (**guard).clone(), d_val])
         }
 
         // Quantifiers: BOTH `forall` AND `exists` require `forall x: T, D(body)`!

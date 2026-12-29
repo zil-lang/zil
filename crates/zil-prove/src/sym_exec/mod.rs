@@ -1243,7 +1243,7 @@ impl<'a> UnifiedExecutor<'a> {
                                 let rest_args: Vec<String> =
                                     args.iter().skip(1).map(|a| st.env.operand_smt(a)).collect();
                                 let cur_snap = st.env.clone();
-                                if let Some(inlined) = crate::expr::inline_pure_method_on_receiver(
+                                if let Ok(inlined) = crate::expr::inline_pure_method_guarded(
                                     self.ir,
                                     cf,
                                     &cur_snap,
@@ -1251,7 +1251,47 @@ impl<'a> UnifiedExecutor<'a> {
                                     &rest_args,
                                     &mut st.env.declared,
                                 ) {
-                                    st.env.local_expr.insert(dl, inlined);
+                                    if inlined.normal_guard_smt != "true" {
+                                        let site_idx = blk.instructions.len() + 1;
+                                        if self.work.check_no_trap
+                                            && !self.failed_trap_sites.contains(&(bi, site_idx))
+                                        {
+                                            let ob = format!(
+                                                "no_trap::{}::bb{bi}_callee_{}_guard",
+                                                self.func.name, cf.name
+                                            );
+                                            let vc = self.make_vc(
+                                                ob.clone(),
+                                                &st,
+                                                &[],
+                                                inlined.normal_guard_smt.clone(),
+                                                true,
+                                            );
+                                            let (res, origin, goal_key) = self.check_vc_cached(
+                                                &vc,
+                                                format!("bb{bi}::callee_guard"),
+                                                "no_trap::callee_guard".to_owned(),
+                                                vc.name.clone(),
+                                                st.phase,
+                                            );
+                                            if !res.is_proved(self.opts.strict) {
+                                                self.failed_trap_sites.insert((bi, site_idx));
+                                            }
+                                            self.checked_trap_sites.insert((bi, site_idx));
+                                            self.immediate_results.push(ImmediateVcResult {
+                                                obligation_key: ob.clone(),
+                                                clause_id: ob,
+                                                phase: "no-trap-arith",
+                                                vc,
+                                                res,
+                                                origin,
+                                                goal_key,
+                                                over_approximated: st.env.over_approximated,
+                                            });
+                                        }
+                                        st.facts.push(inlined.normal_guard_smt);
+                                    }
+                                    st.env.local_expr.insert(dl, inlined.value_smt);
                                     handled = true;
                                 }
                             } else {
@@ -1313,15 +1353,57 @@ impl<'a> UnifiedExecutor<'a> {
                                 } else {
                                     let all_args: Vec<String> =
                                         args.iter().map(|a| st.env.operand_smt(a)).collect();
-                                    if let Some(inlined) = inline_pure_fn_with_args_for_width(
-                                        self.ir,
-                                        cf,
-                                        &all_args,
-                                        None,
-                                        self.opts.pointer_width,
-                                        &mut st.env.declared,
-                                    ) {
-                                        st.env.local_expr.insert(dl, inlined);
+                                    if let Ok(inlined) =
+                                        crate::expr::inline_pure_fn_guarded_for_width(
+                                            self.ir,
+                                            cf,
+                                            &all_args,
+                                            None,
+                                            self.opts.pointer_width,
+                                            &mut st.env.declared,
+                                        )
+                                    {
+                                        if inlined.normal_guard_smt != "true" {
+                                            let site_idx = blk.instructions.len() + 1;
+                                            if self.work.check_no_trap
+                                                && !self.failed_trap_sites.contains(&(bi, site_idx))
+                                            {
+                                                let ob = format!(
+                                                    "no_trap::{}::bb{bi}_callee_{}_guard",
+                                                    self.func.name, cf.name
+                                                );
+                                                let vc = self.make_vc(
+                                                    ob.clone(),
+                                                    &st,
+                                                    &[],
+                                                    inlined.normal_guard_smt.clone(),
+                                                    true,
+                                                );
+                                                let (res, origin, goal_key) = self.check_vc_cached(
+                                                    &vc,
+                                                    format!("bb{bi}::callee_guard"),
+                                                    "no_trap::callee_guard".to_owned(),
+                                                    vc.name.clone(),
+                                                    st.phase,
+                                                );
+                                                if !res.is_proved(self.opts.strict) {
+                                                    self.failed_trap_sites.insert((bi, site_idx));
+                                                }
+                                                self.checked_trap_sites.insert((bi, site_idx));
+                                                self.immediate_results.push(ImmediateVcResult {
+                                                    obligation_key: ob.clone(),
+                                                    clause_id: ob,
+                                                    phase: "no-trap-arith",
+                                                    vc,
+                                                    res,
+                                                    origin,
+                                                    goal_key,
+                                                    over_approximated: st.env.over_approximated,
+                                                });
+                                            }
+                                            st.facts.push(inlined.normal_guard_smt);
+                                        }
+                                        st.env.local_expr.insert(dl, inlined.value_smt);
                                         handled = true;
                                     }
                                 }
@@ -2107,7 +2189,7 @@ pub fn verify_module_unified_spec_with_cache(
                     allow_standalone_idents: false,
                     allow_uninterpreted_calls: false,
                 };
-                ctx.lower_and_emit(aexpr).ok()
+                ctx.lower_and_emit_with_models(aexpr, &spec.models).ok()
             });
 
             work.protocols.push(ProtocolBinding {
@@ -2648,7 +2730,7 @@ pub fn verify_module_unified_spec_with_cache(
                     allow_standalone_idents: false,
                     allow_uninterpreted_calls: false,
                 };
-                match ctx.lower_to_logic(req) {
+                match ctx.lower_to_logic_with_models(req, &spec.models) {
                     Ok(logic_req) => {
                         let model_dom_env = crate::domain::domain_env_for_models(&spec.models, pw);
                         let dom = crate::domain::domain_of_definition(&logic_req, &model_dom_env);
@@ -2781,7 +2863,7 @@ pub fn verify_module_unified_spec_with_cache(
                     allow_standalone_idents: false,
                     allow_uninterpreted_calls: false,
                 };
-                match ctx.lower_to_logic(sexpr) {
+                match ctx.lower_to_logic_with_models(sexpr, &spec.models) {
                     Ok(logic_stable) => {
                         if !fn_may_suspend {
                             let model_dom_env =

@@ -409,7 +409,7 @@ impl<'a> UnifiedExecutor<'a> {
                 allow_standalone_idents: false,
                 allow_uninterpreted_calls: false,
             };
-            if let Ok(logic) = fctx.lower_to_logic(sexpr) {
+            if let Ok(logic) = fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
                 pre_evals.push((sexpr, logic.emit_smt_for_width(self.opts.pointer_width)));
             }
         }
@@ -439,7 +439,7 @@ impl<'a> UnifiedExecutor<'a> {
                 allow_standalone_idents: false,
                 allow_uninterpreted_calls: false,
             };
-            if let Ok(post_logic) = fctx.lower_to_logic(sexpr) {
+            if let Ok(post_logic) = fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
                 let post_smt = post_logic.emit_smt_for_width(self.opts.pointer_width);
                 if post_smt != pre_smt {
                     let model_dom_env = crate::domain::domain_env_for_models(
@@ -614,7 +614,7 @@ impl<'a> UnifiedExecutor<'a> {
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        ctx.lower_and_emit(expr)
+        ctx.lower_and_emit_with_models(expr, &self.spec.models)
     }
 
     /// Lowers `expr` to `LogicExpr`, computes its pre-simplification Domain of Definition `D(e)`
@@ -649,7 +649,7 @@ impl<'a> UnifiedExecutor<'a> {
             allow_standalone_idents: false,
             allow_uninterpreted_calls: false,
         };
-        let logic = ctx.lower_to_logic(expr)?;
+        let logic = ctx.lower_to_logic_with_models(expr, &self.spec.models)?;
         let model_dom_env =
             crate::domain::domain_env_for_models(&self.spec.models, self.opts.pointer_width);
         let dom = crate::domain::domain_of_definition(&logic, &model_dom_env);
@@ -974,7 +974,7 @@ impl<'a> UnifiedExecutor<'a> {
                 "stable_yield_pre::{}::s{sidx}_{point_label}",
                 self.func.name
             );
-            match fctx.lower_to_logic(sexpr) {
+            match fctx.lower_to_logic_with_models(sexpr, &self.spec.models) {
                 Ok(logic) => {
                     let model_dom_env = crate::domain::domain_env_for_models(
                         &self.spec.models,

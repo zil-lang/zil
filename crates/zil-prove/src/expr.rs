@@ -25,13 +25,15 @@
 //!    matching `zil-interp/src/arith.rs`.
 
 use crate::smt::{smt_trunc_div, smt_trunc_rem, smt_wrap_int_for_width};
-use crate::verify::{SymEnv, peel_adt_id};
+use crate::verify::{RvalueTrapCheck, SymEnv, peel_adt_id};
 use std::collections::{BTreeMap, BTreeSet};
 use zil_ir::body::{
-    Callee, FieldIdx, FloatTy, Function, InstructionKind, IntTy, Local, Module as IrModule,
-    OpaqueTy, Terminator, TyId, TyKind,
+    Callee, Effect, FieldIdx, FloatTy, Function, InstructionKind, IntTy, Local, Module as IrModule,
+    OpaqueTy, Rvalue, Terminator, TyId, TyKind,
 };
-use zil_syntax::formal::{FormalBinOp, FormalExpr, FormalInt, FormalQuant, FormalUnOp};
+use zil_syntax::formal::{
+    FormalBinOp, FormalExpr, FormalInt, FormalQuant, FormalUnOp, ModelFnDecl,
+};
 
 /// Exact IEEE-754 floating-point width carried by [`LogicTy::Float`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -307,6 +309,14 @@ pub enum LogicExpr {
         args: Vec<LogicExpr>,
         ty: LogicTy,
     },
+    /// Result of inlining a pure program function/method or `#model` call, carrying
+    /// its lowered argument expressions AND its path/parameter normal-execution guard
+    /// so `domain_of_definition` NEVER treats an inlined call as unconditionally defined!
+    InlinedCall {
+        args: Vec<LogicExpr>,
+        guard: Box<LogicExpr>,
+        value: Box<LogicExpr>,
+    },
 }
 
 fn emit_smt_bitwise_binop(
@@ -372,6 +382,7 @@ impl LogicExpr {
             | LogicExpr::Binary { ty, .. }
             | LogicExpr::If { ty, .. }
             | LogicExpr::Call { ty, .. } => ty.clone(),
+            LogicExpr::InlinedCall { value, .. } => value.ty(),
         }
     }
 
@@ -622,6 +633,7 @@ impl LogicExpr {
                     format!("({uf} {})", rendered.join(" "))
                 }
             }
+            LogicExpr::InlinedCall { value, .. } => value.emit_smt_for_width(pointer_width),
         }
     }
 }
@@ -1240,12 +1252,32 @@ impl<'a> FormalEvalCtx<'a> {
     /// Lowers `expr` into the unsimplified Typed Logic IR ([`LogicExpr`]) so callers can
     /// compute pre-simplification `domain_of_definition` before emitting SMT-LIB.
     pub fn lower_to_logic(&mut self, expr: &FormalExpr) -> Result<LogicExpr, ExprError> {
-        self.lower_inner(expr, false)
+        self.lower_to_logic_with_models(expr, &[])
+    }
+
+    /// Lowers `expr` into the unsimplified Typed Logic IR ([`LogicExpr`]) with module `#model fn`
+    /// definitions in scope so `#spec` clauses can call valid `#model fn`s cleanly.
+    pub fn lower_to_logic_with_models(
+        &mut self,
+        expr: &FormalExpr,
+        models: &[ModelFnDecl],
+    ) -> Result<LogicExpr, ExprError> {
+        let mut visiting_models = BTreeSet::new();
+        self.lower_inner_with_models(expr, false, models, &mut visiting_models)
     }
 
     /// Lowers `expr` into the Typed Logic IR ([`LogicExpr`]) and emits capture-free SMT-LIB.
     pub fn lower_and_emit(&mut self, expr: &FormalExpr) -> Result<String, ExprError> {
-        let logic = self.lower_inner(expr, false)?;
+        self.lower_and_emit_with_models(expr, &[])
+    }
+
+    /// Lowers `expr` with `#model fn` definitions in scope and emits capture-free SMT-LIB.
+    pub fn lower_and_emit_with_models(
+        &mut self,
+        expr: &FormalExpr,
+        models: &[ModelFnDecl],
+    ) -> Result<String, ExprError> {
+        let logic = self.lower_to_logic_with_models(expr, models)?;
         Ok(logic.emit_smt_for_width(self.cur.pointer_width))
     }
 
@@ -1253,7 +1285,13 @@ impl<'a> FormalEvalCtx<'a> {
         self.lower_and_emit(expr).map_err(ExprError::into_string)
     }
 
-    fn lower_inner(&mut self, expr: &FormalExpr, use_entry: bool) -> Result<LogicExpr, ExprError> {
+    fn lower_inner_with_models(
+        &mut self,
+        expr: &FormalExpr,
+        use_entry: bool,
+        models: &[ModelFnDecl],
+        visiting_models: &mut BTreeSet<String>,
+    ) -> Result<LogicExpr, ExprError> {
         let env = if use_entry { self.entry } else { self.cur };
         let allow_unk = self.allow_unknown_ty();
         match expr {
@@ -1264,7 +1302,12 @@ impl<'a> FormalEvalCtx<'a> {
             FormalExpr::ListLit(xs) => {
                 let mut items = Vec::with_capacity(xs.len());
                 for x in xs {
-                    items.push(self.lower_inner(x, use_entry)?);
+                    items.push(self.lower_inner_with_models(
+                        x,
+                        use_entry,
+                        models,
+                        visiting_models,
+                    )?);
                 }
                 Ok(LogicExpr::ListLit(items))
             }
@@ -1350,13 +1393,16 @@ impl<'a> FormalEvalCtx<'a> {
                     "unresolved identifier `{name}` in formal expression for `{scope}`"
                 )))
             }
-            FormalExpr::Deref(inner) => self.lower_inner(inner, use_entry),
+            FormalExpr::Deref(inner) => {
+                self.lower_inner_with_models(inner, use_entry, models, visiting_models)
+            }
             FormalExpr::Old(inner) => {
-                let lowered = self.lower_inner(inner, true)?;
+                let lowered = self.lower_inner_with_models(inner, true, models, visiting_models)?;
                 Ok(LogicExpr::Old(Box::new(lowered)))
             }
             FormalExpr::Final(inner) => {
-                let lowered = self.lower_inner(inner, use_entry)?;
+                let lowered =
+                    self.lower_inner_with_models(inner, use_entry, models, visiting_models)?;
                 let ty = lowered.ty();
                 let s = lowered.emit_smt_for_width(self.cur.pointer_width);
                 Ok(LogicExpr::Term {
@@ -1387,7 +1433,7 @@ impl<'a> FormalEvalCtx<'a> {
                     });
                 }
                 let inner_s = self
-                    .lower_inner(inner, use_entry)?
+                    .lower_inner_with_models(inner, use_entry, models, visiting_models)?
                     .emit_smt_for_width(self.cur.pointer_width);
                 let sym = format!("contrib_{}", sanitize_smt_ident(&inner_s));
                 self.declared
@@ -1427,7 +1473,8 @@ impl<'a> FormalEvalCtx<'a> {
                     }
                 }
                 // Allow protocol/model param field projection (`req.gen`) ONLY if `base` itself resolves!
-                let base_logic = self.lower_inner(base, use_entry)?;
+                let base_logic =
+                    self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
                 let b = base_logic.emit_smt_for_width(self.cur.pointer_width);
                 if matches!(base_logic, LogicExpr::BoundVar { .. })
                     || self.smt_mentions_bound_qvar(&b)
@@ -1483,7 +1530,8 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Cast { expr, ty } => {
-                let inner = self.lower_inner(expr, use_entry)?;
+                let inner =
+                    self.lower_inner_with_models(expr, use_entry, models, visiting_models)?;
                 let target_ty = resolve_formal_ty(ty, self.ir).map_err(ExprError::NameOrType)?;
                 let src_ty = inner.ty();
                 let valid = matches!(
@@ -1504,7 +1552,8 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Unary { op, expr } => {
-                let inner = self.lower_inner(expr, use_entry)?;
+                let inner =
+                    self.lower_inner_with_models(expr, use_entry, models, visiting_models)?;
                 let ty = match op {
                     FormalUnOp::Not => {
                         if !inner.ty().is_bool_compat(allow_unk) {
@@ -1543,8 +1592,8 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Binary { op, lhs, rhs } => {
-                let l = self.lower_inner(lhs, use_entry)?;
-                let r = self.lower_inner(rhs, use_entry)?;
+                let l = self.lower_inner_with_models(lhs, use_entry, models, visiting_models)?;
+                let r = self.lower_inner_with_models(rhs, use_entry, models, visiting_models)?;
                 let lt = l.ty();
                 let rt = r.ty();
                 let res_ty = match op {
@@ -1647,15 +1696,17 @@ impl<'a> FormalEvalCtx<'a> {
                 then_br,
                 else_br,
             } => {
-                let c = self.lower_inner(cond, use_entry)?;
+                let c = self.lower_inner_with_models(cond, use_entry, models, visiting_models)?;
                 if !c.ty().is_bool_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: `if` condition must be `bool`, got `{:?}`",
                         c.ty()
                     )));
                 }
-                let t = self.lower_inner(then_br, use_entry)?;
-                let e = self.lower_inner(else_br, use_entry)?;
+                let t =
+                    self.lower_inner_with_models(then_br, use_entry, models, visiting_models)?;
+                let e =
+                    self.lower_inner_with_models(else_br, use_entry, models, visiting_models)?;
                 if !t.ty().is_eq_compat(&e.ty(), allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch between `if` branches: `{:?}` vs `{:?}`",
@@ -1676,8 +1727,8 @@ impl<'a> FormalEvalCtx<'a> {
                 })
             }
             FormalExpr::Index { base, index } => {
-                let b = self.lower_inner(base, use_entry)?;
-                let i = self.lower_inner(index, use_entry)?;
+                let b = self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
+                let i = self.lower_inner_with_models(index, use_entry, models, visiting_models)?;
                 if !b.ty().is_seq_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: index base must be `Seq`/`Array`, got `{:?}`",
@@ -1693,7 +1744,7 @@ impl<'a> FormalEvalCtx<'a> {
                 Ok(LogicExpr::SeqIndex(Box::new(b), Box::new(i)))
             }
             FormalExpr::Slice { base, start, end } => {
-                let b = self.lower_inner(base, use_entry)?;
+                let b = self.lower_inner_with_models(base, use_entry, models, visiting_models)?;
                 if !b.ty().is_seq_compat(allow_unk) {
                     return Err(ExprError::NameOrType(format!(
                         "type mismatch: slice base must be `Seq`/`Array`, got `{:?}`",
@@ -1702,7 +1753,8 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 let s = match start {
                     Some(x) => {
-                        let lowered = self.lower_inner(x, use_entry)?;
+                        let lowered =
+                            self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
                         if !lowered.ty().is_int_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch: slice start must be integer, got `{:?}`",
@@ -1715,7 +1767,8 @@ impl<'a> FormalEvalCtx<'a> {
                 };
                 let e = match end {
                     Some(x) => {
-                        let lowered = self.lower_inner(x, use_entry)?;
+                        let lowered =
+                            self.lower_inner_with_models(x, use_entry, models, visiting_models)?;
                         if !lowered.ty().is_int_compat(allow_unk) {
                             return Err(ExprError::NameOrType(format!(
                                 "type mismatch: slice end must be integer, got `{:?}`",
@@ -1745,7 +1798,12 @@ impl<'a> FormalEvalCtx<'a> {
                 }
                 match method.as_str() {
                     "seq" | "view" if args.is_empty() => {
-                        let r = self.lower_inner(receiver, use_entry)?;
+                        let r = self.lower_inner_with_models(
+                            receiver,
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )?;
                         let elem_ty = match r.ty() {
                             LogicTy::Seq(el) | LogicTy::Array { elem: el, .. } => *el,
                             _ => LogicTy::Int(IntWidth::MathInt),
@@ -1757,22 +1815,39 @@ impl<'a> FormalEvalCtx<'a> {
                         })
                     }
                     "len" if args.is_empty() => {
-                        let r = self.lower_inner(receiver, use_entry)?;
+                        let r = self.lower_inner_with_models(
+                            receiver,
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )?;
                         Ok(LogicExpr::SeqLen(Box::new(r)))
                     }
                     "is_prefix_of" if args.len() == 1 => {
-                        let r = self.lower_inner(receiver, use_entry)?;
-                        let a = self.lower_inner(&args[0], use_entry)?;
+                        let r = self.lower_inner_with_models(
+                            receiver,
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )?;
+                        let a = self.lower_inner_with_models(
+                            &args[0],
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )?;
                         Ok(LogicExpr::SeqPrefixOf(Box::new(r), Box::new(a)))
                     }
                     _ => {
-                        if let Some((inlined, ret_ty)) =
-                            self.try_inline_pure_method(receiver, method, args, use_entry)?
-                        {
-                            return Ok(LogicExpr::Term {
-                                smt: inlined,
-                                ty: ret_ty,
-                            });
+                        if let Some(inlined) = self.try_inline_pure_method(
+                            receiver,
+                            method,
+                            args,
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )? {
+                            return Ok(inlined);
                         }
                         Err(ExprError::Unsupported(format!(
                             "unsupported method call `.{method}(...)` in typed formal expression lowering"
@@ -1784,14 +1859,28 @@ impl<'a> FormalEvalCtx<'a> {
                 if callee == "empty" && args.is_empty() {
                     return Ok(LogicExpr::EmptySeq);
                 }
-                if let Some(ir) = self.ir
-                    && let Some((inlined, ret_ty)) =
-                        self.try_inline_pure_free_fn(ir, callee, args, use_entry)?
+                if !models.is_empty()
+                    && let Some(inlined_model) = self.try_inline_model_call(
+                        models,
+                        callee,
+                        args,
+                        use_entry,
+                        visiting_models,
+                    )?
                 {
-                    return Ok(LogicExpr::Term {
-                        smt: inlined,
-                        ty: ret_ty,
-                    });
+                    return Ok(inlined_model);
+                }
+                if let Some(ir) = self.ir
+                    && let Some(inlined) = self.try_inline_pure_free_fn(
+                        ir,
+                        callee,
+                        args,
+                        use_entry,
+                        models,
+                        visiting_models,
+                    )?
+                {
+                    return Ok(inlined);
                 }
                 if args.is_empty() {
                     if let Some(v) = self.extra.get(callee) {
@@ -1816,7 +1905,12 @@ impl<'a> FormalEvalCtx<'a> {
                 if self.allow_standalone_idents || self.allow_uninterpreted_calls {
                     let mut lowered_args = Vec::with_capacity(args.len());
                     for a in args {
-                        lowered_args.push(self.lower_inner(a, use_entry)?);
+                        lowered_args.push(self.lower_inner_with_models(
+                            a,
+                            use_entry,
+                            models,
+                            visiting_models,
+                        )?);
                     }
                     return Ok(LogicExpr::Call {
                         callee: callee.clone(),
@@ -1842,7 +1936,8 @@ impl<'a> FormalEvalCtx<'a> {
                 let prev = self
                     .bound_vars
                     .insert(var.clone(), (var_sym.clone(), var_ty.clone()));
-                let body_res = self.lower_inner(body, use_entry);
+                let body_res =
+                    self.lower_inner_with_models(body, use_entry, models, visiting_models);
                 match prev {
                     Some(old_b) => {
                         self.bound_vars.insert(var.clone(), old_b);
@@ -1928,13 +2023,158 @@ impl<'a> FormalEvalCtx<'a> {
         }
     }
 
+    fn try_inline_model_call(
+        &mut self,
+        models: &[ModelFnDecl],
+        callee: &str,
+        args: &[FormalExpr],
+        use_entry: bool,
+        visiting_models: &mut BTreeSet<String>,
+    ) -> Result<Option<LogicExpr>, ExprError> {
+        let exact: Vec<&ModelFnDecl> = models.iter().filter(|m| m.name == callee).collect();
+        let candidates: Vec<&ModelFnDecl> = if !exact.is_empty() {
+            exact
+        } else {
+            let short = callee_short_name(callee);
+            models
+                .iter()
+                .filter(|m| callee_short_name(&m.name) == short)
+                .collect()
+        };
+        if candidates.len() != 1 {
+            return Ok(None);
+        }
+        let model = candidates[0];
+        if !model.generics.is_empty() {
+            if self.allow_uninterpreted_calls {
+                return Ok(None);
+            }
+            return Err(ExprError::Unsupported(format!(
+                "generic `#model fn {}` call is not supported in `#spec` unfolding",
+                model.name
+            )));
+        }
+        if model.params.len() != args.len() {
+            return Err(ExprError::NameOrType(format!(
+                "arity mismatch in call to `#model fn {}`: expected {} argument(s), got {}",
+                model.name,
+                model.params.len(),
+                args.len()
+            )));
+        }
+        let allow_unk = self.allow_unknown_ty();
+        let pw = self.cur.pointer_width;
+        let mut lowered_args = Vec::with_capacity(args.len());
+        let mut param_tys = Vec::with_capacity(args.len());
+        let mut guard_parts: Vec<LogicExpr> = Vec::new();
+        for (i, (a, (_, pty_str))) in args.iter().zip(model.params.iter()).enumerate() {
+            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            let param_ty = resolve_formal_ty(pty_str, self.ir).map_err(ExprError::NameOrType)?;
+            if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
+                return Err(ExprError::NameOrType(format!(
+                    "type mismatch in call to `#model fn {}` argument #{i}: expected `{param_ty:?}`, got `{:?}`",
+                    model.name,
+                    arg_logic.ty()
+                )));
+            }
+            if let LogicTy::Int(w) = param_ty
+                && w.is_machine()
+            {
+                let arg_smt = arg_logic.emit_smt_for_width(pw);
+                if let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw) {
+                    guard_parts.push(rg);
+                }
+            }
+            lowered_args.push(arg_logic);
+            param_tys.push(param_ty);
+        }
+        let Some(body_expr) = &model.body else {
+            if self.allow_uninterpreted_calls {
+                return Ok(None);
+            }
+            return Err(ExprError::Unsupported(format!(
+                "bodyless `#model fn {}` cannot be unfolded in `#spec`",
+                model.name
+            )));
+        };
+        if !visiting_models.insert(model.name.clone()) {
+            if self.allow_uninterpreted_calls {
+                return Ok(None);
+            }
+            return Err(ExprError::Unsupported(format!(
+                "recursive `#model fn {}` call cannot be finitely unfolded in `#spec`",
+                model.name
+            )));
+        }
+        // Evaluate model body in an isolated lexical scope containing ONLY the model's
+        // formal parameters (never accidentally capturing caller locals or `result`).
+        let mut model_bound_vars: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+        for ((pname, _), (arg_logic, param_ty)) in
+            model.params.iter().zip(lowered_args.iter().zip(param_tys))
+        {
+            let arg_smt = arg_logic.emit_smt_for_width(pw);
+            model_bound_vars.insert(pname.clone(), (arg_smt, param_ty));
+        }
+        let empty_env = SymEnv {
+            pointer_width: crate::reuse::normalize_pointer_width(pw),
+            ..SymEnv::default()
+        };
+        let empty_extra = BTreeMap::new();
+        let body_res = {
+            let mut model_ctx = FormalEvalCtx {
+                cur: &empty_env,
+                entry: &empty_env,
+                func: None,
+                ir: self.ir,
+                extra: &empty_extra,
+                contrib_deltas: None,
+                declared: self.declared,
+                bound_vars: model_bound_vars,
+                qvar_counter: self.qvar_counter,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: false,
+            };
+            let res = model_ctx.lower_inner_with_models(body_expr, false, models, visiting_models);
+            self.qvar_counter = model_ctx.qvar_counter;
+            res
+        };
+        visiting_models.remove(&model.name);
+        let body_logic = body_res?;
+        if let Some(rt) = &model.return_ty {
+            let ret_ty = resolve_formal_ty(rt, self.ir).map_err(ExprError::NameOrType)?;
+            if !is_call_arg_ty_compat(&body_logic.ty(), &ret_ty, false) {
+                return Err(ExprError::NameOrType(format!(
+                    "type mismatch in `#model fn {}` return value: declared `{ret_ty:?}`, body has `{:?}`",
+                    model.name,
+                    body_logic.ty()
+                )));
+            }
+            if let LogicTy::Int(w) = ret_ty
+                && w.is_machine()
+            {
+                let body_smt = body_logic.emit_smt_for_width(pw);
+                if let Some(rg) = mk_range_guard_for_int_width(&body_smt, body_logic.ty(), w, pw) {
+                    guard_parts.push(rg);
+                }
+            }
+        }
+        let guard = conjoin_logic_exprs(guard_parts);
+        Ok(Some(LogicExpr::InlinedCall {
+            args: lowered_args,
+            guard: Box::new(guard),
+            value: Box::new(body_logic),
+        }))
+    }
+
     fn try_inline_pure_method(
         &mut self,
         receiver: &FormalExpr,
         method: &str,
         args: &[FormalExpr],
         use_entry: bool,
-    ) -> Result<Option<(String, LogicTy)>, ExprError> {
+        models: &[ModelFnDecl],
+        visiting_models: &mut BTreeSet<String>,
+    ) -> Result<Option<LogicExpr>, ExprError> {
         let Some(ir) = self.ir else {
             return Ok(None);
         };
@@ -1974,21 +2214,83 @@ impl<'a> FormalEvalCtx<'a> {
             return Ok(None);
         }
         let callee_fn = candidates[0];
+        let expected_non_self = (callee_fn.body.param_count as usize).saturating_sub(1);
         if callee_fn.body.param_count as usize != args.len() + 1 {
-            return Ok(None);
+            if self.allow_uninterpreted_calls {
+                return Ok(None);
+            }
+            return Err(ExprError::NameOrType(format!(
+                "arity mismatch in method call `.{method}(...)` on `{adt_short}`: expected {expected_non_self} argument(s), got {}",
+                args.len()
+            )));
         }
+        let allow_unk = self.allow_unknown_ty();
+        let pw = self.cur.pointer_width;
+        let mut lowered_args = Vec::with_capacity(args.len());
         let mut arg_smts = Vec::with_capacity(args.len());
-        for a in args {
-            arg_smts.push(
-                self.lower_inner(a, use_entry)?
-                    .emit_smt_for_width(self.cur.pointer_width),
-            );
+        let mut guard_parts: Vec<LogicExpr> = Vec::new();
+        for (idx, a) in args.iter().enumerate() {
+            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            let param_idx = idx + 1;
+            if let Some(param_ty_id) = callee_fn
+                .sig
+                .params
+                .get(param_idx)
+                .copied()
+                .or_else(|| callee_fn.body.locals.get(param_idx).map(|l| l.ty))
+            {
+                let param_ty = logic_ty_from_ir(ir, param_ty_id);
+                if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
+                    if self.allow_uninterpreted_calls {
+                        return Ok(None);
+                    }
+                    return Err(ExprError::NameOrType(format!(
+                        "type mismatch in method call `.{method}(...)` argument #{idx}: expected `{param_ty:?}`, got `{:?}`",
+                        arg_logic.ty()
+                    )));
+                }
+                let arg_smt = arg_logic.emit_smt_for_width(pw);
+                if let LogicTy::Int(w) = param_ty
+                    && w.is_machine()
+                    && let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw)
+                {
+                    guard_parts.push(rg);
+                }
+                arg_smts.push(arg_smt);
+            } else {
+                arg_smts.push(arg_logic.emit_smt_for_width(pw));
+            }
+            lowered_args.push(arg_logic);
         }
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        Ok(
-            inline_pure_method_on_receiver(ir, callee_fn, env, root_loc, &arg_smts, self.declared)
-                .map(|s| (s, ret_ty)),
-        )
+        match inline_pure_method_guarded(ir, callee_fn, env, root_loc, &arg_smts, self.declared) {
+            Ok(inlined) => {
+                if inlined.normal_guard_smt == "false" {
+                    guard_parts.push(LogicExpr::Bool(false));
+                } else if inlined.normal_guard_smt != "true" {
+                    guard_parts.push(LogicExpr::Term {
+                        smt: inlined.normal_guard_smt,
+                        ty: LogicTy::Bool,
+                    });
+                }
+                let guard = conjoin_logic_exprs(guard_parts);
+                Ok(Some(LogicExpr::InlinedCall {
+                    args: lowered_args,
+                    guard: Box::new(guard),
+                    value: Box::new(LogicExpr::Term {
+                        smt: inlined.value_smt,
+                        ty: ret_ty,
+                    }),
+                }))
+            }
+            Err(err) => {
+                if self.allow_uninterpreted_calls {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn try_inline_pure_free_fn(
@@ -1997,7 +2299,9 @@ impl<'a> FormalEvalCtx<'a> {
         callee: &str,
         args: &[FormalExpr],
         use_entry: bool,
-    ) -> Result<Option<(String, LogicTy)>, ExprError> {
+        models: &[ModelFnDecl],
+        visiting_models: &mut BTreeSet<String>,
+    ) -> Result<Option<LogicExpr>, ExprError> {
         let candidates: Vec<&Function> = ir
             .functions
             .iter()
@@ -2014,25 +2318,190 @@ impl<'a> FormalEvalCtx<'a> {
         }
         let callee_fn = candidates[0];
         if callee_fn.body.param_count as usize != args.len() {
-            return Ok(None);
+            if self.allow_uninterpreted_calls {
+                return Ok(None);
+            }
+            return Err(ExprError::NameOrType(format!(
+                "arity mismatch in call to `{callee}`: expected {} argument(s), got {}",
+                callee_fn.body.param_count,
+                args.len()
+            )));
         }
+        let allow_unk = self.allow_unknown_ty();
+        let pw = self.cur.pointer_width;
+        let mut lowered_args = Vec::with_capacity(args.len());
         let mut arg_smts = Vec::with_capacity(args.len());
-        for a in args {
-            arg_smts.push(
-                self.lower_inner(a, use_entry)?
-                    .emit_smt_for_width(self.cur.pointer_width),
-            );
+        let mut guard_parts: Vec<LogicExpr> = Vec::new();
+        for (idx, a) in args.iter().enumerate() {
+            let arg_logic = self.lower_inner_with_models(a, use_entry, models, visiting_models)?;
+            if let Some(param_ty_id) = callee_fn
+                .sig
+                .params
+                .get(idx)
+                .copied()
+                .or_else(|| callee_fn.body.locals.get(idx).map(|l| l.ty))
+            {
+                let param_ty = logic_ty_from_ir(ir, param_ty_id);
+                if !is_call_arg_ty_compat(&arg_logic.ty(), &param_ty, allow_unk) {
+                    if self.allow_uninterpreted_calls {
+                        return Ok(None);
+                    }
+                    return Err(ExprError::NameOrType(format!(
+                        "type mismatch in call to `{callee}` argument #{idx}: expected `{param_ty:?}`, got `{:?}`",
+                        arg_logic.ty()
+                    )));
+                }
+                let arg_smt = arg_logic.emit_smt_for_width(pw);
+                if let LogicTy::Int(w) = param_ty
+                    && w.is_machine()
+                    && let Some(rg) = mk_range_guard_for_int_width(&arg_smt, arg_logic.ty(), w, pw)
+                {
+                    guard_parts.push(rg);
+                }
+                arg_smts.push(arg_smt);
+            } else {
+                arg_smts.push(arg_logic.emit_smt_for_width(pw));
+            }
+            lowered_args.push(arg_logic);
         }
         let ret_ty = logic_ty_from_ir(ir, callee_fn.sig.result);
-        Ok(inline_pure_fn_with_args_for_width(
-            ir,
-            callee_fn,
-            &arg_smts,
-            None,
-            self.cur.pointer_width,
-            self.declared,
-        )
-        .map(|s| (s, ret_ty)))
+        match inline_pure_fn_guarded_for_width(ir, callee_fn, &arg_smts, None, pw, self.declared) {
+            Ok(inlined) => {
+                if inlined.normal_guard_smt == "false" {
+                    guard_parts.push(LogicExpr::Bool(false));
+                } else if inlined.normal_guard_smt != "true" {
+                    guard_parts.push(LogicExpr::Term {
+                        smt: inlined.normal_guard_smt,
+                        ty: LogicTy::Bool,
+                    });
+                }
+                let guard = conjoin_logic_exprs(guard_parts);
+                Ok(Some(LogicExpr::InlinedCall {
+                    args: lowered_args,
+                    guard: Box::new(guard),
+                    value: Box::new(LogicExpr::Term {
+                        smt: inlined.value_smt,
+                        ty: ret_ty,
+                    }),
+                }))
+            }
+            Err(err) => {
+                if self.allow_uninterpreted_calls {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+fn callee_short_name(name: &str) -> &str {
+    let after_dot = name.rsplit('.').next().unwrap_or(name);
+    after_dot.rsplit("::").next().unwrap_or(after_dot)
+}
+
+fn is_call_arg_ty_compat(arg_ty: &LogicTy, param_ty: &LogicTy, allow_unknown: bool) -> bool {
+    if allow_unknown && (matches!(arg_ty, LogicTy::Unknown) || matches!(param_ty, LogicTy::Unknown))
+    {
+        return true;
+    }
+    match (arg_ty, param_ty) {
+        (LogicTy::Bool, LogicTy::Bool) => true,
+        (LogicTy::Int(_), LogicTy::Int(_)) => true,
+        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
+        (LogicTy::Seq(_) | LogicTy::Array { .. }, LogicTy::Seq(_) | LogicTy::Array { .. }) => true,
+        (LogicTy::Str, LogicTy::Str) => true,
+        (LogicTy::Unit, LogicTy::Unit) => true,
+        (LogicTy::Adt(a), LogicTy::Adt(b)) => {
+            a == b || callee_short_name(a) == callee_short_name(b)
+        }
+        _ => false,
+    }
+}
+
+fn mk_range_guard_for_int_width(
+    arg_smt: &str,
+    arg_ty: LogicTy,
+    width: IntWidth,
+    pointer_width: u32,
+) -> Option<LogicExpr> {
+    let (lo, hi) = width.bounds(pointer_width)?;
+    let arg_term = LogicExpr::Term {
+        smt: arg_smt.to_owned(),
+        ty: arg_ty,
+    };
+    let ge_lo = LogicExpr::Binary {
+        op: FormalBinOp::Le,
+        lhs: Box::new(LogicExpr::Int(lo)),
+        rhs: Box::new(arg_term.clone()),
+        ty: LogicTy::Bool,
+    };
+    let le_hi = LogicExpr::Binary {
+        op: FormalBinOp::Le,
+        lhs: Box::new(arg_term),
+        rhs: Box::new(LogicExpr::Int(hi)),
+        ty: LogicTy::Bool,
+    };
+    Some(LogicExpr::Binary {
+        op: FormalBinOp::And,
+        lhs: Box::new(ge_lo),
+        rhs: Box::new(le_hi),
+        ty: LogicTy::Bool,
+    })
+}
+
+fn conjoin_logic_exprs(items: impl IntoIterator<Item = LogicExpr>) -> LogicExpr {
+    let mut acc = LogicExpr::Bool(true);
+    for item in items {
+        if matches!(item, LogicExpr::Bool(true)) {
+            continue;
+        }
+        if matches!(item, LogicExpr::Bool(false)) {
+            return LogicExpr::Bool(false);
+        }
+        if matches!(acc, LogicExpr::Bool(true)) {
+            acc = item;
+        } else {
+            acc = LogicExpr::Binary {
+                op: FormalBinOp::And,
+                lhs: Box::new(acc),
+                rhs: Box::new(item),
+                ty: LogicTy::Bool,
+            };
+        }
+    }
+    acc
+}
+
+fn conjoin_smt_guards(guards: &[String]) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(guards.len());
+    for g in guards {
+        let trimmed = g.trim();
+        if trimmed == "false" {
+            return "false".to_owned();
+        }
+        if trimmed != "true" && !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    match parts.len() {
+        0 => "true".to_owned(),
+        1 => parts[0].to_owned(),
+        _ => format!("(and {})", parts.join(" ")),
+    }
+}
+
+fn default_smt_val_for_ir_ty(ir: &IrModule, ty: TyId) -> Option<String> {
+    match ir.tys.get(ty) {
+        Some(TyKind::Bool) => Some("false".to_owned()),
+        Some(TyKind::Int(_) | TyKind::Unit | TyKind::Adt { .. }) => Some("0".to_owned()),
+        Some(TyKind::Float(FloatTy::F32)) => Some("((_ to_fp 8 24) RNE 0.0)".to_owned()),
+        Some(TyKind::Float(FloatTy::F64)) => Some("((_ to_fp 11 53) RNE 0.0)".to_owned()),
+        Some(TyKind::Opaque(OpaqueTy::Vec { .. }) | TyKind::Slice(_) | TyKind::Array { .. }) => {
+            Some("(as seq.empty (Seq Int))".to_owned())
+        }
+        _ => None,
     }
 }
 
@@ -2087,16 +2556,26 @@ pub fn eval_standalone_formal_expr_for_width(
     ctx.eval(expr)
 }
 
-/// Pure, loop-free Body-IR function evaluator producing a single SMT expression (`ite` tree).
-/// Returns `None` if `callee_fn` has loops, side effects, calls, or exceeds depth 16.
-pub(crate) fn inline_pure_method_on_receiver(
+/// Result of inlining a pure, loop-free Body-IR function or method: BOTH its symbolic return
+/// SMT term AND its exact path-conditioned normal-execution guard (overflow, div/rem 0, shift,
+/// checked `Convert` including `f64 -> f32`, `SliceRef`/index bounds, `Assert`, `Trap`).
+#[derive(Clone, Debug)]
+pub(crate) struct GuardedInlineVal {
+    pub value_smt: String,
+    pub normal_guard_smt: String,
+}
+
+/// Pure, loop-free Body-IR method evaluator producing BOTH its symbolic return SMT expression
+/// AND its exact normal-execution guard (`GuardedInlineVal`). Fails closed (`Err`) on loops,
+/// side effects, calls, over-approximated rvalues, or unsupported trapping operations.
+pub(crate) fn inline_pure_method_guarded(
     ir: &IrModule,
     callee_fn: &Function,
     caller_env: &SymEnv,
     receiver_root: Local,
     arg_smts: &[String],
     out_declared: &mut BTreeMap<String, String>,
-) -> Option<String> {
+) -> Result<GuardedInlineVal, ExprError> {
     let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, caller_env.pointer_width);
     // Map `self` (Local(0)) fields in `callee_fn` directly to `caller_env`'s live field values!
     for ((loc, fname), &caller_fi) in &caller_env.adt_field_names {
@@ -2111,25 +2590,23 @@ pub(crate) fn inline_pure_method_on_receiver(
         cenv.local_expr
             .insert(Local::from_index(idx + 1), a.clone());
     }
-    let expr = eval_pure_ir_block(callee_fn, 0, cenv, 0, &mut BTreeSet::new())?;
+    let res = eval_pure_ir_block(ir, callee_fn, 0, cenv, 0, &mut BTreeSet::new())?;
     for (k, v) in &caller_env.declared {
         out_declared.entry(k.clone()).or_insert_with(|| v.clone());
     }
-    Some(expr)
+    Ok(res)
 }
 
-/// Pure, loop-free Body-IR function evaluator for free functions (such as `pick_row(r, tag)`).
-/// When `elem_param_prefix` is `Some(prefix)`, parameter 0's ADT fields are bound to
-/// `<prefix>_<field_name>` (e.g. `__elem_seq_no`) so model predicates and loop predicates
-/// produce semantically comparable SMT formulas!
-pub(crate) fn inline_pure_fn_with_args_for_width(
+/// Pure, loop-free Body-IR free-function evaluator producing BOTH its symbolic return SMT
+/// expression AND its exact normal-execution guard (`GuardedInlineVal`).
+pub(crate) fn inline_pure_fn_guarded_for_width(
     ir: &IrModule,
     callee_fn: &Function,
     arg_smts: &[String],
     elem_param_prefix: Option<&str>,
     pointer_width: u32,
     out_declared: &mut BTreeMap<String, String>,
-) -> Option<String> {
+) -> Result<GuardedInlineVal, ExprError> {
     let mut cenv = SymEnv::from_function_with_width(callee_fn, ir, pointer_width);
     if let Some(prefix) = elem_param_prefix
         && let Some(ld0) = callee_fn.body.locals.first()
@@ -2159,44 +2636,195 @@ pub(crate) fn inline_pure_fn_with_args_for_width(
                 .insert(Local::from_index(param_idx), a.clone());
         }
     }
-    eval_pure_ir_block(callee_fn, 0, cenv, 0, &mut BTreeSet::new())
+    eval_pure_ir_block(ir, callee_fn, 0, cenv, 0, &mut BTreeSet::new())
+}
+
+/// Total, loop-free Body-IR function evaluator for callers (`loops.rs`, `model_equiv.rs`) that
+/// expect a single unconditional SMT predicate (such as `pick_row(r, tag)`).
+/// Refuses to inline any function with a non-trivial trap/failure guard (`normal_guard_smt != "true"`).
+pub(crate) fn inline_pure_fn_with_args_for_width(
+    ir: &IrModule,
+    callee_fn: &Function,
+    arg_smts: &[String],
+    elem_param_prefix: Option<&str>,
+    pointer_width: u32,
+    out_declared: &mut BTreeMap<String, String>,
+) -> Option<String> {
+    let guarded = inline_pure_fn_guarded_for_width(
+        ir,
+        callee_fn,
+        arg_smts,
+        elem_param_prefix,
+        pointer_width,
+        out_declared,
+    )
+    .ok()?;
+    if guarded.normal_guard_smt != "true" {
+        return None;
+    }
+    Some(guarded.value_smt)
 }
 
 fn eval_pure_ir_block(
+    ir: &IrModule,
     func: &Function,
     bi: usize,
     mut env: SymEnv,
     depth: usize,
     visiting: &mut BTreeSet<usize>,
-) -> Option<String> {
+) -> Result<GuardedInlineVal, ExprError> {
     if depth > 16 || !visiting.insert(bi) {
-        return None;
+        return Err(ExprError::Unsupported(format!(
+            "pure inlining of `{}` exceeded block depth or encountered a loop at bb{bi}",
+            func.name
+        )));
     }
-    let blk = func.body.blocks.get(bi)?;
+    let Some(blk) = func.body.blocks.get(bi) else {
+        visiting.remove(&bi);
+        return Err(ExprError::Unsupported(format!(
+            "pure inlining of `{}` referenced missing block bb{bi}",
+            func.name
+        )));
+    };
+    let mut block_guards: Vec<String> = Vec::new();
     for inst in &blk.instructions {
+        if inst.kind.effects().contains(Effect::Suspend) {
+            visiting.remove(&bi);
+            return Err(ExprError::Unsupported(format!(
+                "pure inlining of `{}` cannot handle suspending instruction",
+                func.name
+            )));
+        }
         match &inst.kind {
             InstructionKind::Assign { dest, value } => {
                 // Pure helpers must not mutate fields, projections, or closure captures.
                 if dest.as_local().is_none() {
                     visiting.remove(&bi);
-                    return None;
+                    return Err(ExprError::Unsupported(format!(
+                        "pure inlining of `{}` cannot mutate projected place `{dest:?}`",
+                        func.name
+                    )));
                 }
-                env.step_assign(dest, value);
+                if matches!(
+                    value,
+                    Rvalue::PtrAdd { .. } | Rvalue::PtrCast { .. } | Rvalue::AddrOf { .. }
+                ) {
+                    visiting.remove(&bi);
+                    return Err(ExprError::Unsupported(format!(
+                        "pure inlining of `{}` cannot evaluate raw pointer rvalue `{value:?}`",
+                        func.name
+                    )));
+                }
+                match env.rvalue_trap_check(dest, value, func, ir) {
+                    RvalueTrapCheck::NoTrap => {}
+                    RvalueTrapCheck::Checked(_tag, guard_smt) => {
+                        block_guards.push(guard_smt);
+                    }
+                    RvalueTrapCheck::Unsupported(_tag, reason) => {
+                        visiting.remove(&bi);
+                        return Err(ExprError::Unsupported(reason));
+                    }
+                }
+                env.step_assign_with_ir(dest, value, Some(ir));
+                if env.over_approximated || !env.pending_facts.is_empty() {
+                    visiting.remove(&bi);
+                    return Err(ExprError::Unsupported(format!(
+                        "pure inlining of `{}` encountered over-approximated or symbolic-axiom rvalue",
+                        func.name
+                    )));
+                }
             }
-            InstructionKind::Replace { .. } | InstructionKind::Swap { .. } => {
+            InstructionKind::StorageLive(_)
+            | InstructionKind::StorageDead(_)
+            | InstructionKind::ScopeEnter(_)
+            | InstructionKind::ScopeExit { .. }
+            | InstructionKind::SyncEnter
+            | InstructionKind::SyncExit => {}
+            InstructionKind::Drop { place } => {
+                let Some(loc) = place.as_local() else {
+                    visiting.remove(&bi);
+                    return Err(ExprError::Unsupported(format!(
+                        "pure inlining of `{}` cannot drop non-local place",
+                        func.name
+                    )));
+                };
+                let trivially_droppable = func
+                    .body
+                    .locals
+                    .get(loc.index())
+                    .and_then(|ld| ir.tys.get(ld.ty))
+                    .is_some_and(|tk| match tk {
+                        TyKind::Int(_)
+                        | TyKind::Bool
+                        | TyKind::Float(_)
+                        | TyKind::Unit
+                        | TyKind::Ref { .. } => true,
+                        TyKind::Adt { adt, .. } => {
+                            let def = ir.tys.adt(*adt);
+                            !def.user_drop && !def.is_linear
+                        }
+                        _ => false,
+                    });
+                if !trivially_droppable {
+                    visiting.remove(&bi);
+                    return Err(ExprError::Unsupported(format!(
+                        "pure inlining of `{}` cannot drop local `{loc:?}` with potential destructor effects",
+                        func.name
+                    )));
+                }
+            }
+            InstructionKind::Replace { .. }
+            | InstructionKind::Swap { .. }
+            | InstructionKind::Abandon { .. }
+            | InstructionKind::UnsafeEnter
+            | InstructionKind::UnsafeExit
+            | InstructionKind::SerialEnter { .. }
+            | InstructionKind::SerialExit { .. }
+            | InstructionKind::RegisterDefer { .. } => {
                 visiting.remove(&bi);
-                return None;
+                return Err(ExprError::Unsupported(format!(
+                    "pure inlining of `{}` cannot handle effectful instruction `{:?}`",
+                    func.name, inst.kind
+                )));
             }
-            _ => {}
         }
     }
+    if blk.terminator.effects().contains(Effect::Suspend) {
+        visiting.remove(&bi);
+        return Err(ExprError::Unsupported(format!(
+            "pure inlining of `{}` cannot handle suspending terminator",
+            func.name
+        )));
+    }
+    let pre_guard = conjoin_smt_guards(&block_guards);
     let res = match &blk.terminator {
-        Terminator::Return { value } => Some(env.operand_smt(value)),
+        Terminator::Return { value } => Ok(GuardedInlineVal {
+            value_smt: env.operand_smt(value),
+            normal_guard_smt: pre_guard,
+        }),
         Terminator::Goto { target } => {
-            eval_pure_ir_block(func, target.index(), env, depth + 1, visiting)
+            eval_pure_ir_block(ir, func, target.index(), env, depth + 1, visiting).map(|sub| {
+                GuardedInlineVal {
+                    value_smt: sub.value_smt,
+                    normal_guard_smt: conjoin_smt_guards(&[pre_guard, sub.normal_guard_smt]),
+                }
+            })
         }
-        Terminator::Assert { target, .. } => {
-            eval_pure_ir_block(func, target.index(), env, depth + 1, visiting)
+        Terminator::Assert {
+            cond,
+            expected,
+            target,
+            ..
+        } => {
+            let c = env.operand_smt(cond);
+            let pass_guard = if *expected { c } else { format!("(not {c})") };
+            let combined_pre = conjoin_smt_guards(&[pre_guard, pass_guard]);
+            eval_pure_ir_block(ir, func, target.index(), env, depth + 1, visiting).map(|sub| {
+                GuardedInlineVal {
+                    value_smt: sub.value_smt,
+                    normal_guard_smt: conjoin_smt_guards(&[combined_pre, sub.normal_guard_smt]),
+                }
+            })
         }
         Terminator::Switch {
             discr,
@@ -2205,11 +2833,17 @@ fn eval_pure_ir_block(
         } => {
             let d = env.operand_smt(discr);
             let is_bool = env.is_bool_operand(discr);
-            let mut acc =
-                eval_pure_ir_block(func, otherwise.index(), env.clone(), depth + 1, visiting)?;
+            let mut acc = eval_pure_ir_block(
+                ir,
+                func,
+                otherwise.index(),
+                env.clone(),
+                depth + 1,
+                visiting,
+            )?;
             for (val, tgt) in arms.iter().rev() {
-                let br_val =
-                    eval_pure_ir_block(func, tgt.index(), env.clone(), depth + 1, visiting)?;
+                let br =
+                    eval_pure_ir_block(ir, func, tgt.index(), env.clone(), depth + 1, visiting)?;
                 let cond = if is_bool {
                     if *val != 0 {
                         d.clone()
@@ -2219,17 +2853,38 @@ fn eval_pure_ir_block(
                 } else {
                     format!("(= {d} {val})")
                 };
-                acc = format!("(ite {cond} {br_val} {acc})");
+                acc.value_smt = format!("(ite {cond} {} {})", br.value_smt, acc.value_smt);
+                if br.normal_guard_smt != acc.normal_guard_smt {
+                    acc.normal_guard_smt = format!(
+                        "(ite {cond} {} {})",
+                        br.normal_guard_smt, acc.normal_guard_smt
+                    );
+                }
             }
-            Some(acc)
+            acc.normal_guard_smt = conjoin_smt_guards(&[pre_guard, acc.normal_guard_smt]);
+            Ok(acc)
+        }
+        Terminator::Unreachable | Terminator::Trap(_) => {
+            if let Some(dummy) = default_smt_val_for_ir_ty(ir, func.sig.result) {
+                Ok(GuardedInlineVal {
+                    value_smt: dummy,
+                    normal_guard_smt: "false".to_owned(),
+                })
+            } else {
+                Err(ExprError::Unsupported(format!(
+                    "pure inlining of `{}` reached `Trap`/`Unreachable` on unsupported return type",
+                    func.name
+                )))
+            }
         }
         Terminator::Call {
             callee: Callee::Intrinsic(_),
             ..
         }
-        | Terminator::Call { .. }
-        | Terminator::Unreachable
-        | Terminator::Trap(_) => None,
+        | Terminator::Call { .. } => Err(ExprError::Unsupported(format!(
+            "pure inlining of `{}` does not support nested calls",
+            func.name
+        ))),
     };
     visiting.remove(&bi);
     res

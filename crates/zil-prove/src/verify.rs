@@ -3303,8 +3303,9 @@ pub(crate) fn try_find_spec_exists_witness(
     ctx_hyps: &[String],
     vc_name: String,
     pointer_width: u32,
+    models: &[zil_syntax::formal::ModelFnDecl],
 ) -> Result<Option<ConstructiveExistsWitness>, crate::expr::ExprError> {
-    use crate::domain::{DomainEnv, domain_of_definition, is_trivially_true};
+    use crate::domain::{domain_env_for_models, domain_of_definition, is_trivially_true};
     use crate::expr::{FormalEvalCtx, LogicExpr, LogicTy};
     use zil_syntax::formal::{FormalExpr, FormalInt, FormalQuant};
 
@@ -3335,7 +3336,7 @@ pub(crate) fn try_find_spec_exists_witness(
         allow_standalone_idents: false,
         allow_uninterpreted_calls: false,
     };
-    let logic = fctx.lower_to_logic(ens)?;
+    let logic = fctx.lower_to_logic_with_models(ens, models)?;
     let LogicExpr::Quant {
         kind: FormalQuant::Exists,
         var_sym,
@@ -3418,10 +3419,7 @@ pub(crate) fn try_find_spec_exists_witness(
     };
 
     // Enforce pre-simplification `∀ var ∈ Domain(var_ty). D(body)` BEFORE accepting the witness!
-    let dom_env = DomainEnv {
-        pointer_width: pw,
-        ..DomainEnv::default()
-    };
+    let dom_env = domain_env_for_models(models, pw);
     let d_body = domain_of_definition(&logic_body, &dom_env);
     let domain_vc = if is_trivially_true(&d_body) {
         None

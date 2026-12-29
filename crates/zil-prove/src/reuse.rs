@@ -61,9 +61,9 @@ pub const PROOF_CACHE_ABI_VERSION: u32 = 1;
 /// Proof kernel & semantic Alethe/Lean checker version; bumped when verification rules change.
 pub const PROOF_KERNEL_VERSION: u32 = 1;
 /// SMT / Typed Logic IR encoder version; bumped when VC encoding semantics change.
-pub const PROOF_ENCODER_VERSION: u32 = 3;
+pub const PROOF_ENCODER_VERSION: u32 = 4;
 /// Formal language / specification semantic version; bumped whenever proof semantics change.
-pub const PROOF_SEMANTIC_VERSION: u32 = 3;
+pub const PROOF_SEMANTIC_VERSION: u32 = 4;
 
 const WIRE_MAGIC: &[u8; 12] = b"ZILP_CACHE\0\0";
 const WIRE_TAG_ALETHE: u8 = 1;
