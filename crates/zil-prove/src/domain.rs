@@ -15,9 +15,9 @@
 //!   obligations: `D(P_k)` MUST be proved under entry type invariants and
 //!   `P_1 ∧ ... ∧ P_{k-1}` BEFORE `P_k` may be assumed.
 
-use crate::expr::{IntWidth, LogicExpr, LogicTy};
+use crate::expr::{IntWidth, LogicExpr, LogicTy, resolve_formal_ty};
 use std::collections::BTreeMap;
-use zil_syntax::formal::{FormalBinOp, FormalInt, FormalQuant, FormalUnOp};
+use zil_syntax::formal::{FormalBinOp, FormalInt, FormalQuant, FormalUnOp, ModelFnDecl};
 
 /// Environment for computing `D(e)` over a [`LogicExpr`].
 #[derive(Clone, Debug)]
@@ -41,6 +41,11 @@ impl Default for DomainEnv {
     }
 }
 
+fn callee_short_name(name: &str) -> &str {
+    let after_dot = name.rsplit('.').next().unwrap_or(name);
+    after_dot.rsplit("::").next().unwrap_or(after_dot)
+}
+
 impl DomainEnv {
     pub fn with_pointer_width(pointer_width: u32) -> Self {
         Self {
@@ -58,8 +63,28 @@ impl DomainEnv {
         self.callee_domains.insert(callee.into(), (params, domain));
     }
 
+    /// Looks up a callee's domain predicate by exact name first, falling back to an
+    /// unambiguous short name (after the last `.` or `::`) when exact lookup misses.
+    pub fn lookup_callee_domain(&self, callee: &str) -> Option<&(Vec<String>, LogicExpr)> {
+        if let Some(exact) = self.callee_domains.get(callee) {
+            return Some(exact);
+        }
+        let target_short = callee_short_name(callee);
+        let mut found: Option<&(Vec<String>, LogicExpr)> = None;
+        for (k, v) in &self.callee_domains {
+            if callee_short_name(k) == target_short {
+                if found.is_some() {
+                    // Ambiguous short name: fail closed (do not guess).
+                    return None;
+                }
+                found = Some(v);
+            }
+        }
+        found
+    }
+
     pub fn has_callee_domain(&self, callee: &str) -> bool {
-        self.callee_domains.contains_key(callee)
+        self.lookup_callee_domain(callee).is_some()
     }
 
     pub fn is_empty_callee_domains(&self) -> bool {
@@ -70,6 +95,31 @@ impl DomainEnv {
 /// Returns `true` iff `expr` is structurally the literal boolean `true`.
 pub fn is_trivially_true(expr: &LogicExpr) -> bool {
     matches!(expr, LogicExpr::Bool(true))
+}
+
+/// Maps a finite machine integer surface type name (`u8`..`i64`, `usize`, `isize`) to its
+/// [`IntWidth`]. Returns `None` for unbounded mathematical `Int` and all non-machine-integer types.
+pub fn int_width_from_type_name(ty_name: &str) -> Option<IntWidth> {
+    let mut t = ty_name.trim();
+    while t.ends_with('^') || t.ends_with('~') {
+        t = t[..t.len() - 1].trim();
+    }
+    if let Some((base, _)) = t.split_once('@') {
+        t = base.trim();
+    }
+    match t {
+        "u8" => Some(IntWidth::U8),
+        "i8" => Some(IntWidth::I8),
+        "u16" => Some(IntWidth::U16),
+        "i16" => Some(IntWidth::I16),
+        "u32" => Some(IntWidth::U32),
+        "i32" => Some(IntWidth::I32),
+        "u64" => Some(IntWidth::U64),
+        "i64" => Some(IntWidth::I64),
+        "usize" => Some(IntWidth::Usize),
+        "isize" => Some(IntWidth::Isize),
+        _ => None,
+    }
 }
 
 fn mk_not(e: LogicExpr) -> LogicExpr {
@@ -93,6 +143,11 @@ fn mk_and(a: LogicExpr, b: LogicExpr) -> LogicExpr {
         rhs: Box::new(b),
         ty: LogicTy::Bool,
     }
+}
+
+/// Conjoins two domain predicates, simplifying trivial `true` operands.
+pub fn conjoin_domain(a: LogicExpr, b: LogicExpr) -> LogicExpr {
+    mk_and(a, b)
 }
 
 fn mk_and_all(items: impl IntoIterator<Item = LogicExpr>) -> LogicExpr {
@@ -142,6 +197,83 @@ fn in_range_expr(val: &LogicExpr, width: IntWidth, pointer_width: u32) -> LogicE
         mk_cmp(FormalBinOp::Le, LogicExpr::Int(lo), val.clone()),
         mk_cmp(FormalBinOp::Le, val.clone(), LogicExpr::Int(hi)),
     )
+}
+
+/// Builds the parameter integer-range domain predicate
+/// `⋀_{i: machine int} (lo(T_i) <= p_i && p_i <= hi(T_i))` for `(param_name, param_ty)` pairs.
+/// Unbounded `Int` and non-machine-integer parameters impose no range bound.
+pub fn param_range_domain(params: &[(String, String)], pointer_width: u32) -> LogicExpr {
+    let pw = crate::reuse::normalize_pointer_width(pointer_width);
+    let mut acc = LogicExpr::Bool(true);
+    for (pname, pty) in params {
+        if let Some(w) = int_width_from_type_name(pty) {
+            let var = LogicExpr::Term {
+                smt: pname.clone(),
+                ty: LogicTy::Int(w),
+            };
+            acc = mk_and(acc, in_range_expr(&var, w, pw));
+        }
+    }
+    acc
+}
+
+/// Builds a [`DomainEnv`] registering for EVERY `#model fn` BOTH its finite machine-integer
+/// parameter-range constraints AND its body's pre-simplification `D(body)`.
+pub fn domain_env_for_models(models: &[ModelFnDecl], pointer_width: u32) -> DomainEnv {
+    let pw = crate::reuse::normalize_pointer_width(pointer_width);
+    let mut env = DomainEnv::with_pointer_width(pw);
+
+    // Pass 1: register declared machine-integer parameter ranges for every model.
+    for m in models {
+        let param_names: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
+        let pdom = param_range_domain(&m.params, pw);
+        if !is_trivially_true(&pdom) {
+            env.register_callee_domain(m.name.clone(), param_names, pdom);
+        }
+    }
+
+    // Pass 2: conjoin pre-simplification `D(body)` for every model with a lowerable body.
+    let empty_sym_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    for m in models {
+        let Some(body) = &m.body else {
+            continue;
+        };
+        let param_names: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
+        let pdom = param_range_domain(&m.params, pw);
+        let mut declared: BTreeMap<String, String> = BTreeMap::new();
+        let mut bound_vars: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+        for (pname, pty) in &m.params {
+            let lty = resolve_formal_ty(pty, None).unwrap_or(LogicTy::Int(IntWidth::MathInt));
+            declared.insert(pname.clone(), lty.smt_sort().to_owned());
+            bound_vars.insert(pname.clone(), (pname.clone(), lty));
+        }
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_sym_env,
+            entry: &empty_sym_env,
+            func: None,
+            ir: None,
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut declared,
+            bound_vars,
+            qvar_counter: 0,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: true,
+        };
+        if let Ok(body_logic) = ctx.lower_to_logic(body) {
+            let d_body = domain_of_definition(&body_logic, &env);
+            let full_dom = mk_and(pdom, d_body);
+            if !is_trivially_true(&full_dom) {
+                env.register_callee_domain(m.name.clone(), param_names, full_dom);
+            }
+        }
+    }
+
+    env
 }
 
 fn subst_expr(expr: &LogicExpr, map: &BTreeMap<String, LogicExpr>) -> LogicExpr {
@@ -415,7 +547,7 @@ pub fn domain_of_definition(expr: &LogicExpr, env: &DomainEnv) -> LogicExpr {
         // Model / function calls: `D(args) ∧ callee_domain(args)`.
         LogicExpr::Call { callee, args, .. } => {
             let d_args = mk_and_all(args.iter().map(|a| domain_of_definition(a, env)));
-            if let Some((param_syms, dom_pred)) = env.callee_domains.get(callee) {
+            if let Some((param_syms, dom_pred)) = env.lookup_callee_domain(callee) {
                 if param_syms.len() != args.len() {
                     return LogicExpr::Bool(false);
                 }
@@ -840,6 +972,65 @@ mod tests {
                 &domain_of_definition(&call_nonzero, &env)
             ),
             "D(req_nz(x, y)) MUST hold under y != 0"
+        );
+    }
+
+    #[test]
+    fn domain_env_for_models_enforces_machine_param_ranges_and_short_name_fallback() {
+        assert_eq!(int_width_from_type_name("u8"), Some(IntWidth::U8));
+        assert_eq!(int_width_from_type_name("i64^"), Some(IntWidth::I64));
+        assert_eq!(int_width_from_type_name("usize"), Some(IntWidth::Usize));
+        assert_eq!(int_width_from_type_name("Int"), None);
+        assert_eq!(int_width_from_type_name("int"), None);
+        assert_eq!(int_width_from_type_name("bool"), None);
+
+        let src = r#"
+#model fn foo(x: u8) -> u8 { x }
+#model fn math_id(x: Int) -> Int { x }
+"#;
+        let su = zil_base::SourceUnit::new(
+            zil_base::FileId(1),
+            zil_base::ModuleId(1),
+            "dom_model_test.zil",
+            src,
+        );
+        let parsed = zil_syntax::parse(&su);
+        assert!(parsed.is_ok(), "parse failed: {:?}", parsed.diagnostics);
+        let mut spec = crate::spec_ir::lower_spec_module("dom_model_test", &parsed.module, &[])
+            .expect("lower");
+        // Qualify model name as `m.foo` to test short-name fallback `foo(...)`.
+        spec.models[0].name = "m.foo".to_owned();
+
+        let env = domain_env_for_models(&spec.models, 64);
+        assert!(env.has_callee_domain("m.foo"));
+        assert!(env.has_callee_domain("foo"));
+        assert!(
+            !env.has_callee_domain("math_id"),
+            "unbounded Int parameter should not impose a finite range constraint"
+        );
+
+        let call_256 = LogicExpr::Call {
+            callee: "foo".to_owned(),
+            args: vec![int(256)],
+            ty: LogicTy::Int(IntWidth::U8),
+        };
+        let d_256 = domain_of_definition(&call_256, &env);
+        assert!(
+            !check_smt_valid("d_foo_256", &[], &["true"], &d_256),
+            "D(foo(256)) MUST fail: {}",
+            d_256.emit_smt()
+        );
+
+        let call_255 = LogicExpr::Call {
+            callee: "foo".to_owned(),
+            args: vec![int(255)],
+            ty: LogicTy::Int(IntWidth::U8),
+        };
+        let d_255 = domain_of_definition(&call_255, &env);
+        assert!(
+            check_smt_valid("d_foo_255", &[], &["true"], &d_255),
+            "D(foo(255)) MUST succeed: {}",
+            d_255.emit_smt()
         );
     }
 }

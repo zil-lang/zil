@@ -715,20 +715,88 @@ fn formal_mk_implies(a: FormalExpr, b: FormalExpr) -> FormalExpr {
     }
 }
 
+type ModelParamRanges = BTreeMap<String, Vec<Option<(FormalInt, FormalInt)>>>;
+
+fn lean_callee_short_name(name: &str) -> &str {
+    let after_dot = name.rsplit('.').next().unwrap_or(name);
+    after_dot.rsplit("::").next().unwrap_or(after_dot)
+}
+
+fn build_model_param_ranges(models: &[ModelFnDecl], pw: u32) -> ModelParamRanges {
+    let pw = normalize_pointer_width(pw);
+    let mut out = BTreeMap::new();
+    for m in models {
+        let ranges: Vec<Option<(FormalInt, FormalInt)>> = m
+            .params
+            .iter()
+            .map(|(_, pty)| crate::domain::int_width_from_type_name(pty).and_then(|w| w.bounds(pw)))
+            .collect();
+        if ranges.iter().any(Option::is_some) {
+            out.insert(m.name.clone(), ranges);
+        }
+    }
+    out
+}
+
+fn lookup_model_param_ranges<'a>(
+    ranges: &'a ModelParamRanges,
+    callee: &str,
+) -> Option<&'a [Option<(FormalInt, FormalInt)>]> {
+    if let Some(exact) = ranges.get(callee) {
+        return Some(exact.as_slice());
+    }
+    let short = lean_callee_short_name(callee);
+    let mut found: Option<&'a [Option<(FormalInt, FormalInt)>]> = None;
+    for (k, v) in ranges {
+        if lean_callee_short_name(k) == short {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v.as_slice());
+        }
+    }
+    found
+}
+
 /// Computes pre-simplification Domain of Definition `D(e)` in `FormalExpr` for Lean 4 export
-/// so Lean's total `Int.tdiv`/`Int.tmod` (where `tdiv x 0 = 0`) can NEVER prove undefined
-/// goals like `x / 0 == x / 0` or `exists i: u8, i == 1 || (8 / i == 1)`!
-fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
+/// so Lean's total `Int.tdiv`/`Int.tmod` (where `tdiv x 0 = 0`) and `Int`-typed `#model`
+/// definitions can NEVER prove undefined goals like `x / 0 == x / 0`,
+/// `exists i: u8, i == 1 || (8 / i == 1)`, or `foo(256) == 256` where `foo(x: u8)`!
+fn formal_domain_guard(e: &FormalExpr, model_param_ranges: &ModelParamRanges) -> FormalExpr {
     match e {
         FormalExpr::Bool(_)
         | FormalExpr::Int(_)
         | FormalExpr::Str(_)
         | FormalExpr::Ident(_)
         | FormalExpr::EmptySeq => FormalExpr::Bool(true),
-        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
-            xs.iter().fold(FormalExpr::Bool(true), |acc, x| {
-                formal_mk_and(acc, formal_domain_guard(x))
-            })
+        FormalExpr::ListLit(xs) => xs.iter().fold(FormalExpr::Bool(true), |acc, x| {
+            formal_mk_and(acc, formal_domain_guard(x, model_param_ranges))
+        }),
+        FormalExpr::Call { callee, args } => {
+            let mut acc = args.iter().fold(FormalExpr::Bool(true), |a, x| {
+                formal_mk_and(a, formal_domain_guard(x, model_param_ranges))
+            });
+            if let Some(param_bounds) = lookup_model_param_ranges(model_param_ranges, callee) {
+                if param_bounds.len() != args.len() {
+                    return FormalExpr::Bool(false);
+                }
+                for (bounds, arg) in param_bounds.iter().zip(args.iter()) {
+                    if let Some((lo, hi)) = bounds {
+                        let ge_lo = FormalExpr::Binary {
+                            op: FormalBinOp::Le,
+                            lhs: Box::new(FormalExpr::Int(lo.clone())),
+                            rhs: Box::new(arg.clone()),
+                        };
+                        let le_hi = FormalExpr::Binary {
+                            op: FormalBinOp::Le,
+                            lhs: Box::new(arg.clone()),
+                            rhs: Box::new(FormalExpr::Int(hi.clone())),
+                        };
+                        acc = formal_mk_and(acc, formal_mk_and(ge_lo, le_hi));
+                    }
+                }
+            }
+            acc
         }
         FormalExpr::Unary { expr, .. }
         | FormalExpr::Cast { expr, .. }
@@ -737,16 +805,16 @@ fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
         | FormalExpr::Old(expr)
         | FormalExpr::Final(expr)
         | FormalExpr::Contribution(expr)
-        | FormalExpr::Lambda { body: expr, .. } => formal_domain_guard(expr),
+        | FormalExpr::Lambda { body: expr, .. } => formal_domain_guard(expr, model_param_ranges),
         FormalExpr::Binary { op, lhs, rhs } => match op {
             FormalBinOp::And | FormalBinOp::Implies => {
-                let da = formal_domain_guard(lhs);
-                let db = formal_domain_guard(rhs);
+                let da = formal_domain_guard(lhs, model_param_ranges);
+                let db = formal_domain_guard(rhs, model_param_ranges);
                 formal_mk_and(da, formal_mk_implies((**lhs).clone(), db))
             }
             FormalBinOp::Or => {
-                let da = formal_domain_guard(lhs);
-                let db = formal_domain_guard(rhs);
+                let da = formal_domain_guard(lhs, model_param_ranges);
+                let db = formal_domain_guard(rhs, model_param_ranges);
                 let not_a = FormalExpr::Unary {
                     op: FormalUnOp::Not,
                     expr: lhs.clone(),
@@ -754,8 +822,8 @@ fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
                 formal_mk_and(da, formal_mk_implies(not_a, db))
             }
             FormalBinOp::Div | FormalBinOp::Mod => {
-                let da = formal_domain_guard(lhs);
-                let db = formal_domain_guard(rhs);
+                let da = formal_domain_guard(lhs, model_param_ranges);
+                let db = formal_domain_guard(rhs, model_param_ranges);
                 let mut acc = formal_mk_and(da, db);
                 let is_const_nonzero = formal_extract_const_int(rhs).is_some_and(|v| !v.is_zero());
                 if !is_const_nonzero {
@@ -768,16 +836,19 @@ fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
                 }
                 acc
             }
-            _ => formal_mk_and(formal_domain_guard(lhs), formal_domain_guard(rhs)),
+            _ => formal_mk_and(
+                formal_domain_guard(lhs, model_param_ranges),
+                formal_domain_guard(rhs, model_param_ranges),
+            ),
         },
         FormalExpr::If {
             cond,
             then_br,
             else_br,
         } => {
-            let dc = formal_domain_guard(cond);
-            let dt = formal_domain_guard(then_br);
-            let df = formal_domain_guard(else_br);
+            let dc = formal_domain_guard(cond, model_param_ranges);
+            let dt = formal_domain_guard(then_br, model_param_ranges);
+            let df = formal_domain_guard(else_br, model_param_ranges);
             let not_c = FormalExpr::Unary {
                 op: FormalUnOp::Not,
                 expr: cond.clone(),
@@ -791,27 +862,28 @@ fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
             )
         }
         FormalExpr::MethodCall { receiver, args, .. } => {
-            let mut acc = formal_domain_guard(receiver);
+            let mut acc = formal_domain_guard(receiver, model_param_ranges);
             for a in args {
-                acc = formal_mk_and(acc, formal_domain_guard(a));
+                acc = formal_mk_and(acc, formal_domain_guard(a, model_param_ranges));
             }
             acc
         }
-        FormalExpr::Index { base, index } => {
-            formal_mk_and(formal_domain_guard(base), formal_domain_guard(index))
-        }
+        FormalExpr::Index { base, index } => formal_mk_and(
+            formal_domain_guard(base, model_param_ranges),
+            formal_domain_guard(index, model_param_ranges),
+        ),
         FormalExpr::Slice { base, start, end } => {
-            let mut acc = formal_domain_guard(base);
+            let mut acc = formal_domain_guard(base, model_param_ranges);
             if let Some(s) = start {
-                acc = formal_mk_and(acc, formal_domain_guard(s));
+                acc = formal_mk_and(acc, formal_domain_guard(s, model_param_ranges));
             }
             if let Some(en) = end {
-                acc = formal_mk_and(acc, formal_domain_guard(en));
+                acc = formal_mk_and(acc, formal_domain_guard(en, model_param_ranges));
             }
             acc
         }
         FormalExpr::Quant { var, ty, body, .. } => {
-            let db = formal_domain_guard(body);
+            let db = formal_domain_guard(body, model_param_ranges);
             if db == FormalExpr::Bool(true) {
                 FormalExpr::Bool(true)
             } else {
@@ -826,11 +898,14 @@ fn formal_domain_guard(e: &FormalExpr) -> FormalExpr {
     }
 }
 
-fn attach_domain_guards_for_lean(ensures: &[FormalExpr]) -> Vec<FormalExpr> {
+fn attach_domain_guards_for_lean(
+    ensures: &[FormalExpr],
+    model_param_ranges: &ModelParamRanges,
+) -> Vec<FormalExpr> {
     ensures
         .iter()
         .map(|e| {
-            let dom = formal_domain_guard(e);
+            let dom = formal_domain_guard(e, model_param_ranges);
             if dom == FormalExpr::Bool(true) {
                 e.clone()
             } else {
@@ -877,31 +952,48 @@ fn collect_lean_exists_int_cands(var: &str, e: &FormalExpr, out: &mut Vec<Formal
     }
 }
 
+fn unwrap_leading_implies(mut e: &FormalExpr) -> &FormalExpr {
+    while let FormalExpr::Binary {
+        op: FormalBinOp::Implies,
+        rhs,
+        ..
+    } = e
+    {
+        e = rhs.as_ref();
+    }
+    e
+}
+
 /// Synthesizes sound Lean 4 existential witness tactics (`exact ⟨w, by omega⟩` / `decide`)
-/// for theorems proving `∃ x: T, P(x)` (or `D ∧ ∃ x: T, P(x)`).
+/// for theorems proving `∃ x: T, P(x)` (or `D ∧ ∃ x: T, P(x)`, including under implications).
 fn collect_lean_exists_witness_tactics(ensures: &[FormalExpr]) -> Vec<String> {
     let mut tactics = Vec::new();
     let Some(first) = ensures.first() else {
         return tactics;
     };
-    let (has_dom_conj, exists_expr) = match first {
+    let unwrapped = unwrap_leading_implies(first);
+    let (has_dom_conj, exists_expr) = match unwrapped {
         FormalExpr::Quant {
             kind: FormalQuant::Exists,
             ..
-        } => (false, first),
+        } => (false, unwrapped),
         FormalExpr::Binary {
             op: FormalBinOp::And,
             rhs,
             ..
-        } if matches!(
-            rhs.as_ref(),
-            FormalExpr::Quant {
-                kind: FormalQuant::Exists,
-                ..
+        } => {
+            let rhs_unwrapped = unwrap_leading_implies(rhs.as_ref());
+            if matches!(
+                rhs_unwrapped,
+                FormalExpr::Quant {
+                    kind: FormalQuant::Exists,
+                    ..
+                }
+            ) {
+                (true, rhs_unwrapped)
+            } else {
+                return tactics;
             }
-        ) =>
-        {
-            (true, rhs.as_ref())
         }
         _ => return tactics,
     };
@@ -934,10 +1026,10 @@ fn collect_lean_exists_witness_tactics(ensures: &[FormalExpr]) -> Vec<String> {
     for w in witnesses {
         if has_dom_conj {
             tactics.push(format!(
-                "(intros; constructor; · (intros; omega); · exact ⟨{w}, by decide⟩)"
+                "(intros; constructor; · ((repeat (first | intro _ | constructor)); all_goals omega); · (intros; exact ⟨{w}, by decide⟩))"
             ));
             tactics.push(format!(
-                "(intros; constructor; · (intros; omega); · exact ⟨{w}, by omega⟩)"
+                "(intros; constructor; · ((repeat (first | intro _ | constructor)); all_goals omega); · (intros; exact ⟨{w}, by omega⟩))"
             ));
         } else {
             tactics.push(format!("(intros; exact ⟨{w}, by decide⟩)"));
@@ -1033,6 +1125,9 @@ fn write_exported_lean_file(
     ];
     tactic_branches.extend(extra_tactics.iter().cloned());
     tactic_branches.push("((repeat (first | intro _ | constructor)); all_goals omega)".to_owned());
+    tactic_branches.push(format!(
+        "((repeat (first | intro _ | constructor)); all_goals (first | assumption | rfl | decide | omega | simp [{simp_list}] | (simp [{simp_list}]; omega) | (simp [{simp_list}]; decide)))"
+    ));
     tactic_branches.push(format!("(intros; simp [{simp_list}])"));
     tactic_branches.push(format!("simp [{simp_list}]"));
     tactic_branches.push("omega".to_owned());
@@ -1113,6 +1208,7 @@ pub fn export_lean_module_with_width(
         )
     })?;
 
+    let model_param_ranges = build_model_param_ranges(&spec.models, pw);
     let mut used_decl_names: BTreeMap<String, String> = BTreeMap::new();
     let mut defs_block = String::new();
     let mut simp_lemmas: Vec<String> = Vec::new();
@@ -1183,7 +1279,15 @@ pub fn export_lean_module_with_width(
                 lemma.name
             ));
         }
-        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures);
+        crate::kernel::check_formal_statement_domain_for_lean(
+            &lemma.name,
+            &lemma.params,
+            &lemma.requires,
+            &lemma.ensures,
+            &spec.models,
+            pw,
+        )?;
+        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures, &model_param_ranges);
         let extra_tactics = collect_lean_exists_witness_tactics(&guarded_ensures);
         let (canonical_statement, expected_lean_type) = build_lean_theorem_sig(
             &lean_name,
@@ -1451,6 +1555,17 @@ fn eval_pure_ir_paths_for_lean(
                             }
                         }
                         res_expr
+                    }
+                    Rvalue::Convert { to, .. } => {
+                        visiting.remove(&bi);
+                        if matches!(ir.tys.get(*to), Some(TyKind::Float(_))) {
+                            return Err(
+                                "float conversion unsupported in Lean `#spec` export".to_owned()
+                            );
+                        }
+                        return Err(format!(
+                            "IR conversion `{value:?}` unsupported in Lean `#spec` export"
+                        ));
                     }
                     _ => {
                         visiting.remove(&bi);
@@ -1798,6 +1913,13 @@ pub fn export_lean_module_for_strict(
     }
     let simp_list = simp_lemmas.join(", ");
     let transitive_defs_fp = Fingerprint::of(defs_block.as_bytes()).to_hex();
+    let valid_models: Vec<ModelFnDecl> = spec
+        .models
+        .iter()
+        .filter(|m| allowed_models.contains(&m.name))
+        .cloned()
+        .collect();
+    let model_param_ranges = build_model_param_ranges(&valid_models, pw);
     let mut used_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     // 1. Export `#lemma`s
@@ -1829,7 +1951,18 @@ pub fn export_lean_module_for_strict(
             result.skipped_unsupported.push((root_ob, reason));
             continue;
         }
-        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures);
+        if let Err(reason) = crate::kernel::check_formal_statement_domain_for_lean(
+            &lemma.name,
+            &lemma.params,
+            &lemma.requires,
+            &lemma.ensures,
+            &valid_models,
+            pw,
+        ) {
+            result.skipped_unsupported.push((root_ob, reason));
+            continue;
+        }
+        let guarded_ensures = attach_domain_guards_for_lean(&lemma.ensures, &model_param_ranges);
         let extra_tactics = collect_lean_exists_witness_tactics(&guarded_ensures);
         match build_lean_theorem_sig(
             &lean_name,
@@ -1878,7 +2011,19 @@ pub fn export_lean_module_for_strict(
             result.skipped_unsupported.push((root_ob, reason));
             continue;
         }
-        let guarded_law = attach_domain_guards_for_lean(std::slice::from_ref(&law.prop));
+        if let Err(reason) = crate::kernel::check_formal_statement_domain_for_lean(
+            &law_display,
+            &law.params,
+            &[],
+            std::slice::from_ref(&law.prop),
+            &valid_models,
+            pw,
+        ) {
+            result.skipped_unsupported.push((root_ob, reason));
+            continue;
+        }
+        let guarded_law =
+            attach_domain_guards_for_lean(std::slice::from_ref(&law.prop), &model_param_ranges);
         let extra_tactics = collect_lean_exists_witness_tactics(&guarded_law);
         match build_lean_theorem_sig(&lean_name, &law.params, &[], &guarded_law, pw, false) {
             Ok((canonical_statement, expected_lean_type)) => {
@@ -2120,12 +2265,28 @@ pub fn export_lean_module_for_strict(
             }
             let combined_goal = conjoin_formal(&path_goals);
             let thm_display = format!("spec::{root_ob}");
+            if let Err(reason) = crate::kernel::check_formal_statement_domain_for_lean(
+                &thm_display,
+                &fn_params,
+                &requires,
+                std::slice::from_ref(&combined_goal),
+                &valid_models,
+                pw,
+            ) {
+                result.skipped_unsupported.push((root_ob, reason));
+                continue;
+            }
+            let guarded_ensures = attach_domain_guards_for_lean(
+                std::slice::from_ref(&combined_goal),
+                &model_param_ranges,
+            );
+            let extra_tactics = collect_lean_exists_witness_tactics(&guarded_ensures);
             let lean_name = lean_decl_name(&thm_display);
             match build_lean_theorem_sig(
                 &lean_name,
                 &fn_params,
                 &requires,
-                std::slice::from_ref(&combined_goal),
+                &guarded_ensures,
                 pw,
                 false,
             ) {
@@ -2141,7 +2302,7 @@ pub fn export_lean_module_for_strict(
                         &defs_block,
                         &transitive_defs_fp,
                         &simp_list,
-                        &[],
+                        &extra_tactics,
                         &mut used_paths,
                     )?;
                     result.exported.push(thm);
@@ -2700,11 +2861,15 @@ mod tests {
         assert_eq!(exported.len(), 1);
         let thm = &exported[0];
 
-        // Invalid `#model` bodies (`x / 0`, undeclared calls, return type mismatch) MUST be rejected by Lean export!
+        // Invalid `#model` bodies (`x / 0`, undeclared calls, return type mismatch, return-range overflow)
+        // and out-of-range model call arguments (`foo(256)` for `u8`) MUST be rejected by Lean export!
         for bad_src in [
             "#model fn bad_div0(x: i64) -> i64 { x / 0 }\n#lemma eq(x: i64) { ensures bad_div0(x) == bad_div0(x) #proof { refl } }\n",
             "#model fn bad_call(x: i64) -> i64 { not_declared(x) }\n#lemma eq(x: i64) { ensures bad_call(x) == bad_call(x) #proof { refl } }\n",
             "#model fn bad_ret(x: i64) -> i64 { true }\n#lemma eq(x: i64) { ensures bad_ret(x) == bad_ret(x) #proof { refl } }\n",
+            "#model fn bad_u8_const(x: u8) -> u8 { 256 }\n#lemma eq() { ensures bad_u8_const(1) == 256 #proof { smt } }\n",
+            "#model fn bad_u8_inc(x: u8) -> u8 { x + 1 }\n#lemma eq() { ensures bad_u8_inc(1) == 2 #proof { smt } }\n",
+            "#model fn ok_u8(x: u8) -> u8 { x }\n#lemma bad_call_arg() { ensures ok_u8(256) == 256 #proof { smt } }\n",
         ] {
             let bsu = SourceUnit::new(FileId(99), ModuleId(99), "bad_model.zil", bad_src);
             let bparsed = zil_syntax::parse(&bsu);
@@ -2714,7 +2879,7 @@ mod tests {
             let btmp = test_temp_dir("bad_model_export");
             assert!(
                 export_lean_module(&bspec, &btmp).is_err(),
-                "export_lean_module MUST reject invalid model: {bad_src}"
+                "export_lean_module MUST reject invalid model or out-of-range arg: {bad_src}"
             );
             let _ = fs::remove_dir_all(&btmp);
         }

@@ -846,7 +846,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
     let opts = strict_cvc5_opts();
 
     let src_v1 = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x + 1
 }
 
@@ -874,7 +874,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
 
     // Edit unfolded `#model fn bump` body to `x + 2`: `bump_gt` MUST solve fresh, `indep_lem` MUST replay!
     let src_v2 = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x + 2
 }
 
@@ -904,7 +904,7 @@ fn gate2_editing_unfolded_model_body_invalidates_dependents_only() {
 
     // Break unfolded `#model fn bump` body to `x - 1`: `bump_gt` MUST FAIL (never falsely replay)!
     let src_bad = r#"
-#model fn bump(x: i64) -> i64 {
+#model fn bump(x: i64) -> Int {
     x - 1
 }
 
