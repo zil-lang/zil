@@ -32,8 +32,8 @@
 | 编号 | 事项 | 分支 / PR | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`），待补 Windows 性能矩阵；外部 Lean 4 实测已可在 #305 共享复核 | 补齐 Windows 性能矩阵并完成终态签收 |
-| **G2 / N** | 编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows 实测补证） | `fix/numeric-correctness` / [#304](https://github.com/zil-lang/zil/pull/304) | 🟢 待复审（`3e5138c33`，已补齐 Win64 实测与共享语义矩阵，Linux/Win64 双平台全门绿灯，待 Boss 签收） | Boss 独立复验并合入 `main` |
-| **G6 / F** | 一等形式化 v3 架构（共享 `numeric_ops`、模型合法性闭合、严格 Alethe/Lean 4、发布 `B⊆C` 真值与可见性对账、`#302` 隔离按需形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🟢 返工完成待复审（`97e2e267c`，Boss P0/P1 反例清零，联合可拉取分支 `verify/joint-n-f` `a8286bcc7` 全门通过，双平台 CI 全绿） | Boss 独立复验并合入 `main` |
+| **G2 / N** | 编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows UCRT `abort()` 精确陷阱判据+双负对照） | `fix/numeric-correctness` / [#304](https://github.com/zil-lang/zil/pull/304) | 🟢 二次补证完成待签收（`b6986dc07`，Win64 实测收敛 `0xC0000409` 且双负对照通过，Linux/Win64 双平台全门绿灯） | Boss 独立复验并合入 `main` |
+| **G6 / F** | 一等形式化 v3 架构（全转换与风险点 fail-closed、`#model` 机器整数参数/返回域闭合、位置绑定与无条件签名/契约发布门、`#spec` 存在量词严格闭合、`#302` 隔离按需形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🟢 二次返工完成待复审（`9b2f78bf0`，Boss 二次 P0/P1 反例清零，联合可拉取分支 `verify/joint-n-f` `77ddf8ad1` 全门通过，双平台 CI 全绿） | Boss 独立复验并合入 `main` |
 
 ---
 
