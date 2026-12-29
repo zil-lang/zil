@@ -1120,3 +1120,364 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// Boss Round-2 P0-2: Parameter-Positional Binding & Unconditional Signature Checks
+// ============================================================================
+
+#[test]
+fn boss_r2_p0_2_param_swap_must_block() {
+    let dir = temp_dir("boss-r2-p0-2-param-swap");
+    let opts = strict_hybrid_cli_opts();
+
+    // Boss's exact P0-2 counterexample:
+    // Original: `next(a: i32, b: i32) -> i32` with `requires a < 2147483647; no_trap`.
+    // Caller `next(7, 2147483647)` returned 8 before.
+    let orig_src = r#"pub fn next(a: i32, b: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return next(7, 2147483647);
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "orig.zil", orig_src, "r2-p0-2-param-swap-v1");
+    let base_pc = baseline.required_obligations[0]
+        .public_contract
+        .as_ref()
+        .expect("baseline must carry public_contract");
+    assert!(
+        base_pc
+            .requires_clauses
+            .iter()
+            .any(|c| c.contains("__zil_param_0")),
+        "baseline requires must be bound positionally to __zil_param_0: {:?}",
+        base_pc.requires_clauses
+    );
+
+    // Modified: ONLY swap parameter order `(b: i32, a: i32)` keeping spec text identical!
+    // Caller `next(7, 2147483647)` now TRAPS! Candidate proves locally, release gate MUST BLOCK!
+    let swapped_src = r#"pub fn next(b: i32, a: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 2147483647
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return next(2147483647, 7);
+}
+"#;
+    let swapped_path = dir.join("swapped.zil");
+    write_file(&swapped_path, swapped_src);
+    let rep_swapped = prove_path(&swapped_path, &opts);
+    assert!(
+        rep_swapped.is_proved(),
+        "swapped candidate must still prove locally: verdict={:?} failures={:?}",
+        rep_swapped.verdict(),
+        rep_swapped
+            .proved
+            .as_ref()
+            .map(|p| &p.trust_ledger.failures)
+    );
+    let proved_swapped = rep_swapped.proved.as_ref().expect("proved swapped");
+    let view_swapped = CandidateReleaseView::from_proved_module(proved_swapped, 64);
+    let cand_entry = view_swapped
+        .entries
+        .iter()
+        .find(|e| e.id == baseline.required_obligations[0].id)
+        .expect("candidate entry for next");
+    let cand_pc = cand_entry
+        .public_contract
+        .as_ref()
+        .expect("candidate must carry public_contract");
+    assert!(
+        cand_pc
+            .requires_clauses
+            .iter()
+            .any(|c| c.contains("__zil_param_1")),
+        "swapped requires must be bound positionally to __zil_param_1: {:?}",
+        cand_pc.requires_clauses
+    );
+
+    let rec = reconcile_release_set(&baseline, &view_swapped, true);
+    assert!(
+        !rec.authorized,
+        "parameter swap `(a, b) -> (b, a)` with `requires a < 2147483647` MUST BLOCK release!"
+    );
+    assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec.violations.iter().any(|v| matches!(
+            v,
+            ReleaseViolationKind::IncompatibleContract { .. }
+                | ReleaseViolationKind::NeedsReview { .. }
+        )),
+        "expected IncompatibleContract/NeedsReview for param swap, got: {:?}",
+        rec.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r2_p0_2_signature_type_changes_must_block() {
+    let dir = temp_dir("boss-r2-p0-2-sig-types");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"pub fn next(a: i32, b: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return next(7, 0);
+}
+"#;
+    let (_, baseline_path, baseline) =
+        prove_and_persist_baseline(&dir, "orig.zil", orig_src, "r2-p0-2-sig-types-v1");
+
+    // 1. i32 -> i8 (both params and return type)
+    let i8_src = r#"pub fn next(a: i8, b: i8) -> i8 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    let _ = next(7i8, 0i8);
+    return 0;
+}
+"#;
+
+    // 2. i32 -> u32 (both params and return type)
+    let u32_src = r#"pub fn next(a: u32, b: u32) -> u32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    let _ = next(7u32, 0u32);
+    return 0;
+}
+"#;
+
+    // 3. Return type change i32 -> i64
+    let ret_i64_src = r#"pub fn next(a: i32, b: i32) -> i64 {
+    let _ = a + 1;
+    return 0i64;
+}
+
+pub #spec next {
+    requires a < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    let _ = next(7, 0);
+    return 0;
+}
+"#;
+
+    // 4. Second (unused) param type change (i32, i32) -> (i32, i64)
+    let second_param_i64_src = r#"pub fn next(a: i32, b: i64) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 100
+    no_trap
+}
+
+pub fn main() -> i32 {
+    return next(7, 0i64);
+}
+"#;
+
+    for (tag, src) in [
+        ("i8", i8_src),
+        ("u32", u32_src),
+        ("ret_i64", ret_i64_src),
+        ("second_param_i64", second_param_i64_src),
+    ] {
+        let p = dir.join(format!("cand_{tag}.zil"));
+        write_file(&p, src);
+        let rep = prove_path(&p, &opts);
+        assert!(
+            rep.is_proved(),
+            "signature variant `{tag}` must prove cleanly locally: verdict={:?} failures={:?}",
+            rep.verdict(),
+            rep.proved.as_ref().map(|m| &m.trust_ledger.failures)
+        );
+        let proved = rep.proved.as_ref().expect("proved variant");
+        let view = CandidateReleaseView::from_proved_module(proved, 64);
+        let rec = reconcile_release_set(&baseline, &view, true);
+        assert!(
+            !rec.authorized,
+            "signature type change `{tag}` MUST BLOCK release gate!"
+        );
+        assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+        assert!(
+            rec.violations.iter().any(|v| matches!(
+                v,
+                ReleaseViolationKind::IncompatibleContract { reasons, .. }
+                    if reasons.iter().any(|r| r.contains("signature/type fingerprint changed"))
+            )),
+            "expected IncompatibleContract with signature change reason for `{tag}`, got: {:?}",
+            rec.violations
+        );
+    }
+
+    // Verify tampering with persisted baseline's `public_contract.signature_fp` is rejected!
+    let reviewed_bytes = fs::read(&baseline_path).expect("read baseline bytes");
+    let mut tampered = baseline.clone();
+    tampered.required_obligations[0]
+        .public_contract
+        .as_mut()
+        .expect("public_contract")
+        .signature_fp = "spec_clause::no_trap::tampered_sig".to_owned();
+    tampered = tampered.with_integrity_hash();
+    let tampered_bytes = tampered.to_json().into_bytes();
+    assert!(matches!(
+        verify_baseline_unchanged(&reviewed_bytes, &tampered_bytes),
+        Err(ReleaseViolationKind::BaselineTampered { ref reason })
+            if reason.contains("altered public_contract.signature_fp")
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r2_p0_2_ensures_param_swap_must_block() {
+    let dir = temp_dir("boss-r2-p0-2-ensures-swap");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"pub fn pick(a: i32, b: i32) -> i32 {
+    return a;
+}
+
+pub #spec pick {
+    ensures result == a
+}
+
+pub fn main() -> i32 {
+    return pick(1, 2);
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "orig.zil", orig_src, "r2-p0-2-ensures-swap-v1");
+
+    let swapped_src = r#"pub fn pick(b: i32, a: i32) -> i32 {
+    return a;
+}
+
+pub #spec pick {
+    ensures result == a
+}
+
+pub fn main() -> i32 {
+    return pick(2, 1);
+}
+"#;
+    let swapped_path = dir.join("swapped.zil");
+    write_file(&swapped_path, swapped_src);
+    let rep = prove_path(&swapped_path, &opts);
+    assert!(
+        rep.is_proved(),
+        "swapped ensures candidate must prove locally: verdict={:?} failures={:?}",
+        rep.verdict(),
+        rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view = CandidateReleaseView::from_proved_module(rep.proved.as_ref().unwrap(), 64);
+    let rec = reconcile_release_set(&baseline, &view, true);
+    assert!(
+        !rec.authorized,
+        "parameter swap `(a, b) -> (b, a)` with `ensures result == a` MUST BLOCK release!"
+    );
+    assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+    assert!(
+        rec.violations
+            .iter()
+            .any(|v| matches!(v, ReleaseViolationKind::IncompatibleContract { .. })),
+        "expected IncompatibleContract for ensures param swap, got: {:?}",
+        rec.violations
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn boss_r2_p0_2_benign_alpha_rename_authorizes() {
+    let dir = temp_dir("boss-r2-p0-2-alpha-rename");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"pub fn next(a: i32, b: i32) -> i32 {
+    return a + 1;
+}
+
+pub #spec next {
+    requires a < 2147483647
+    no_trap
+    ensures result == a + 1
+}
+
+pub fn main() -> i32 {
+    return next(7, 2147483647);
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "orig.zil", orig_src, "r2-p0-2-alpha-rename-v1");
+
+    let renamed_src = r#"pub fn next(x: i32, y: i32) -> i32 {
+    return x + 1;
+}
+
+pub #spec next {
+    requires x < 2147483647
+    no_trap
+    ensures result == x + 1
+}
+
+pub fn main() -> i32 {
+    return next(7, 2147483647);
+}
+"#;
+    let renamed_path = dir.join("renamed.zil");
+    write_file(&renamed_path, renamed_src);
+    let rep = prove_path(&renamed_path, &opts);
+    assert!(
+        rep.is_proved(),
+        "alpha-renamed candidate must prove locally: verdict={:?} failures={:?}",
+        rep.verdict(),
+        rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    );
+    let view = CandidateReleaseView::from_proved_module(rep.proved.as_ref().unwrap(), 64);
+    let rec = reconcile_release_set(&baseline, &view, true);
+    assert!(
+        rec.authorized,
+        "benign alpha-renaming `(a, b) -> (x, y)` with identical positional bindings MUST authorize: {:?}",
+        rec.violations
+    );
+    assert_eq!(rec.local_verdict, ProveVerdict::Proved);
+    assert!(rec.violations.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
