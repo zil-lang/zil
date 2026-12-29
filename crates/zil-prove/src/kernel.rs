@@ -25,7 +25,7 @@
 use crate::domain::{
     DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations,
 };
-use crate::expr::{FloatWidth, IntWidth, LogicExpr, LogicTy, resolve_formal_ty};
+use crate::expr::{FloatWidth, IntWidth, LogicExpr, LogicTy, logic_ty_from_ir, resolve_formal_ty};
 use crate::ledger::{
     AxiomEntry, FailureKind, FailureRecord, ObligationStatus, ProofRecord, TrustLedger,
 };
@@ -41,8 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use zil_check::VerifiedModule;
 use zil_ir::body::Module as IrModule;
 use zil_syntax::formal::{
-    FormalBinOp, FormalClause, FormalExpr, FormalInt, FormalUnOp, LawDecl, LemmaDecl, ModelFnDecl,
-    ProofStep,
+    FormalBinOp, FormalClause, FormalExpr, FormalInt, FormalQuant, FormalUnOp, LawDecl, LemmaDecl,
+    ModelFnDecl, ProofStep,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +57,10 @@ pub enum KernelViolation {
     },
     K2IllegalRecursiveModel {
         models: Vec<String>,
+        reason: String,
+    },
+    K2IllegalModelBody {
+        model: String,
         reason: String,
     },
     K3NegativeInductive {
@@ -95,7 +99,9 @@ impl KernelViolation {
     pub fn failure_kind(&self) -> FailureKind {
         match self {
             Self::SmtBackendFailed { kind, .. } => *kind,
-            Self::K2IllegalRecursiveModel { .. } => FailureKind::SpecOrInputError,
+            Self::K2IllegalRecursiveModel { .. } | Self::K2IllegalModelBody { .. } => {
+                FailureKind::SpecOrInputError
+            }
             _ => FailureKind::KernelViolation,
         }
     }
@@ -116,6 +122,9 @@ impl std::fmt::Display for KernelViolation {
                     "[F4] illegal recursive `#model` definition(s) [{}]: {reason}",
                     models.join(", ")
                 )
+            }
+            KernelViolation::K2IllegalModelBody { model, reason } => {
+                write!(f, "[F4] illegal `#model` body `{model}`: {reason}")
             }
             KernelViolation::K3NegativeInductive { name, reason } => {
                 write!(f, "[K3] non-strictly-positive inductive `{name}`: {reason}")
@@ -394,35 +403,35 @@ pub fn check_proof_kernel_with_cache(
         });
     }
 
-    // F4: Recursive `#model` Legality & Well-Foundedness Checker (Item 15 & §6.1).
+    // F4: `#model` Body Binding/Type/Domain & Recursive Legality Checker (Item 15 & §6.1).
     // Invoked BEFORE any `#model` definition equation is registered, unfolded, or used!
-    let (illegal_models, verified_recursive_models, model_violations) =
+    let (illegal_models, verified_recursive_models, model_domains, model_violations) =
         check_model_recursion_legality_full(spec, ir_mod, solver, strict, pw);
     for mv in model_violations {
-        if let KernelViolation::K2IllegalRecursiveModel {
-            models: ref bad_ms, ..
-        } = mv
-        {
-            for mname in bad_ms {
-                let ob = format!("model_wf::{mname}");
-                ledger.record_obligation(
-                    ob.clone(),
-                    "model-wf",
-                    ObligationStatus::Failed,
-                    mv.to_string(),
-                    None,
-                );
-                ledger.failures.push(FailureRecord {
-                    obligation: ob.clone(),
-                    owner: Some(mname.clone()),
-                    clause: Some(ob),
-                    path_id: None,
-                    phase: "model-wf".to_owned(),
-                    kind: mv.failure_kind(),
-                    reason: mv.to_string(),
-                    counterexample: None,
-                });
-            }
+        let bad_models: Vec<String> = match &mv {
+            KernelViolation::K2IllegalRecursiveModel { models, .. } => models.clone(),
+            KernelViolation::K2IllegalModelBody { model, .. } => vec![model.clone()],
+            _ => Vec::new(),
+        };
+        for mname in &bad_models {
+            let ob = format!("model_wf::{mname}");
+            ledger.record_obligation(
+                ob.clone(),
+                "model-wf",
+                ObligationStatus::Failed,
+                mv.to_string(),
+                None,
+            );
+            ledger.failures.push(FailureRecord {
+                obligation: ob.clone(),
+                owner: Some(mname.clone()),
+                clause: Some(ob),
+                path_id: None,
+                phase: "model-wf".to_owned(),
+                kind: mv.failure_kind(),
+                reason: mv.to_string(),
+                counterexample: None,
+            });
         }
         violations.push(mv);
     }
@@ -549,6 +558,7 @@ pub fn check_proof_kernel_with_cache(
                         &models,
                         &illegal_models,
                         &verified_recursive_models,
+                        &model_domains,
                         &proved_theorems,
                         None,
                         ir_mod,
@@ -658,6 +668,7 @@ pub fn check_proof_kernel_with_cache(
                         &models,
                         &illegal_models,
                         &verified_recursive_models,
+                        &model_domains,
                         &proved_theorems,
                         None,
                         ir_mod,
@@ -806,6 +817,7 @@ pub fn check_proof_kernel_with_cache(
                     &models,
                     &illegal_models,
                     &verified_recursive_models,
+                    &model_domains,
                     &proved_theorems,
                     Some(&scc_ctx),
                     ir_mod,
@@ -1300,6 +1312,7 @@ struct KernelStepState<'a> {
     ir: Option<&'a IrModule>,
     generics: &'a [String],
     verified_recursive_models: &'a BTreeSet<String>,
+    model_domains: &'a BTreeMap<String, (Vec<String>, LogicExpr)>,
     step_count: usize,
     used_smt_alethe: bool,
     used_smt_trusted: bool,
@@ -1314,6 +1327,7 @@ fn check_single_lemma(
     models: &BTreeMap<String, &ModelFnDecl>,
     illegal_models: &BTreeSet<String>,
     verified_recursive_models: &BTreeSet<String>,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
     proved: &BTreeMap<String, ProvedTheorem>,
     scc_ctx: Option<&SccInductCtx<'_>>,
     ir: Option<&IrModule>,
@@ -1355,7 +1369,7 @@ fn check_single_lemma(
         });
     }
 
-    // F4: Reject any lemma referencing an unverified/illegal recursive `#model`!
+    // F4: Reject any lemma referencing an invalid/illegal `#model`!
     if !illegal_models.is_empty() {
         let mut bad_refs = BTreeSet::new();
         for r in &lemma.requires {
@@ -1372,7 +1386,7 @@ fn check_single_lemma(
             return Err(KernelViolation::K2IllegalRecursiveModel {
                 models: bad_refs.into_iter().collect(),
                 reason: format!(
-                    "lemma `{}` depends on illegal non-well-founded recursive `#model`",
+                    "lemma `{}` depends on illegal or undefined `#model`",
                     lemma.name
                 ),
             });
@@ -1416,6 +1430,7 @@ fn check_single_lemma(
         ir,
         generics: &lemma.generics,
         verified_recursive_models,
+        model_domains,
         step_count: 0,
         used_smt_alethe: false,
         used_smt_trusted: false,
@@ -1425,7 +1440,11 @@ fn check_single_lemma(
     };
 
     // F5: Verify left-to-right Domain of Definition `D(requires[k])` under `requires[0..k]`!
-    if lemma.requires.iter().any(formal_has_partial_ops) {
+    if lemma
+        .requires
+        .iter()
+        .any(|r| formal_has_partial_ops_or_model_domain(r, kstate.model_domains))
+    {
         verify_requires_domains(
             &lemma.name,
             &lemma.params,
@@ -2044,6 +2063,18 @@ fn check_proof_steps(
                 }
             }
             ProofStep::Smt => {
+                if try_prove_constructive_exists(
+                    lemma_name,
+                    params,
+                    &local_hyps,
+                    &cur_goal,
+                    models,
+                    format!("ensures_{goal_idx}::step_{idx}"),
+                    path_tag,
+                    kstate,
+                )? {
+                    return Ok(());
+                }
                 discharge_lemma_smt_goal(
                     lemma_name,
                     params,
@@ -2454,12 +2485,34 @@ fn resolve_kernel_ty(
     generics: &[String],
     ir: Option<&IrModule>,
 ) -> Result<LogicTy, String> {
-    let trimmed = ty.trim();
+    resolve_model_ty(ty, generics, None, ir)
+}
+
+fn resolve_model_ty(
+    ty: &str,
+    generics: &[String],
+    self_ty: Option<&str>,
+    ir: Option<&IrModule>,
+) -> Result<LogicTy, String> {
+    let mut trimmed = ty.trim();
     if trimmed.is_empty() {
         return Err("missing type annotation".to_owned());
     }
     if trimmed.starts_with("Proof<") && trimmed.ends_with('>') {
         return Ok(LogicTy::Unit);
+    }
+    while trimmed.ends_with('^') || trimmed.ends_with('~') {
+        trimmed = trimmed[..trimmed.len() - 1].trim();
+    }
+    if trimmed == "Self" {
+        if let Some(target) = self_ty {
+            if target == "Self" {
+                return Ok(LogicTy::Adt("Self".to_owned()));
+            }
+            return resolve_model_ty(target, generics, None, ir)
+                .or_else(|_| Ok(LogicTy::Adt(target.to_owned())));
+        }
+        return Ok(LogicTy::Adt("Self".to_owned()));
     }
     if generics.iter().any(|g| g == trimmed) {
         return Ok(LogicTy::Adt(trimmed.to_owned()));
@@ -2467,16 +2520,51 @@ fn resolve_kernel_ty(
     if let Some(inner) = trimmed
         .strip_prefix("Seq<")
         .and_then(|s| s.strip_suffix('>'))
-        && generics.iter().any(|g| g == inner.trim())
     {
-        return Ok(LogicTy::Seq(Box::new(LogicTy::Adt(
-            inner.trim().to_owned(),
-        ))));
+        let inner_ty = resolve_model_ty(inner, generics, self_ty, ir)?;
+        return Ok(LogicTy::Seq(Box::new(inner_ty)));
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("Vec<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
+        let inner_ty = resolve_model_ty(inner, generics, self_ty, ir)?;
+        return Ok(LogicTy::Seq(Box::new(inner_ty)));
     }
     resolve_formal_ty(trimmed, ir)
 }
 
-fn formal_has_partial_ops(e: &FormalExpr) -> bool {
+fn is_string_adt_name(name: &str) -> bool {
+    name == "String" || name.ends_with(".String") || name.ends_with("::String")
+}
+
+fn logic_tys_compatible(actual: &LogicTy, expected: &LogicTy) -> bool {
+    match (actual, expected) {
+        (LogicTy::Bool, LogicTy::Bool) => true,
+        (LogicTy::Int(_), LogicTy::Int(_)) => true,
+        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
+        (LogicTy::Str, LogicTy::Str) => true,
+        (LogicTy::Str, LogicTy::Adt(n)) | (LogicTy::Adt(n), LogicTy::Str) => is_string_adt_name(n),
+        (LogicTy::Unit, LogicTy::Unit) => true,
+        (LogicTy::Seq(a), LogicTy::Seq(b))
+        | (LogicTy::Seq(a), LogicTy::Array { elem: b, .. })
+        | (LogicTy::Array { elem: a, .. }, LogicTy::Seq(b))
+        | (LogicTy::Array { elem: a, .. }, LogicTy::Array { elem: b, .. }) => {
+            matches!(a.as_ref(), LogicTy::Unknown)
+                || matches!(b.as_ref(), LogicTy::Unknown)
+                || logic_tys_compatible(a, b)
+        }
+        (LogicTy::Adt(a), LogicTy::Adt(b)) => {
+            a == b || a.rsplit(['.', ':']).next() == b.rsplit(['.', ':']).next()
+        }
+        _ => false,
+    }
+}
+
+fn formal_has_partial_ops_or_model_domain(
+    e: &FormalExpr,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
+) -> bool {
     match e {
         FormalExpr::Binary {
             op: FormalBinOp::Div | FormalBinOp::Mod | FormalBinOp::Shl | FormalBinOp::Shr,
@@ -2485,8 +2573,15 @@ fn formal_has_partial_ops(e: &FormalExpr) -> bool {
         | FormalExpr::Index { .. }
         | FormalExpr::Slice { .. }
         | FormalExpr::Cast { .. } => true,
+        FormalExpr::Call { callee, args } => {
+            model_domains.contains_key(callee)
+                || args
+                    .iter()
+                    .any(|a| formal_has_partial_ops_or_model_domain(a, model_domains))
+        }
         FormalExpr::Binary { lhs, rhs, .. } => {
-            formal_has_partial_ops(lhs) || formal_has_partial_ops(rhs)
+            formal_has_partial_ops_or_model_domain(lhs, model_domains)
+                || formal_has_partial_ops_or_model_domain(rhs, model_domains)
         }
         FormalExpr::Unary { expr, .. }
         | FormalExpr::Field { base: expr, .. }
@@ -2495,21 +2590,26 @@ fn formal_has_partial_ops(e: &FormalExpr) -> bool {
         | FormalExpr::Final(expr)
         | FormalExpr::Contribution(expr)
         | FormalExpr::Lambda { body: expr, .. }
-        | FormalExpr::Quant { body: expr, .. } => formal_has_partial_ops(expr),
+        | FormalExpr::Quant { body: expr, .. } => {
+            formal_has_partial_ops_or_model_domain(expr, model_domains)
+        }
         FormalExpr::If {
             cond,
             then_br,
             else_br,
         } => {
-            formal_has_partial_ops(cond)
-                || formal_has_partial_ops(then_br)
-                || formal_has_partial_ops(else_br)
+            formal_has_partial_ops_or_model_domain(cond, model_domains)
+                || formal_has_partial_ops_or_model_domain(then_br, model_domains)
+                || formal_has_partial_ops_or_model_domain(else_br, model_domains)
         }
-        FormalExpr::ListLit(xs) | FormalExpr::Call { args: xs, .. } => {
-            xs.iter().any(formal_has_partial_ops)
-        }
+        FormalExpr::ListLit(xs) => xs
+            .iter()
+            .any(|x| formal_has_partial_ops_or_model_domain(x, model_domains)),
         FormalExpr::MethodCall { receiver, args, .. } => {
-            formal_has_partial_ops(receiver) || args.iter().any(formal_has_partial_ops)
+            formal_has_partial_ops_or_model_domain(receiver, model_domains)
+                || args
+                    .iter()
+                    .any(|a| formal_has_partial_ops_or_model_domain(a, model_domains))
         }
         FormalExpr::Bool(_)
         | FormalExpr::Int(_)
@@ -2891,6 +2991,7 @@ fn build_lemma_smt_vc_typed(
     goal: &FormalExpr,
     models: &BTreeMap<String, &ModelFnDecl>,
     verified_recursive: &BTreeSet<String>,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
     ir: Option<&IrModule>,
     pointer_width: u32,
     allow_vacuous: bool,
@@ -2981,7 +3082,10 @@ fn build_lemma_smt_vc_typed(
     };
 
     let goal_logic = lower_in_lemma(&unfolded_goal)?;
-    let dom_env = DomainEnv::with_pointer_width(pw);
+    let mut dom_env = DomainEnv::with_pointer_width(pw);
+    for (mname, (mparams, mdom)) in model_domains {
+        dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
+    }
     let goal_dom = domain_of_definition(&goal_logic, &dom_env);
     let concl = goal_logic.emit_smt_for_width(pw);
 
@@ -3054,6 +3158,293 @@ fn build_lemma_smt_vc_typed(
     Ok(BuiltLemmaVc { vc, domain_vc })
 }
 
+fn extract_signed_int_literal(e: &FormalExpr) -> Option<FormalInt> {
+    match e {
+        FormalExpr::Int(v) => Some(v.clone()),
+        FormalExpr::Unary {
+            op: FormalUnOp::Neg,
+            expr,
+        } => extract_signed_int_literal(expr).map(|v| v.negate()),
+        _ => None,
+    }
+}
+
+fn collect_exists_int_candidates(var: &str, e: &FormalExpr, out: &mut Vec<FormalInt>) {
+    match e {
+        FormalExpr::Binary {
+            op: FormalBinOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            if matches!(lhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && let Some(v) = extract_signed_int_literal(rhs)
+                && !out.contains(&v)
+            {
+                out.push(v);
+            } else if matches!(rhs.as_ref(), FormalExpr::Ident(id) if id == var)
+                && let Some(v) = extract_signed_int_literal(lhs)
+                && !out.contains(&v)
+            {
+                out.push(v);
+            }
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            collect_exists_int_candidates(var, lhs, out);
+            collect_exists_int_candidates(var, rhs, out);
+        }
+        FormalExpr::Unary { expr, .. } => collect_exists_int_candidates(var, expr, out),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_exists_int_candidates(var, cond, out);
+            collect_exists_int_candidates(var, then_br, out);
+            collect_exists_int_candidates(var, else_br, out);
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates a closed constant `FormalExpr` including safe truncating `/` and `%` when the
+/// divisor is non-zero (NEVER divides/mods by zero).
+fn eval_closed_const_formal(e: &FormalExpr) -> FormalExpr {
+    match e {
+        FormalExpr::Unary { op, expr } => {
+            let inner = eval_closed_const_formal(expr);
+            match (op, &inner) {
+                (FormalUnOp::Not, FormalExpr::Bool(b)) => FormalExpr::Bool(!b),
+                (FormalUnOp::Neg, FormalExpr::Int(v)) => FormalExpr::Int(v.negate()),
+                _ => FormalExpr::Unary {
+                    op: *op,
+                    expr: Box::new(inner),
+                },
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let l = eval_closed_const_formal(lhs);
+            match (op, &l) {
+                (FormalBinOp::And, FormalExpr::Bool(false)) => return FormalExpr::Bool(false),
+                (FormalBinOp::Or, FormalExpr::Bool(true)) => return FormalExpr::Bool(true),
+                (FormalBinOp::Implies, FormalExpr::Bool(false)) => return FormalExpr::Bool(true),
+                _ => {}
+            }
+            let r = eval_closed_const_formal(rhs);
+            match (op, &l, &r) {
+                (FormalBinOp::Div, FormalExpr::Int(a), FormalExpr::Int(b)) if !b.is_zero() => {
+                    if let (Some(ai), Some(bi)) = (a.to_signed_wide(), b.to_signed_wide())
+                        && let Some(q) = ai.checked_div(bi)
+                    {
+                        return FormalExpr::Int(FormalInt::from_signed_wide(q));
+                    }
+                    FormalExpr::Binary {
+                        op: *op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    }
+                }
+                (FormalBinOp::Mod, FormalExpr::Int(a), FormalExpr::Int(b)) if !b.is_zero() => {
+                    if let (Some(ai), Some(bi)) = (a.to_signed_wide(), b.to_signed_wide()) {
+                        let rem = if ai == i128::MIN && bi == -1 {
+                            0
+                        } else {
+                            ai % bi
+                        };
+                        return FormalExpr::Int(FormalInt::from_signed_wide(rem));
+                    }
+                    FormalExpr::Binary {
+                        op: *op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    }
+                }
+                _ => fold_const_formal(&FormalExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                }),
+            }
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let c = eval_closed_const_formal(cond);
+            match c {
+                FormalExpr::Bool(true) => eval_closed_const_formal(then_br),
+                FormalExpr::Bool(false) => eval_closed_const_formal(else_br),
+                _ => FormalExpr::If {
+                    cond: Box::new(c),
+                    then_br: Box::new(eval_closed_const_formal(then_br)),
+                    else_br: Box::new(eval_closed_const_formal(else_br)),
+                },
+            }
+        }
+        other => fold_const_formal(other),
+    }
+}
+
+/// Sound constructive existential witness checker in the proof kernel (Item 03):
+/// 1. Type-checks the existential goal and verifies pre-simplification `∀ x ∈ Domain(T). D(body)`
+///    via quantifier-free universal introduction (a witness NEVER hides undefinedness on another input!).
+/// 2. Extracts candidate concrete witnesses `w` and verifies `w ∈ Domain(T)` (exact machine bounds!).
+/// 3. Verifies `body[var := w]` evaluates soundly to `Bool(true)` in the kernel (`ProvedKernel`)
+///    without crashing `cvc5 1.1.2` Alethe proof generation!
+#[allow(clippy::too_many_arguments)]
+fn try_prove_constructive_exists(
+    lemma_name: &str,
+    params: &[(String, String)],
+    local_hyps: &[FormalExpr],
+    goal: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    program_point: String,
+    path_tag: &str,
+    kstate: &mut KernelStepState<'_>,
+) -> Result<bool, KernelViolation> {
+    let FormalExpr::Quant {
+        kind: FormalQuant::Exists,
+        var,
+        ty,
+        body,
+    } = goal
+    else {
+        return Ok(false);
+    };
+
+    // 1. Validate all parameter types and the existential variable type + goal typing.
+    let mut var_tys: BTreeMap<String, LogicTy> = BTreeMap::new();
+    for (p, pty) in params {
+        let Ok(lt) = resolve_kernel_ty(pty, kstate.generics, kstate.ir) else {
+            return Ok(false);
+        };
+        var_tys.insert(p.clone(), lt);
+    }
+    let Ok(q_ty) = resolve_kernel_ty(ty, kstate.generics, kstate.ir) else {
+        return Ok(false);
+    };
+    if infer_kernel_expr_ty(goal, &var_tys, models, kstate.generics, kstate.ir).is_err() {
+        return Ok(false);
+    }
+
+    // 2. Verify pre-simplification `∀ var ∈ Domain(q_ty). D(body)` via quantifier-free universal
+    //    introduction BEFORE considering any witness!
+    let mut params_with_var: Vec<(String, String)> =
+        params.iter().filter(|(p, _)| p != var).cloned().collect();
+    params_with_var.push((var.clone(), ty.clone()));
+
+    let built_body = build_lemma_smt_vc_typed(
+        lemma_name,
+        &params_with_var,
+        kstate.generics,
+        local_hyps,
+        body,
+        models,
+        kstate.verified_recursive_models,
+        kstate.model_domains,
+        kstate.ir,
+        kstate.pointer_width,
+        false,
+    )
+    .map_err(|reason| KernelViolation::SmtBackendFailed {
+        lemma: lemma_name.to_owned(),
+        kind: FailureKind::SolverError,
+        reason: format!("failed lowering existential body for domain check: {reason}"),
+    })?;
+
+    if let Some(dom_vc) = &built_body.domain_vc {
+        let dom_gkey = ProofGoalKey {
+            owner_def: kstate.owner_slice.owner_def.clone(),
+            program_point: format!("{program_point}::exists_domain"),
+            obligation_kind: "lemma_exists_domain".to_owned(),
+            path_id: path_tag.to_owned(),
+            exit_phase: "kernel".to_owned(),
+        };
+        let (dres, dorigin) = check_vc_with_cache(
+            dom_vc,
+            &dom_gkey,
+            kstate.owner_slice.dependency_slice_fp,
+            kstate.pointer_width,
+            kstate.solver,
+            kstate.strict,
+            kstate.cache,
+            Some(kstate.stats),
+        );
+        kstate.smt_total += 1;
+        if dorigin == ProofOrigin::Replayed {
+            kstate.smt_replayed += 1;
+        }
+        if !dres.is_proved(kstate.strict) {
+            let fkind = dres.failure_kind();
+            if !fkind.is_genuine_property_rejection() {
+                return Err(KernelViolation::SmtBackendFailed {
+                    lemma: lemma_name.to_owned(),
+                    kind: fkind,
+                    reason: dres.error.unwrap_or_else(|| {
+                        format!(
+                            "SMT backend did not discharge universal domain D(exists) (status={:?}, vacuity={:?})",
+                            dres.conclusion, dres.vacuity
+                        )
+                    }),
+                });
+            }
+            return Err(KernelViolation::K8ProofStepFailed {
+                lemma: lemma_name.to_owned(),
+                reason: "pre-simplification domain of definition `∀ x: T, D(body)` failed for existential goal (witness cannot hide undefinedness on another input)".to_owned(),
+            });
+        }
+        if dres.alethe_report.is_some() {
+            kstate.used_smt_alethe = true;
+        } else {
+            kstate.used_smt_trusted = true;
+        }
+    }
+
+    // 3. Collect candidate concrete witnesses strictly inside `Domain(q_ty)` and verify `body[var := w]`.
+    let pw = normalize_pointer_width(kstate.pointer_width);
+    let mut candidates: Vec<FormalExpr> = Vec::new();
+    match q_ty {
+        LogicTy::Bool => {
+            candidates.push(FormalExpr::Bool(false));
+            candidates.push(FormalExpr::Bool(true));
+        }
+        LogicTy::Int(width) => {
+            let mut int_cands: Vec<FormalInt> = Vec::new();
+            collect_exists_int_candidates(var, body, &mut int_cands);
+            for small in [0i64, 1, -1, 2, -2] {
+                let v = FormalInt::from_i64(small);
+                if !int_cands.contains(&v) {
+                    int_cands.push(v);
+                }
+            }
+            if let Some((lo, hi)) = width.bounds(pw) {
+                if !int_cands.contains(&lo) {
+                    int_cands.push(lo.clone());
+                }
+                if !int_cands.contains(&hi) {
+                    int_cands.push(hi.clone());
+                }
+                // Filter strictly to `w ∈ [lo, hi]`!
+                int_cands.retain(|v| v.in_range(&lo, &hi));
+            }
+            for v in int_cands {
+                candidates.push(FormalExpr::Int(v));
+            }
+        }
+        _ => return Ok(false),
+    }
+
+    for cand in candidates {
+        let inst = subst_var(body, var, &cand);
+        let unfolded = unfold_smt_models(&inst, models, kstate.verified_recursive_models);
+        if eval_closed_const_formal(&unfolded) == FormalExpr::Bool(true) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discharge_lemma_smt_goal(
     lemma_name: &str,
@@ -3074,6 +3465,7 @@ fn discharge_lemma_smt_goal(
         goal,
         models,
         kstate.verified_recursive_models,
+        kstate.model_domains,
         kstate.ir,
         kstate.pointer_width,
         false,
@@ -3248,7 +3640,10 @@ fn verify_requires_domains(
         qvar_counter = ctx.qvar_counter;
         lowered_reqs.push(logic);
     }
-    let dom_env = DomainEnv::with_pointer_width(pw);
+    let mut dom_env = DomainEnv::with_pointer_width(pw);
+    for (mname, (mparams, mdom)) in kstate.model_domains {
+        dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
+    }
     let obligations = requires_domain_obligations(&lowered_reqs, &dom_env);
     for (idx, (prior, dom)) in obligations.into_iter().enumerate() {
         if is_trivially_true(&dom) {
@@ -3296,52 +3691,93 @@ fn verify_requires_domains(
     Ok(())
 }
 
-/// Checks type well-formedness of a `FormalExpr` for `refl` soundness (Items 01, 02, 05):
-/// rejects undeclared identifiers, ill-typed operations (`true + 1`, `bool == i64`),
-/// unknown types, and returns the resolved `LogicTy`.
+fn resolve_ir_fn_for_kernel<'a>(
+    ir: &'a IrModule,
+    callee: &str,
+) -> Option<&'a zil_ir::body::Function> {
+    let exact: Vec<&zil_ir::body::Function> =
+        ir.functions.iter().filter(|f| f.name == callee).collect();
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    let dot_suffix = format!(".{callee}");
+    let colon_suffix = format!("::{callee}");
+    let by_suffix: Vec<&zil_ir::body::Function> = ir
+        .functions
+        .iter()
+        .filter(|f| f.name.ends_with(&dot_suffix) || f.name.ends_with(&colon_suffix))
+        .collect();
+    if by_suffix.len() == 1 {
+        return Some(by_suffix[0]);
+    }
+    None
+}
+
+fn resolve_ir_method_for_kernel<'a>(
+    ir: &'a IrModule,
+    adt_name: &str,
+    method: &str,
+    arg_count: usize,
+) -> Option<&'a zil_ir::body::Function> {
+    let adt_short = adt_name.rsplit(['.', ':']).next().unwrap_or(adt_name);
+    let exact_name = format!("{adt_name}::{method}");
+    let short_suffix = format!("{adt_short}::{method}");
+    let matches: Vec<&zil_ir::body::Function> = ir
+        .functions
+        .iter()
+        .filter(|f| {
+            (f.body.param_count as usize) == arg_count + 1
+                && (f.name == exact_name
+                    || f.name == short_suffix
+                    || f.name.ends_with(&format!(".{short_suffix}")))
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+/// Checks strict name-binding and type well-formedness of a `FormalExpr` for both `#model` body
+/// validation and `refl` soundness (Items 01, 02, 05, & Boss P0 model checking):
+/// - Rejects ALL undeclared identifiers and undeclared function calls (NO internal-call bypass!).
+/// - Rejects field access on non-ADT types (e.g. `x.id` on `x: i64`) and nonexistent fields on
+///   known IR structs.
+/// - Rejects ill-typed operations (`true + 1`, `bool == i64`, `if` branch mismatch, non-bool
+///   `filter` predicate, unknown methods, arity/argument mismatches).
 fn infer_kernel_expr_ty(
     e: &FormalExpr,
     var_tys: &BTreeMap<String, LogicTy>,
     models: &BTreeMap<String, &ModelFnDecl>,
     generics: &[String],
     ir: Option<&IrModule>,
-    allow_model_internal_calls: bool,
 ) -> Result<LogicTy, String> {
     match e {
         FormalExpr::Bool(_) => Ok(LogicTy::Bool),
         FormalExpr::Int(_) => Ok(LogicTy::Int(IntWidth::MathInt)),
         FormalExpr::Str(_) => Ok(LogicTy::Str),
-        FormalExpr::EmptySeq => Ok(LogicTy::Seq(Box::new(LogicTy::Int(IntWidth::MathInt)))),
+        FormalExpr::EmptySeq => Ok(LogicTy::Seq(Box::new(LogicTy::Unknown))),
         FormalExpr::Ident(id) => var_tys
             .get(id)
             .cloned()
-            .ok_or_else(|| format!("undeclared identifier `{id}` in proof expression")),
+            .ok_or_else(|| format!("undeclared identifier `{id}` in proof/model expression")),
         FormalExpr::ListLit(xs) => {
-            let mut elem_ty = LogicTy::Int(IntWidth::MathInt);
+            let mut elem_ty = LogicTy::Unknown;
             for (i, x) in xs.iter().enumerate() {
-                let t = infer_kernel_expr_ty(
-                    x,
-                    var_tys,
-                    models,
-                    generics,
-                    ir,
-                    allow_model_internal_calls,
-                )?;
+                let t = infer_kernel_expr_ty(x, var_tys, models, generics, ir)?;
                 if i == 0 {
                     elem_ty = t;
+                } else if !logic_tys_compatible(&t, &elem_ty) {
+                    return Err(format!(
+                        "list literal element type mismatch: `{elem_ty:?}` vs `{t:?}`"
+                    ));
                 }
             }
             Ok(LogicTy::Seq(Box::new(elem_ty)))
         }
         FormalExpr::Unary { op, expr } => {
-            let t = infer_kernel_expr_ty(
-                expr,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let t = infer_kernel_expr_ty(expr, var_tys, models, generics, ir)?;
             match op {
                 FormalUnOp::Not => {
                     if t != LogicTy::Bool {
@@ -3364,22 +3800,8 @@ fn infer_kernel_expr_ty(
             }
         }
         FormalExpr::Binary { op, lhs, rhs } => {
-            let lt = infer_kernel_expr_ty(
-                lhs,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
-            let rt = infer_kernel_expr_ty(
-                rhs,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let lt = infer_kernel_expr_ty(lhs, var_tys, models, generics, ir)?;
+            let rt = infer_kernel_expr_ty(rhs, var_tys, models, generics, ir)?;
             match op {
                 FormalBinOp::Add
                 | FormalBinOp::Sub
@@ -3410,12 +3832,17 @@ fn infer_kernel_expr_ty(
                 FormalBinOp::Concat => {
                     if !matches!(lt, LogicTy::Seq(_) | LogicTy::Array { .. })
                         || !matches!(rt, LogicTy::Seq(_) | LogicTy::Array { .. })
+                        || !logic_tys_compatible(&lt, &rt)
                     {
                         return Err(format!(
-                            "`++` requires sequence operands, found `{lt:?}` and `{rt:?}`"
+                            "`++` requires compatible sequence operands, found `{lt:?}` and `{rt:?}`"
                         ));
                     }
-                    Ok(lt)
+                    if matches!(&lt, LogicTy::Seq(e) if matches!(e.as_ref(), LogicTy::Unknown)) {
+                        Ok(rt)
+                    } else {
+                        Ok(lt)
+                    }
                 }
                 FormalBinOp::And | FormalBinOp::Or | FormalBinOp::Implies | FormalBinOp::Iff => {
                     if lt != LogicTy::Bool || rt != LogicTy::Bool {
@@ -3436,20 +3863,7 @@ fn infer_kernel_expr_ty(
                     Ok(LogicTy::Bool)
                 }
                 FormalBinOp::Eq | FormalBinOp::Ne => {
-                    let compat = match (&lt, &rt) {
-                        (LogicTy::Bool, LogicTy::Bool)
-                        | (LogicTy::Int(_), LogicTy::Int(_))
-                        | (LogicTy::Str, LogicTy::Str)
-                        | (LogicTy::Unit, LogicTy::Unit) => true,
-                        (LogicTy::Float(a), LogicTy::Float(b)) => a == b,
-                        (
-                            LogicTy::Seq(_) | LogicTy::Array { .. },
-                            LogicTy::Seq(_) | LogicTy::Array { .. },
-                        ) => true,
-                        (LogicTy::Adt(a), LogicTy::Adt(b)) => a == b,
-                        _ => false,
-                    };
-                    if !compat {
+                    if !logic_tys_compatible(&lt, &rt) {
                         return Err(format!(
                             "equality `{op:?}` type mismatch: `{lt:?}` vs `{rt:?}`"
                         ));
@@ -3463,91 +3877,66 @@ fn infer_kernel_expr_ty(
             then_br,
             else_br,
         } => {
-            let ct = infer_kernel_expr_ty(
-                cond,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let ct = infer_kernel_expr_ty(cond, var_tys, models, generics, ir)?;
             if ct != LogicTy::Bool {
                 return Err(format!("`if` condition must be `bool`, found `{ct:?}`"));
             }
-            let tt = infer_kernel_expr_ty(
-                then_br,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
-            let et = infer_kernel_expr_ty(
-                else_br,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
-            if std::mem::discriminant(&tt) != std::mem::discriminant(&et) {
+            let tt = infer_kernel_expr_ty(then_br, var_tys, models, generics, ir)?;
+            let et = infer_kernel_expr_ty(else_br, var_tys, models, generics, ir)?;
+            if !logic_tys_compatible(&tt, &et) {
                 return Err(format!("`if` branch type mismatch: `{tt:?}` vs `{et:?}`"));
             }
-            Ok(tt)
+            if matches!(&tt, LogicTy::Seq(e) if matches!(e.as_ref(), LogicTy::Unknown)) {
+                Ok(et)
+            } else {
+                Ok(tt)
+            }
         }
         FormalExpr::Cast { expr, ty } => {
-            let _ = infer_kernel_expr_ty(
-                expr,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let _ = infer_kernel_expr_ty(expr, var_tys, models, generics, ir)?;
             resolve_kernel_ty(ty, generics, ir)
         }
-        FormalExpr::Field { base, .. } => {
-            let bt = infer_kernel_expr_ty(
-                base,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
-            if matches!(bt, LogicTy::Bool | LogicTy::Unit | LogicTy::Unknown) {
-                return Err(format!("invalid field access on `{bt:?}`"));
+        FormalExpr::Field { base, name } => {
+            let bt = infer_kernel_expr_ty(base, var_tys, models, generics, ir)?;
+            let LogicTy::Adt(adt_name) = bt else {
+                return Err(format!(
+                    "cannot access field `.{name}` on non-struct type `{bt:?}`"
+                ));
+            };
+            if let Some(ir_mod) = ir {
+                let short = adt_name.rsplit(['.', ':']).next().unwrap_or(&adt_name);
+                for idx in 0..ir_mod.tys.adt_count() {
+                    let adt = ir_mod.tys.adt(zil_ir::body::AdtId(idx as u32));
+                    let adt_short = adt.name.rsplit(['.', ':']).next().unwrap_or(&adt.name);
+                    if adt.name == adt_name || adt_short == short {
+                        if let Some(variant) = adt.variants.first() {
+                            if let Some(field) = variant.fields.iter().find(|f| f.name == *name) {
+                                return Ok(logic_ty_from_ir(ir_mod, field.ty));
+                            }
+                            return Err(format!("struct `{adt_name}` has no field named `{name}`"));
+                        }
+                        return Err(format!(
+                            "type `{adt_name}` has no fields (cannot access `.{name}`)"
+                        ));
+                    }
+                }
             }
-            Ok(LogicTy::Int(IntWidth::MathInt))
+            if generics.iter().any(|g| g == &adt_name) || adt_name == "Self" {
+                return Ok(LogicTy::Int(IntWidth::MathInt));
+            }
+            Err(format!(
+                "cannot resolve field `.{name}` on undeclared struct `{adt_name}`"
+            ))
         }
         FormalExpr::Deref(inner)
         | FormalExpr::Old(inner)
         | FormalExpr::Final(inner)
-        | FormalExpr::Contribution(inner) => infer_kernel_expr_ty(
-            inner,
-            var_tys,
-            models,
-            generics,
-            ir,
-            allow_model_internal_calls,
-        ),
+        | FormalExpr::Contribution(inner) => {
+            infer_kernel_expr_ty(inner, var_tys, models, generics, ir)
+        }
         FormalExpr::Index { base, index } => {
-            let bt = infer_kernel_expr_ty(
-                base,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
-            let it = infer_kernel_expr_ty(
-                index,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let bt = infer_kernel_expr_ty(base, var_tys, models, generics, ir)?;
+            let it = infer_kernel_expr_ty(index, var_tys, models, generics, ir)?;
             if !matches!(it, LogicTy::Int(_)) {
                 return Err(format!("index must be integer, found `{it:?}`"));
             }
@@ -3557,36 +3946,15 @@ fn infer_kernel_expr_ty(
             }
         }
         FormalExpr::Slice { base, start, end } => {
-            let bt = infer_kernel_expr_ty(
-                base,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let bt = infer_kernel_expr_ty(base, var_tys, models, generics, ir)?;
             if let Some(s) = start {
-                let st = infer_kernel_expr_ty(
-                    s,
-                    var_tys,
-                    models,
-                    generics,
-                    ir,
-                    allow_model_internal_calls,
-                )?;
+                let st = infer_kernel_expr_ty(s, var_tys, models, generics, ir)?;
                 if !matches!(st, LogicTy::Int(_)) {
                     return Err(format!("slice start must be integer, found `{st:?}`"));
                 }
             }
             if let Some(en) = end {
-                let et = infer_kernel_expr_ty(
-                    en,
-                    var_tys,
-                    models,
-                    generics,
-                    ir,
-                    allow_model_internal_calls,
-                )?;
+                let et = infer_kernel_expr_ty(en, var_tys, models, generics, ir)?;
                 if !matches!(et, LogicTy::Int(_)) {
                     return Err(format!("slice end must be integer, found `{et:?}`"));
                 }
@@ -3597,64 +3965,156 @@ fn infer_kernel_expr_ty(
             }
         }
         FormalExpr::Call { callee, args } => {
+            let mut arg_tys = Vec::with_capacity(args.len());
             for a in args {
-                let _ = infer_kernel_expr_ty(
-                    a,
-                    var_tys,
-                    models,
-                    generics,
-                    ir,
-                    allow_model_internal_calls,
-                )?;
+                arg_tys.push(infer_kernel_expr_ty(a, var_tys, models, generics, ir)?);
             }
+            // Built-in logic functions.
+            match (callee.as_str(), arg_tys.as_slice()) {
+                ("Seq.empty" | "seq_empty" | "empty", []) => {
+                    return Ok(LogicTy::Seq(Box::new(LogicTy::Unknown)));
+                }
+                ("is_nan" | "is_finite" | "is_infinite", [LogicTy::Float(_)]) => {
+                    return Ok(LogicTy::Bool);
+                }
+                ("len", [LogicTy::Seq(_) | LogicTy::Array { .. } | LogicTy::Str]) => {
+                    return Ok(LogicTy::Int(IntWidth::MathInt));
+                }
+                _ => {}
+            }
+            // Declared `#model` functions.
             if let Some(md) = models.get(callee) {
-                if md.params.len() != args.len() {
+                if md.params.len() != arg_tys.len() {
                     return Err(format!(
                         "call `{callee}` arity mismatch: expected {}, got {}",
                         md.params.len(),
-                        args.len()
+                        arg_tys.len()
                     ));
                 }
+                for (ai, (actual_ty, (pname, pty_str))) in
+                    arg_tys.iter().zip(&md.params).enumerate()
+                {
+                    let expected_ty = resolve_model_ty(pty_str, &md.generics, None, ir)?;
+                    if !logic_tys_compatible(actual_ty, &expected_ty) {
+                        return Err(format!(
+                            "call `{callee}` argument #{} (`{pname}`) type mismatch: expected `{expected_ty:?}`, found `{actual_ty:?}`",
+                            ai + 1
+                        ));
+                    }
+                }
                 if let Some(rty) = &md.return_ty {
-                    return resolve_kernel_ty(rty, generics, ir);
+                    return resolve_model_ty(rty, &md.generics, None, ir);
                 }
                 return Ok(LogicTy::Int(IntWidth::MathInt));
             }
-            if allow_model_internal_calls {
-                return Ok(LogicTy::Bool);
+            // Declared functions in Body IR (e.g. pure helpers referenced by `#model`).
+            if let Some(ir_mod) = ir
+                && let Some(func) = resolve_ir_fn_for_kernel(ir_mod, callee)
+            {
+                let expected_argc = func.body.param_count as usize;
+                if expected_argc != arg_tys.len() {
+                    return Err(format!(
+                        "call `{callee}` arity mismatch: expected {expected_argc}, got {}",
+                        arg_tys.len()
+                    ));
+                }
+                for (ai, actual_ty) in arg_tys.iter().enumerate() {
+                    if let Some(ld) = func.body.locals.get(ai) {
+                        let expected_ty = logic_ty_from_ir(ir_mod, ld.ty);
+                        if !matches!(expected_ty, LogicTy::Unknown)
+                            && !logic_tys_compatible(actual_ty, &expected_ty)
+                        {
+                            return Err(format!(
+                                "call `{callee}` argument #{} type mismatch: expected `{expected_ty:?}`, found `{actual_ty:?}`",
+                                ai + 1
+                            ));
+                        }
+                    }
+                }
+                return Ok(logic_ty_from_ir(ir_mod, func.body.result));
             }
-            Err(format!("unknown call `{callee}` in proof expression"))
+            Err(format!(
+                "undeclared function `{callee}` in proof/model expression"
+            ))
         }
         FormalExpr::MethodCall {
             receiver,
             method,
             args,
         } => {
-            let rt = infer_kernel_expr_ty(
-                receiver,
-                var_tys,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            if matches!(receiver.as_ref(), FormalExpr::Ident(id) if id == "Seq")
+                && method == "empty"
+                && args.is_empty()
+            {
+                return Ok(LogicTy::Seq(Box::new(LogicTy::Unknown)));
+            }
+            let rt = infer_kernel_expr_ty(receiver, var_tys, models, generics, ir)?;
             match method.as_str() {
-                "len" if args.is_empty() => Ok(LogicTy::Int(IntWidth::MathInt)),
+                "len" if args.is_empty() => {
+                    if !matches!(rt, LogicTy::Seq(_) | LogicTy::Array { .. } | LogicTy::Str) {
+                        return Err(format!(
+                            "`.len()` requires sequence or string, found `{rt:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Int(IntWidth::MathInt))
+                }
+                "is_empty" if args.is_empty() => {
+                    if !matches!(rt, LogicTy::Seq(_) | LogicTy::Array { .. } | LogicTy::Str) {
+                        return Err(format!(
+                            "`.is_empty()` requires sequence or string, found `{rt:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Bool)
+                }
+                "head" if args.is_empty() => match rt {
+                    LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => Ok(*e),
+                    _ => Err(format!("`.head()` requires sequence, found `{rt:?}`")),
+                },
+                "tail" if args.is_empty() => match rt {
+                    LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => Ok(LogicTy::Seq(e)),
+                    _ => Err(format!("`.tail()` requires sequence, found `{rt:?}`")),
+                },
+                "is_prefix_of" if args.len() == 1 => {
+                    if !matches!(rt, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+                        return Err(format!(
+                            "`.is_prefix_of()` requires sequence receiver, found `{rt:?}`"
+                        ));
+                    }
+                    let at = infer_kernel_expr_ty(&args[0], var_tys, models, generics, ir)?;
+                    if !matches!(at, LogicTy::Seq(_) | LogicTy::Array { .. })
+                        || !logic_tys_compatible(&rt, &at)
+                    {
+                        return Err(format!(
+                            "`.is_prefix_of()` requires compatible sequence argument, found `{at:?}`"
+                        ));
+                    }
+                    Ok(LogicTy::Bool)
+                }
                 "filter" if args.len() == 1 => {
                     let elem_ty = match &rt {
                         LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
                         _ => return Err(format!("`filter` requires sequence, found `{rt:?}`")),
                     };
-                    if let FormalExpr::Lambda {
+                    let FormalExpr::Lambda {
                         params: lparams,
                         body,
                     } = &args[0]
-                    {
-                        let mut inner = var_tys.clone();
-                        for lp in lparams {
-                            inner.insert(lp.clone(), elem_ty.clone());
-                        }
-                        let _ = infer_kernel_expr_ty(body, &inner, models, generics, ir, true)?;
+                    else {
+                        return Err("`filter` requires a lambda predicate argument".to_owned());
+                    };
+                    if lparams.len() != 1 {
+                        return Err(format!(
+                            "`filter` lambda must take 1 parameter, found {}",
+                            lparams.len()
+                        ));
+                    }
+                    let mut inner = var_tys.clone();
+                    inner.insert(lparams[0].clone(), elem_ty);
+                    let pred_ty = infer_kernel_expr_ty(body, &inner, models, generics, ir)?;
+                    if pred_ty != LogicTy::Bool {
+                        return Err(format!(
+                            "`filter` predicate must return `bool`, found `{pred_ty:?}`"
+                        ));
                     }
                     Ok(rt)
                 }
@@ -3663,33 +4123,49 @@ fn infer_kernel_expr_ty(
                         LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => (**e).clone(),
                         _ => return Err(format!("`map` requires sequence, found `{rt:?}`")),
                     };
-                    if let FormalExpr::Lambda {
+                    let FormalExpr::Lambda {
                         params: lparams,
                         body,
                     } = &args[0]
-                    {
-                        let mut inner = var_tys.clone();
-                        for lp in lparams {
-                            inner.insert(lp.clone(), elem_ty.clone());
-                        }
-                        let out_elem =
-                            infer_kernel_expr_ty(body, &inner, models, generics, ir, true)?;
-                        return Ok(LogicTy::Seq(Box::new(out_elem)));
+                    else {
+                        return Err("`map` requires a lambda transform argument".to_owned());
+                    };
+                    if lparams.len() != 1 {
+                        return Err(format!(
+                            "`map` lambda must take 1 parameter, found {}",
+                            lparams.len()
+                        ));
                     }
-                    Ok(rt)
+                    let mut inner = var_tys.clone();
+                    inner.insert(lparams[0].clone(), elem_ty);
+                    let out_elem = infer_kernel_expr_ty(body, &inner, models, generics, ir)?;
+                    Ok(LogicTy::Seq(Box::new(out_elem)))
                 }
                 _ => {
-                    for a in args {
-                        let _ = infer_kernel_expr_ty(
-                            a,
-                            var_tys,
-                            models,
-                            generics,
-                            ir,
-                            allow_model_internal_calls,
-                        )?;
+                    if let LogicTy::Adt(adt_name) = &rt
+                        && let Some(ir_mod) = ir
+                        && let Some(func) =
+                            resolve_ir_method_for_kernel(ir_mod, adt_name, method, args.len())
+                    {
+                        for (ai, a) in args.iter().enumerate() {
+                            let actual_ty = infer_kernel_expr_ty(a, var_tys, models, generics, ir)?;
+                            if let Some(ld) = func.body.locals.get(ai + 1) {
+                                let expected_ty = logic_ty_from_ir(ir_mod, ld.ty);
+                                if !matches!(expected_ty, LogicTy::Unknown)
+                                    && !logic_tys_compatible(&actual_ty, &expected_ty)
+                                {
+                                    return Err(format!(
+                                        "method `{adt_name}.{method}` argument #{} type mismatch: expected `{expected_ty:?}`, found `{actual_ty:?}`",
+                                        ai + 1
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(logic_ty_from_ir(ir_mod, func.body.result));
                     }
-                    Ok(rt)
+                    Err(format!(
+                        "unknown method `.{method}()` on type `{rt:?}` in proof/model expression"
+                    ))
                 }
             }
         }
@@ -3698,20 +4174,13 @@ fn infer_kernel_expr_ty(
             for p in params {
                 inner.insert(p.clone(), LogicTy::Int(IntWidth::MathInt));
             }
-            infer_kernel_expr_ty(body, &inner, models, generics, ir, true)
+            infer_kernel_expr_ty(body, &inner, models, generics, ir)
         }
         FormalExpr::Quant { var, ty, body, .. } => {
             let q_ty = resolve_kernel_ty(ty, generics, ir)?;
             let mut inner = var_tys.clone();
             inner.insert(var.clone(), q_ty);
-            let bt = infer_kernel_expr_ty(
-                body,
-                &inner,
-                models,
-                generics,
-                ir,
-                allow_model_internal_calls,
-            )?;
+            let bt = infer_kernel_expr_ty(body, &inner, models, generics, ir)?;
             if bt != LogicTy::Bool {
                 return Err(format!("quantifier body must be `bool`, found `{bt:?}`"));
             }
@@ -3777,34 +4246,20 @@ fn check_refl_sound(
     }
 
     // 2. Type-check BOTH unsimplified `orig_goal` AND `norm_goal`!
-    let _orig_ty = infer_kernel_expr_ty(
-        orig_goal,
-        &var_tys,
-        models,
-        kstate.generics,
-        kstate.ir,
-        false,
-    )
-    .map_err(|err| KernelViolation::K8ProofStepFailed {
-        lemma: lemma_name.to_owned(),
-        reason: format!("`refl` rejected ill-typed expression: {err}"),
-    })?;
-    let _norm_ty = infer_kernel_expr_ty(
-        norm_goal,
-        &var_tys,
-        models,
-        kstate.generics,
-        kstate.ir,
-        false,
-    )
-    .map_err(|err| KernelViolation::K8ProofStepFailed {
-        lemma: lemma_name.to_owned(),
-        reason: format!("`refl` rejected ill-typed normalized expression: {err}"),
-    })?;
+    let _orig_ty = infer_kernel_expr_ty(orig_goal, &var_tys, models, kstate.generics, kstate.ir)
+        .map_err(|err| KernelViolation::K8ProofStepFailed {
+            lemma: lemma_name.to_owned(),
+            reason: format!("`refl` rejected ill-typed expression: {err}"),
+        })?;
+    let _norm_ty = infer_kernel_expr_ty(norm_goal, &var_tys, models, kstate.generics, kstate.ir)
+        .map_err(|err| KernelViolation::K8ProofStepFailed {
+            lemma: lemma_name.to_owned(),
+            reason: format!("`refl` rejected ill-typed normalized expression: {err}"),
+        })?;
 
     // 3. Check IEEE-754 floating-point non-reflexivity (Item 05): `NaN == NaN` is FALSE!
     if let Some((lhs, _rhs)) = eq_sides {
-        let lhs_ty = infer_kernel_expr_ty(lhs, &var_tys, models, kstate.generics, kstate.ir, false)
+        let lhs_ty = infer_kernel_expr_ty(lhs, &var_tys, models, kstate.generics, kstate.ir)
             .map_err(|err| KernelViolation::K8ProofStepFailed {
                 lemma: lemma_name.to_owned(),
                 reason: format!("`refl` rejected ill-typed equality operand: {err}"),
@@ -3836,7 +4291,9 @@ fn check_refl_sound(
     }
 
     // 4. Pre-simplification Domain of Definition `D(orig_goal)` MUST hold (Item 02)!
-    if formal_has_partial_ops(orig_goal) || formal_has_partial_ops(norm_goal) {
+    if formal_has_partial_ops_or_model_domain(orig_goal, kstate.model_domains)
+        || formal_has_partial_ops_or_model_domain(norm_goal, kstate.model_domains)
+    {
         let built = build_lemma_smt_vc_typed(
             lemma_name,
             params,
@@ -3845,6 +4302,7 @@ fn check_refl_sound(
             orig_goal,
             models,
             kstate.verified_recursive_models,
+            kstate.model_domains,
             kstate.ir,
             kstate.pointer_width,
             false,
@@ -5232,6 +5690,7 @@ fn check_model_wf_smt(
     goal: &FormalExpr,
     safe_models: &BTreeMap<String, &ModelFnDecl>,
     verified_recursive_models: &BTreeSet<String>,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
     ir_mod: Option<&IrModule>,
     solver: SmtSolver,
     strict: bool,
@@ -5246,6 +5705,7 @@ fn check_model_wf_smt(
         goal,
         safe_models,
         verified_recursive_models,
+        model_domains,
         ir_mod,
         pw,
         true,
@@ -5269,6 +5729,7 @@ fn verify_model_scc_well_founded(
     all_models: &BTreeMap<String, &ModelFnDecl>,
     safe_models: &BTreeMap<String, &ModelFnDecl>,
     verified_recursive_models: &BTreeSet<String>,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
     ir_mod: Option<&IrModule>,
     solver: SmtSolver,
     strict: bool,
@@ -5321,6 +5782,7 @@ fn verify_model_scc_well_founded(
                 &trivial_eq,
                 safe_models,
                 verified_recursive_models,
+                model_domains,
                 ir_mod,
                 pw,
                 true,
@@ -5368,6 +5830,7 @@ fn verify_model_scc_well_founded(
                     &range_goal,
                     safe_models,
                     verified_recursive_models,
+                    model_domains,
                     ir_mod,
                     solver,
                     strict,
@@ -5481,6 +5944,7 @@ fn verify_model_scc_well_founded(
                 &nonneg_goal,
                 safe_models,
                 verified_recursive_models,
+                model_domains,
                 ir_mod,
                 solver,
                 strict,
@@ -5505,6 +5969,7 @@ fn verify_model_scc_well_founded(
                 &strict_goal,
                 safe_models,
                 verified_recursive_models,
+                model_domains,
                 ir_mod,
                 solver,
                 strict,
@@ -5532,6 +5997,7 @@ fn verify_model_scc_well_founded(
                 &le_goal,
                 safe_models,
                 verified_recursive_models,
+                model_domains,
                 ir_mod,
                 solver,
                 strict,
@@ -5563,9 +6029,423 @@ fn verify_model_scc_well_founded(
     ))
 }
 
-/// Public F4 recursive `#model` legality checker for callers (such as Lean 4 export and proof kernel)
-/// to obtain the set of illegal recursive `#model` names and violations before any model equation
-/// is registered, unfolded, or exported.
+/// Checks pre-simplification `D(expr)` via SMT under `var_tys` machine range bounds, returning
+/// `Ok(Some((param_syms, d_expr)))` when `D(expr)` is non-trivial and verified, `Ok(None)` when
+/// trivially true, or `Err(reason)` when `D(expr)` fails (e.g. `x / 0` or unguarded `x / y`).
+#[allow(clippy::too_many_arguments)]
+fn check_expr_pre_simp_domain_under_vars(
+    tag: &str,
+    ordered_vars: &[(String, LogicTy)],
+    expr: &FormalExpr,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<Option<(Vec<String>, LogicExpr)>, String> {
+    if !formal_has_partial_ops_or_model_domain(expr, model_domains) {
+        return Ok(None);
+    }
+    let pw = normalize_pointer_width(pw);
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut param_syms: Vec<String> = Vec::with_capacity(ordered_vars.len());
+    let mut range_hyps: Vec<String> = Vec::new();
+    let mut uses_seq = false;
+    let mut uses_fp_or_bv = false;
+
+    for (pname, logic_ty) in ordered_vars {
+        if matches!(logic_ty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+            uses_seq = true;
+        }
+        if matches!(logic_ty, LogicTy::Float(_)) {
+            uses_fp_or_bv = true;
+        }
+        let sym = env.alloc_sym(logic_ty.smt_sort(), pname.clone());
+        if let Some(guard) = logic_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        param_syms.push(sym.clone());
+        bound_params.insert(pname.clone(), (sym, logic_ty.clone()));
+    }
+
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut ctx = crate::expr::FormalEvalCtx {
+        cur: &empty_env,
+        entry: &empty_env,
+        func: None,
+        ir: ir_mod,
+        extra: &empty_extra,
+        contrib_deltas: None,
+        declared: &mut env.declared,
+        bound_vars: bound_params,
+        qvar_counter: 0,
+        allow_standalone_idents: false,
+        // Safe: name binding, arity, and typing were ALREADY verified by `infer_kernel_expr_ty`!
+        allow_uninterpreted_calls: true,
+    };
+    let body_logic = ctx.lower_to_logic(expr).map_err(|err| {
+        format!(
+            "failed lowering `#model` body for domain check: {}",
+            err.into_string()
+        )
+    })?;
+
+    let mut dom_env = DomainEnv::with_pointer_width(pw);
+    for (mname, (mparams, mdom)) in model_domains {
+        dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
+    }
+    let d_body = domain_of_definition(&body_logic, &dom_env);
+    if is_trivially_true(&d_body) {
+        return Ok(None);
+    }
+
+    let dom_smt = d_body.emit_smt_for_width(pw);
+    let logic = if dom_smt.contains("(forall ")
+        || dom_smt.contains("(exists ")
+        || dom_smt.contains("fp.")
+        || uses_fp_or_bv
+        || range_hyps
+            .iter()
+            .any(|h| h.contains("(forall ") || h.contains("fp."))
+    {
+        "ALL"
+    } else if dom_smt.contains("seq.")
+        || uses_seq
+        || env.declared.values().any(|s| s.contains("Seq"))
+    {
+        "QF_SLIA"
+    } else {
+        "QF_LIA"
+    };
+    let vc = SmtVc {
+        name: format!("{tag}::body_domain"),
+        logic: logic.to_owned(),
+        declarations: env.declarations(),
+        hypotheses: range_hyps,
+        conclusion: dom_smt,
+        allow_vacuous: false,
+    };
+    let res = check_vc(&vc, solver, strict);
+    if !res.is_proved(strict) {
+        return Err(
+            "pre-simplification domain of definition `D(body)` failed (undefined operation such as div/mod by zero, out-of-bounds index, shift overflow, or invalid cast)".to_owned(),
+        );
+    }
+    Ok(Some((param_syms, d_body)))
+}
+
+/// Recursively verifies pre-simplification `D(...)` inside higher-order lambda bodies
+/// (e.g. `xs.map(x => x / 0)` or `xs.filter(x => 10 / x > 0)`) of a `#model` declaration.
+#[allow(clippy::too_many_arguments)]
+fn check_model_lambda_domains(
+    model_name: &str,
+    expr: &FormalExpr,
+    ordered_vars: &[(String, LogicTy)],
+    var_tys: &BTreeMap<String, LogicTy>,
+    all_models: &BTreeMap<String, &ModelFnDecl>,
+    generics: &[String],
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<(), String> {
+    if !expr_has_lambda(expr) {
+        let _ = check_expr_pre_simp_domain_under_vars(
+            model_name,
+            ordered_vars,
+            expr,
+            model_domains,
+            ir_mod,
+            solver,
+            strict,
+            pw,
+        )?;
+        return Ok(());
+    }
+    match expr {
+        FormalExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } if matches!(method.as_str(), "filter" | "map") && args.len() == 1 => {
+            check_model_lambda_domains(
+                model_name,
+                receiver,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )?;
+            let recv_ty = infer_kernel_expr_ty(receiver, var_tys, all_models, generics, ir_mod)?;
+            let elem_ty = match recv_ty {
+                LogicTy::Seq(e) | LogicTy::Array { elem: e, .. } => *e,
+                _ => return Err(format!("`{method}` requires sequence receiver")),
+            };
+            if let FormalExpr::Lambda { params, body } = &args[0] {
+                let mut inner_ordered = ordered_vars.to_vec();
+                let mut inner_map = var_tys.clone();
+                for lp in params {
+                    inner_ordered.retain(|(k, _)| k != lp);
+                    inner_ordered.push((lp.clone(), elem_ty.clone()));
+                    inner_map.insert(lp.clone(), elem_ty.clone());
+                }
+                check_model_lambda_domains(
+                    model_name,
+                    body,
+                    &inner_ordered,
+                    &inner_map,
+                    all_models,
+                    generics,
+                    model_domains,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                )?;
+            }
+            Ok(())
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            check_model_lambda_domains(
+                model_name,
+                lhs,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )?;
+            check_model_lambda_domains(
+                model_name,
+                rhs,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )
+        }
+        FormalExpr::Unary { expr: inner, .. }
+        | FormalExpr::Field { base: inner, .. }
+        | FormalExpr::Deref(inner)
+        | FormalExpr::Cast { expr: inner, .. }
+        | FormalExpr::Old(inner)
+        | FormalExpr::Final(inner)
+        | FormalExpr::Contribution(inner) => check_model_lambda_domains(
+            model_name,
+            inner,
+            ordered_vars,
+            var_tys,
+            all_models,
+            generics,
+            model_domains,
+            ir_mod,
+            solver,
+            strict,
+            pw,
+        ),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            check_model_lambda_domains(
+                model_name,
+                cond,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )?;
+            check_model_lambda_domains(
+                model_name,
+                then_br,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )?;
+            check_model_lambda_domains(
+                model_name,
+                else_br,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )
+        }
+        FormalExpr::Call { args, .. } | FormalExpr::ListLit(args) => {
+            for a in args {
+                check_model_lambda_domains(
+                    model_name,
+                    a,
+                    ordered_vars,
+                    var_tys,
+                    all_models,
+                    generics,
+                    model_domains,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                )?;
+            }
+            Ok(())
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            check_model_lambda_domains(
+                model_name,
+                receiver,
+                ordered_vars,
+                var_tys,
+                all_models,
+                generics,
+                model_domains,
+                ir_mod,
+                solver,
+                strict,
+                pw,
+            )?;
+            for a in args {
+                check_model_lambda_domains(
+                    model_name,
+                    a,
+                    ordered_vars,
+                    var_tys,
+                    all_models,
+                    generics,
+                    model_domains,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validates a single `#model` declaration's parameter types, return type, body name binding,
+/// strict type checking, return-type matching, and pre-simplification `D(body)` totality BEFORE
+/// ANY unfolding, `refl`, induction, rewriting, or Lean 4 export!
+#[allow(clippy::too_many_arguments)]
+fn validate_single_model_body(
+    md: &ModelFnDecl,
+    self_ty: Option<&str>,
+    all_models: &BTreeMap<String, &ModelFnDecl>,
+    model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<Option<(Vec<String>, LogicExpr)>, String> {
+    let mut ordered_vars: Vec<(String, LogicTy)> = Vec::with_capacity(md.params.len());
+    let mut param_tys: BTreeMap<String, LogicTy> = BTreeMap::new();
+    for (pname, pty) in &md.params {
+        let lty = resolve_model_ty(pty, &md.generics, self_ty, ir_mod)
+            .map_err(|err| format!("invalid parameter type `{pty}` on `{pname}`: {err}"))?;
+        ordered_vars.push((pname.clone(), lty.clone()));
+        param_tys.insert(pname.clone(), lty);
+    }
+
+    let expected_ret = match md.return_ty.as_deref() {
+        Some(rty) => Some((
+            rty,
+            resolve_model_ty(rty, &md.generics, self_ty, ir_mod)
+                .map_err(|err| format!("invalid return type `{rty}`: {err}"))?,
+        )),
+        None => None,
+    };
+
+    let Some(body) = &md.body else {
+        return Ok(None);
+    };
+
+    // 1. Strict name-binding & expression type check (NO undeclared calls, NO field access on primitives!).
+    let body_ty = infer_kernel_expr_ty(body, &param_tys, all_models, &md.generics, ir_mod)?;
+
+    // 2. Declared return type MUST match inferred body type!
+    if let Some((rty_str, exp_ty)) = expected_ret
+        && !logic_tys_compatible(&body_ty, &exp_ty)
+    {
+        return Err(format!(
+            "return type mismatch: body has type `{body_ty:?}`, declared return type is `{rty_str}` (`{exp_ty:?}`)"
+        ));
+    }
+
+    // 3. Pre-simplification Domain of Definition `D(body)` MUST hold for ALL inputs in parameter domain!
+    if expr_has_lambda(body) {
+        check_model_lambda_domains(
+            &md.name,
+            body,
+            &ordered_vars,
+            &param_tys,
+            all_models,
+            &md.generics,
+            model_domains,
+            ir_mod,
+            solver,
+            strict,
+            pw,
+        )?;
+        Ok(None)
+    } else {
+        check_expr_pre_simp_domain_under_vars(
+            &md.name,
+            &ordered_vars,
+            body,
+            model_domains,
+            ir_mod,
+            solver,
+            strict,
+            pw,
+        )
+    }
+}
+
+/// Public F4 `#model` legality checker (body binding, typing, return-type matching,
+/// pre-simplification `D(body)` totality, AND recursive well-foundedness) for callers
+/// (such as Lean 4 export and proof kernel) before any model equation is registered,
+/// unfolded, or exported.
 pub fn check_model_recursion_legality(
     spec: &SpecModule,
     ir_mod: Option<&IrModule>,
@@ -5573,10 +6453,31 @@ pub fn check_model_recursion_legality(
     strict: bool,
     pw: u32,
 ) -> (BTreeSet<String>, Vec<KernelViolation>) {
-    let (illegal, _verified_rec, violations) =
+    let (illegal, _verified_rec, _model_domains, violations) =
         check_model_recursion_legality_full(spec, ir_mod, solver, strict, pw);
     (illegal, violations)
 }
+
+/// Standalone `#model` legality check over `spec.models` only (for direct Lean export
+/// callers where `ir_mod` is unavailable and trait/impl `Self` models are not exported).
+pub(crate) fn validate_standalone_models_for_lean(
+    spec: &SpecModule,
+    pw: u32,
+) -> (BTreeSet<String>, Vec<KernelViolation>) {
+    let standalone_spec = SpecModule {
+        module_name: spec.module_name.clone(),
+        models: spec.models.clone(),
+        ..SpecModule::default()
+    };
+    check_model_recursion_legality(&standalone_spec, None, SmtSolver::Z3, false, pw)
+}
+
+type ModelLegalityOutput = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeMap<String, (Vec<String>, LogicExpr)>,
+    Vec<KernelViolation>,
+);
 
 fn check_model_recursion_legality_full(
     spec: &SpecModule,
@@ -5584,8 +6485,9 @@ fn check_model_recursion_legality_full(
     solver: SmtSolver,
     strict: bool,
     pw: u32,
-) -> (BTreeSet<String>, BTreeSet<String>, Vec<KernelViolation>) {
+) -> ModelLegalityOutput {
     let mut all_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
+    let mut model_self_tys: BTreeMap<String, String> = BTreeMap::new();
     let mut model_nodes: Vec<String> = Vec::new();
 
     for m in &spec.models {
@@ -5598,6 +6500,9 @@ fn check_model_recursion_legality_full(
             if all_models.insert(m.name.clone(), m).is_none() {
                 model_nodes.push(m.name.clone());
             }
+            model_self_tys
+                .entry(m.name.clone())
+                .or_insert_with(|| "Self".to_owned());
         }
     }
     for ib in &spec.impl_bindings {
@@ -5605,6 +6510,7 @@ fn check_model_recursion_legality_full(
             if all_models.insert(m.name.clone(), m).is_none() {
                 model_nodes.push(m.name.clone());
             }
+            model_self_tys.insert(m.name.clone(), ib.target_type.clone());
         }
     }
 
@@ -5622,46 +6528,80 @@ fn check_model_recursion_legality_full(
     let sccs = tarjan_sccs(&model_nodes, &call_graph);
     let mut illegal_models: BTreeSet<String> = BTreeSet::new();
     let mut verified_recursive_models: BTreeSet<String> = BTreeSet::new();
+    let mut model_domains: BTreeMap<String, (Vec<String>, LogicExpr)> = BTreeMap::new();
     let mut safe_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
     let mut violations: Vec<KernelViolation> = Vec::new();
 
     for scc in sccs {
-        if !is_cyclic_scc(&scc, &call_graph) {
-            let name = &scc[0];
-            // Acyclic model: safe to expose to subsequent SCCs unless it calls an illegal model.
+        // Step A: Validate body name-binding, strict typing, return-type matching, and
+        // pre-simplification `D(body)` on EVERY member of the SCC BEFORE unfolding or recursion!
+        let mut scc_body_failed = false;
+        for name in &scc {
             let calls_illegal = call_graph
                 .get(name)
                 .is_some_and(|ds| ds.iter().any(|d| illegal_models.contains(d)));
-            if !calls_illegal && let Some(md) = all_models.get(name) {
+            if calls_illegal {
+                illegal_models.insert(name.clone());
+                violations.push(KernelViolation::K2IllegalModelBody {
+                    model: name.clone(),
+                    reason: format!("`#model {name}` calls an illegal or undefined `#model`"),
+                });
+                scc_body_failed = true;
+                continue;
+            }
+            if let Some(md) = all_models.get(name) {
+                let self_ty = model_self_tys.get(name).map(String::as_str);
+                match validate_single_model_body(
+                    md,
+                    self_ty,
+                    &all_models,
+                    &model_domains,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                ) {
+                    Ok(Some(dom_entry)) => {
+                        model_domains.insert(name.clone(), dom_entry);
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        illegal_models.insert(name.clone());
+                        violations.push(KernelViolation::K2IllegalModelBody {
+                            model: name.clone(),
+                            reason,
+                        });
+                        scc_body_failed = true;
+                    }
+                }
+            }
+        }
+
+        if scc_body_failed {
+            // If any member of a cyclic SCC failed body validation, reject ALL members of the SCC.
+            if is_cyclic_scc(&scc, &call_graph) {
+                for m in &scc {
+                    illegal_models.insert(m.clone());
+                }
+            }
+            continue;
+        }
+
+        if !is_cyclic_scc(&scc, &call_graph) {
+            let name = &scc[0];
+            if let Some(md) = all_models.get(name) {
                 safe_models.insert(name.clone(), md);
             }
             continue;
         }
 
-        // Cyclic SCC: reject immediately if any member calls an already-illegal model,
-        // otherwise verify well-foundedness + call-site domain legality.
-        let calls_illegal = scc.iter().any(|m| {
-            call_graph
-                .get(m)
-                .is_some_and(|ds| ds.iter().any(|d| illegal_models.contains(d)))
-        });
-        if calls_illegal {
-            for m in &scc {
-                illegal_models.insert(m.clone());
-            }
-            violations.push(KernelViolation::K2IllegalRecursiveModel {
-                models: scc,
-                reason: "recursive `#model` SCC depends on an illegal recursive `#model`"
-                    .to_owned(),
-            });
-            continue;
-        }
-
+        // Step B: Cyclic SCC well-foundedness + call-site domain legality check.
         match verify_model_scc_well_founded(
             &scc,
             &all_models,
             &safe_models,
             &verified_recursive_models,
+            &model_domains,
             ir_mod,
             solver,
             strict,
@@ -5687,7 +6627,12 @@ fn check_model_recursion_legality_full(
         }
     }
 
-    (illegal_models, verified_recursive_models, violations)
+    (
+        illegal_models,
+        verified_recursive_models,
+        model_domains,
+        violations,
+    )
 }
 
 #[cfg(test)]
