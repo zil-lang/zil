@@ -2076,3 +2076,69 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boss_r3_p0_1_edgefloat_helper_release_gate_must_block() {
+    let dir = temp_dir("boss-r3-p0-1-edgefloat");
+    let opts = strict_hybrid_cli_opts();
+
+    let orig_src = r#"pub fn helper() -> i32 {
+    let y = f32(1.0f64);
+    return 7;
+}
+
+pub fn f() -> i32 {
+    return 7;
+}
+
+pub #spec f {
+    ensures result == helper()
+}
+
+pub fn main() -> i32 {
+    return helper();
+}
+"#;
+    let (_, _, baseline) =
+        prove_and_persist_baseline(&dir, "edgefloat_orig.zil", orig_src, "r3-edgefloat-v1");
+
+    // Boss's exact Round-3 P0-1 counterexample: mutate ONLY `1.0f64 -> 1.0e40f64` inside
+    // `helper()`, which traps at runtime. Both strict proof AND fixed-baseline release gate
+    // MUST reject it!
+    let changed_src = r#"pub fn helper() -> i32 {
+    let y = f32(1.0e40f64);
+    return 7;
+}
+
+pub fn f() -> i32 {
+    return 7;
+}
+
+pub #spec f {
+    ensures result == helper()
+}
+
+pub fn main() -> i32 {
+    return helper();
+}
+"#;
+    let changed_path = dir.join("edgefloat_changed.zil");
+    write_file(&changed_path, changed_src);
+    let rep_changed = prove_path(&changed_path, &opts);
+    assert_eq!(
+        rep_changed.policy_verdict(),
+        Some(ProveVerdict::Refuted),
+        "Boss R3 P0-1 edgefloat-changed MUST be Refuted, got {:?}",
+        rep_changed.policy_verdict()
+    );
+    let view_changed =
+        CandidateReleaseView::from_proved_module(rep_changed.proved.as_ref().unwrap(), 64);
+    let rec_changed = reconcile_release_set(&baseline, &view_changed, true);
+    assert!(
+        !rec_changed.authorized,
+        "Boss R3 P0-1 edgefloat-changed MUST NEVER be authorized by fixed release baseline!"
+    );
+    assert_eq!(rec_changed.local_verdict, ProveVerdict::Refuted);
+
+    let _ = fs::remove_dir_all(&dir);
+}
