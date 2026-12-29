@@ -4506,13 +4506,24 @@ fn is_pure_builtin_seq_method(name: &str) -> bool {
     )
 }
 
-fn is_canonical_or_special_ident(name: &str) -> bool {
-    name == "result" || name.starts_with("__zil_fp_") || name.starts_with("__zil_qb_")
+/// Returns `true` ONLY for canonicalized local value identifiers (`__zil_fp_{i}` parameters and
+/// `__zil_qb_{d}` quantifier/lambda/`after` binders). NEVER use this to filter syntactic call
+/// targets (`FormalExpr::Call.callee`, `AfterClause.callee`, or `DepWorklists.pending_calls`),
+/// because user functions and `#model`s may legitimately be named `result`, `__zil_fp_0`,
+/// `__zil_qb_0`, etc., and have distinct syntactic/semantic identity from local value bindings.
+fn is_canonical_local_binder_ident(name: &str) -> bool {
+    name.starts_with("__zil_fp_") || name.starts_with("__zil_qb_")
+}
+
+fn unescape_reserved_ident(name: &str) -> &str {
+    name.strip_prefix("__zil_u_").unwrap_or(name)
 }
 
 fn extract_static_ident_path(expr: &FormalExpr) -> Option<String> {
     match expr {
-        FormalExpr::Ident(n) if !is_canonical_or_special_ident(n) => Some(n.clone()),
+        FormalExpr::Ident(n) if !is_canonical_local_binder_ident(n) => {
+            Some(unescape_reserved_ident(n).to_owned())
+        }
         FormalExpr::Field { base, name } => {
             let prefix = extract_static_ident_path(base)?;
             Some(format!("{prefix}.{name}"))
@@ -4680,9 +4691,7 @@ fn collect_refs_from_formal_expr(
             for a in args {
                 collect_refs_from_formal_expr(a, ty_env, ir, index, wl);
             }
-            if !is_canonical_or_special_ident(callee) {
-                wl.pending_calls.push(callee.clone());
-            }
+            wl.pending_calls.push(callee.clone());
         }
         FormalExpr::MethodCall {
             receiver,
@@ -4693,13 +4702,11 @@ fn collect_refs_from_formal_expr(
             for a in args {
                 collect_refs_from_formal_expr(a, ty_env, ir, index, wl);
             }
-            if let Some(recv_ty) = resolve_formal_expr_ty(receiver, ty_env, ir) {
-                if let Some(adt_id) = crate::verify::peel_adt_id(&ir.tys, recv_ty) {
-                    wl.pending_adts.push(adt_id);
-                    wl.pending_methods.push((Some(adt_id), method.clone()));
-                } else if !is_pure_builtin_seq_method(method) {
-                    wl.pending_methods.push((None, method.clone()));
-                }
+            if let Some(recv_ty) = resolve_formal_expr_ty(receiver, ty_env, ir)
+                && let Some(adt_id) = crate::verify::peel_adt_id(&ir.tys, recv_ty)
+            {
+                wl.pending_adts.push(adt_id);
+                wl.pending_methods.push((Some(adt_id), method.clone()));
             } else if let Some(path) = extract_static_ident_path(receiver) {
                 if path == "Seq" && method == "empty" && args.is_empty() {
                     return;
@@ -4781,9 +4788,7 @@ fn collect_refs_from_formal_clause(
             collect_refs_from_formal_expr(e, ty_env, ir, index, wl);
         }
         FormalClause::After(ac) => {
-            if !is_canonical_or_special_ident(&ac.callee) {
-                wl.pending_calls.push(ac.callee.clone());
-            }
+            wl.pending_calls.push(ac.callee.clone());
             for st in &ac.stmts {
                 collect_refs_from_ghost_stmt(st, ty_env, ir, index, wl);
             }
@@ -4929,9 +4934,7 @@ fn compute_obligation_contract_deps_fp(
                 }
             }
             ClauseAstPayload::After(ac) => {
-                if !is_canonical_or_special_ident(&ac.callee) {
-                    wl.pending_calls.push(ac.callee.clone());
-                }
+                wl.pending_calls.push(ac.callee.clone());
                 for st in &ac.stmts {
                     collect_refs_from_ghost_stmt(st, &target_ty_env, ir, index, &mut wl);
                 }
@@ -5150,11 +5153,8 @@ fn compute_obligation_contract_deps_fp(
     let mut entries: BTreeMap<(&'static str, String), String> = BTreeMap::new();
 
     while !wl.is_empty() {
-        // 2a. Resolve free / qualified calls.
+        // 2a. Resolve free / qualified calls (never filter syntactic call targets by local-binder names).
         while let Some(callee) = wl.pending_calls.pop() {
-            if is_canonical_or_special_ident(&callee) {
-                continue;
-            }
             let mut matched_any = false;
 
             // 1. Check `#model` functions (exact -> module-prefixed -> short).

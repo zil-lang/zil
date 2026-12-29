@@ -3955,3 +3955,453 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boss_r5_p0_special_callee_names_dependency_tracking_matrix_and_prefix_v4_baseline() {
+    let dir = temp_dir("boss-r5-p0-special-callee-deps");
+    let opts = strict_hybrid_cli_opts();
+
+    // First compute the exact empty-contract-deps fingerprint (which pre-fix `6a28c881d` emitted
+    // whenever a callee named `result` / `__zil_fp_*` / `__zil_qb_*` was erroneously filtered out).
+    let empty_deps_src = r#"pub fn empty_ref(x: i32) -> i32 {
+    return x;
+}
+
+pub #spec empty_ref {
+    ensures result == x
+}
+
+pub fn main() -> i32 {
+    return 0;
+}
+"#;
+    let empty_deps_path = dir.join("empty_deps_ref.zil");
+    write_file(&empty_deps_path, empty_deps_src);
+    let empty_proved = prove_path(&empty_deps_path, &opts)
+        .proved
+        .expect("empty_deps_ref proved");
+    let empty_deps_fp = empty_proved.obligation_meta["spec_clause::empty_ref::ensures_0"]
+        .model_domain_fp
+        .clone();
+    assert!(!empty_deps_fp.is_empty());
+
+    // Helper: construct a pre-fix v4 baseline (same schema/binding_encoding_version=4, but with
+    // `model_domain_fp` reverted to the pre-fix empty-deps fingerprint as emitted by `6a28c881d`).
+    let make_prefix_v4_baseline = |base: &ReleaseBaseline| -> ReleaseBaseline {
+        let mut legacy = base.clone();
+        for req in &mut legacy.required_obligations {
+            if let Some(pc) = &mut req.public_contract {
+                pc.model_domain_fp = empty_deps_fp.clone();
+            }
+        }
+        let legacy = legacy.with_integrity_hash();
+        let json = legacy.to_json();
+        ReleaseBaseline::from_json(&json).expect("re-sealed pre-fix v4 baseline must parse cleanly")
+    };
+
+    let assert_needs_review_both = |label: &str,
+                                    fixed_base: &ReleaseBaseline,
+                                    prefix_base: &ReleaseBaseline,
+                                    cand_path: &PathBuf| {
+        let rep = prove_path(cand_path, &opts);
+        assert!(
+            rep.is_proved(),
+            "{label}: candidate must still prove locally: verdict={:?} failures={:?}",
+            rep.policy_verdict(),
+            rep.proved.as_ref().map(|p| &p.trust_ledger.failures)
+        );
+        let proved = rep.proved.as_ref().unwrap();
+        let view = CandidateReleaseView::from_proved_module(proved, 64);
+
+        let rec = reconcile_release_set(fixed_base, &view, true);
+        assert!(
+            !rec.authorized,
+            "{label}: MUST block release authorization on fixed v4 baseline!"
+        );
+        assert!(
+            rec.violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+            "{label}: expected NeedsReview violation, got: {:?}",
+            rec.violations
+        );
+
+        let rec_prefix = reconcile_release_set(prefix_base, &view, true);
+        assert!(
+            !rec_prefix.authorized,
+            "{label}: MUST ALSO block release authorization against pre-fix 6a28c881d v4 baseline!"
+        );
+        assert!(
+            rec_prefix
+                .violations
+                .iter()
+                .any(|v| matches!(v, ReleaseViolationKind::NeedsReview { .. })),
+            "{label}: expected NeedsReview against pre-fix v4 baseline, got: {:?}",
+            rec_prefix.violations
+        );
+    };
+
+    // Cover all 3 Boss special names (`result`, `__zil_fp_0`, `__zil_qb_0`) plus an additional
+    // `__zil_fp_` prefix identifier across all 6 mutation classes (= 24 negative cases, strictly
+    // superseding all 18 Boss counterexamples) plus positive controls for each special name.
+    for callee in ["result", "__zil_fp_0", "__zil_qb_0", "__zil_fp_custom"] {
+        let tag = callee.replace("__", "u");
+
+        // 1. Precondition dependency tightened + target implementation changed (Boss Counterexample A)
+        //    + 3. Precondition dependency tightened ONLY (target unchanged)
+        //    + Positive controls (unchanged, alpha-rename, unrelated fn edit).
+        let pre_orig = format!(
+            r#"fn {callee}(x: i32) -> bool {{
+    return true;
+}}
+
+fn unrelated(z: i32) -> i32 {{
+    return z;
+}}
+
+pub fn next(x: i32) -> i32 {{
+    return x;
+}}
+
+pub #spec next {{
+    requires {callee}(x)
+    no_trap
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let (pre_orig_path, _, pre_base) = prove_and_persist_baseline(
+            &dir,
+            &format!("pre_orig_{tag}.zil"),
+            &pre_orig,
+            &format!("r5-pre-{tag}"),
+        );
+        let pre_prefix_base = make_prefix_v4_baseline(&pre_base);
+
+        // Verify `contract_deps_fp` actually tracks the special-named callee (≠ empty_deps_fp).
+        let pre_orig_proved = prove_path(&pre_orig_path, &opts)
+            .proved
+            .expect("pre_orig proved");
+        assert_ne!(
+            pre_orig_proved.obligation_meta["spec_clause::next::no_trap"].model_domain_fp,
+            empty_deps_fp,
+            "callee `{callee}` MUST NOT be filtered out of contract_deps_fp!"
+        );
+
+        // (1) Tighten precondition dep + change target impl `x -> x + 1` -> NeedsReview!
+        let pre_both_mut = format!(
+            r#"fn {callee}(x: i32) -> bool {{
+    return x < 2147483647;
+}}
+
+fn unrelated(z: i32) -> i32 {{
+    return z;
+}}
+
+pub fn next(x: i32) -> i32 {{
+    return x + 1;
+}}
+
+pub #spec next {{
+    requires {callee}(x)
+    no_trap
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let pre_both_path = dir.join(format!("pre_both_mut_{tag}.zil"));
+        write_file(&pre_both_path, &pre_both_mut);
+        assert_needs_review_both(
+            &format!("pre_and_impl[{callee}]"),
+            &pre_base,
+            &pre_prefix_base,
+            &pre_both_path,
+        );
+
+        // (3) Tighten precondition dep ONLY -> NeedsReview!
+        let pre_only_mut = pre_orig.replace("return true;", "return x < 100;");
+        let pre_only_path = dir.join(format!("pre_only_mut_{tag}.zil"));
+        write_file(&pre_only_path, &pre_only_mut);
+        assert_needs_review_both(
+            &format!("pre_only[{callee}]"),
+            &pre_base,
+            &pre_prefix_base,
+            &pre_only_path,
+        );
+
+        // Positive controls: unchanged, param alpha-rename, and unrelated fn edit MUST authorize!
+        for (ctrl_label, ctrl_src) in [
+            ("unchanged", pre_orig.clone()),
+            (
+                "alpha_rename",
+                format!(
+                    r#"fn {callee}(y: i32) -> bool {{
+    return true;
+}}
+
+fn unrelated(z: i32) -> i32 {{
+    return z;
+}}
+
+pub fn next(v: i32) -> i32 {{
+    return v;
+}}
+
+pub #spec next {{
+    requires {callee}(v)
+    no_trap
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+                ),
+            ),
+            (
+                "unrelated_edit",
+                pre_orig.replace("return z;", "return z + 0;"),
+            ),
+        ] {
+            let cp = dir.join(format!("pre_ctrl_{ctrl_label}_{tag}.zil"));
+            write_file(&cp, &ctrl_src);
+            let rep = prove_path(&cp, &opts);
+            assert!(rep.is_proved(), "{ctrl_label}[{callee}] must prove locally");
+            let view = CandidateReleaseView::from_proved_module(rep.proved.as_ref().unwrap(), 64);
+            let rec = reconcile_release_set(&pre_base, &view, true);
+            assert!(
+                rec.authorized,
+                "positive control {ctrl_label}[{callee}] MUST authorize cleanly: {:?}",
+                rec.violations
+            );
+        }
+
+        // (2) Postcondition dependency + target implementation changed (Boss Counterexample B)
+        let post_orig = format!(
+            r#"pub fn {callee}(x: i32) -> i32 {{
+    return x;
+}}
+
+pub fn read(x: i32) -> i32 {{
+    return x;
+}}
+
+pub #spec read {{
+    ensures result == {callee}(x)
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let (_, _, post_base) = prove_and_persist_baseline(
+            &dir,
+            &format!("post_orig_{tag}.zil"),
+            &post_orig,
+            &format!("r5-post-{tag}"),
+        );
+        let post_prefix_base = make_prefix_v4_baseline(&post_base);
+
+        let post_mut = format!(
+            r#"pub fn {callee}(x: i32) -> i32 {{
+    return 42;
+}}
+
+pub fn read(x: i32) -> i32 {{
+    return 42;
+}}
+
+pub #spec read {{
+    ensures result == {callee}(x)
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let post_mut_path = dir.join(format!("post_mut_{tag}.zil"));
+        write_file(&post_mut_path, &post_mut);
+        assert_needs_review_both(
+            &format!("post_and_impl[{callee}]"),
+            &post_base,
+            &post_prefix_base,
+            &post_mut_path,
+        );
+
+        // (4) Private `#model` with special name modified
+        let model_orig = format!(
+            r#"#model fn {callee}(x: i32) -> i32 {{ x }}
+
+pub fn read_m(x: i32) -> i32 {{
+    return x;
+}}
+
+pub #spec read_m {{
+    ensures result == {callee}(x)
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let (_, _, model_base) = prove_and_persist_baseline(
+            &dir,
+            &format!("model_orig_{tag}.zil"),
+            &model_orig,
+            &format!("r5-model-{tag}"),
+        );
+        let model_prefix_base = make_prefix_v4_baseline(&model_base);
+
+        let model_mut = format!(
+            r#"#model fn {callee}(x: i32) -> i32 {{ 42 }}
+
+pub fn read_m(x: i32) -> i32 {{
+    return 42;
+}}
+
+pub #spec read_m {{
+    ensures result == {callee}(x)
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let model_mut_path = dir.join(format!("model_mut_{tag}.zil"));
+        write_file(&model_mut_path, &model_mut);
+        assert_needs_review_both(
+            &format!("private_model[{callee}]"),
+            &model_base,
+            &model_prefix_base,
+            &model_mut_path,
+        );
+
+        // (5) `.zilp` sidecar spec dependency with special name modified
+        let sidecar_dir = dir.join(format!("sidecar_{tag}"));
+        let _ = fs::create_dir_all(&sidecar_dir);
+        let sidecar_zil_orig = format!(
+            r#"fn {callee}(x: i32) -> bool {{
+    return true;
+}}
+
+pub fn next_sc(x: i32) -> i32 {{
+    return x;
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let sidecar_zilp = format!(
+            r#"pub #spec next_sc {{
+    requires {callee}(x)
+    no_trap
+}}
+"#
+        );
+        let sidecar_zil_path = sidecar_dir.join("main.zil");
+        let sidecar_zilp_path = sidecar_dir.join("main.zilp");
+        write_file(&sidecar_zil_path, &sidecar_zil_orig);
+        write_file(&sidecar_zilp_path, &sidecar_zilp);
+        let rep_sc_orig = prove_path(&sidecar_zil_path, &opts);
+        assert!(rep_sc_orig.is_proved());
+        let sc_base = ReleaseBaseline::from_proved_module(
+            rep_sc_orig.proved.as_ref().unwrap(),
+            format!("r5-sidecar-{tag}"),
+            64,
+            ProofPolicy::StrictHybrid,
+        );
+        let sc_prefix_base = make_prefix_v4_baseline(&sc_base);
+
+        let sidecar_zil_mut = format!(
+            r#"fn {callee}(x: i32) -> bool {{
+    return x < 2147483647;
+}}
+
+pub fn next_sc(x: i32) -> i32 {{
+    return x + 1;
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        write_file(&sidecar_zil_path, &sidecar_zil_mut);
+        assert_needs_review_both(
+            &format!("zilp_sidecar[{callee}]"),
+            &sc_base,
+            &sc_prefix_base,
+            &sidecar_zil_path,
+        );
+
+        // (6) Spec-local `let` calling special-named helper modified
+        let let_orig = format!(
+            r#"fn {callee}(x: i32) -> i32 {{
+    return x;
+}}
+
+pub fn read_let(x: i32) -> i32 {{
+    return x;
+}}
+
+pub #spec read_let {{
+    let t = {callee}(x)
+    ensures result == t
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let (_, _, let_base) = prove_and_persist_baseline(
+            &dir,
+            &format!("let_orig_{tag}.zil"),
+            &let_orig,
+            &format!("r5-let-{tag}"),
+        );
+        let let_prefix_base = make_prefix_v4_baseline(&let_base);
+
+        let let_mut = format!(
+            r#"fn {callee}(x: i32) -> i32 {{
+    return 42;
+}}
+
+pub fn read_let(x: i32) -> i32 {{
+    return 42;
+}}
+
+pub #spec read_let {{
+    let t = {callee}(x)
+    ensures result == t
+}}
+
+pub fn main() -> i32 {{
+    return 0;
+}}
+"#
+        );
+        let let_mut_path = dir.join(format!("let_mut_{tag}.zil"));
+        write_file(&let_mut_path, &let_mut);
+        assert_needs_review_both(
+            &format!("spec_let[{callee}]"),
+            &let_base,
+            &let_prefix_base,
+            &let_mut_path,
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
