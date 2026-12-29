@@ -33,7 +33,7 @@
 | --- | --- | --- | --- | --- |
 | **G10.11** | 编译专项提速与一等形式化（基于 `v0.10.0` / `fd29a73`，冻结提速基线 `B` `0fa88bd`） | [zil-lang/zil#274](https://github.com/zil-lang/zil/pull/274) 至 [#282](https://github.com/zil-lang/zil/pull/282)、[#284](https://github.com/zil-lang/zil/pull/284)、[#285](https://github.com/zil-lang/zil/pull/285)、[#288](https://github.com/zil-lang/zil/pull/288) | 🔄 返工已合入 `main`（`076abb5` / `9853852`），待补 Windows 性能矩阵；外部 Lean 4 实测已可在 #305 共享复核 | 补齐 Windows 性能矩阵并完成终态签收 |
 | **G2 / N** | 编译器数值正确性（受检算术/除余/移位、`fcmp une`、`if_convert` 非投机、`f32` 单舍入、双后端差分与 Windows UCRT `abort()` 精确陷阱判据+双负对照） | `fix/numeric-correctness` / [#304](https://github.com/zil-lang/zil/pull/304) | ✅ Boss 已单线签收（`b6986dc07`，未改动，可独立进入合入流程） | Boss 合入 `main` |
-| **G6 / F** | 一等形式化 v3 架构（递归类型检查、结构体实参字段映射、`result` 绑定身份统一、规格 `let`/`ghost` 校验、传递契约依赖与独立公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似 havoc 裁决分层、Lean SCC 互递归与超时回收、`#302` 隔离形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🟢 十专项返工完成待终签（`6a28c881d`，第四次 2×P0 与十专项 4×P0+3×P1 全部清零，联合树 `verify/joint-n-f` `ccf39562b` / `merge-tree` `7b27b5e94` 全门与双平台 CI 全绿） | Boss 独立终签并合入 `main` |
+| **G6 / F** | 一等形式化 v3 架构（递归类型检查、结构体实参字段映射、`result` 绑定身份统一、规格 `let`/`ghost` 校验、传递契约依赖与独立公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似 havoc 裁决分层、Lean SCC 互递归与超时回收、`#302` 隔离形式化 LSP） | `feat/formal-v3` / [#305](https://github.com/zil-lang/zil/pull/305) | 🟢 第五次预验收唯一 P0 已补修待终签（`d74bf6890`，特殊函数名依赖过滤清零 + 十专项全通过，联合树 `verify/joint-n-f` `dd061a1a8` / `merge-tree` `1e9d784d0`） | Boss 独立终签并合入 `main` |
 
 ---
 
