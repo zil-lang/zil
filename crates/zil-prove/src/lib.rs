@@ -38,7 +38,10 @@ use zil_check::VerifiedModule;
 use zil_syntax::ast::{FormalItem, Module};
 
 pub use classify::{ArithTrapSite, FnSemanticProfile, classify_module};
-pub use domain::{DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations};
+pub use domain::{
+    DomainEnv, domain_env_for_models, domain_of_definition, int_width_from_type_name,
+    is_trivially_true, param_range_domain, requires_domain_obligations,
+};
 pub use kernel::{
     KernelViolation, StateVersionTracker, check_k3_strict_positivity,
     check_model_recursion_legality, check_proof_kernel, check_proof_kernel_with_cache,
@@ -601,13 +604,75 @@ pub fn prove_program_with_cache(
                                 .iter()
                                 .any(|o| o.name == thm.root_obligation)
                         {
-                            ledger.record_obligation(
-                                thm.root_obligation.clone(),
-                                "lean4-comparator",
-                                ObligationStatus::ProvedLeanExternal,
-                                detail,
-                                None,
-                            );
+                            let matches_root = |f: &FailureRecord| -> bool {
+                                f.obligation == thm.root_obligation
+                                    || f.clause.as_deref() == Some(thm.root_obligation.as_str())
+                            };
+                            let is_supersedable_smt_failure = |f: &FailureRecord| -> bool {
+                                matches!(
+                                    f.kind,
+                                    FailureKind::SolverError
+                                        | FailureKind::ProofCheckRejected
+                                        | FailureKind::TruncatedOrUnknown
+                                        | FailureKind::ToolUnavailable
+                                ) && !matches!(
+                                    f.phase.as_str(),
+                                    "lean4-comparator"
+                                        | "lean-export"
+                                        | "model-wf"
+                                        | "spec-lower"
+                                        | "spec-fidelity"
+                                        | "typed-logic-ir"
+                                )
+                            };
+                            let has_blocking_failure = ledger
+                                .failures
+                                .iter()
+                                .any(|f| matches_root(f) && !is_supersedable_smt_failure(f));
+                            let has_supersedable_failure = ledger
+                                .failures
+                                .iter()
+                                .any(|f| matches_root(f) && is_supersedable_smt_failure(f));
+
+                            if is_strict_lean
+                                && rec.proof_object_checked
+                                && !has_blocking_failure
+                                && has_supersedable_failure
+                            {
+                                let superseded_sub_obs: BTreeSet<String> = ledger
+                                    .failures
+                                    .iter()
+                                    .filter(|f| matches_root(f) && is_supersedable_smt_failure(f))
+                                    .map(|f| f.obligation.clone())
+                                    .collect();
+                                ledger.failures.retain(|f| {
+                                    !(matches_root(f) && is_supersedable_smt_failure(f))
+                                });
+                                for ob in &mut ledger.obligations {
+                                    if ob.name == thm.root_obligation {
+                                        ob.phase = "lean4-comparator".to_owned();
+                                        ob.status = ObligationStatus::ProvedLeanExternal;
+                                        ob.detail = detail.clone();
+                                        ob.counterexample = None;
+                                    } else if superseded_sub_obs.contains(&ob.name) {
+                                        ob.phase = "lean4-comparator".to_owned();
+                                        ob.status = ObligationStatus::ProvedLeanExternal;
+                                        ob.detail = format!(
+                                            "superseded and discharged by Lean 4 verification of `{}`",
+                                            thm.root_obligation
+                                        );
+                                        ob.counterexample = None;
+                                    }
+                                }
+                            } else if !has_blocking_failure {
+                                ledger.record_obligation(
+                                    thm.root_obligation.clone(),
+                                    "lean4-comparator",
+                                    ObligationStatus::ProvedLeanExternal,
+                                    detail,
+                                    None,
+                                );
+                            }
                         }
                         ledger.lean_checked_theorems.push(rec);
                         observed_goals.push(ObservedProofGoal {
@@ -687,7 +752,7 @@ pub fn prove_program_with_cache(
                 }
             }
 
-            // Upgrade per-path SMT sub-obligations (`no_trap::<target>::*`, `<target>::spec_ensures_*`)
+            // Upgrade per-path SMT sub-obligations (`no_trap::<target>::*`, `<target>::spec_ensures*`)
             // ONLY when ALL corresponding parent `#spec` root obligations for `<target>` were
             // genuinely verified as `ProvedLeanExternal` (never overwriting `Failed`!).
             if explicit_lean_policy {
@@ -729,7 +794,7 @@ pub fn prove_program_with_cache(
                     {
                         to_upgrade.push(o.name.clone());
                     } else if let Some((target_part, tail)) = o.name.split_once("::")
-                        && tail.starts_with("spec_ensures_")
+                        && (tail == "spec_ensures" || tail.starts_with("spec_ensures_"))
                         && ensures_all_lean.get(target_part) == Some(&true)
                     {
                         to_upgrade.push(o.name.clone());

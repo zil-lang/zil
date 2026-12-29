@@ -23,7 +23,8 @@
 //!   Trait method contracts / `#law` obligations.
 
 use crate::domain::{
-    DomainEnv, domain_of_definition, is_trivially_true, requires_domain_obligations,
+    DomainEnv, conjoin_domain, domain_env_for_models, domain_of_definition,
+    int_width_from_type_name, is_trivially_true, param_range_domain, requires_domain_obligations,
 };
 use crate::expr::{FloatWidth, IntWidth, LogicExpr, LogicTy, logic_ty_from_ir, resolve_formal_ty};
 use crate::ledger::{
@@ -63,6 +64,10 @@ pub enum KernelViolation {
         model: String,
         reason: String,
     },
+    K2DomainViolation {
+        lemma: String,
+        reason: String,
+    },
     K3NegativeInductive {
         name: String,
         reason: String,
@@ -99,9 +104,9 @@ impl KernelViolation {
     pub fn failure_kind(&self) -> FailureKind {
         match self {
             Self::SmtBackendFailed { kind, .. } => *kind,
-            Self::K2IllegalRecursiveModel { .. } | Self::K2IllegalModelBody { .. } => {
-                FailureKind::SpecOrInputError
-            }
+            Self::K2IllegalRecursiveModel { .. }
+            | Self::K2IllegalModelBody { .. }
+            | Self::K2DomainViolation { .. } => FailureKind::SpecOrInputError,
             _ => FailureKind::KernelViolation,
         }
     }
@@ -125,6 +130,12 @@ impl std::fmt::Display for KernelViolation {
             }
             KernelViolation::K2IllegalModelBody { model, reason } => {
                 write!(f, "[F4] illegal `#model` body `{model}`: {reason}")
+            }
+            KernelViolation::K2DomainViolation { lemma, reason } => {
+                write!(
+                    f,
+                    "[K2-Domain] domain of definition violation in `{lemma}`: {reason}"
+                )
             }
             KernelViolation::K3NegativeInductive { name, reason } => {
                 write!(f, "[K3] non-strictly-positive inductive `{name}`: {reason}")
@@ -2561,6 +2572,71 @@ fn logic_tys_compatible(actual: &LogicTy, expected: &LogicTy) -> bool {
     }
 }
 
+fn model_short_name(name: &str) -> &str {
+    let after_dot = name.rsplit('.').next().unwrap_or(name);
+    after_dot.rsplit("::").next().unwrap_or(after_dot)
+}
+
+fn lookup_by_name_or_short<'a, T>(map: &'a BTreeMap<String, T>, callee: &str) -> Option<&'a T> {
+    if let Some(exact) = map.get(callee) {
+        return Some(exact);
+    }
+    let short = model_short_name(callee);
+    let mut found: Option<&'a T> = None;
+    for (k, v) in map {
+        if model_short_name(k) == short {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v);
+        }
+    }
+    found
+}
+
+fn formal_has_partial_ops_only(e: &FormalExpr) -> bool {
+    match e {
+        FormalExpr::Binary {
+            op: FormalBinOp::Div | FormalBinOp::Mod | FormalBinOp::Shl | FormalBinOp::Shr,
+            ..
+        }
+        | FormalExpr::Index { .. }
+        | FormalExpr::Slice { .. }
+        | FormalExpr::Cast { .. } => true,
+        FormalExpr::Call { args, .. } | FormalExpr::ListLit(args) => {
+            args.iter().any(formal_has_partial_ops_only)
+        }
+        FormalExpr::Binary { lhs, rhs, .. } => {
+            formal_has_partial_ops_only(lhs) || formal_has_partial_ops_only(rhs)
+        }
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => formal_has_partial_ops_only(expr),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            formal_has_partial_ops_only(cond)
+                || formal_has_partial_ops_only(then_br)
+                || formal_has_partial_ops_only(else_br)
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            formal_has_partial_ops_only(receiver) || args.iter().any(formal_has_partial_ops_only)
+        }
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => false,
+    }
+}
+
 fn formal_has_partial_ops_or_model_domain(
     e: &FormalExpr,
     model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
@@ -2574,7 +2650,7 @@ fn formal_has_partial_ops_or_model_domain(
         | FormalExpr::Slice { .. }
         | FormalExpr::Cast { .. } => true,
         FormalExpr::Call { callee, args } => {
-            model_domains.contains_key(callee)
+            lookup_by_name_or_short(model_domains, callee).is_some()
                 || args
                     .iter()
                     .any(|a| formal_has_partial_ops_or_model_domain(a, model_domains))
@@ -2610,6 +2686,675 @@ fn formal_has_partial_ops_or_model_domain(
                 || args
                     .iter()
                     .any(|a| formal_has_partial_ops_or_model_domain(a, model_domains))
+        }
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => false,
+    }
+}
+
+type IntInterval = (FormalInt, FormalInt);
+
+fn model_ret_intervals_from_map(
+    models: &BTreeMap<String, &ModelFnDecl>,
+    pw: u32,
+) -> BTreeMap<String, IntInterval> {
+    let mut out = BTreeMap::new();
+    for (name, md) in models {
+        if let Some(rty) = md.return_ty.as_deref()
+            && let Some(w) = int_width_from_type_name(rty)
+            && let Some(bounds) = w.bounds(pw)
+        {
+            out.insert(name.clone(), bounds);
+        }
+    }
+    out
+}
+
+fn param_intervals_from_list(
+    params: &[(String, String)],
+    pw: u32,
+) -> BTreeMap<String, IntInterval> {
+    let mut out = BTreeMap::new();
+    for (pname, pty) in params {
+        if let Some(w) = int_width_from_type_name(pty)
+            && let Some(bounds) = w.bounds(pw)
+        {
+            out.insert(pname.clone(), bounds);
+        }
+    }
+    out
+}
+
+fn intersect_var_interval(
+    env: &mut BTreeMap<String, IntInterval>,
+    var: &str,
+    new_lo: Option<FormalInt>,
+    new_hi: Option<FormalInt>,
+) -> bool {
+    let cur = env.get(var).cloned();
+    let (lo, hi) = match cur {
+        Some((clo, chi)) => (
+            match new_lo {
+                Some(nl) => clo.max(nl),
+                None => clo,
+            },
+            match new_hi {
+                Some(nh) => chi.min(nh),
+                None => chi,
+            },
+        ),
+        None => match (new_lo, new_hi) {
+            (Some(nl), Some(nh)) => (nl, nh),
+            _ => return true,
+        },
+    };
+    if lo > hi {
+        return false;
+    }
+    env.insert(var.to_owned(), (lo, hi));
+    true
+}
+
+fn negate_cmp_op(op: FormalBinOp) -> Option<FormalBinOp> {
+    match op {
+        FormalBinOp::Lt => Some(FormalBinOp::Ge),
+        FormalBinOp::Le => Some(FormalBinOp::Gt),
+        FormalBinOp::Gt => Some(FormalBinOp::Le),
+        FormalBinOp::Ge => Some(FormalBinOp::Lt),
+        FormalBinOp::Eq => Some(FormalBinOp::Ne),
+        FormalBinOp::Ne => Some(FormalBinOp::Eq),
+        _ => None,
+    }
+}
+
+fn flip_cmp_op(op: FormalBinOp) -> Option<FormalBinOp> {
+    match op {
+        FormalBinOp::Lt => Some(FormalBinOp::Gt),
+        FormalBinOp::Le => Some(FormalBinOp::Ge),
+        FormalBinOp::Gt => Some(FormalBinOp::Lt),
+        FormalBinOp::Ge => Some(FormalBinOp::Le),
+        FormalBinOp::Eq => Some(FormalBinOp::Eq),
+        FormalBinOp::Ne => Some(FormalBinOp::Ne),
+        _ => None,
+    }
+}
+
+/// Tightens variable integer intervals assuming `cond == truth`.
+/// Returns `None` iff the branch condition is provably unreachable under `var_intervals`.
+fn tighten_intervals_by_cond(
+    cond: &FormalExpr,
+    truth: bool,
+    var_intervals: &BTreeMap<String, IntInterval>,
+    model_ret_intervals: &BTreeMap<String, IntInterval>,
+    pw: u32,
+) -> Option<BTreeMap<String, IntInterval>> {
+    match cond {
+        FormalExpr::Bool(b) => {
+            if *b == truth {
+                Some(var_intervals.clone())
+            } else {
+                None
+            }
+        }
+        FormalExpr::Unary {
+            op: FormalUnOp::Not,
+            expr,
+        } => tighten_intervals_by_cond(expr, !truth, var_intervals, model_ret_intervals, pw),
+        FormalExpr::Binary {
+            op: FormalBinOp::And,
+            lhs,
+            rhs,
+        } => {
+            if truth {
+                let mid =
+                    tighten_intervals_by_cond(lhs, true, var_intervals, model_ret_intervals, pw)?;
+                tighten_intervals_by_cond(rhs, true, &mid, model_ret_intervals, pw)
+            } else {
+                Some(var_intervals.clone())
+            }
+        }
+        FormalExpr::Binary {
+            op: FormalBinOp::Or,
+            lhs,
+            rhs,
+        } => {
+            if !truth {
+                let mid =
+                    tighten_intervals_by_cond(lhs, false, var_intervals, model_ret_intervals, pw)?;
+                tighten_intervals_by_cond(rhs, false, &mid, model_ret_intervals, pw)
+            } else {
+                Some(var_intervals.clone())
+            }
+        }
+        FormalExpr::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                FormalBinOp::Lt
+                    | FormalBinOp::Le
+                    | FormalBinOp::Gt
+                    | FormalBinOp::Ge
+                    | FormalBinOp::Eq
+                    | FormalBinOp::Ne
+            ) =>
+        {
+            let eff_op = if truth { *op } else { negate_cmp_op(*op)? };
+            let mut next = var_intervals.clone();
+            let l_int = infer_expr_int_interval(lhs, var_intervals, model_ret_intervals, pw);
+            let r_int = infer_expr_int_interval(rhs, var_intervals, model_ret_intervals, pw);
+
+            // Check immediate static infeasibility if both sides have intervals.
+            if let (Some((llo, lhi)), Some((rlo, rhi))) = (&l_int, &r_int) {
+                let impossible = match eff_op {
+                    FormalBinOp::Lt => llo >= rhi,
+                    FormalBinOp::Le => llo > rhi,
+                    FormalBinOp::Gt => lhi <= rlo,
+                    FormalBinOp::Ge => lhi < rlo,
+                    FormalBinOp::Eq => lhi < rlo || rhi < llo,
+                    FormalBinOp::Ne => llo == lhi && rlo == rhi && llo == rlo,
+                    _ => false,
+                };
+                if impossible {
+                    return None;
+                }
+            }
+
+            let apply_bound = |env: &mut BTreeMap<String, IntInterval>,
+                               var: &str,
+                               cmp: FormalBinOp,
+                               (blo, bhi): &IntInterval|
+             -> bool {
+                let one = FormalInt::one();
+                match cmp {
+                    FormalBinOp::Lt => intersect_var_interval(env, var, None, Some(bhi.sub(&one))),
+                    FormalBinOp::Le => intersect_var_interval(env, var, None, Some(bhi.clone())),
+                    FormalBinOp::Gt => intersect_var_interval(env, var, Some(blo.add(&one)), None),
+                    FormalBinOp::Ge => intersect_var_interval(env, var, Some(blo.clone()), None),
+                    FormalBinOp::Eq => {
+                        intersect_var_interval(env, var, Some(blo.clone()), Some(bhi.clone()))
+                    }
+                    FormalBinOp::Ne if blo == bhi => {
+                        if let Some((clo, chi)) = env.get(var).cloned() {
+                            if &clo == blo && &chi == bhi {
+                                return false;
+                            }
+                            if &clo == blo {
+                                return intersect_var_interval(env, var, Some(blo.add(&one)), None);
+                            }
+                            if &chi == bhi {
+                                return intersect_var_interval(env, var, None, Some(bhi.sub(&one)));
+                            }
+                        }
+                        true
+                    }
+                    _ => true,
+                }
+            };
+
+            if let FormalExpr::Ident(v) = lhs.as_ref()
+                && let Some(ri) = &r_int
+                && !apply_bound(&mut next, v, eff_op, ri)
+            {
+                return None;
+            }
+            if let FormalExpr::Ident(v) = rhs.as_ref()
+                && let Some(li) = &l_int
+                && let Some(flipped) = flip_cmp_op(eff_op)
+                && !apply_bound(&mut next, v, flipped, li)
+            {
+                return None;
+            }
+            Some(next)
+        }
+        _ => Some(var_intervals.clone()),
+    }
+}
+
+/// Sound exact [`FormalInt`] interval analyzer for integer expressions under known parameter
+/// intervals, valid callee return-type intervals, and `if`-branch condition tightening.
+fn infer_expr_int_interval(
+    expr: &FormalExpr,
+    var_intervals: &BTreeMap<String, IntInterval>,
+    model_ret_intervals: &BTreeMap<String, IntInterval>,
+    pw: u32,
+) -> Option<IntInterval> {
+    match expr {
+        FormalExpr::Int(k) => Some((k.clone(), k.clone())),
+        FormalExpr::Ident(name) => var_intervals.get(name).cloned(),
+        FormalExpr::Unary {
+            op: FormalUnOp::Neg,
+            expr: inner,
+        } => {
+            let (lo, hi) = infer_expr_int_interval(inner, var_intervals, model_ret_intervals, pw)?;
+            Some((hi.negate(), lo.negate()))
+        }
+        FormalExpr::Binary { op, lhs, rhs } => {
+            let (llo, lhi) = infer_expr_int_interval(lhs, var_intervals, model_ret_intervals, pw)?;
+            let (rlo, rhi) = infer_expr_int_interval(rhs, var_intervals, model_ret_intervals, pw)?;
+            match op {
+                FormalBinOp::Add => Some((llo.add(&rlo), lhi.add(&rhi))),
+                FormalBinOp::Sub => Some((llo.sub(&rhi), lhi.sub(&rlo))),
+                FormalBinOp::Mul => {
+                    let prods = [llo.mul(&rlo), llo.mul(&rhi), lhi.mul(&rlo), lhi.mul(&rhi)];
+                    let lo = prods.iter().min()?.clone();
+                    let hi = prods.iter().max()?.clone();
+                    Some((lo, hi))
+                }
+                FormalBinOp::Div => {
+                    // Only valid when divisor interval strictly excludes zero.
+                    if !(rlo.is_positive() || rhi.is_negative()) {
+                        return None;
+                    }
+                    let (al, ah, bl, bh) = (
+                        llo.to_signed_wide()?,
+                        lhi.to_signed_wide()?,
+                        rlo.to_signed_wide()?,
+                        rhi.to_signed_wide()?,
+                    );
+                    let q1 = al.checked_div(bl)?;
+                    let q2 = al.checked_div(bh)?;
+                    let q3 = ah.checked_div(bl)?;
+                    let q4 = ah.checked_div(bh)?;
+                    let lo = q1.min(q2).min(q3).min(q4);
+                    let hi = q1.max(q2).max(q3).max(q4);
+                    Some((
+                        FormalInt::from_signed_wide(lo),
+                        FormalInt::from_signed_wide(hi),
+                    ))
+                }
+                FormalBinOp::Mod => {
+                    // Truncating `%` (sign of dividend, magnitude <= |divisor| - 1) when divisor != 0.
+                    if !(rlo.is_positive() || rhi.is_negative()) {
+                        return None;
+                    }
+                    let max_b = rlo.abs().max(rhi.abs());
+                    let rem_bound = max_b.sub(&FormalInt::one());
+                    let zero = FormalInt::zero();
+                    if llo >= zero {
+                        Some((zero, lhi.min(rem_bound)))
+                    } else if lhi <= zero {
+                        Some((llo.max(rem_bound.negate()), zero))
+                    } else {
+                        Some((llo.max(rem_bound.negate()), lhi.min(rem_bound)))
+                    }
+                }
+                _ => None,
+            }
+        }
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let then_env =
+                tighten_intervals_by_cond(cond, true, var_intervals, model_ret_intervals, pw);
+            let else_env =
+                tighten_intervals_by_cond(cond, false, var_intervals, model_ret_intervals, pw);
+            match (then_env, else_env) {
+                (Some(te), Some(ee)) => {
+                    let (tlo, thi) =
+                        infer_expr_int_interval(then_br, &te, model_ret_intervals, pw)?;
+                    let (elo, ehi) =
+                        infer_expr_int_interval(else_br, &ee, model_ret_intervals, pw)?;
+                    Some((tlo.min(elo), thi.max(ehi)))
+                }
+                (Some(te), None) => infer_expr_int_interval(then_br, &te, model_ret_intervals, pw),
+                (None, Some(ee)) => infer_expr_int_interval(else_br, &ee, model_ret_intervals, pw),
+                (None, None) => None,
+            }
+        }
+        FormalExpr::Cast { ty, .. } => int_width_from_type_name(ty).and_then(|w| w.bounds(pw)),
+        FormalExpr::Call { callee, .. } => {
+            lookup_by_name_or_short(model_ret_intervals, callee).cloned()
+        }
+        _ => None,
+    }
+}
+
+fn formal_mk_and(a: FormalExpr, b: FormalExpr) -> FormalExpr {
+    if a == FormalExpr::Bool(true) {
+        return b;
+    }
+    if b == FormalExpr::Bool(true) {
+        return a;
+    }
+    FormalExpr::Binary {
+        op: FormalBinOp::And,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    }
+}
+
+fn formal_mk_implies(a: FormalExpr, b: FormalExpr) -> FormalExpr {
+    if b == FormalExpr::Bool(true) {
+        return FormalExpr::Bool(true);
+    }
+    if a == FormalExpr::Bool(true) {
+        return b;
+    }
+    FormalExpr::Binary {
+        op: FormalBinOp::Implies,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+    }
+}
+
+/// Extracts pre-unfolding `#model` call-site parameter-range domain obligations as a [`FormalExpr`],
+/// respecting short-circuit connectives (`&&`, `||`, `==>`, `if-then-else`) and universal domain
+/// closure over quantifiers (`forall`/`exists`), while skipping constraints already proved by
+/// sound exact [`FormalInt`] interval analysis.
+fn extract_model_call_domain_formal(
+    expr: &FormalExpr,
+    models: &BTreeMap<String, &ModelFnDecl>,
+    var_intervals: &BTreeMap<String, IntInterval>,
+    model_ret_intervals: &BTreeMap<String, IntInterval>,
+    pw: u32,
+) -> FormalExpr {
+    match expr {
+        FormalExpr::Bool(_)
+        | FormalExpr::Int(_)
+        | FormalExpr::Str(_)
+        | FormalExpr::Ident(_)
+        | FormalExpr::EmptySeq => FormalExpr::Bool(true),
+        FormalExpr::ListLit(xs) => xs.iter().fold(FormalExpr::Bool(true), |acc, x| {
+            formal_mk_and(
+                acc,
+                extract_model_call_domain_formal(x, models, var_intervals, model_ret_intervals, pw),
+            )
+        }),
+        FormalExpr::Unary { expr: inner, .. }
+        | FormalExpr::Cast { expr: inner, .. }
+        | FormalExpr::Field { base: inner, .. }
+        | FormalExpr::Deref(inner)
+        | FormalExpr::Old(inner)
+        | FormalExpr::Final(inner)
+        | FormalExpr::Contribution(inner)
+        | FormalExpr::Lambda { body: inner, .. } => {
+            extract_model_call_domain_formal(inner, models, var_intervals, model_ret_intervals, pw)
+        }
+        FormalExpr::Binary { op, lhs, rhs } => match op {
+            FormalBinOp::And | FormalBinOp::Implies => {
+                let da = extract_model_call_domain_formal(
+                    lhs,
+                    models,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                );
+                let db = match tighten_intervals_by_cond(
+                    lhs,
+                    true,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                ) {
+                    Some(t_env) => extract_model_call_domain_formal(
+                        rhs,
+                        models,
+                        &t_env,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                    None => FormalExpr::Bool(true),
+                };
+                formal_mk_and(da, formal_mk_implies((**lhs).clone(), db))
+            }
+            FormalBinOp::Or => {
+                let da = extract_model_call_domain_formal(
+                    lhs,
+                    models,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                );
+                let db = match tighten_intervals_by_cond(
+                    lhs,
+                    false,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                ) {
+                    Some(f_env) => extract_model_call_domain_formal(
+                        rhs,
+                        models,
+                        &f_env,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                    None => FormalExpr::Bool(true),
+                };
+                let not_a = FormalExpr::Unary {
+                    op: FormalUnOp::Not,
+                    expr: lhs.clone(),
+                };
+                formal_mk_and(da, formal_mk_implies(not_a, db))
+            }
+            _ => formal_mk_and(
+                extract_model_call_domain_formal(
+                    lhs,
+                    models,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                ),
+                extract_model_call_domain_formal(
+                    rhs,
+                    models,
+                    var_intervals,
+                    model_ret_intervals,
+                    pw,
+                ),
+            ),
+        },
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let dc = extract_model_call_domain_formal(
+                cond,
+                models,
+                var_intervals,
+                model_ret_intervals,
+                pw,
+            );
+            let dt =
+                match tighten_intervals_by_cond(cond, true, var_intervals, model_ret_intervals, pw)
+                {
+                    Some(te) => extract_model_call_domain_formal(
+                        then_br,
+                        models,
+                        &te,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                    None => FormalExpr::Bool(true),
+                };
+            let df = match tighten_intervals_by_cond(
+                cond,
+                false,
+                var_intervals,
+                model_ret_intervals,
+                pw,
+            ) {
+                Some(ee) => {
+                    extract_model_call_domain_formal(else_br, models, &ee, model_ret_intervals, pw)
+                }
+                None => FormalExpr::Bool(true),
+            };
+            let not_c = FormalExpr::Unary {
+                op: FormalUnOp::Not,
+                expr: cond.clone(),
+            };
+            formal_mk_and(
+                dc,
+                formal_mk_and(
+                    formal_mk_implies((**cond).clone(), dt),
+                    formal_mk_implies(not_c, df),
+                ),
+            )
+        }
+        FormalExpr::Call { callee, args } => {
+            let mut acc = args.iter().fold(FormalExpr::Bool(true), |a, arg| {
+                formal_mk_and(
+                    a,
+                    extract_model_call_domain_formal(
+                        arg,
+                        models,
+                        var_intervals,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                )
+            });
+            if let Some(md) = lookup_by_name_or_short(models, callee) {
+                if md.params.len() != args.len() {
+                    return FormalExpr::Bool(false);
+                }
+                for ((_pname, pty), arg) in md.params.iter().zip(args.iter()) {
+                    if let Some(w) = int_width_from_type_name(pty)
+                        && let Some((lo, hi)) = w.bounds(pw)
+                    {
+                        let statically_in_range =
+                            infer_expr_int_interval(arg, var_intervals, model_ret_intervals, pw)
+                                .is_some_and(|(alo, ahi)| alo >= lo && ahi <= hi);
+                        if !statically_in_range {
+                            let ge_lo = FormalExpr::Binary {
+                                op: FormalBinOp::Le,
+                                lhs: Box::new(FormalExpr::Int(lo)),
+                                rhs: Box::new(arg.clone()),
+                            };
+                            let le_hi = FormalExpr::Binary {
+                                op: FormalBinOp::Le,
+                                lhs: Box::new(arg.clone()),
+                                rhs: Box::new(FormalExpr::Int(hi)),
+                            };
+                            acc = formal_mk_and(acc, formal_mk_and(ge_lo, le_hi));
+                        }
+                    }
+                }
+            }
+            acc
+        }
+        FormalExpr::MethodCall { receiver, args, .. } => {
+            let mut acc = extract_model_call_domain_formal(
+                receiver,
+                models,
+                var_intervals,
+                model_ret_intervals,
+                pw,
+            );
+            for arg in args {
+                acc = formal_mk_and(
+                    acc,
+                    extract_model_call_domain_formal(
+                        arg,
+                        models,
+                        var_intervals,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                );
+            }
+            acc
+        }
+        FormalExpr::Index { base, index } => formal_mk_and(
+            extract_model_call_domain_formal(base, models, var_intervals, model_ret_intervals, pw),
+            extract_model_call_domain_formal(index, models, var_intervals, model_ret_intervals, pw),
+        ),
+        FormalExpr::Slice { base, start, end } => {
+            let mut acc = extract_model_call_domain_formal(
+                base,
+                models,
+                var_intervals,
+                model_ret_intervals,
+                pw,
+            );
+            if let Some(s) = start {
+                acc = formal_mk_and(
+                    acc,
+                    extract_model_call_domain_formal(
+                        s,
+                        models,
+                        var_intervals,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                );
+            }
+            if let Some(en) = end {
+                acc = formal_mk_and(
+                    acc,
+                    extract_model_call_domain_formal(
+                        en,
+                        models,
+                        var_intervals,
+                        model_ret_intervals,
+                        pw,
+                    ),
+                );
+            }
+            acc
+        }
+        FormalExpr::Quant { var, ty, body, .. } => {
+            let mut inner_intervals = var_intervals.clone();
+            if let Some(w) = int_width_from_type_name(ty)
+                && let Some(bounds) = w.bounds(pw)
+            {
+                inner_intervals.insert(var.clone(), bounds);
+            } else {
+                inner_intervals.remove(var);
+            }
+            let d_body = extract_model_call_domain_formal(
+                body,
+                models,
+                &inner_intervals,
+                model_ret_intervals,
+                pw,
+            );
+            if d_body == FormalExpr::Bool(true) {
+                FormalExpr::Bool(true)
+            } else {
+                FormalExpr::Quant {
+                    kind: FormalQuant::Forall,
+                    var: var.clone(),
+                    ty: ty.clone(),
+                    body: Box::new(d_body),
+                }
+            }
+        }
+    }
+}
+
+fn expr_has_any_call(e: &FormalExpr) -> bool {
+    match e {
+        FormalExpr::Call { .. } | FormalExpr::MethodCall { .. } => true,
+        FormalExpr::Binary { lhs, rhs, .. }
+        | FormalExpr::Index {
+            base: lhs,
+            index: rhs,
+        } => expr_has_any_call(lhs) || expr_has_any_call(rhs),
+        FormalExpr::Unary { expr, .. }
+        | FormalExpr::Field { base: expr, .. }
+        | FormalExpr::Deref(expr)
+        | FormalExpr::Cast { expr, .. }
+        | FormalExpr::Old(expr)
+        | FormalExpr::Final(expr)
+        | FormalExpr::Contribution(expr)
+        | FormalExpr::Lambda { body: expr, .. }
+        | FormalExpr::Quant { body: expr, .. } => expr_has_any_call(expr),
+        FormalExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => expr_has_any_call(cond) || expr_has_any_call(then_br) || expr_has_any_call(else_br),
+        FormalExpr::ListLit(xs) => xs.iter().any(expr_has_any_call),
+        FormalExpr::Slice { base, start, end } => {
+            expr_has_any_call(base)
+                || start.as_deref().is_some_and(expr_has_any_call)
+                || end.as_deref().is_some_and(expr_has_any_call)
         }
         FormalExpr::Bool(_)
         | FormalExpr::Int(_)
@@ -3023,6 +3768,12 @@ fn build_lemma_smt_vc_typed(
         bound_params.insert(p.clone(), (sym, logic_ty));
     }
 
+    // Extract pre-unfolding `#model` call-site parameter-range obligations BEFORE unfolding!
+    let param_intervals = param_intervals_from_list(params, pw);
+    let model_ret_intervals = model_ret_intervals_from_map(models, pw);
+    let raw_call_dom =
+        extract_model_call_domain_formal(goal, models, &param_intervals, &model_ret_intervals, pw);
+
     // Unfold verified models and Ackermannize any residual verified recursive model calls.
     let mut ack = ResidualModelAckermann {
         models,
@@ -3037,6 +3788,12 @@ fn build_lemma_smt_vc_typed(
             ack.rewrite(&u)
         })
         .collect();
+    let unfolded_call_dom = if raw_call_dom == FormalExpr::Bool(true) {
+        None
+    } else {
+        let u = unfold_smt_models(&raw_call_dom, models, verified_recursive);
+        Some(ack.rewrite(&u))
+    };
     let unfolded_goal_raw = unfold_smt_models(goal, models, verified_recursive);
     let unfolded_goal = ack.rewrite(&unfolded_goal_raw);
     let cong_axioms = ack.congruence_axioms();
@@ -3086,7 +3843,11 @@ fn build_lemma_smt_vc_typed(
     for (mname, (mparams, mdom)) in model_domains {
         dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
     }
-    let goal_dom = domain_of_definition(&goal_logic, &dom_env);
+    let mut goal_dom = domain_of_definition(&goal_logic, &dom_env);
+    if let Some(cdom) = &unfolded_call_dom {
+        let cdom_logic = lower_in_lemma(cdom)?;
+        goal_dom = conjoin_domain(cdom_logic, goal_dom);
+    }
     let concl = goal_logic.emit_smt_for_width(pw);
 
     let mut hyps = range_hyps;
@@ -3388,7 +4149,7 @@ fn try_prove_constructive_exists(
                     }),
                 });
             }
-            return Err(KernelViolation::K8ProofStepFailed {
+            return Err(KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason: "pre-simplification domain of definition `∀ x: T, D(body)` failed for existential goal (witness cannot hide undefinedness on another input)".to_owned(),
             });
@@ -3513,10 +4274,10 @@ fn discharge_lemma_smt_goal(
                     }),
                 });
             }
-            return Err(KernelViolation::K8ProofStepFailed {
+            return Err(KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason: dres.error.unwrap_or_else(|| {
-                    "pre-simplification domain of definition D(e) failed (undefined operation such as div/mod by zero or out-of-bounds index)".to_owned()
+                    "pre-simplification domain of definition D(e) failed (undefined operation such as div/mod by zero, out-of-bounds index, or out-of-range `#model` argument)".to_owned()
                 }),
             });
         }
@@ -3609,6 +4370,8 @@ fn verify_requires_domains(
         }
         bound_params.insert(p.clone(), (sym, logic_ty));
     }
+    let param_intervals = param_intervals_from_list(params, pw);
+    let model_ret_intervals = model_ret_intervals_from_map(models, pw);
     let empty_env = crate::verify::SymEnv {
         pointer_width: pw,
         ..crate::verify::SymEnv::default()
@@ -3616,7 +4379,15 @@ fn verify_requires_domains(
     let empty_extra = BTreeMap::new();
     let mut qvar_counter = 0usize;
     let mut lowered_reqs = Vec::with_capacity(requires.len());
+    let mut req_call_doms: Vec<Option<LogicExpr>> = Vec::with_capacity(requires.len());
     for req in requires {
+        let raw_call_dom = extract_model_call_domain_formal(
+            req,
+            models,
+            &param_intervals,
+            &model_ret_intervals,
+            pw,
+        );
         let unfolded = unfold_smt_models(req, models, kstate.verified_recursive_models);
         let mut ctx = crate::expr::FormalEvalCtx {
             cur: &empty_env,
@@ -3639,13 +4410,43 @@ fn verify_requires_domains(
                 })?;
         qvar_counter = ctx.qvar_counter;
         lowered_reqs.push(logic);
+        if raw_call_dom == FormalExpr::Bool(true) {
+            req_call_doms.push(None);
+        } else {
+            let unfolded_cd =
+                unfold_smt_models(&raw_call_dom, models, kstate.verified_recursive_models);
+            let mut cd_ctx = crate::expr::FormalEvalCtx {
+                cur: &empty_env,
+                entry: &empty_env,
+                func: None,
+                ir: kstate.ir,
+                extra: &empty_extra,
+                contrib_deltas: None,
+                declared: &mut env.declared,
+                bound_vars: bound_params.clone(),
+                qvar_counter,
+                allow_standalone_idents: false,
+                allow_uninterpreted_calls: true,
+            };
+            let cd_logic = cd_ctx.lower_to_logic(&unfolded_cd).map_err(|err| {
+                KernelViolation::K8ProofStepFailed {
+                    lemma: lemma_name.to_owned(),
+                    reason: format!("invalid `requires` call-site domain: {}", err.into_string()),
+                }
+            })?;
+            qvar_counter = cd_ctx.qvar_counter;
+            req_call_doms.push(Some(cd_logic));
+        }
     }
     let mut dom_env = DomainEnv::with_pointer_width(pw);
     for (mname, (mparams, mdom)) in kstate.model_domains {
         dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
     }
     let obligations = requires_domain_obligations(&lowered_reqs, &dom_env);
-    for (idx, (prior, dom)) in obligations.into_iter().enumerate() {
+    for (idx, (prior, mut dom)) in obligations.into_iter().enumerate() {
+        if let Some(cd) = req_call_doms.get(idx).and_then(|o| o.clone()) {
+            dom = conjoin_domain(cd, dom);
+        }
         if is_trivially_true(&dom) {
             continue;
         }
@@ -3680,7 +4481,7 @@ fn verify_requires_domains(
         };
         let res = check_vc(&vc, kstate.solver, kstate.strict);
         if !res.is_proved(kstate.strict) {
-            return Err(KernelViolation::K8ProofStepFailed {
+            return Err(KernelViolation::K2DomainViolation {
                 lemma: lemma_name.to_owned(),
                 reason: format!(
                     "left-to-right domain of definition `D(requires[{idx}])` failed for `{lemma_name}`"
@@ -4290,41 +5091,158 @@ fn check_refl_sound(
         }
     }
 
-    // 4. Pre-simplification Domain of Definition `D(orig_goal)` MUST hold (Item 02)!
+    // 4. Pre-simplification Domain of Definition `D(orig_goal)` MUST hold (Item 02 & P0-3)!
     if formal_has_partial_ops_or_model_domain(orig_goal, kstate.model_domains)
         || formal_has_partial_ops_or_model_domain(norm_goal, kstate.model_domains)
     {
-        let built = build_lemma_smt_vc_typed(
-            lemma_name,
-            params,
-            kstate.generics,
-            local_hyps,
+        let pw = normalize_pointer_width(kstate.pointer_width);
+        let mut var_intervals: BTreeMap<String, IntInterval> = BTreeMap::new();
+        for (vname, vty) in &var_tys {
+            if let LogicTy::Int(w) = vty
+                && w.is_machine()
+                && let Some(bounds) = w.bounds(pw)
+            {
+                var_intervals.insert(vname.clone(), bounds);
+            }
+        }
+        let model_ret_intervals = model_ret_intervals_from_map(models, pw);
+        let raw_call_dom = extract_model_call_domain_formal(
             orig_goal,
             models,
-            kstate.verified_recursive_models,
-            kstate.model_domains,
-            kstate.ir,
-            kstate.pointer_width,
-            false,
-        )
-        .map_err(|reason| KernelViolation::K8ProofStepFailed {
-            lemma: lemma_name.to_owned(),
-            reason: format!(
-                "`refl` rejected: cannot verify pre-simplification domain D(e): {reason}"
-            ),
-        })?;
-        if let Some(dom_vc) = &built.domain_vc {
-            let res = check_vc(dom_vc, kstate.solver, kstate.strict);
-            if !res.is_proved(kstate.strict) {
-                return Err(KernelViolation::K8ProofStepFailed {
-                    lemma: lemma_name.to_owned(),
-                    reason: "`refl` rejected: pre-simplification domain of definition D(lhs) ∧ D(rhs) failed (e.g., div/mod by zero or out-of-bounds index)".to_owned(),
-                });
+            &var_intervals,
+            &model_ret_intervals,
+            pw,
+        );
+        let has_partial_ops =
+            formal_has_partial_ops_only(orig_goal) || formal_has_partial_ops_only(norm_goal);
+
+        if raw_call_dom != FormalExpr::Bool(true) || has_partial_ops {
+            let mut env = crate::verify::SymEnv {
+                pointer_width: pw,
+                ..crate::verify::SymEnv::default()
+            };
+            let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+            let mut range_hyps: Vec<String> = Vec::new();
+            let mut uses_seq = false;
+            let mut uses_fp_or_bv = false;
+            for (vname, vty) in &var_tys {
+                if matches!(vty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+                    uses_seq = true;
+                }
+                if matches!(vty, LogicTy::Float(_)) {
+                    uses_fp_or_bv = true;
+                }
+                let sym = env.alloc_sym(vty.smt_sort(), vname.clone());
+                if let Some(guard) = vty.range_guard_for_width(&sym, pw) {
+                    range_hyps.push(guard);
+                }
+                bound_params.insert(vname.clone(), (sym, vty.clone()));
             }
-            if res.alethe_report.is_some() {
-                kstate.used_smt_alethe = true;
-            } else {
-                kstate.used_smt_trusted = true;
+            let empty_env = crate::verify::SymEnv {
+                pointer_width: pw,
+                ..crate::verify::SymEnv::default()
+            };
+            let empty_extra = BTreeMap::new();
+            let mut qvar_counter = 0usize;
+            let mut lower_dom_expr = |e: &FormalExpr| -> Result<LogicExpr, String> {
+                let mut ctx = crate::expr::FormalEvalCtx {
+                    cur: &empty_env,
+                    entry: &empty_env,
+                    func: None,
+                    ir: kstate.ir,
+                    extra: &empty_extra,
+                    contrib_deltas: None,
+                    declared: &mut env.declared,
+                    bound_vars: bound_params.clone(),
+                    qvar_counter,
+                    allow_standalone_idents: false,
+                    // Safe: name binding & strict types were ALREADY checked in Step 2 above.
+                    allow_uninterpreted_calls: true,
+                };
+                let logic = ctx.lower_to_logic(e).map_err(|err| err.into_string())?;
+                qvar_counter = ctx.qvar_counter;
+                Ok(logic)
+            };
+
+            let mut goal_dom = LogicExpr::Bool(true);
+            if raw_call_dom != FormalExpr::Bool(true) {
+                let unfolded_cd =
+                    unfold_smt_models(&raw_call_dom, models, kstate.verified_recursive_models);
+                let cd_logic = lower_dom_expr(&unfolded_cd).map_err(|reason| {
+                    KernelViolation::K2DomainViolation {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`refl` rejected: cannot verify model call-site domain D(e): {reason}"
+                        ),
+                    }
+                })?;
+                goal_dom = conjoin_domain(goal_dom, cd_logic);
+            }
+            if has_partial_ops {
+                let unfolded_orig =
+                    unfold_smt_models(orig_goal, models, kstate.verified_recursive_models);
+                let orig_logic = lower_dom_expr(&unfolded_orig).map_err(|reason| {
+                    KernelViolation::K2DomainViolation {
+                        lemma: lemma_name.to_owned(),
+                        reason: format!(
+                            "`refl` rejected: cannot verify pre-simplification domain D(e): {reason}"
+                        ),
+                    }
+                })?;
+                let mut dom_env = DomainEnv::with_pointer_width(pw);
+                for (mname, (mparams, mdom)) in kstate.model_domains {
+                    dom_env.register_callee_domain(mname.clone(), mparams.clone(), mdom.clone());
+                }
+                goal_dom = conjoin_domain(goal_dom, domain_of_definition(&orig_logic, &dom_env));
+            }
+
+            if !is_trivially_true(&goal_dom) {
+                let mut hyps = range_hyps;
+                for h in local_hyps {
+                    let uh = unfold_smt_models(h, models, kstate.verified_recursive_models);
+                    if let Ok(hl) = lower_dom_expr(&uh) {
+                        hyps.push(hl.emit_smt_for_width(pw));
+                    }
+                }
+                let dom_smt = goal_dom.emit_smt_for_width(pw);
+                let logic = if dom_smt.contains("(forall ")
+                    || dom_smt.contains("(exists ")
+                    || dom_smt.contains("fp.")
+                    || uses_fp_or_bv
+                    || hyps
+                        .iter()
+                        .any(|h| h.contains("(forall ") || h.contains("fp."))
+                {
+                    "ALL"
+                } else if dom_smt.contains("seq.")
+                    || uses_seq
+                    || hyps.iter().any(|h| h.contains("seq."))
+                    || env.declared.values().any(|s| s.contains("Seq"))
+                {
+                    "QF_SLIA"
+                } else {
+                    "QF_LIA"
+                };
+                let dom_vc = SmtVc {
+                    name: format!("{lemma_name}::refl::domain"),
+                    logic: logic.to_owned(),
+                    declarations: env.declarations(),
+                    hypotheses: hyps,
+                    conclusion: dom_smt,
+                    allow_vacuous: false,
+                };
+                let res = check_vc(&dom_vc, kstate.solver, kstate.strict);
+                if !res.is_proved(kstate.strict) {
+                    return Err(KernelViolation::K2DomainViolation {
+                        lemma: lemma_name.to_owned(),
+                        reason: "`refl` rejected: pre-simplification domain of definition D(lhs) ∧ D(rhs) failed (e.g., div/mod by zero, out-of-bounds index, or out-of-range `#model` argument)".to_owned(),
+                    });
+                }
+                if res.alethe_report.is_some() {
+                    kstate.used_smt_alethe = true;
+                } else {
+                    kstate.used_smt_trusted = true;
+                }
             }
         }
     }
@@ -5130,7 +6048,11 @@ fn normalize_once_with_wf(
                 let should_unfold = if verified_recursive_models.contains(callee) {
                     all_concrete
                 } else {
-                    first_is_seq_ctor || all_concrete
+                    first_is_seq_ctor
+                        || all_concrete
+                        || (ind_ctx.is_none()
+                            && bool_assumptions.is_empty()
+                            && !expr_has_lambda(body))
                 };
                 if should_unfold {
                     let mut env = BTreeMap::new();
@@ -6364,25 +7286,123 @@ fn check_model_lambda_domains(
     }
 }
 
+/// Checks via SMT that a non-lambda, call-free `#model` body provably stays within its
+/// declared finite machine integer return type `[ret_lo, ret_hi]` under parameter range bounds.
+#[allow(clippy::too_many_arguments)]
+fn check_expr_return_range_under_vars(
+    tag: &str,
+    ordered_vars: &[(String, LogicTy)],
+    body: &FormalExpr,
+    ret_lo: &FormalInt,
+    ret_hi: &FormalInt,
+    ir_mod: Option<&IrModule>,
+    solver: SmtSolver,
+    strict: bool,
+    pw: u32,
+) -> Result<(), String> {
+    let pw = normalize_pointer_width(pw);
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut range_hyps: Vec<String> = Vec::new();
+    for (pname, logic_ty) in ordered_vars {
+        let sym = env.alloc_sym(logic_ty.smt_sort(), pname.clone());
+        if let Some(guard) = logic_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        bound_params.insert(pname.clone(), (sym, logic_ty.clone()));
+    }
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut ctx = crate::expr::FormalEvalCtx {
+        cur: &empty_env,
+        entry: &empty_env,
+        func: None,
+        ir: ir_mod,
+        extra: &empty_extra,
+        contrib_deltas: None,
+        declared: &mut env.declared,
+        bound_vars: bound_params,
+        qvar_counter: 0,
+        allow_standalone_idents: false,
+        allow_uninterpreted_calls: false,
+    };
+    let body_logic = ctx.lower_to_logic(body).map_err(|err| {
+        format!(
+            "failed lowering `#model` body for return-range check: {}",
+            err.into_string()
+        )
+    })?;
+    let body_smt = body_logic.emit_smt_for_width(pw);
+    let concl = format!(
+        "(and (<= {} {body_smt}) (<= {body_smt} {}))",
+        ret_lo.to_smt_str(),
+        ret_hi.to_smt_str()
+    );
+    let logic = if concl.contains("(forall ")
+        || concl.contains("(exists ")
+        || concl.contains("fp.")
+        || range_hyps
+            .iter()
+            .any(|h| h.contains("(forall ") || h.contains("fp."))
+    {
+        "ALL"
+    } else if concl.contains("seq.") || env.declared.values().any(|s| s.contains("Seq")) {
+        "QF_SLIA"
+    } else {
+        "QF_LIA"
+    };
+    let vc = SmtVc {
+        name: format!("{tag}::return_range"),
+        logic: logic.to_owned(),
+        declarations: env.declarations(),
+        hypotheses: range_hyps,
+        conclusion: concl,
+        allow_vacuous: false,
+    };
+    let res = check_vc(&vc, solver, strict);
+    if !res.is_proved(strict) {
+        return Err(format!(
+            "`#model` body can exceed declared return integer range [{ret_lo}, {ret_hi}]"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a single `#model` declaration's parameter types, return type, body name binding,
-/// strict type checking, return-type matching, and pre-simplification `D(body)` totality BEFORE
-/// ANY unfolding, `refl`, induction, rewriting, or Lean 4 export!
+/// strict type checking, return-type matching, declared return-type integer range, and
+/// pre-simplification `D(body)` totality BEFORE ANY unfolding, `refl`, induction, rewriting,
+/// or Lean 4 export!
 #[allow(clippy::too_many_arguments)]
 fn validate_single_model_body(
     md: &ModelFnDecl,
     self_ty: Option<&str>,
     all_models: &BTreeMap<String, &ModelFnDecl>,
     model_domains: &BTreeMap<String, (Vec<String>, LogicExpr)>,
+    model_ret_intervals: &BTreeMap<String, IntInterval>,
     ir_mod: Option<&IrModule>,
     solver: SmtSolver,
     strict: bool,
     pw: u32,
 ) -> Result<Option<(Vec<String>, LogicExpr)>, String> {
+    let pw = normalize_pointer_width(pw);
     let mut ordered_vars: Vec<(String, LogicTy)> = Vec::with_capacity(md.params.len());
     let mut param_tys: BTreeMap<String, LogicTy> = BTreeMap::new();
+    let mut param_intervals: BTreeMap<String, IntInterval> = BTreeMap::new();
     for (pname, pty) in &md.params {
         let lty = resolve_model_ty(pty, &md.generics, self_ty, ir_mod)
             .map_err(|err| format!("invalid parameter type `{pty}` on `{pname}`: {err}"))?;
+        if let LogicTy::Int(w) = lty
+            && w.is_machine()
+            && let Some(bounds) = w.bounds(pw)
+        {
+            param_intervals.insert(pname.clone(), bounds);
+        }
         ordered_vars.push((pname.clone(), lty.clone()));
         param_tys.insert(pname.clone(), lty);
     }
@@ -6396,23 +7416,74 @@ fn validate_single_model_body(
         None => None,
     };
 
+    let param_names: Vec<String> = md.params.iter().map(|(n, _)| n.clone()).collect();
+    let default_param_dom = param_range_domain(&md.params, pw);
+
     let Some(body) = &md.body else {
-        return Ok(None);
+        return Ok(if is_trivially_true(&default_param_dom) {
+            None
+        } else {
+            Some((param_names, default_param_dom))
+        });
     };
 
     // 1. Strict name-binding & expression type check (NO undeclared calls, NO field access on primitives!).
     let body_ty = infer_kernel_expr_ty(body, &param_tys, all_models, &md.generics, ir_mod)?;
 
     // 2. Declared return type MUST match inferred body type!
-    if let Some((rty_str, exp_ty)) = expected_ret
-        && !logic_tys_compatible(&body_ty, &exp_ty)
+    if let Some((rty_str, exp_ty)) = &expected_ret
+        && !logic_tys_compatible(&body_ty, exp_ty)
     {
         return Err(format!(
             "return type mismatch: body has type `{body_ty:?}`, declared return type is `{rty_str}` (`{exp_ty:?}`)"
         ));
     }
 
-    // 3. Pre-simplification Domain of Definition `D(body)` MUST hold for ALL inputs in parameter domain!
+    // 2b. Return-type integer range verification (P0-3): when `return_ty` is a finite machine
+    //     integer (`u8`..`i64`, `usize`, `isize`), `body` MUST provably stay in `[lo(R), hi(R)]`
+    //     for ALL inputs in parameter ranges!
+    if let Some((rty_str, LogicTy::Int(ret_w))) = &expected_ret
+        && ret_w.is_machine()
+        && let Some((ret_lo, ret_hi)) = ret_w.bounds(pw)
+    {
+        let inferred = infer_expr_int_interval(body, &param_intervals, model_ret_intervals, pw);
+        let interval_proved = matches!(
+            &inferred,
+            Some((lo, hi)) if lo >= &ret_lo && hi <= &ret_hi
+        );
+        if !interval_proved {
+            let definitely_outside = matches!(
+                &inferred,
+                Some((lo, hi)) if lo > &ret_hi || hi < &ret_lo
+            );
+            if definitely_outside {
+                let (lo, hi) = inferred.expect("checked Some");
+                return Err(format!(
+                    "model body value interval [{lo}, {hi}] is outside declared return type `{rty_str}` range [{ret_lo}, {ret_hi}]"
+                ));
+            }
+            if !expr_has_lambda(body) && !expr_has_any_call(body) {
+                check_expr_return_range_under_vars(
+                    &md.name,
+                    &ordered_vars,
+                    body,
+                    &ret_lo,
+                    &ret_hi,
+                    ir_mod,
+                    solver,
+                    strict,
+                    pw,
+                )?;
+            } else {
+                return Err(format!(
+                    "cannot prove `#model` body stays within declared return type `{rty_str}` range [{ret_lo}, {ret_hi}] (inferred interval: {inferred:?})"
+                ));
+            }
+        }
+    }
+
+    // 3. Pre-simplification Domain of Definition `D(body)` MUST hold for ALL inputs in parameter domain,
+    //    AND register BOTH parameter integer-range constraints AND `D(body)` in `model_domains`!
     if expr_has_lambda(body) {
         check_model_lambda_domains(
             &md.name,
@@ -6427,9 +7498,13 @@ fn validate_single_model_body(
             strict,
             pw,
         )?;
-        Ok(None)
+        Ok(if is_trivially_true(&default_param_dom) {
+            None
+        } else {
+            Some((param_names, default_param_dom))
+        })
     } else {
-        check_expr_pre_simp_domain_under_vars(
+        match check_expr_pre_simp_domain_under_vars(
             &md.name,
             &ordered_vars,
             body,
@@ -6438,14 +7513,34 @@ fn validate_single_model_body(
             solver,
             strict,
             pw,
-        )
+        )? {
+            Some((param_syms, d_body)) => {
+                let sym_params: Vec<(String, String)> = param_syms
+                    .iter()
+                    .zip(md.params.iter())
+                    .map(|(sym, (_, pty))| (sym.clone(), pty.clone()))
+                    .collect();
+                let pdom = param_range_domain(&sym_params, pw);
+                let full_dom = conjoin_domain(pdom, d_body);
+                Ok(if is_trivially_true(&full_dom) {
+                    None
+                } else {
+                    Some((param_syms, full_dom))
+                })
+            }
+            None => Ok(if is_trivially_true(&default_param_dom) {
+                None
+            } else {
+                Some((param_names, default_param_dom))
+            }),
+        }
     }
 }
 
 /// Public F4 `#model` legality checker (body binding, typing, return-type matching,
-/// pre-simplification `D(body)` totality, AND recursive well-foundedness) for callers
-/// (such as Lean 4 export and proof kernel) before any model equation is registered,
-/// unfolded, or exported.
+/// declared return-type integer range, pre-simplification `D(body)` totality, AND recursive
+/// well-foundedness) for callers (such as Lean 4 export and proof kernel) before any model
+/// equation is registered, unfolded, or exported.
 pub fn check_model_recursion_legality(
     spec: &SpecModule,
     ir_mod: Option<&IrModule>,
@@ -6472,6 +7567,204 @@ pub(crate) fn validate_standalone_models_for_lean(
     check_model_recursion_legality(&standalone_spec, None, SmtSolver::Z3, false, pw)
 }
 
+/// Pre-checks pre-simplification Domain of Definition `D(statement)` (including `#model`
+/// parameter-range constraints via [`domain_env_for_models`]) BEFORE admitting or exporting
+/// a Lean 4 theorem. Rejects any statement with an unproved model-argument range or partial-op
+/// domain violation (e.g., `foo(256) == 256` where `foo(x: u8)`, or `x / 0 == x / 0`).
+pub(crate) fn check_formal_statement_domain_for_lean(
+    tag: &str,
+    params: &[(String, String)],
+    requires: &[FormalExpr],
+    exprs: &[FormalExpr],
+    models: &[ModelFnDecl],
+    pw: u32,
+) -> Result<(), String> {
+    let pw = normalize_pointer_width(pw);
+    let model_map: BTreeMap<String, &ModelFnDecl> =
+        models.iter().map(|m| (m.name.clone(), m)).collect();
+    let param_intervals = param_intervals_from_list(params, pw);
+    let model_ret_intervals = model_ret_intervals_from_map(&model_map, pw);
+    let dom_env = domain_env_for_models(models, pw);
+    let empty_recursive: BTreeSet<String> = BTreeSet::new();
+
+    // Fast path: if no expression has unproved model-call ranges or partial ops, accept immediately!
+    let mut needs_check = false;
+    let mut req_call_doms: Vec<FormalExpr> = Vec::with_capacity(requires.len());
+    for r in requires {
+        let cd = extract_model_call_domain_formal(
+            r,
+            &model_map,
+            &param_intervals,
+            &model_ret_intervals,
+            pw,
+        );
+        if cd != FormalExpr::Bool(true) || formal_has_partial_ops_only(r) {
+            needs_check = true;
+        }
+        req_call_doms.push(cd);
+    }
+    let mut expr_call_doms: Vec<FormalExpr> = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        let cd = extract_model_call_domain_formal(
+            e,
+            &model_map,
+            &param_intervals,
+            &model_ret_intervals,
+            pw,
+        );
+        if cd != FormalExpr::Bool(true) || formal_has_partial_ops_only(e) {
+            needs_check = true;
+        }
+        expr_call_doms.push(cd);
+    }
+    if !needs_check {
+        return Ok(());
+    }
+
+    let mut env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let mut bound_params: BTreeMap<String, (String, LogicTy)> = BTreeMap::new();
+    let mut range_hyps: Vec<String> = Vec::new();
+    let mut uses_seq = false;
+    let mut uses_fp_or_bv = false;
+    for (p, ty) in params {
+        let logic_ty = resolve_formal_ty(ty, None).unwrap_or(LogicTy::Int(IntWidth::MathInt));
+        if matches!(logic_ty, LogicTy::Seq(_) | LogicTy::Array { .. }) {
+            uses_seq = true;
+        }
+        if matches!(logic_ty, LogicTy::Float(_)) {
+            uses_fp_or_bv = true;
+        }
+        let sym = env.alloc_sym(logic_ty.smt_sort(), p.clone());
+        if let Some(guard) = logic_ty.range_guard_for_width(&sym, pw) {
+            range_hyps.push(guard);
+        }
+        bound_params.insert(p.clone(), (sym, logic_ty));
+    }
+
+    let empty_env = crate::verify::SymEnv {
+        pointer_width: pw,
+        ..crate::verify::SymEnv::default()
+    };
+    let empty_extra = BTreeMap::new();
+    let mut qvar_counter = 0usize;
+    let lower_expr = |e: &FormalExpr,
+                      env: &mut crate::verify::SymEnv,
+                      qvar_counter: &mut usize|
+     -> Result<LogicExpr, String> {
+        let mut ctx = crate::expr::FormalEvalCtx {
+            cur: &empty_env,
+            entry: &empty_env,
+            func: None,
+            ir: None,
+            extra: &empty_extra,
+            contrib_deltas: None,
+            declared: &mut env.declared,
+            bound_vars: bound_params.clone(),
+            qvar_counter: *qvar_counter,
+            allow_standalone_idents: false,
+            allow_uninterpreted_calls: true,
+        };
+        let logic = ctx.lower_to_logic(e).map_err(|err| err.into_string())?;
+        *qvar_counter = ctx.qvar_counter;
+        Ok(logic)
+    };
+
+    let check_dom_vc = |vc_name: String,
+                        hyps: &[String],
+                        dom: &LogicExpr,
+                        decls: Vec<String>,
+                        declared_map: &BTreeMap<String, String>|
+     -> Result<(), String> {
+        if is_trivially_true(dom) {
+            return Ok(());
+        }
+        let dom_smt = dom.emit_smt_for_width(pw);
+        let logic = if dom_smt.contains("(forall ")
+            || dom_smt.contains("(exists ")
+            || dom_smt.contains("fp.")
+            || uses_fp_or_bv
+            || hyps
+                .iter()
+                .any(|h| h.contains("(forall ") || h.contains("fp."))
+        {
+            "ALL"
+        } else if dom_smt.contains("seq.")
+            || uses_seq
+            || hyps.iter().any(|h| h.contains("seq."))
+            || declared_map.values().any(|s| s.contains("Seq"))
+        {
+            "QF_SLIA"
+        } else {
+            "QF_LIA"
+        };
+        let vc = SmtVc {
+            name: vc_name,
+            logic: logic.to_owned(),
+            declarations: decls,
+            hypotheses: hyps.to_vec(),
+            conclusion: dom_smt,
+            allow_vacuous: false,
+        };
+        let res = check_vc(&vc, SmtSolver::Z3, false);
+        if !res.is_proved(false) {
+            return Err(format!(
+                "pre-simplification domain of definition `D(statement)` failed for `{tag}` (out-of-range `#model` argument or undefined operation)"
+            ));
+        }
+        Ok(())
+    };
+
+    let mut cur_hyps = range_hyps;
+    for (idx, (req, cd)) in requires.iter().zip(req_call_doms.iter()).enumerate() {
+        let mut dom = LogicExpr::Bool(true);
+        if *cd != FormalExpr::Bool(true) {
+            let unfolded_cd = unfold_smt_models(cd, &model_map, &empty_recursive);
+            dom = conjoin_domain(dom, lower_expr(&unfolded_cd, &mut env, &mut qvar_counter)?);
+        }
+        if formal_has_partial_ops_only(req) {
+            let unfolded_req = unfold_smt_models(req, &model_map, &empty_recursive);
+            let req_logic = lower_expr(&unfolded_req, &mut env, &mut qvar_counter)?;
+            dom = conjoin_domain(dom, domain_of_definition(&req_logic, &dom_env));
+        }
+        check_dom_vc(
+            format!("{tag}::lean_pre_req_{idx}::domain"),
+            &cur_hyps,
+            &dom,
+            env.declarations(),
+            &env.declared,
+        )?;
+        let unfolded_req = unfold_smt_models(req, &model_map, &empty_recursive);
+        if let Ok(req_logic) = lower_expr(&unfolded_req, &mut env, &mut qvar_counter) {
+            cur_hyps.push(req_logic.emit_smt_for_width(pw));
+        }
+    }
+
+    for (idx, (e, cd)) in exprs.iter().zip(expr_call_doms.iter()).enumerate() {
+        let mut dom = LogicExpr::Bool(true);
+        if *cd != FormalExpr::Bool(true) {
+            let unfolded_cd = unfold_smt_models(cd, &model_map, &empty_recursive);
+            dom = conjoin_domain(dom, lower_expr(&unfolded_cd, &mut env, &mut qvar_counter)?);
+        }
+        if formal_has_partial_ops_only(e) {
+            let unfolded_e = unfold_smt_models(e, &model_map, &empty_recursive);
+            let e_logic = lower_expr(&unfolded_e, &mut env, &mut qvar_counter)?;
+            dom = conjoin_domain(dom, domain_of_definition(&e_logic, &dom_env));
+        }
+        check_dom_vc(
+            format!("{tag}::lean_pre_ens_{idx}::domain"),
+            &cur_hyps,
+            &dom,
+            env.declarations(),
+            &env.declared,
+        )?;
+    }
+
+    Ok(())
+}
+
 type ModelLegalityOutput = (
     BTreeSet<String>,
     BTreeSet<String>,
@@ -6486,6 +7779,7 @@ fn check_model_recursion_legality_full(
     strict: bool,
     pw: u32,
 ) -> ModelLegalityOutput {
+    let pw = normalize_pointer_width(pw);
     let mut all_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
     let mut model_self_tys: BTreeMap<String, String> = BTreeMap::new();
     let mut model_nodes: Vec<String> = Vec::new();
@@ -6530,11 +7824,33 @@ fn check_model_recursion_legality_full(
     let mut verified_recursive_models: BTreeSet<String> = BTreeSet::new();
     let mut model_domains: BTreeMap<String, (Vec<String>, LogicExpr)> = BTreeMap::new();
     let mut safe_models: BTreeMap<String, &ModelFnDecl> = BTreeMap::new();
+    let mut verified_ret_intervals: BTreeMap<String, IntInterval> = BTreeMap::new();
     let mut violations: Vec<KernelViolation> = Vec::new();
 
     for scc in sccs {
-        // Step A: Validate body name-binding, strict typing, return-type matching, and
-        // pre-simplification `D(body)` on EVERY member of the SCC BEFORE unfolding or recursion!
+        // Pre-seed parameter range domains and return-type intervals for current SCC members
+        // (by well-founded induction, recursive self/mutual calls in a valid decreasing SCC
+        // must respect parameter ranges and may assume callees return within their declared `R`).
+        let mut scc_ret_intervals = verified_ret_intervals.clone();
+        for name in &scc {
+            if let Some(md) = all_models.get(name) {
+                let pdom = param_range_domain(&md.params, pw);
+                if !is_trivially_true(&pdom) {
+                    let pnames = md.params.iter().map(|(n, _)| n.clone()).collect();
+                    model_domains.insert(name.clone(), (pnames, pdom));
+                }
+                if let Some(rty) = md.return_ty.as_deref()
+                    && let Some(w) = int_width_from_type_name(rty)
+                    && let Some(bounds) = w.bounds(pw)
+                {
+                    scc_ret_intervals.insert(name.clone(), bounds);
+                }
+            }
+        }
+
+        // Step A: Validate body name-binding, strict typing, return-type matching,
+        // return-type integer range, and pre-simplification `D(body)` on EVERY member
+        // of the SCC BEFORE unfolding or recursion!
         let mut scc_body_failed = false;
         for name in &scc {
             let calls_illegal = call_graph
@@ -6556,6 +7872,7 @@ fn check_model_recursion_legality_full(
                     self_ty,
                     &all_models,
                     &model_domains,
+                    &scc_ret_intervals,
                     ir_mod,
                     solver,
                     strict,
@@ -6582,6 +7899,13 @@ fn check_model_recursion_legality_full(
             if is_cyclic_scc(&scc, &call_graph) {
                 for m in &scc {
                     illegal_models.insert(m.clone());
+                    model_domains.remove(m);
+                }
+            } else {
+                for m in &scc {
+                    if illegal_models.contains(m) {
+                        model_domains.remove(m);
+                    }
                 }
             }
             continue;
@@ -6591,6 +7915,9 @@ fn check_model_recursion_legality_full(
             let name = &scc[0];
             if let Some(md) = all_models.get(name) {
                 safe_models.insert(name.clone(), md);
+                if let Some(bounds) = scc_ret_intervals.get(name).cloned() {
+                    verified_ret_intervals.insert(name.clone(), bounds);
+                }
             }
             continue;
         }
@@ -6613,11 +7940,15 @@ fn check_model_recursion_legality_full(
                     if let Some(md) = all_models.get(m) {
                         safe_models.insert(m.clone(), md);
                     }
+                    if let Some(bounds) = scc_ret_intervals.get(m).cloned() {
+                        verified_ret_intervals.insert(m.clone(), bounds);
+                    }
                 }
             }
             Err(reason) => {
                 for m in &scc {
                     illegal_models.insert(m.clone());
+                    model_domains.remove(m);
                 }
                 violations.push(KernelViolation::K2IllegalRecursiveModel {
                     models: scc,
