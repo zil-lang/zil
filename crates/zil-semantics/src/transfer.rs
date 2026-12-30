@@ -1482,6 +1482,53 @@ impl<'a> Kernel<'a> {
         if let InstructionKind::Assign { dest, value } = kind {
             if let Rvalue::Use(Operand::Move(src)) = value {
                 self.transfer_scope_owners(state, src, dest);
+            } else if let Rvalue::Use(Operand::Copy(src)) = value {
+                let copied_owners: Vec<(Place, zil_ir::body::ScopeIdentity)> = state
+                    .scope_owners
+                    .iter()
+                    .filter(|(p, _)| src.is_prefix_of(p))
+                    .map(|(p, &id)| {
+                        let mut new_projs = dest.projections.clone();
+                        new_projs.extend_from_slice(&p.projections[src.projections.len()..]);
+                        (
+                            Place {
+                                root: dest.root,
+                                projections: new_projs,
+                            },
+                            id,
+                        )
+                    })
+                    .collect();
+                let copied_fields: Vec<(Place, zil_ir::body::ScopeIdentity)> = state
+                    .field_ptr_scopes
+                    .iter()
+                    .filter(|(p, _)| {
+                        src.is_prefix_of(p) && p.projections.len() > src.projections.len()
+                    })
+                    .map(|(p, &id)| {
+                        let mut new_projs = dest.projections.clone();
+                        new_projs.extend_from_slice(&p.projections[src.projections.len()..]);
+                        (
+                            Place {
+                                root: dest.root,
+                                projections: new_projs,
+                            },
+                            id,
+                        )
+                    })
+                    .collect();
+                if copied_owners.is_empty() {
+                    if let Some(id) = pre_assign_ref_owner {
+                        state.scope_owners.insert(dest.clone(), id);
+                    }
+                } else {
+                    for (p, id) in copied_owners {
+                        state.scope_owners.insert(p, id);
+                    }
+                }
+                for (p, id) in copied_fields {
+                    state.field_ptr_scopes.insert(p, id);
+                }
             } else if let Some(id) = pre_agg_scope_owner {
                 // Constructing `struct @S { ..., __scope_arena }`: transfer arena ownership to `dest`.
                 if let Rvalue::Aggregate { operands, .. } = value {
