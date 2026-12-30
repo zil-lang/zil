@@ -2570,7 +2570,8 @@ impl<'a> Kernel<'a> {
                         let id = zil_ir::body::ScopeIdentity::Instance(at);
                         s.live_scopes.insert(id, ());
                         s.scope_owners.insert(dest.clone(), id);
-                    } else if self.ty_carries_scope_ptr(dt)
+                    } else if (self.ty_carries_scope_ptr(dt)
+                        || self.ty_carries_scope_ptr_deep(dt, false))
                         && let (Some(dl), Some(id)) = (dest.as_local(), call_direct_ret_scope)
                     {
                         s.empty_containers.remove(&dl);

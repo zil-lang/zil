@@ -306,6 +306,60 @@ impl Kernel<'_> {
         self.close(state, &self.direct(state, root))
     }
 
+    /// Loans reachable from `set` along mutation-capable edges only.
+    ///
+    /// A `LoanKind::Shared` loan stored inside a container (e.g. an external
+    /// shared reference `i32^` pushed into `Vec<(Block@lane, i32^)>`) grants
+    /// read-only access to its referent and cannot be structurally mutated via
+    /// an exclusive borrow of the container itself. Excluding `Shared` loans
+    /// prevents false conflicts when inserting multiple shared references to
+    /// the same external source into one container, while keeping every
+    /// exclusive container/reborrow target and every exclusive element borrow
+    /// in the mutated set.
+    fn close_mutated(&self, state: &State, set: &BitSet) -> BitSet {
+        let mut out = self.empty_loans();
+        let mut work: Vec<usize> = Vec::new();
+        for id in set.iter() {
+            if self
+                .loans
+                .get(id)
+                .is_some_and(|l| l.kind == LoanKind::Shared)
+            {
+                continue;
+            }
+            out.insert(id);
+            work.push(id);
+        }
+        while let Some(id) = work.pop() {
+            let Some(loan) = self.loans.get(id) else {
+                continue;
+            };
+            for more in self.direct(state, loan.place.root).iter() {
+                if self
+                    .loans
+                    .get(more)
+                    .is_some_and(|l| l.kind == LoanKind::Shared)
+                {
+                    continue;
+                }
+                if let Some(dr) = loan.deref_region
+                    && (more == EXTERNAL || self.loans.loan_region(more).is_some_and(|r| r != dr))
+                {
+                    continue;
+                }
+                if !out.contains(more) {
+                    out.insert(more);
+                    work.push(more);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn reach_mutated(&self, state: &State, root: PlaceRoot) -> BitSet {
+        self.close_mutated(state, &self.direct(state, root))
+    }
+
     /// Top-level field index for a projection on a single-variant aggregate
     /// (`Record`/`Package`/`Resource` or `Tuple`). Enums and other projections
     /// return `None` so callers fall back conservatively.
@@ -595,6 +649,12 @@ impl Kernel<'_> {
         let cx = self.body.cx(self.tys);
         for (role, access, place) in accesses {
             if flows_value(role, access) {
+                if !place.projections.is_empty()
+                    && let Ok(typing) = type_place(place, &cx)
+                    && crate::ty_is_pure_scope_handle_or_scalar(self.tys, typing.ty())
+                {
+                    continue;
+                }
                 let mut r = self.reach_place(state, place);
                 if !place.projections.is_empty()
                     && let Ok(typing) = type_place(place, &cx)
@@ -2386,7 +2446,7 @@ impl Kernel<'_> {
             Callee::Intrinsic(op) if crate::is_structural_mutation(*op) => {
                 mutated_arg_mask = 1u64;
                 if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first() {
-                    let loans = self.reach(state, p.root);
+                    let loans = self.reach_mutated(state, p.root);
                     if !loans.is_empty() {
                         arg_mutated.push((0, loans));
                     }
@@ -2435,7 +2495,7 @@ impl Kernel<'_> {
                     if (ai >= 64 || (gmut & (1u64 << ai)) != 0)
                         && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        let loans = self.reach(state, p.root);
+                        let loans = self.reach_mutated(state, p.root);
                         if !loans.is_empty() {
                             arg_mutated.push((ai, loans));
                         }
@@ -2464,7 +2524,7 @@ impl Kernel<'_> {
                     if (ai >= 64 || (pmut & (1u64 << ai)) != 0)
                         && let Operand::Copy(p) | Operand::Move(p) = arg
                     {
-                        let loans = self.reach(state, p.root);
+                        let loans = self.reach_mutated(state, p.root);
                         if !loans.is_empty() {
                             arg_mutated.push((ai, loans));
                         }
@@ -2482,7 +2542,7 @@ impl Kernel<'_> {
                         if ai < 64 {
                             mutated_arg_mask |= 1u64 << ai;
                         }
-                        let loans = self.reach(state, p.root);
+                        let loans = self.reach_mutated(state, p.root);
                         if !loans.is_empty() {
                             arg_mutated.push((ai, loans));
                         }

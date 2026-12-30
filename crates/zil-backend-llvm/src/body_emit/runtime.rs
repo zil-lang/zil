@@ -189,10 +189,10 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
         header.push_str("declare i32 @clock_gettime(i32, ptr)\n");
         header.push_str("declare i64 @sysconf(i32)\n");
     }
-    header.push_str("%__zil_scope_arena = type { ptr, ptr, ptr, ptr, ptr, i64 }\n");
+    header.push_str("%__zil_scope_arena = type { ptr, ptr, ptr, ptr, ptr, i64, ptr, ptr }\n");
     header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
     header.push_str("%__zil_scope_dtor = type { ptr, ptr, ptr }\n");
-    header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64 }\n");
+    header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64, ptr }\n");
     header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr, i32 }\n");
     header.push_str("%__zil_pool_meta = type { i32, i32 }\n");
 
@@ -311,7 +311,7 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
             runtime_defs,
             "define {runtime_linkage}ptr @__zil_scope_arena_new(i64 %_cap) {{\n\
 entry:\n\
-  %a = call ptr @calloc(i64 1, i64 48)\n\
+  %a = call ptr @calloc(i64 1, i64 64)\n\
   %ok = icmp ne ptr %a, null\n\
   br i1 %ok, label %ret_ok, label %oom\n\
 oom:\n\
@@ -367,10 +367,15 @@ take_reuse:\n\
   store ptr null, ptr %rseg_p\n\
   store i64 0, ptr %rcap_p\n\
   %segs_p1 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
+  %segs_tp1 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 6\n\
   %old_segs1 = load ptr, ptr %segs_p1\n\
+  %old_stail1 = load ptr, ptr %segs_tp1\n\
   %rnext_p = getelementptr inbounds %__zil_scope_seg, ptr %rseg, i32 0, i32 0\n\
   store ptr %old_segs1, ptr %rnext_p\n\
   store ptr %rseg, ptr %segs_p1\n\
+  %segs_empty1 = icmp eq ptr %old_segs1, null\n\
+  %new_stail1 = select i1 %segs_empty1, ptr %rseg, ptr %old_stail1\n\
+  store ptr %new_stail1, ptr %segs_tp1\n\
   br label %use_seg\n\
 alloc_seg:\n\
   %small = icmp ult i64 %need, 4096\n\
@@ -383,12 +388,17 @@ alloc_fail:\n\
   ret ptr null\n\
 alloc_ok:\n\
   %segs_p2 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
+  %segs_tp2 = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 6\n\
   %old_segs2 = load ptr, ptr %segs_p2\n\
+  %old_stail2 = load ptr, ptr %segs_tp2\n\
   %nnext_p = getelementptr inbounds %__zil_scope_seg, ptr %nseg, i32 0, i32 0\n\
   %ncap_p = getelementptr inbounds %__zil_scope_seg, ptr %nseg, i32 0, i32 1\n\
   store ptr %old_segs2, ptr %nnext_p\n\
   store i64 %cap, ptr %ncap_p\n\
   store ptr %nseg, ptr %segs_p2\n\
+  %segs_empty2 = icmp eq ptr %old_segs2, null\n\
+  %new_stail2 = select i1 %segs_empty2, ptr %nseg, ptr %old_stail2\n\
+  store ptr %new_stail2, ptr %segs_tp2\n\
   br label %use_seg\n\
 use_seg:\n\
   %seg = phi ptr [ %rseg, %take_reuse ], [ %nseg, %alloc_ok ]\n\
@@ -412,7 +422,9 @@ entry:\n\
   br i1 %ok, label %link, label %fail\n\
 link:\n\
   %dp = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 3\n\
+  %dtp = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 7\n\
   %old = load ptr, ptr %dp\n\
+  %old_dt = load ptr, ptr %dtp\n\
   %n0 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 0\n\
   %n1 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 1\n\
   %n2 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 2\n\
@@ -420,6 +432,9 @@ link:\n\
   store ptr %fn, ptr %n1\n\
   store ptr %slot, ptr %n2\n\
   store ptr %node, ptr %dp\n\
+  %dt_empty = icmp eq ptr %old, null\n\
+  %new_dt = select i1 %dt_empty, ptr %node, ptr %old_dt\n\
+  store ptr %new_dt, ptr %dtp\n\
   ret i1 1\n\
 fail:\n\
   ret i1 0\n\
@@ -450,10 +465,14 @@ segs_init:\n\
   %segs_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 2\n\
   %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 4\n\
   %rcap_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 5\n\
+  %st_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 6\n\
+  %dt_p = getelementptr inbounds %__zil_scope_arena, ptr %a, i32 0, i32 7\n\
   store ptr null, ptr %cur_p\n\
   store ptr null, ptr %end_p\n\
   %s0 = load ptr, ptr %segs_p\n\
   store ptr null, ptr %segs_p\n\
+  store ptr null, ptr %st_p\n\
+  store ptr null, ptr %dt_p\n\
   br label %seg_loop\n\
 seg_loop:\n\
   %seg = phi ptr [ %s0, %segs_init ], [ %snext, %seg_cont ]\n\
@@ -514,41 +533,43 @@ splice_dtors:\n\
   %ldp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 3\n\
   %ld = load ptr, ptr %ldp\n\
   %has_ld = icmp ne ptr %ld, null\n\
-  br i1 %has_ld, label %dtor_walk, label %splice_segs\n\
-dtor_walk:\n\
-  %dc = phi ptr [ %ld, %splice_dtors ], [ %dn, %dtor_step ]\n\
-  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %dc, i32 0, i32 0\n\
-  %dn = load ptr, ptr %dn_p\n\
-  %more_d = icmp ne ptr %dn, null\n\
-  br i1 %more_d, label %dtor_step, label %dtor_link\n\
-dtor_step:\n\
-  br label %dtor_walk\n\
+  br i1 %has_ld, label %dtor_link, label %splice_segs\n\
 dtor_link:\n\
+  %ldtp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 7\n\
+  %ldt = load ptr, ptr %ldtp\n\
+  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %ldt, i32 0, i32 0\n\
   %pdp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 3\n\
+  %pdtp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 7\n\
   %pd = load ptr, ptr %pdp\n\
+  %pdt = load ptr, ptr %pdtp\n\
   store ptr %pd, ptr %dn_p\n\
   store ptr %ld, ptr %pdp\n\
+  %pd_empty = icmp eq ptr %pd, null\n\
+  %new_pdt = select i1 %pd_empty, ptr %ldt, ptr %pdt\n\
+  store ptr %new_pdt, ptr %pdtp\n\
   store ptr null, ptr %ldp\n\
+  store ptr null, ptr %ldtp\n\
   br label %splice_segs\n\
 splice_segs:\n\
   %lsp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 2\n\
   %ls = load ptr, ptr %lsp\n\
   %has_ls = icmp ne ptr %ls, null\n\
-  br i1 %has_ls, label %seg_walk, label %free_lane\n\
-seg_walk:\n\
-  %sc = phi ptr [ %ls, %splice_segs ], [ %sn, %seg_step ]\n\
-  %sn_p = getelementptr inbounds %__zil_scope_seg, ptr %sc, i32 0, i32 0\n\
-  %sn = load ptr, ptr %sn_p\n\
-  %more_s = icmp ne ptr %sn, null\n\
-  br i1 %more_s, label %seg_step, label %seg_link\n\
-seg_step:\n\
-  br label %seg_walk\n\
+  br i1 %has_ls, label %seg_link, label %free_lane\n\
 seg_link:\n\
+  %lstp = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 6\n\
+  %lst = load ptr, ptr %lstp\n\
+  %sn_p = getelementptr inbounds %__zil_scope_seg, ptr %lst, i32 0, i32 0\n\
   %psp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 2\n\
+  %pstp = getelementptr inbounds %__zil_scope_arena, ptr %parent, i32 0, i32 6\n\
   %ps = load ptr, ptr %psp\n\
+  %pst = load ptr, ptr %pstp\n\
   store ptr %ps, ptr %sn_p\n\
   store ptr %ls, ptr %psp\n\
+  %ps_empty = icmp eq ptr %ps, null\n\
+  %new_pst = select i1 %ps_empty, ptr %lst, ptr %pst\n\
+  store ptr %new_pst, ptr %pstp\n\
   store ptr null, ptr %lsp\n\
+  store ptr null, ptr %lstp\n\
   br label %free_lane\n\
 free_lane:\n\
   %rseg_p = getelementptr inbounds %__zil_scope_arena, ptr %lane, i32 0, i32 4\n\
@@ -576,7 +597,7 @@ entry:\n\
             runtime_defs,
             "define {runtime_linkage}ptr @__zil_compact_arena_new(i64 %cap, i64 %base_align) {{\n\
 entry:\n\
-  %a = call ptr @calloc(i64 1, i64 48)\n\
+  %a = call ptr @calloc(i64 1, i64 56)\n\
   %ok = icmp ne ptr %a, null\n\
   br i1 %ok, label %init, label %oom\n\
 oom:\n\
@@ -652,7 +673,9 @@ entry:\n\
   br i1 %ok, label %link, label %fail\n\
 link:\n\
   %dp = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 4\n\
+  %dtp = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 6\n\
   %old = load ptr, ptr %dp\n\
+  %old_dt = load ptr, ptr %dtp\n\
   %n0 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 0\n\
   %n1 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 1\n\
   %n2 = getelementptr inbounds %__zil_scope_dtor, ptr %node, i32 0, i32 2\n\
@@ -660,6 +683,9 @@ link:\n\
   store ptr %fn, ptr %n1\n\
   store ptr %slot, ptr %n2\n\
   store ptr %node, ptr %dp\n\
+  %dt_empty = icmp eq ptr %old, null\n\
+  %new_dt = select i1 %dt_empty, ptr %node, ptr %old_dt\n\
+  store ptr %new_dt, ptr %dtp\n\
   ret i1 1\n\
 fail:\n\
   ret i1 0\n\
@@ -686,7 +712,9 @@ dtor_body:\n\
   br label %dtor_loop\n\
 reset_cur:\n\
   %cur_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 2\n\
+  %dt_p = getelementptr inbounds %__zil_compact_arena, ptr %a, i32 0, i32 6\n\
   store i64 1, ptr %cur_p\n\
+  store ptr null, ptr %dt_p\n\
   br label %done\n\
 done:\n\
   ret void\n\
@@ -738,7 +766,7 @@ align_base:\n\
   store ptr %raw, ptr %praw_p\n\
   br label %alloc_lane\n\
 alloc_lane:\n\
-  %lane = call ptr @calloc(i64 1, i64 48)\n\
+  %lane = call ptr @calloc(i64 1, i64 56)\n\
   %lok = icmp ne ptr %lane, null\n\
   br i1 %lok, label %init_lane, label %oom\n\
 oom:\n\
@@ -774,21 +802,22 @@ advance_cur:\n\
   %ldp = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 4\n\
   %ld = load ptr, ptr %ldp\n\
   %has_ld = icmp ne ptr %ld, null\n\
-  br i1 %has_ld, label %dtor_walk, label %free_lane\n\
-dtor_walk:\n\
-  %dc = phi ptr [ %ld, %advance_cur ], [ %dn, %dtor_step ]\n\
-  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %dc, i32 0, i32 0\n\
-  %dn = load ptr, ptr %dn_p\n\
-  %more_d = icmp ne ptr %dn, null\n\
-  br i1 %more_d, label %dtor_step, label %dtor_link\n\
-dtor_step:\n\
-  br label %dtor_walk\n\
+  br i1 %has_ld, label %dtor_link, label %free_lane\n\
 dtor_link:\n\
+  %ldtp = getelementptr inbounds %__zil_compact_arena, ptr %lane, i32 0, i32 6\n\
+  %ldt = load ptr, ptr %ldtp\n\
+  %dn_p = getelementptr inbounds %__zil_scope_dtor, ptr %ldt, i32 0, i32 0\n\
   %pdp = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 4\n\
+  %pdtp = getelementptr inbounds %__zil_compact_arena, ptr %parent, i32 0, i32 6\n\
   %pd = load ptr, ptr %pdp\n\
+  %pdt = load ptr, ptr %pdtp\n\
   store ptr %pd, ptr %dn_p\n\
   store ptr %ld, ptr %pdp\n\
+  %pd_empty = icmp eq ptr %pd, null\n\
+  %new_pdt = select i1 %pd_empty, ptr %ldt, ptr %pdt\n\
+  store ptr %new_pdt, ptr %pdtp\n\
   store ptr null, ptr %ldp\n\
+  store ptr null, ptr %ldtp\n\
   br label %free_lane\n\
 free_lane:\n\
   call void @free(ptr %lane)\n\

@@ -8,6 +8,7 @@ import Domain.Scoped
 import Domain.ScopedExample
 import Domain.Teardown
 import Domain.Compact
+import Domain.Publication
 
 -- 在 validation/lean 中执行 lake build，工具链由 lean-toolchain 固定，无第三方依赖。
 -- 依据 ZIL-0.10 spec/scope.md §§3–5、7–10。模型使用已解析的域身份和显式借用终点。
@@ -30,6 +31,8 @@ import Domain.Compact
 -- safeCore 无外部调用。scopeSafety 要求每个 trust 实现在所有合规输入上满足合同且无内部未定义行为。
 -- 具体执行器、裸指针和 FFI 不在模型内。
 -- Compact 单独核验紧凑偏移计算，保留基址、分配器实现和 LLVM 降低仍需独立验证。
+-- Publication 形式化可操作复合行缓冲（支持同源外部共享借用重复入表与动态索引）、
+-- 仅沿独占边闭包的结构写可达性可靠性、纯域句柄复制解耦，以及从空状态出发的循环 CFG 见证。
 open ZIL.Domain
 
 -- Check all imported domain theorems, including private examples, on every clean build.
@@ -78,3 +81,17 @@ run_cmd do
 #print axioms Compact.compactSafety
 #print axioms Examples.ringSafe
 #print axioms Examples.nestedSafe
+#print axioms Publication.rowBuf_push_duplicate_shared_origin
+#print axioms Publication.rowBuf_dynamic_get_safe
+#print axioms Publication.rowBuf_commit_preserves
+#print axioms Publication.rowBuf_host_step_preserves
+#print axioms Publication.rowBuf_rollback_discharges
+#print axioms Publication.rowBuf_compact_fits
+#print axioms Publication.mutReach_sound_disjoint
+#print axioms Publication.mutReach_catches_container_borrow
+#print axioms Publication.mutReach_catches_duplicate_exclusive
+#print axioms Publication.carried_shared_blocks_source_mutation
+#print axioms Publication.mutReach_admits_duplicate_shared_unlike_reachAll
+#print axioms Publication.pure_scope_ptr_restore_compatible
+#print axioms Publication.cyclicCfgRowsSafe
+#print axioms Publication.cyclicCfgRowsWitness

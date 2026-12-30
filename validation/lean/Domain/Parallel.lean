@@ -69,7 +69,7 @@ theorem stable (i : Match L t s m) (run : Interleave L t.ctx o s u) :
     split at ok
     · rename_i w
       rw [ite_eq_left w]
-      refine ⟨?_, _, graphStep sim ok (fun _ _ _ _ => rfl)⟩
+      refine ⟨?_, _, graphStep sim ok (fun j x h _ => sim.root j x h)⟩
       simp only [execute, exec]
       split <;> exact reg
     · rename_i r
