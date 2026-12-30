@@ -722,6 +722,7 @@ fn io_reactor_forged_ir_with_sync_rejected_by_zil_check() {
         body,
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![func],
         foreigns: vec![],

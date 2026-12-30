@@ -106,8 +106,8 @@ pub use verified_program::{
     VerifiedProgram,
 };
 pub use zil_backend_llvm::{
-    CodegenOptions, CodegenSummary, FunctionMerging, NativeBackend, Optimization,
-    WindowsLinkOptions,
+    CodegenOptions, CodegenSummary, FunctionMerging, NativeBackend, Optimization, WasmBuildReceipt,
+    WasmEntryBuildSpec, WindowsLinkOptions,
 };
 pub use zil_base::{AsyncCapacityReport, AsyncDeploymentPolicy, AsyncEntryLayout};
 pub use zil_db::CancellationToken;
@@ -128,14 +128,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use zil_backend_llvm::{BodyBuildOptions, build_verified_body};
+use zil_backend_llvm::{BodyBuildErrorKind, BodyBuildOptions, build_verified_body};
 use zil_base::{
-    CompileResult, Diagnostic, FileId, Fingerprint, Limits, ModuleId, Phase, ResultCategory,
-    SourceUnit, Span, TargetProfile, json_string,
+    CompileResult, Diagnostic, FileId, Fingerprint, Limits, ModuleId, Phase, ResolvedTarget,
+    ResultCategory, SourceUnit, Span, TargetProfile, json_string,
 };
 use zil_check::{
-    CheckBudget, VerifiedModule, check_async_deployment, check_fidelity_with_modules,
-    check_module_shared_with_cancel,
+    CheckBudget, VerifiedEntryTable, VerifiedModule, check_async_deployment_for_entry,
+    check_fidelity_with_modules, check_module_shared_for_target_with_cancel,
+    check_wasm32_deployment, verify_fidelity_and_entries,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey};
 use zil_syntax::parse_with_limits;
@@ -294,6 +295,7 @@ pub struct CompileOptions {
     /// the budget when the active working set itself is larger than the budget.
     pub object_cache_max_bytes: Option<u64>,
     pub clang: Option<PathBuf>,
+    pub wasm_ld: Option<PathBuf>,
     pub extra_c_sources: Vec<PathBuf>,
     pub optimization: Optimization,
     pub closed_executable: bool,
@@ -328,6 +330,7 @@ impl Default for CompileOptions {
             object_cache: None,
             object_cache_max_bytes: Some(32 * 1024 * 1024),
             clang: None,
+            wasm_ld: None,
             extra_c_sources: Vec::new(),
             optimization: Optimization::O0,
             closed_executable: false,
@@ -408,7 +411,7 @@ pub struct CompileReport {
     pub verification_attempts: usize,
     /// Number of cached or incremental candidates rejected before terminal acceptance.
     pub candidate_rejections: usize,
-    /// Number of active async deployment policy checks executed.
+    /// Number of active async or target deployment policy checks executed.
     pub deployment_checks: usize,
     /// Number of full clean fallback rebuilds triggered after incremental/cached failure.
     pub full_fallback_rebuilds: usize,
@@ -426,6 +429,7 @@ pub struct CompileReport {
     /// referenced by diagnostics or warnings. Always empty on clean compiles.
     pub source_snapshots: BTreeMap<FileId, Arc<str>>,
     pub async_capacity_report: Option<AsyncCapacityReport>,
+    pub wasm_receipt: Option<WasmBuildReceipt>,
 }
 
 impl CompileReport {
@@ -458,6 +462,7 @@ impl CompileReport {
             source_files: BTreeMap::from([(source.file_id, source.path.clone())]),
             source_snapshots: BTreeMap::new(),
             async_capacity_report: None,
+            wasm_receipt: None,
         }
     }
 
@@ -507,7 +512,7 @@ impl CompileReport {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"verification_attempts\":{},\"candidate_rejections\":{},\"deployment_checks\":{},\"full_fallback_rebuilds\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"incremental_reuse\":{{\"eligible_roots\":{},\"candidate_roots\":{},\"committed_roots\":{},\"reinferred_roots\":{},\"rebuilt_instances\":{},\"remapped_instances\":{},\"missing_maps\":{}}},\"fallback_reason\":{},\"source_files\":{{{}}},\"async_capacity_report\":{}}}",
+            "{{\"status\":{},\"phase\":{},\"diagnostics\":[{}],\"warnings\":[{}],\"artifacts\":{{{}}},\"input_fingerprint\":{},\"seconds\":{},\"cache_hit\":{},\"commands\":[{}],\"native_codegen\":{},\"disk_cache\":{},\"query_events\":[{}],\"verification_runs\":{},\"verification_attempts\":{},\"candidate_rejections\":{},\"deployment_checks\":{},\"full_fallback_rebuilds\":{},\"prover_calls\":{},\"external_solver_invocations\":{},\"reused_typeck_fns\":{},\"total_typeck_fns\":{},\"reused_cert_fns\":{},\"incremental_reuse\":{{\"eligible_roots\":{},\"candidate_roots\":{},\"committed_roots\":{},\"reinferred_roots\":{},\"rebuilt_instances\":{},\"remapped_instances\":{},\"missing_maps\":{}}},\"fallback_reason\":{},\"source_files\":{{{}}},\"async_capacity_report\":{},\"wasm_receipt\":{}}}",
             json_string(self.status.as_str()),
             json_string(self.phase.as_str()),
             self.diagnostics
@@ -589,20 +594,78 @@ impl CompileReport {
             self.async_capacity_report
                 .as_ref()
                 .map_or_else(|| "null".into(), AsyncCapacityReport::to_json),
+            self.wasm_receipt
+                .as_ref()
+                .map_or_else(|| "null".into(), WasmBuildReceipt::to_json),
         )
     }
 }
 
-fn apply_async_deployment_check(
+fn apply_deployment_check(
     verified: &VerifiedModule,
+    entries: &VerifiedEntryTable,
+    resolved_target: ResolvedTarget,
     options: &CompileOptions,
     report: &mut CompileReport,
 ) -> Result<DeploymentResult, ()> {
+    if resolved_target.is_wasm32() {
+        report.deployment_checks += 1;
+        let resolved = match entries.resolve_wasm_entry(options.entry.as_deref(), verified) {
+            Ok(entry) => entry,
+            Err(err) => {
+                let category = if err.unsupported {
+                    ResultCategory::Unsupported
+                } else {
+                    ResultCategory::SafeReject
+                };
+                report.phase = Phase::Verify;
+                report.status = category;
+                report.diagnostics.push(Diagnostic::new(
+                    Phase::Verify,
+                    category,
+                    err.code,
+                    err.message,
+                    None,
+                ));
+                return Err(());
+            }
+        };
+        match check_wasm32_deployment(verified, &resolved, &options.async_policy) {
+            Ok(deployment) => {
+                return Ok(DeploymentResult {
+                    no_heap_async_storage: None,
+                    capacity_report: None,
+                    wasm_entry: Some(WasmEntryBuildSpec::from_deployment(deployment)),
+                });
+            }
+            Err(violation) => {
+                let category = if violation.code == "E-TARGET-MISMATCH"
+                    || violation.code == "E-ENTRY-MODULE-MISMATCH"
+                {
+                    ResultCategory::SafeReject
+                } else {
+                    ResultCategory::Unsupported
+                };
+                report.phase = Phase::Verify;
+                report.status = category;
+                report.diagnostics.push(Diagnostic::new(
+                    Phase::Verify,
+                    category,
+                    violation.code,
+                    violation.message,
+                    None,
+                ));
+                return Err(());
+            }
+        }
+    }
+
     if !options.async_policy.is_active() {
         return Ok(DeploymentResult::default());
     }
     report.deployment_checks += 1;
-    match check_async_deployment(verified.module(), &options.async_policy) {
+    let entry_fn = entries.resolve_native_entry(options.entry.as_deref(), verified);
+    match check_async_deployment_for_entry(verified.module(), &options.async_policy, entry_fn) {
         Ok(cap_report) => {
             let no_heap_storage = cap_report.no_heap_storage;
             let mut recorded_report = None;
@@ -623,6 +686,7 @@ fn apply_async_deployment_check(
             Ok(DeploymentResult {
                 no_heap_async_storage: no_heap_storage,
                 capacity_report: recorded_report,
+                wasm_entry: None,
             })
         }
         Err(violation) => {
@@ -1175,6 +1239,7 @@ impl CompilationSession {
                     )]),
                     source_snapshots: BTreeMap::new(),
                     async_capacity_report: None,
+                    wasm_receipt: None,
                 };
             }
         };
@@ -1232,6 +1297,7 @@ impl CompilationSession {
                     )]),
                     source_snapshots: BTreeMap::new(),
                     async_capacity_report: None,
+                    wasm_receipt: None,
                 });
             }
         };
@@ -1296,6 +1362,7 @@ impl CompilationSession {
                     )]),
                     source_snapshots: BTreeMap::new(),
                     async_capacity_report: None,
+                    wasm_receipt: None,
                 });
             }
         };
@@ -1512,7 +1579,25 @@ impl CompilationSession {
                     report.seconds = start.elapsed().as_secs_f64();
                     report
                 } else {
-                    build_verified(&program, options, &mut report);
+                    if options.cancellation.is_cancelled() {
+                        report.phase = Phase::Codegen;
+                        report.status = ResultCategory::Cancelled;
+                        report.diagnostics.push(Diagnostic::new(
+                            Phase::Codegen,
+                            ResultCategory::Cancelled,
+                            "E-CANCELLED",
+                            "compilation cancelled",
+                            None,
+                        ));
+                    } else {
+                        build_verified_module(
+                            program.verified_module(),
+                            program.deployment().no_heap_async_storage,
+                            program.deployment().wasm_entry.clone(),
+                            options,
+                            &mut report,
+                        );
+                    }
                     report.seconds = start.elapsed().as_secs_f64();
                     report
                 }
@@ -1693,6 +1778,7 @@ impl CompilationSession {
                 )]),
                 source_snapshots: BTreeMap::new(),
                 async_capacity_report: None,
+                wasm_receipt: None,
             };
             let outcome = DiagnosticOutcome::from_result_category(status);
             let snapshot_fingerprint = compute_diagnosis_snapshot_fp(
@@ -1810,6 +1896,7 @@ impl CompilationSession {
                             )]),
                             source_snapshots: BTreeMap::new(),
                             async_capacity_report: None,
+                            wasm_receipt: None,
                         };
                         let outcome = DiagnosticOutcome::from_result_category(status);
                         let coverage = classify_diagnostic_coverage(
@@ -2138,6 +2225,28 @@ impl CompilationSession {
             report.seconds = start.elapsed().as_secs_f64();
             return FrontendResult::Stopped(report);
         }
+
+        let resolved_target = match options.target.resolve() {
+            Ok(t) => t,
+            Err(err) => {
+                let category = if err.unsupported {
+                    ResultCategory::Unsupported
+                } else {
+                    ResultCategory::SafeReject
+                };
+                report.status = category;
+                report.phase = Phase::Driver;
+                report.diagnostics.push(Diagnostic::new(
+                    Phase::Driver,
+                    category,
+                    "E-TARGET-UNSUPPORTED",
+                    err.message,
+                    None,
+                ));
+                report.seconds = start.elapsed().as_secs_f64();
+                return FrontendResult::Stopped(report);
+            }
+        };
 
         if source.text.len() > options.limits.max_source_bytes {
             report.status = ResultCategory::ResourceLimit;
@@ -2911,8 +3020,13 @@ impl CompilationSession {
             // (in-memory session first, then explicit `--semantic-cache DIR`). Any cached
             // candidate MUST pass fresh `verify_ct_original_definitions` (above), fresh
             // `check_fidelity`, AND fresh `check_module` (`verification_runs == 1`).
+            let root_mod_path = loaded
+                .first()
+                .map(|m| m.logical_path.as_str())
+                .unwrap_or("");
             let mut verified_from_semantic_cache: Option<(
                 zil_check::VerifiedModule,
+                VerifiedEntryTable,
                 Option<Arc<zil_ir::body::SourceMap>>,
             )> = None;
             let mut semantic_cache_poisoned = false;
@@ -2994,9 +3108,10 @@ impl CompilationSession {
                             return stop_cancelled(report, Phase::Verify, start);
                         }
                         report.verification_attempts += 1;
-                        match check_module_shared_with_cancel(
+                        match check_module_shared_for_target_with_cancel(
                             cand_mod,
                             &cand_cert,
+                            resolved_target,
                             CheckBudget {
                                 steps: analysis_steps,
                             },
@@ -3016,73 +3131,98 @@ impl CompilationSession {
                                         err,
                                     );
                                 }
-                                report.verification_runs += 1;
-                                let fn_cnt = v.module().functions.len();
-                                report.reused_typeck_fns = fn_cnt;
-                                report.total_typeck_fns = fn_cnt;
-                                report.reused_cert_fns = fn_cnt;
-                                #[cfg(feature = "ide")]
-                                if let (Some(m), Some(idx)) = (meta.as_deref_mut(), cand_sem_idx) {
-                                    m.captured_semantic_index = Some(idx);
-                                }
-                                let retained_smap = if from_disk && self.capacity > 0 {
-                                    let smap_for_prog =
-                                        retain_sources.then(|| Arc::clone(&cand_smap));
-                                    self.store_semantic_snapshot(
-                                        program_sem_key,
-                                        inc_scope_key,
-                                        Arc::from([]),
-                                        v.shared_module(),
-                                        cand_smap,
-                                        cand_cert,
-                                        None,
-                                        #[cfg(feature = "ide")]
-                                        None,
-                                    );
-                                    self.mark_observed_graph_unavailable();
-                                    smap_for_prog
-                                } else {
-                                    if !from_disk {
-                                        // Promote exact hit snapshot to MRU so subsequent edits diff
-                                        // against this restored state (A -> B -> A -> C).
-                                        if let Some(pos) = self
-                                            .semantic_snapshots
-                                            .iter()
-                                            .position(|s| s.key == program_sem_key)
-                                            && let Some(hit) = self.semantic_snapshots.remove(pos)
-                                        {
-                                            self.semantic_snapshots.push_back(hit);
-                                        }
-                                        if let Some(hit_obs) = cand_obs {
-                                            if !self.observed_graph.is_valid_for(program_sem_key) {
-                                                self.sync_observed_graph_now(
-                                                    inc_scope_key,
-                                                    program_sem_key,
-                                                    hit_obs,
-                                                );
+                                if let Ok(cand_entries) = verify_fidelity_and_entries(
+                                    &v,
+                                    &cand_smap,
+                                    &ast_pairs,
+                                    root_mod_path,
+                                ) {
+                                    report.verification_runs += 1;
+                                    let fn_cnt = v.module().functions.len();
+                                    report.reused_typeck_fns = fn_cnt;
+                                    report.total_typeck_fns = fn_cnt;
+                                    report.reused_cert_fns = fn_cnt;
+                                    #[cfg(feature = "ide")]
+                                    if let (Some(m), Some(idx)) =
+                                        (meta.as_deref_mut(), cand_sem_idx)
+                                    {
+                                        m.captured_semantic_index = Some(idx);
+                                    }
+                                    let retained_smap = if from_disk && self.capacity > 0 {
+                                        let smap_for_prog =
+                                            retain_sources.then(|| Arc::clone(&cand_smap));
+                                        self.store_semantic_snapshot(
+                                            program_sem_key,
+                                            inc_scope_key,
+                                            Arc::from([]),
+                                            v.shared_module(),
+                                            cand_smap,
+                                            cand_cert,
+                                            None,
+                                            #[cfg(feature = "ide")]
+                                            None,
+                                        );
+                                        self.mark_observed_graph_unavailable();
+                                        smap_for_prog
+                                    } else {
+                                        if !from_disk {
+                                            // Promote exact hit snapshot to MRU so subsequent edits diff
+                                            // against this restored state (A -> B -> A -> C).
+                                            if let Some(pos) = self
+                                                .semantic_snapshots
+                                                .iter()
+                                                .position(|s| s.key == program_sem_key)
+                                                && let Some(hit) =
+                                                    self.semantic_snapshots.remove(pos)
+                                            {
+                                                self.semantic_snapshots.push_back(hit);
+                                            }
+                                            if let Some(hit_obs) = cand_obs {
+                                                if !self
+                                                    .observed_graph
+                                                    .is_valid_for(program_sem_key)
+                                                {
+                                                    self.sync_observed_graph_now(
+                                                        inc_scope_key,
+                                                        program_sem_key,
+                                                        hit_obs,
+                                                    );
+                                                }
+                                            } else {
+                                                self.mark_observed_graph_unavailable();
                                             }
                                         } else {
                                             self.mark_observed_graph_unavailable();
                                         }
-                                    } else {
-                                        self.mark_observed_graph_unavailable();
-                                    }
-                                    retain_sources.then_some(cand_smap)
-                                };
-                                let types_ev = QueryEvent {
-                                    phase: Phase::Types,
-                                    disposition: QueryDisposition::Reused,
-                                };
-                                observer(&types_ev);
-                                report.query_events.push(types_ev);
-                                let analyze_ev = QueryEvent {
-                                    phase: Phase::Analyze,
-                                    disposition: QueryDisposition::Reused,
-                                };
-                                observer(&analyze_ev);
-                                report.query_events.push(analyze_ev);
-                                report.cache_hit = true;
-                                verified_from_semantic_cache = Some((v, retained_smap));
+                                        retain_sources.then_some(cand_smap)
+                                    };
+                                    let types_ev = QueryEvent {
+                                        phase: Phase::Types,
+                                        disposition: QueryDisposition::Reused,
+                                    };
+                                    observer(&types_ev);
+                                    report.query_events.push(types_ev);
+                                    let analyze_ev = QueryEvent {
+                                        phase: Phase::Analyze,
+                                        disposition: QueryDisposition::Reused,
+                                    };
+                                    observer(&analyze_ev);
+                                    report.query_events.push(analyze_ev);
+                                    report.cache_hit = true;
+                                    verified_from_semantic_cache =
+                                        Some((v, cand_entries, retained_smap));
+                                } else {
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("cached_candidate_entries_rejected".to_string());
+                                    semantic_cache_poisoned = true;
+                                    self.purge_incremental_state(
+                                        Some(program_sem_key),
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                }
                             }
                             Err(e) => {
                                 let (cat, diag) = classify_check_error(&e);
@@ -3125,8 +3265,10 @@ impl CompilationSession {
                 }
             }
 
-            let (verified, retained_smap) = if let Some(pair) = verified_from_semantic_cache {
-                pair
+            let (verified, entries, retained_smap) = if let Some(triple) =
+                verified_from_semantic_cache
+            {
+                triple
             } else {
                 let mut ct = body_pipeline::InterpCtEvaluator;
                 let mod_inputs: Vec<ModuleInput<'_>> = loaded
@@ -3240,6 +3382,7 @@ impl CompilationSession {
                 }
                 let typeck_limits = TypeckLimits {
                     instances: options.limits.max_functions,
+                    target: resolved_target,
                     ..TypeckLimits::default()
                 };
                 let analysis_steps = options.limits.max_analysis_steps as u64;
@@ -3845,9 +3988,10 @@ impl CompilationSession {
                     m.set_phase(ActiveVerifyPhase::Layer1Verify);
                 }
                 report.verification_attempts += 1;
-                let verified = match check_module_shared_with_cancel(
+                let verified = match check_module_shared_for_target_with_cancel(
                     Arc::clone(&lowered_mod),
                     &cert,
+                    resolved_target,
                     CheckBudget {
                         steps: analysis_steps,
                     },
@@ -3989,9 +4133,10 @@ impl CompilationSession {
                                         m.set_phase(ActiveVerifyPhase::Layer1Verify);
                                     }
                                     report.verification_attempts += 1;
-                                    match check_module_shared_with_cancel(
+                                    match check_module_shared_for_target_with_cancel(
                                         fresh_mod,
                                         &cert,
+                                        resolved_target,
                                         CheckBudget {
                                             steps: analysis_steps,
                                         },
@@ -4093,6 +4238,28 @@ impl CompilationSession {
                     return stop_input_consistency(report, Phase::Verify, start, err);
                 }
 
+                let smap_arc = Arc::new(lowered.source_map);
+                let entries = match verify_fidelity_and_entries(
+                    &verified,
+                    &smap_arc,
+                    &ast_pairs,
+                    root_mod_path,
+                ) {
+                    Ok(table) => table,
+                    Err(ef) => {
+                        report.phase = Phase::Verify;
+                        report.status = ResultCategory::SafeReject;
+                        report.diagnostics.push(Diagnostic::error(
+                            Phase::Verify,
+                            "E-SOURCE-FIDELITY",
+                            None,
+                            format!("fidelity check failed in {:?}: {}", ef.function, ef.reason),
+                        ));
+                        report.seconds = start.elapsed().as_secs_f64();
+                        return FrontendResult::Stopped(report);
+                    }
+                };
+
                 report.reused_typeck_fns = lowered.reused_fns;
                 report.total_typeck_fns = lowered.total_root_fns;
                 report.reused_cert_fns = cert_hits;
@@ -4101,7 +4268,6 @@ impl CompilationSession {
                     report.cache_hit = true;
                 }
 
-                let smap_arc = Arc::new(lowered.source_map);
                 let cert_arc = Arc::new(cert);
                 if let Some(dir) = options.semantic_cache.as_deref() {
                     semantic_cache::write_disk_semantic_and_baseline(
@@ -4145,7 +4311,7 @@ impl CompilationSession {
                     self.mark_observed_graph_unavailable();
                     retain_sources.then_some(smap_arc)
                 };
-                (verified, retained_smap)
+                (verified, entries, retained_smap)
             };
 
             let verify_ev = QueryEvent {
@@ -4155,7 +4321,8 @@ impl CompilationSession {
             observer(&verify_ev);
             report.query_events.push(verify_ev);
 
-            let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report)
+            let Ok(deployment) =
+                apply_deployment_check(&verified, &entries, resolved_target, options, &mut report)
             else {
                 self.mark_observed_graph_unavailable();
                 report.seconds = start.elapsed().as_secs_f64();
@@ -4209,6 +4376,7 @@ impl CompilationSession {
             FrontendResult::Ready {
                 program: Box::new(VerifiedProgram::new(
                     verified,
+                    entries,
                     sources,
                     retained_smap,
                     context,
@@ -4229,13 +4397,38 @@ impl CompilationSession {
     }
 }
 
-/// Emits native code for an already-verified [`VerifiedProgram`] within the same
-/// request, recording artifacts, commands, and diagnostics into `report`.
+/// Resets build- and deployment-phase output fields on `report` so reusing the
+/// same [`CompileReport`] across sequential [`build_verified`] calls never leaks
+/// stale status, diagnostics, artifacts, receipts, or codegen summaries.
+fn reset_report_for_build(report: &mut CompileReport) {
+    report.status = ResultCategory::Success;
+    report.phase = Phase::Verify;
+    report.diagnostics.clear();
+    report.commands.clear();
+    report.native_codegen = None;
+    report.wasm_receipt = None;
+    report.async_capacity_report = None;
+    report.disk_cache = DiskCacheStatus::Disabled;
+    report.deployment_checks = 0;
+    for key in ["wasm", "executable", "llvm", "async_capacity_report"] {
+        report.artifacts.remove(key);
+    }
+}
+
+/// Executes native/Wasm32 code generation and linking for an already-verified [`VerifiedProgram`]
+/// without repeating Layer-1 parsing, typechecking, or safety verification.
+///
+/// The caller passes the [`CompileReport`] produced by [`CompilationSession::prepare_verified`]
+/// (or a previously used report from the same [`VerifiedProgram`]). Every invocation resets
+/// build-phase fields (`status`, `diagnostics`, `artifacts`, `commands`, `native_codegen`,
+/// `wasm_receipt`, `async_capacity_report`, `deployment_checks`) so sequential builds with
+/// different `--entry` values or alternating failures/successes remain completely isolated.
 pub fn build_verified(
     program: &VerifiedProgram,
     options: &CompileOptions,
     report: &mut CompileReport,
 ) {
+    reset_report_for_build(report);
     if options.cancellation.is_cancelled() {
         report.phase = Phase::Codegen;
         report.status = ResultCategory::Cancelled;
@@ -4260,6 +4453,26 @@ pub fn build_verified(
         ));
         return;
     }
+    let resolved_target = match options.target.resolve() {
+        Ok(t) => t,
+        Err(err) => {
+            let category = if err.unsupported {
+                ResultCategory::Unsupported
+            } else {
+                ResultCategory::SafeReject
+            };
+            report.phase = Phase::Codegen;
+            report.status = category;
+            report.diagnostics.push(Diagnostic::new(
+                Phase::Codegen,
+                category,
+                "E-TARGET-UNSUPPORTED",
+                err.message,
+                None,
+            ));
+            return;
+        }
+    };
     if ContextKey::from_options(options) != *program.context() {
         report.phase = Phase::Verify;
         report.status = ResultCategory::SafeReject;
@@ -4271,9 +4484,19 @@ pub fn build_verified(
         ));
         return;
     }
+    let Ok(deployment) = apply_deployment_check(
+        program.verified_module(),
+        program.entries(),
+        resolved_target,
+        options,
+        report,
+    ) else {
+        return;
+    };
     build_verified_module(
         program.verified_module(),
-        program.deployment().no_heap_async_storage,
+        deployment.no_heap_async_storage,
+        deployment.wasm_entry,
         options,
         report,
     );
@@ -4282,6 +4505,7 @@ pub fn build_verified(
 fn build_verified_module(
     verified: &VerifiedModule,
     no_heap_async_storage: Option<zil_base::NoHeapAsyncStoragePlan>,
+    wasm_entry: Option<WasmEntryBuildSpec>,
     options: &CompileOptions,
     report: &mut CompileReport,
 ) {
@@ -4297,13 +4521,24 @@ fn build_verified_module(
         ));
         return;
     }
+    let is_wasm32 = options
+        .target
+        .resolve()
+        .is_ok_and(ResolvedTarget::is_wasm32);
     let out_path = options.output.clone().unwrap_or_else(|| {
-        PathBuf::from(if options.target.triple.contains("windows") {
+        PathBuf::from(if is_wasm32 {
+            "a.wasm"
+        } else if options.target.triple.contains("windows") {
             "a.exe"
         } else {
             "a.out"
         })
     });
+    let emit_ir_file = if is_wasm32 {
+        options.emit_dir.is_some()
+    } else {
+        options.emit_dir.is_some() || options.object_cache.is_none()
+    };
     match build_verified_body(
         verified,
         &BodyBuildOptions {
@@ -4313,6 +4548,9 @@ fn build_verified_module(
             target: options.target.clone(),
             windows: options.windows.clone(),
             clang: options.clang.clone(),
+            wasm_ld: options.wasm_ld.clone(),
+            wasm_entry,
+            cancel: Some(options.cancellation.clone()),
             extra_c_sources: options.extra_c_sources.clone(),
             emit_c_main: true,
             entry: options.entry.clone(),
@@ -4320,20 +4558,31 @@ fn build_verified_module(
             codegen_jobs: options.codegen.jobs,
             object_cache: options.object_cache.clone(),
             object_cache_max_bytes: options.object_cache_max_bytes,
-            emit_ir_file: options.emit_dir.is_some() || options.object_cache.is_none(),
+            emit_ir_file,
             no_heap_async_storage,
         },
     ) {
         Ok(built) => {
             report.phase = Phase::Codegen;
+            report.status = ResultCategory::Success;
             report.commands = built.commands;
-            if options.emit_dir.is_some()
-                || options.object_cache.is_none()
-                || options.backend == NativeBackend::Clang
-            {
-                report.artifacts.insert("llvm".into(), built.ir_path);
+            if is_wasm32 {
+                if let Some(receipt) = built.wasm_receipt {
+                    if let Some(ir_path) = receipt.ir_path.clone() {
+                        report.artifacts.insert("llvm".into(), ir_path);
+                    }
+                    report.wasm_receipt = Some(receipt);
+                }
+                report.artifacts.insert("wasm".into(), out_path);
+            } else {
+                if options.emit_dir.is_some()
+                    || options.object_cache.is_none()
+                    || options.backend == NativeBackend::Clang
+                {
+                    report.artifacts.insert("llvm".into(), built.ir_path);
+                }
+                report.artifacts.insert("executable".into(), out_path);
             }
-            report.artifacts.insert("executable".into(), out_path);
             if options.object_cache.is_some() {
                 report.disk_cache = if built.cache_misses == 0 && built.cache_hits > 0 {
                     DiskCacheStatus::Hit
@@ -4360,24 +4609,25 @@ fn build_verified_module(
         }
         Err(e) => {
             report.phase = Phase::Codegen;
-            if e.unsupported {
-                report.status = ResultCategory::Unsupported;
-                report.diagnostics.push(Diagnostic::new(
-                    Phase::Codegen,
-                    ResultCategory::Unsupported,
-                    "E-TARGET-UNSUPPORTED",
-                    e.message,
-                    None,
-                ));
-            } else {
-                report.status = ResultCategory::SafeReject;
-                report.diagnostics.push(Diagnostic::error(
-                    Phase::Codegen,
-                    "E-CODEGEN",
-                    None,
-                    e.message,
-                ));
-            }
+            let (category, code) = match e.kind {
+                BodyBuildErrorKind::Unsupported => {
+                    (ResultCategory::Unsupported, "E-TARGET-UNSUPPORTED")
+                }
+                BodyBuildErrorKind::Cancelled => (ResultCategory::Cancelled, "E-CANCELLED"),
+                BodyBuildErrorKind::ResourceLimit => {
+                    (ResultCategory::ResourceLimit, "E-CODEGEN-LIMIT")
+                }
+                BodyBuildErrorKind::InfraError => (ResultCategory::InfraError, "E-CODEGEN-INFRA"),
+                BodyBuildErrorKind::SafeReject => (ResultCategory::SafeReject, "E-CODEGEN"),
+            };
+            report.status = category;
+            report.diagnostics.push(Diagnostic::new(
+                Phase::Codegen,
+                category,
+                code,
+                e.message,
+                None,
+            ));
         }
     }
 }
@@ -5648,6 +5898,7 @@ fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> 
             source_files: BTreeMap::new(),
             source_snapshots: BTreeMap::new(),
             async_capacity_report: None,
+            wasm_receipt: None,
         };
     };
     let start = Instant::now();
@@ -5655,6 +5906,27 @@ fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> 
     for s in &project.sources {
         report.source_files.insert(s.file_id, s.path.clone());
     }
+    let resolved_target = match options.target.resolve() {
+        Ok(t) => t,
+        Err(err) => {
+            let category = if err.unsupported {
+                ResultCategory::Unsupported
+            } else {
+                ResultCategory::SafeReject
+            };
+            report.status = category;
+            report.phase = Phase::Driver;
+            report.diagnostics.push(Diagnostic::new(
+                Phase::Driver,
+                category,
+                "E-TARGET-UNSUPPORTED",
+                err.message,
+                None,
+            ));
+            report.seconds = start.elapsed().as_secs_f64();
+            return report;
+        }
+    };
     if let Err(diag) = validate_project_std_modules(project, &options.target) {
         report.status = diag.category;
         report.phase = diag.phase;
@@ -5670,11 +5942,16 @@ fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> 
         .iter()
         .map(|s| (s.path.as_str(), s.text.as_str()))
         .collect();
-    match body_pipeline::verify_body_program_counted(&inputs, &mut report.verification_attempts) {
-        Ok(verified) => {
+    match body_pipeline::verify_body_program_for_target_counted(
+        &inputs,
+        resolved_target,
+        &mut report.verification_attempts,
+    ) {
+        Ok((verified, entries)) => {
             report.verification_runs += 1;
             report.phase = Phase::Verify;
-            let Ok(deployment) = apply_async_deployment_check(&verified, options, &mut report)
+            let Ok(deployment) =
+                apply_deployment_check(&verified, &entries, resolved_target, options, &mut report)
             else {
                 report.attach_diagnostic_snapshots(
                     project.sources.iter().map(|s| (s.file_id, s.text.as_str())),
@@ -5686,6 +5963,7 @@ fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> 
                 build_verified_module(
                     &verified,
                     deployment.no_heap_async_storage,
+                    deployment.wasm_entry,
                     options,
                     &mut report,
                 );
@@ -5757,6 +6035,7 @@ pub fn discover_tests_report(
                 source_files: BTreeMap::from([(FileId(0), path.to_string_lossy().into_owned())]),
                 source_snapshots: BTreeMap::new(),
                 async_capacity_report: None,
+                wasm_receipt: None,
             });
         }
     };

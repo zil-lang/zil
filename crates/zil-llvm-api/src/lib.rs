@@ -46,10 +46,64 @@ pub const fn pipeline_identity(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocationModel {
+    Default,
+    Static,
+    Pic,
+}
+
+impl RelocationModel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Static => "Static",
+            Self::Pic => "PIC",
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) const fn llvm_enum(self) -> std::ffi::c_int {
+        match self {
+            Self::Default => 0,
+            Self::Static => 1,
+            Self::Pic => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config<'a> {
     pub triple: &'a str,
     pub optimization: Optimization,
+    pub cpu: &'a str,
+    pub features: &'a str,
+    pub relocation: RelocationModel,
+    pub pointer_bytes: u32,
+}
+
+impl<'a> Config<'a> {
+    pub const fn x86_64(triple: &'a str, optimization: Optimization) -> Self {
+        Self {
+            triple,
+            optimization,
+            cpu: "x86-64",
+            features: "",
+            relocation: RelocationModel::Pic,
+            pointer_bytes: 8,
+        }
+    }
+
+    pub const fn wasm32_mvp(optimization: Optimization) -> Self {
+        Self {
+            triple: "wasm32-unknown-unknown",
+            optimization,
+            cpu: "mvp",
+            features: "+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory",
+            relocation: RelocationModel::Static,
+            pointer_bytes: 4,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +135,7 @@ pub struct Object {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
     Unavailable,
+    Unsupported,
     Version,
     Target,
     Parse,

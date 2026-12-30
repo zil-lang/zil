@@ -90,7 +90,7 @@ impl<'a> FnEmitter<'a> {
                 let (sz, al) = if val_lt == "void" {
                     ("0".to_string(), "1".to_string())
                 } else {
-                    let st = llvm_storage_ty(self.tys(), val_ty)?;
+                    let st = llvm_storage_ty(self.module, val_ty)?;
                     let sz_p = self.fresh();
                     let sz_i = self.fresh();
                     let al_p = self.fresh();
@@ -120,7 +120,7 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  {ok} = icmp ne ptr {slot}, null");
                         let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oom}");
                         let _ = writeln!(self.out, "{l_oom}:");
-                        let _ = writeln!(self.out, "  call void @abort()");
+                        self.emit_trap();
                         let _ = writeln!(self.out, "  unreachable");
                         let _ = writeln!(self.out, "{l_ok}:");
                         if val_lt != "void" {
@@ -151,7 +151,7 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  {ok} = icmp ne i64 {off64}, 0");
                         let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oom}");
                         let _ = writeln!(self.out, "{l_oom}:");
-                        let _ = writeln!(self.out, "  call void @abort()");
+                        self.emit_trap();
                         let _ = writeln!(self.out, "  unreachable");
                         let _ = writeln!(self.out, "{l_ok}:");
                         let base = self.fresh();
@@ -200,7 +200,7 @@ impl<'a> FnEmitter<'a> {
                 let (sz, al) = if val_lt == "void" {
                     ("0".to_string(), "1".to_string())
                 } else {
-                    let st = llvm_storage_ty(self.tys(), val_ty)?;
+                    let st = llvm_storage_ty(self.module, val_ty)?;
                     let sz_p = self.fresh();
                     let sz_i = self.fresh();
                     let al_p = self.fresh();
@@ -214,12 +214,12 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {al_i} = ptrtoint ptr {al_p} to i64");
                     (sz_i, al_i)
                 };
-                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                 let err_ty = match self.tys().get(d_ty) {
                     Some(TyKind::ErrorUnion { err, .. }) => *err,
                     _ => return Err(BodyEmitError::new("ScopeTryPlace dest not ErrorUnion")),
                 };
-                let err_llvm = llvm_storage_ty(self.tys(), err_ty)?;
+                let err_llvm = llvm_storage_ty(self.module, err_ty)?;
                 let needs_drop = self.tys().needs_cleanup(val_ty, &ParamEnv::default());
                 let tid = self.tmp;
                 self.tmp += 1;
@@ -421,7 +421,7 @@ impl<'a> FnEmitter<'a> {
             }
             IntrinsicOp::CellGet => {
                 let (cell_ptr, _, _) = self.emit_operand(&args[0])?;
-                let d_lt = llvm_ty(self.tys(), d_ty)?;
+                let d_lt = llvm_ty(self.module, d_ty)?;
                 if d_lt != "void" {
                     let v = self.fresh();
                     let _ = writeln!(self.out, "  {v} = load {d_lt}, ptr {cell_ptr}");
@@ -456,7 +456,7 @@ impl<'a> FnEmitter<'a> {
                     Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
                     _ => return Err(BodyEmitError::new("PoolNew dest is not Pool<T>")),
                 };
-                let elem_st = llvm_storage_ty(self.tys(), elem_ty)?;
+                let elem_st = llvm_storage_ty(self.module, elem_ty)?;
                 let sz_p = self.fresh();
                 let sz_i = self.fresh();
                 let _ = writeln!(
@@ -506,7 +506,7 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {slot} = call ptr @__zil_pool_lookup(ptr {hdr}, i64 {key})"
                 );
-                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                 let is_some = self.fresh();
                 let _ = writeln!(self.out, "  {is_some} = icmp ne ptr {slot}, null");
                 let tid = self.tmp;
@@ -588,8 +588,8 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
                     let _ = writeln!(self.out, "  br label %{l_done}");
                 } else {
-                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
-                    let elem_lt = llvm_ty(self.tys(), elem_ty)?;
+                    let d_llvm = llvm_storage_ty(self.module, d_ty)?;
+                    let elem_lt = llvm_ty(self.module, elem_ty)?;
                     let _ = writeln!(self.out, "{l_some}:");
                     let tag1 = self.fresh();
                     let _ = writeln!(
@@ -707,7 +707,7 @@ impl<'a> FnEmitter<'a> {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (need, _, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
                 let cap_slot = self.fresh();
                 let data_slot = self.fresh();
                 let _ = writeln!(
@@ -781,8 +781,8 @@ impl<'a> FnEmitter<'a> {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (val, val_lt, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
-                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
+                let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -864,7 +864,7 @@ impl<'a> FnEmitter<'a> {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (val, val_lt, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -911,7 +911,9 @@ impl<'a> FnEmitter<'a> {
                     "  {at_max} = icmp eq i64 {cap}, 9223372036854775807"
                 );
                 let _ = writeln!(self.out, "  br i1 {at_max}, label %{ovl}, label %{calcl}");
-                let _ = writeln!(self.out, "{ovl}:\n  call void @abort()\n  unreachable");
+                let _ = writeln!(self.out, "{ovl}:");
+                self.emit_trap();
+                let _ = writeln!(self.out, "  unreachable");
                 let _ = writeln!(self.out, "{calcl}:");
                 let sz_ptr = self.fresh();
                 let _ = writeln!(
@@ -981,7 +983,7 @@ impl<'a> FnEmitter<'a> {
             IntrinsicOp::VecPop => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -1031,8 +1033,8 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
                     let _ = writeln!(self.out, "  br label %{l_done}");
                 } else {
-                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
-                    let elem_lt = llvm_ty(self.tys(), elem)?;
+                    let d_llvm = llvm_storage_ty(self.module, d_ty)?;
+                    let elem_lt = llvm_ty(self.module, elem)?;
                     let _ = writeln!(self.out, "{l_some}:");
                     let next_len = self.fresh();
                     let _ = writeln!(self.out, "  {next_len} = sub i64 {len}, 1");
@@ -1101,7 +1103,7 @@ impl<'a> FnEmitter<'a> {
             IntrinsicOp::VecIntoIterNext => {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -1154,8 +1156,8 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store {lt} {zero}, ptr {d_ptr}");
                     let _ = writeln!(self.out, "  br label %{l_done}");
                 } else {
-                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
-                    let elem_lt = llvm_ty(self.tys(), elem)?;
+                    let d_llvm = llvm_storage_ty(self.module, d_ty)?;
+                    let elem_lt = llvm_ty(self.module, elem)?;
                     let _ = writeln!(self.out, "{l_some}:");
                     let next_head = self.fresh();
                     let _ = writeln!(self.out, "  {next_head} = add i64 {head}, 1");
@@ -1247,7 +1249,7 @@ impl<'a> FnEmitter<'a> {
                     );
                     let data = self.fresh();
                     let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
-                    let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                    let elem_llvm = llvm_storage_ty(self.module, elem)?;
                     let idx_slot = self.alloc_entry("i64");
                     let _ = writeln!(self.out, "  store i64 {new_len}, ptr {idx_slot}");
                     let head = self.fresh();
@@ -1284,7 +1286,7 @@ impl<'a> FnEmitter<'a> {
                 let (h, _, h_ty) = self.emit_operand(&args[0])?;
                 let (idx, _, _) = self.emit_operand(&args[1])?;
                 let elem = self.store_elem_ty(h_ty)?;
-                let elem_llvm = llvm_storage_ty(self.tys(), elem)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem)?;
                 let data_slot = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -1307,7 +1309,9 @@ impl<'a> FnEmitter<'a> {
                 let oob_bb = self.fresh();
                 let (ol, fl) = (&ok_bb[1..], &oob_bb[1..]);
                 let _ = writeln!(self.out, "  br i1 {in_bounds}, label %{ol}, label %{fl}");
-                let _ = writeln!(self.out, "{fl}:\n  call void @abort()\n  unreachable");
+                let _ = writeln!(self.out, "{fl}:");
+                self.emit_trap();
+                let _ = writeln!(self.out, "  unreachable");
                 let _ = writeln!(self.out, "{ol}:");
                 let data = self.fresh();
                 let _ = writeln!(self.out, "  {data} = load ptr, ptr {data_slot}");
@@ -1321,7 +1325,7 @@ impl<'a> FnEmitter<'a> {
             }
             IntrinsicOp::MutexCreate => {
                 let (val, val_lt, _) = self.emit_operand(&args[0])?;
-                let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                 let store_lt = if val_lt == "void" { "i8" } else { &val_lt };
                 let box_ty = format!("{{ [8 x i64], {store_lt} }}");
                 let tid = self.tmp;
@@ -1347,7 +1351,7 @@ impl<'a> FnEmitter<'a> {
                     "  br i1 {is_null}, label %{l_fail}, label %{l_alloc_ok}"
                 );
                 let _ = writeln!(self.out, "{l_alloc_ok}:");
-                if self.is_windows {
+                if self.is_windows() {
                     let _ = writeln!(self.out, "  call void @InitializeSRWLock(ptr {raw})");
                     let _ = writeln!(self.out, "  br label %{l_init_ok}");
                 } else {
@@ -1411,7 +1415,7 @@ impl<'a> FnEmitter<'a> {
                 let (m_ref, _, _) = self.emit_operand(&args[0])?;
                 let h = self.fresh();
                 let _ = writeln!(self.out, "  {h} = load ptr, ptr {m_ref}");
-                if self.is_windows {
+                if self.is_windows() {
                     let _ = writeln!(self.out, "  call void @AcquireSRWLockExclusive(ptr {h})");
                 } else {
                     let tid = self.tmp;
@@ -1424,7 +1428,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
                     let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
                     let _ = writeln!(self.out, "{l_ab}:");
-                    let _ = writeln!(self.out, "  call void @abort()");
+                    self.emit_trap();
                     let _ = writeln!(self.out, "  unreachable");
                     let _ = writeln!(self.out, "{l_ok}:");
                 }
@@ -1445,7 +1449,7 @@ impl<'a> FnEmitter<'a> {
             }
             IntrinsicOp::MutexUnlock => {
                 let (h, _, _) = self.emit_operand(&args[0])?;
-                if self.is_windows {
+                if self.is_windows() {
                     let _ = writeln!(self.out, "  call void @ReleaseSRWLockExclusive(ptr {h})");
                 } else {
                     let tid = self.tmp;
@@ -1458,7 +1462,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
                     let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
                     let _ = writeln!(self.out, "{l_ab}:");
-                    let _ = writeln!(self.out, "  call void @abort()");
+                    self.emit_trap();
                     let _ = writeln!(self.out, "  unreachable");
                     let _ = writeln!(self.out, "{l_ok}:");
                 }
@@ -1480,7 +1484,7 @@ impl<'a> FnEmitter<'a> {
                     "seq_cst"
                 };
                 let (cell_ptr, _, _) = self.emit_operand(&args[0])?;
-                let lt = llvm_ty(self.tys(), d_ty)?;
+                let lt = llvm_ty(self.module, d_ty)?;
                 let val = self.fresh();
                 let _ = writeln!(
                     self.out,

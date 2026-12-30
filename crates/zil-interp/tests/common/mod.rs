@@ -98,6 +98,7 @@ impl ModuleBuilder {
     /// Admits the module through solver and checker.
     pub fn verify(self) -> VerifiedModule {
         let module = Module {
+            target: Default::default(),
             tys: self.tys,
             functions: self.functions,
             foreigns: Vec::new(),

@@ -17,8 +17,6 @@
 mod arith;
 mod machine;
 
-pub use arith::TARGET_POINTER_BITS;
-
 use machine::{Cell, Machine};
 use zil_check::VerifiedModule;
 use zil_ir::body::{
@@ -200,7 +198,8 @@ fn conforms_in(
         TyKind::Unit => matches!(value, Value::Unit),
         TyKind::Bool => matches!(value, Value::Bool(_)),
         TyKind::Int(i) => {
-            matches!(value, Value::Int { ty, bits } if ty == i && *bits & !arith::mask(*i) == 0)
+            let pw = module.target.pointer_width.bits();
+            matches!(value, Value::Int { ty, bits } if ty == i && *bits & !arith::mask(*i, pw) == 0)
         }
         TyKind::Float(f) => match value {
             Value::Float { ty, bits } if ty == f => match f {

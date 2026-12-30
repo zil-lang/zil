@@ -4,10 +4,7 @@ use zil_llvm_api::{Config, ErrorKind, Optimization, compile};
 const GOOD: &str =
     "target triple = \"x86_64-unknown-linux-gnu\"\ndefine i32 @answer() { ret i32 42 }\n";
 fn config() -> Config<'static> {
-    Config {
-        triple: "x86_64-unknown-linux-gnu",
-        optimization: Optimization::O0,
-    }
+    Config::x86_64("x86_64-unknown-linux-gnu", Optimization::O0)
 }
 #[test]
 fn real_elf_object_in_both_modes() {

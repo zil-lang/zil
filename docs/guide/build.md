@@ -117,9 +117,26 @@ lint 与格式范围：新管线 crate（`zil-semantics`、`zil-solve`、`zil-ch
 
 `tools/research/compiler-differential/differential.py` 对登记的编译入口做 O0/O2、单/多 CGU 原生差分；`no-parser.c` 是旧文本解析路径的失败正控制。测完整构建时冻结二进制和工作负载，分别保留首次失败和修正后结果。
 
+## WebAssembly 目标（实验性 `wasm32-unknown-unknown`）
+
+Linux x86_64 宿主支持将受限无宿主子集编译为零导入、可直接被 JS/Wasm 运行时加载的 `wasm32-unknown-unknown` 模块，覆盖 `--backend clang` 与 `--backend llvm-api` 双后端及 `O0`/`O2`：
+
+```sh
+./target/release/zil build validate.zil \
+  --target wasm32-unknown-unknown --entry validate \
+  --backend llvm-api --opt O2 -o out/validate.wasm --json
+```
+
+- **入口与 ABI**：仅接受根模块顶层、非泛型、同步的 `pub fn`。省略 `--entry` 时仅接受 `pub fn main() -> i32`。首版固定两套导出合同：
+  - `scalar-v1`（0..=4 个 `i32` 参数返回 `i32`）：导出 `memory`、`zil_entry`。
+  - `bytes-v1`（单个 `[u8]^` 参数返回 `bool`）：导出 `memory`、`zil_entry(i32) -> i32`、`zil_input_ptr() -> i32`、`zil_input_cap() -> i32`；提供 65,536 字节、16 字节对齐的独占输入窗口，非法长度返回 `-1`，合法结果返回 `0`/`1`。
+- **特性与链接**：固定 `cpu=mvp`、`+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory`、`RelocationModel::Static`；固定 128 KiB 栈前置线性内存、禁止动态增长、零宿主导入。发布前始终经锁定的 `wasmparser` 独立核验（含参考构建 `--no-default-features`），核验通过后在取消复查后以单点原子重命名发布 `.wasm`，失败或取消保留原有文件。
+- **能力边界**：`wasm32-unknown-unknown` 仅允许标量、直接调用、分支、循环与只读字节窗口所需子集；堆、递归、动态栈分配、未知动态派发、线程、异步、FFI、WASI 及跨目标 `run`/`test`/`prove` 均显式返回 `Unsupported`。未选中函数仍须通过 Layer-1 安全核验。
+- **工具链**：`tools/llvm/install.py` 在 Linux x86_64 默认将 `X86` 与 `WebAssembly` 组件联编入 `libLLVM-23.so` 并安装 `wasm-ld`（可通过 `--wasm-ld` 或 `ZIL_WASM_LD` 覆盖）。仅含 X86 的旧版 `libLLVM-23.so` 可正常装载并编译原生程序，显式请求 Wasm32 LLVM API 时返回 `Unsupported`，不静默回退。
+
 ## 边界
 
-- 实测 Linux x86_64 与 Windows x64 原生双后端（Clang + LLVM 23.1.4 C API × O0/O2）构建运行及无源码/无 Rust 干净环境独立安装验收。Windows 发行包内置 `zil.exe` 与 `LLVM-C.dll`（无需 Rust/Cargo），最终原生 PE 链接仍依赖系统已安装的 C 链接工具链（`clang.exe` 与 Windows SDK/MSVC UCRT 导入库）。
+- 实测 Linux x86_64 与 Windows x64 原生双后端（Clang + LLVM 23.1.4 C API × O0/O2）构建运行及无源码/无 Rust 干净环境独立安装验收，以及 Linux x86_64 宿主上的实验性 `wasm32-unknown-unknown` 双后端（Clang + LLVM API × O0/O2）构建与运行验收。Windows 发行包内置 `zil.exe` 与 `LLVM-C.dll`（无需 Rust/Cargo），最终原生 PE 链接仍依赖系统已安装的 C 链接工具链（`clang.exe` 与 Windows SDK/MSVC UCRT 导入库）。
 - 机器预检不使任意恶意IR成为可信输入，也不隔离LLVM本身的原生错误。原生unsafe仅在登记的适配边界；Verify继续禁止unsafe。
 - 取消是阶段间协作检查，不能立即打断LLVM pass或链接器。失败不会返回旧成功产物作为本次结果；崩溃时暂存目录可能残留。
 - LLVM前后结构核验、对象生成和链接均可失败，任何失败都停止发布。

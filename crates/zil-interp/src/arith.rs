@@ -17,14 +17,10 @@
 
 use std::cmp::Ordering;
 use zil_base::numeric::{
-    CmpOp, DEFAULT_TARGET_POINTER_BITS, FloatFormat, FloatOp, FloatValue, IntBinOp, IntTrap,
-    IntUnOp, IntegerValue, eval_compare, eval_int_binary, eval_int_convert, eval_int_unary,
+    CmpOp, FloatFormat, FloatOp, FloatValue, IntBinOp, IntTrap, IntUnOp, IntegerValue,
+    eval_compare, eval_int_binary, eval_int_convert, eval_int_unary,
 };
 use zil_ir::body::{BinOp, ConstValue, FloatTy, IntTy, TrapKind, UnOp};
-
-/// Pointer width of the CT target. `_zil_design.md` §2.4: “当前已支持原生x64目标的
-/// usize和isize为64位，CT、Wire、布局和缓存按目标配置，不取宿主usize/isize”.
-pub const TARGET_POINTER_BITS: u32 = DEFAULT_TARGET_POINTER_BITS;
 
 /// Failure of a scalar operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,22 +38,22 @@ pub(crate) enum ConvTarget {
     Float(FloatTy),
 }
 
-pub(crate) fn width(ty: IntTy) -> u32 {
-    ty.bits(TARGET_POINTER_BITS)
+pub(crate) fn width(ty: IntTy, pointer_bits: u32) -> u32 {
+    ty.bits(pointer_bits)
 }
 
-pub(crate) fn mask(ty: IntTy) -> u128 {
-    ty.spec(TARGET_POINTER_BITS).mask()
+pub(crate) fn mask(ty: IntTy, pointer_bits: u32) -> u128 {
+    ty.spec(pointer_bits).mask()
 }
 
 /// Mathematical value of a two's complement bit pattern.
-pub(crate) fn math(ty: IntTy, bits: u128) -> i128 {
-    ty.spec(TARGET_POINTER_BITS).decode_twos_complement(bits)
+pub(crate) fn math(ty: IntTy, bits: u128, pointer_bits: u32) -> i128 {
+    ty.spec(pointer_bits).decode_twos_complement(bits)
 }
 
 /// Bit pattern of `value` if it lies in the range of `ty`.
-pub(crate) fn from_math(ty: IntTy, value: i128) -> Option<u128> {
-    ty.spec(TARGET_POINTER_BITS).encode_checked(value)
+pub(crate) fn from_math(ty: IntTy, value: i128, pointer_bits: u32) -> Option<u128> {
+    ty.spec(pointer_bits).encode_checked(value)
 }
 
 fn map_int_trap(trap: IntTrap) -> ArithError {
@@ -95,8 +91,14 @@ fn compare(op: BinOp, ordering: Option<Ordering>) -> Result<ConstValue, ArithErr
     Ok(ConstValue::Bool(eval_compare(cmp_op(op)?, ordering)))
 }
 
-fn int_binary(op: BinOp, ty: IntTy, x: u128, y: u128) -> Result<ConstValue, ArithError> {
-    let spec = ty.spec(TARGET_POINTER_BITS);
+fn int_binary(
+    op: BinOp,
+    ty: IntTy,
+    x: u128,
+    y: u128,
+    pointer_bits: u32,
+) -> Result<ConstValue, ArithError> {
+    let spec = ty.spec(pointer_bits);
     let int_op = match op {
         BinOp::Add => IntBinOp::Add,
         BinOp::Sub => IntBinOp::Sub,
@@ -231,11 +233,12 @@ pub(crate) fn binary(
     op: BinOp,
     lhs: ConstValue,
     rhs: ConstValue,
+    pointer_bits: u32,
 ) -> Result<ConstValue, ArithError> {
     let mismatch = Err(ArithError::IllTyped("binary operand types differ"));
     match lhs {
         ConstValue::Int { ty, bits: x } => match rhs {
-            ConstValue::Int { ty: t, bits: y } if t == ty => int_binary(op, ty, x, y),
+            ConstValue::Int { ty: t, bits: y } if t == ty => int_binary(op, ty, x, y, pointer_bits),
             ConstValue::Int { .. }
             | ConstValue::Unit
             | ConstValue::Bool(_)
@@ -279,16 +282,20 @@ pub(crate) fn binary(
     }
 }
 
-pub(crate) fn unary(op: UnOp, operand: ConstValue) -> Result<ConstValue, ArithError> {
+pub(crate) fn unary(
+    op: UnOp,
+    operand: ConstValue,
+    pointer_bits: u32,
+) -> Result<ConstValue, ArithError> {
     match (op, operand) {
         (UnOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
         (UnOp::Not, ConstValue::Int { ty, bits }) => {
-            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::Not, bits)
+            eval_int_unary(ty.spec(pointer_bits), IntUnOp::Not, bits)
                 .map(|bits| ConstValue::Int { ty, bits })
                 .map_err(map_int_trap)
         }
         (UnOp::Neg, ConstValue::Int { ty, bits }) => {
-            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::Neg, bits)
+            eval_int_unary(ty.spec(pointer_bits), IntUnOp::Neg, bits)
                 .map(|bits| ConstValue::Int { ty, bits })
                 .map_err(map_int_trap)
         }
@@ -296,7 +303,7 @@ pub(crate) fn unary(op: UnOp, operand: ConstValue) -> Result<ConstValue, ArithEr
             Ok(float_const(float_value(ty, bits).negate()))
         }
         (UnOp::WrappingNeg, ConstValue::Int { ty, bits }) => {
-            eval_int_unary(ty.spec(TARGET_POINTER_BITS), IntUnOp::WrappingNeg, bits)
+            eval_int_unary(ty.spec(pointer_bits), IntUnOp::WrappingNeg, bits)
                 .map(|bits| ConstValue::Int { ty, bits })
                 .map_err(map_int_trap)
         }
@@ -323,21 +330,21 @@ pub(crate) fn unary(op: UnOp, operand: ConstValue) -> Result<ConstValue, ArithEr
 /// The frozen reference `crates/zil-ct/src/lib.rs` (`convert_integer_target`,
 /// `convert_number`) implements the same rule over `zil_base::numeric`, which
 /// is reused here so CT and literal conversion share one IEEE model.
-pub(crate) fn convert(value: ConstValue, to: ConvTarget) -> Result<ConstValue, ArithError> {
+pub(crate) fn convert(
+    value: ConstValue,
+    to: ConvTarget,
+    pointer_bits: u32,
+) -> Result<ConstValue, ArithError> {
     let fail = Err(ArithError::Trap(TrapKind::Conversion));
     match (value, to) {
         (ConstValue::Int { ty, bits }, ConvTarget::Int(target)) => {
-            match eval_int_convert(
-                ty.spec(TARGET_POINTER_BITS),
-                bits,
-                target.spec(TARGET_POINTER_BITS),
-            ) {
+            match eval_int_convert(ty.spec(pointer_bits), bits, target.spec(pointer_bits)) {
                 Some(bits) => Ok(ConstValue::Int { ty: target, bits }),
                 None => fail,
             }
         }
         (ConstValue::Int { ty, bits }, ConvTarget::Float(target)) => {
-            let v = math(ty, bits);
+            let v = math(ty, bits, pointer_bits);
             let integer = if ty.signed() {
                 IntegerValue::Signed(v)
             } else {
@@ -356,11 +363,12 @@ pub(crate) fn convert(value: ConstValue, to: ConvTarget) -> Result<ConstValue, A
             }
         }
         (ConstValue::Float { ty, bits }, ConvTarget::Int(target)) => {
-            let integer =
-                match float_value(ty, bits).to_integer(target.signed(), width(target) as usize) {
-                    Ok(v) => v,
-                    Err(_) => return fail,
-                };
+            let integer = match float_value(ty, bits)
+                .to_integer(target.signed(), width(target, pointer_bits) as usize)
+            {
+                Ok(v) => v,
+                Err(_) => return fail,
+            };
             let v = match integer {
                 IntegerValue::Signed(v) => v,
                 IntegerValue::Unsigned(v) => match i128::try_from(v) {
@@ -368,7 +376,7 @@ pub(crate) fn convert(value: ConstValue, to: ConvTarget) -> Result<ConstValue, A
                     Err(_) => return fail,
                 },
             };
-            match from_math(target, v) {
+            match from_math(target, v, pointer_bits) {
                 Some(bits) => Ok(ConstValue::Int { ty: target, bits }),
                 None => fail,
             }

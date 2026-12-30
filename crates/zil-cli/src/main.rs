@@ -35,7 +35,7 @@ const DEFAULT_BACKEND: NativeBackend = if cfg!(feature = "llvm-api") {
 const HELP: &str = concat!(
     "ZIL ",
     env!("CARGO_PKG_VERSION"),
-    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--policy auto|bounded|smt|lean|strict-hybrid|strict-lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--release-baseline PATH] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --diagnostic-format FMT  Diagnostic output: human|short|json|compact-json (default: human)\n  --color MODE             Color policy: auto|always|never (default: auto)\n  --max-diagnostics N      Maximum diagnostics to display before truncating\n  --context-lines N        Source lines of context around each diagnostic span (default: 1)\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --release-baseline PATH   Immutable release baseline manifest for B ⊆ C reconciliation\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --emit-dir DIR            Write actual phase artifacts\n  --target native|win64     Select the checked target ABI\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
+    " — ZIL 0.10 compiler\n\nUsage:\n  zil check FILE [--stop-after parse|core|types|analyze|verify] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil build FILE [-o OUTPUT] [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil run FILE [--entry NAME] [--emit-dir DIR] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil prove FILE [--mode runtime|bounded|smt|lean] [--policy auto|bounded|smt|lean|strict-hybrid|strict-lean] [--strict] [--solver z3|cvc5] [--bounded N] [--export-lean DIR] [--proof-cache DIR] [--release-baseline PATH] [--json]\n  zil test [PROJECT] [--test-timeout-ms N] [--diagnostic-format human|short|json|compact-json] [--json]\n  zil fix PATH [--write] [--check] [--json]\n  zil lock [PROJECT]\n  zil qc [--tool PATH] COMMAND [OPTIONS]\n  zil version\n\nOptions:\n  --diagnostic-format FMT  Diagnostic output: human|short|json|compact-json (default: human)\n  --color MODE             Color policy: auto|always|never (default: auto)\n  --max-diagnostics N      Maximum diagnostics to display before truncating\n  --context-lines N        Source lines of context around each diagnostic span (default: 1)\n  --resident               Explicit JSON stdio session for check/build; compile/clear/stats/quit\n  --resident-capacity N    Raw query entries, 8..16384 (default: 32; not a byte bound)\n  --resident-reset-after N Drop all retained state every N requests, 1..4096 (default: 64)\n  --cache-dir DIR           Store unverified source candidates\n  --semantic-cache DIR      Trusted-local semantic build cache (opt-in; fresh Verify always runs)\n  --proof-cache DIR         Cross-process replayable proof cache for zil prove (Alethe/Lean only)\n  --release-baseline PATH   Immutable release baseline manifest for B ⊆ C reconciliation\n  --syntax-lock PATH        Read a locked syntax-provider registry\n  --object-cache DIR        Trusted local LLVM API object cache (opt-in)\n  --object-cache-max-mb N   Best-effort soft LRU budget in MiB (default: 32; 0=unlimited; active build objects kept)\n  --backend clang|llvm-api  Object generation strategy (standard build: llvm-api)\n  --clang PATH              LLVM clang executable (default: ZIL_CLANG or clang)\n  --wasm-ld PATH            WebAssembly linker executable (default: ZIL_WASM_LD, clang sibling, or PATH)\n  --emit-dir DIR            Write actual phase artifacts\n  --target TARGET           Select target: native|win64|wasm32|wasm32-unknown-unknown\n  --windows-lib PATH        Explicit Win64 import archive (repeatable)\n  --linker PATH             Win64 lld-link executable\n  --closed-executable      Linux build: generated ZIL symbols have no export contract\n  --incremental-o2         O2 build: bounded complete imports or ordinary multi-unit fallback\n  --function-merging MODE   O2 build: off|after|before-and-after (default: off)\n  --opt O0|O2               Native LLVM optimization level\n  --codegen-units N         Maximum native units, 1..64 (default: 1)\n  --codegen-jobs N          Concurrent native compiles, 1..64 (default: 1)\n  --compile-timeout-ms N    Cooperative deadline checked between compiler phases\n  --test-timeout-ms N       Per-test native execution deadline (default: 5000)\n  --profile native|managed  Managed is explicitly Unsupported\n  --work-profile standard|alpha  Bounded compiler work quota (default: alpha)\n  --bare-metal              Bare-metal async target: reject blocking(...) unless --with-blocking-pool\n  --with-blocking-pool      Declare that a bare-metal target supplies a blocking thread pool\n  --no-heap                 Reject reachable general-purpose heap allocation and unbounded go\n  --fallible-capacity       Require static capacity proof for every infallible go\n  --default-task-capacity N Static slot bound for the default task group\n  --ram-budget BYTES        Enforce static async RAM upper bound in bytes\n  --async-capacity-report   Emit static frame/group/RAM upper-bound report\n\nNative run requires an explicit main; it adds no implicit module execution or GC.\nUnsupported language features return Unsupported; they are never silently accepted.\n"
 );
 
 struct DiagCliFlags {
@@ -186,6 +186,25 @@ fn usage(message: &str, json: bool) -> ExitCode {
         eprintln!("{message}\n\n{HELP}");
     }
     ExitCode::from(64)
+}
+
+fn unsupported_cli(message: &str, json: bool) -> ExitCode {
+    let diagnostic = Diagnostic::new(
+        Phase::Driver,
+        ResultCategory::Unsupported,
+        "E-TARGET-UNSUPPORTED",
+        message,
+        None,
+    );
+    if json {
+        println!(
+            "{{\"status\":\"Unsupported\",\"phase\":\"driver\",\"diagnostics\":[{}],\"artifacts\":{{}}}}",
+            diagnostic.to_json()
+        );
+    } else {
+        eprintln!("error[E-TARGET-UNSUPPORTED]: {message}");
+    }
+    ExitCode::from(3)
 }
 fn main() -> ExitCode {
     let raw = env::args_os().skip(1).collect::<Vec<_>>();
@@ -444,6 +463,7 @@ fn main() -> ExitCode {
             | "--syntax-lock"
             | "--backend"
             | "--clang"
+            | "--wasm-ld"
             | "--target"
             | "--windows-lib"
             | "--linker"
@@ -502,20 +522,13 @@ fn main() -> ExitCode {
                         }
                     }
                     "--clang" => options.clang = Some(PathBuf::from(value)),
-                    "--target" => {
-                        options.target = match value.as_str() {
-                            "native" => TargetProfile::host_llvm(),
-                            "win64" | "x86_64-pc-windows-msvc" => TargetProfile::windows_x64_llvm(),
-                            "x86_64-unknown-linux-gnu" => {
-                                let mut target = TargetProfile::host_llvm();
-                                target.triple = value.clone();
-                                target.pointer_width = 64;
-                                target.endian = zil_base::Endian::Little;
-                                target
-                            }
-                            _ => return usage("unsupported target profile", json),
-                        };
-                    }
+                    "--wasm-ld" => options.wasm_ld = Some(PathBuf::from(value)),
+                    "--target" => match zil_base::ResolvedTarget::parse_cli(value) {
+                        Ok(resolved) => options.target = resolved.to_profile(),
+                        Err(err) => {
+                            return unsupported_cli(&err.message, json);
+                        }
+                    },
                     "--windows-lib" => options
                         .windows
                         .get_or_insert_with(WindowsLinkOptions::default)
@@ -642,10 +655,13 @@ fn main() -> ExitCode {
         );
     }
     if action == "run" && options.target.triple != TargetProfile::host_llvm().triple {
-        return usage(
+        return unsupported_cli(
             "cross-target output must use build and an explicit external runner",
             json_output,
         );
+    }
+    if action == "test" && options.target.triple != TargetProfile::host_llvm().triple {
+        return unsupported_cli("zil test requires native host target", json_output);
     }
     let input = match input {
         Some(input) => input,
@@ -682,9 +698,6 @@ fn main() -> ExitCode {
                 "zil test selects #[test] functions; --entry is invalid",
                 json_output,
             );
-        }
-        if options.target.triple != TargetProfile::host_llvm().triple {
-            return usage("zil test requires native target", json_output);
         }
         return run_tests(
             &input,
@@ -778,7 +791,11 @@ fn main() -> ExitCode {
                     cap.entries.len()
                 );
             }
-            if let Some(path) = report.artifacts.get("executable") {
+            if let Some(path) = report
+                .artifacts
+                .get("executable")
+                .or_else(|| report.artifacts.get("wasm"))
+            {
                 println!("{}", path.display());
             } else {
                 println!("{}: {}", input.display(), report.phase);
@@ -953,6 +970,7 @@ fn project_errors(
                 source_files: BTreeMap::new(),
                 source_snapshots: BTreeMap::new(),
                 async_capacity_report: None,
+                wasm_receipt: None,
             };
             let compact_opts = CompactJsonOptions {
                 max_diagnostics: render_options.max_diagnostics,
@@ -1327,6 +1345,16 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
                 };
                 opts.proof_cache_dir = Some(PathBuf::from(val));
             }
+            "--target" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return usage("--target requires a target triple or alias", json);
+                };
+                match zil_base::ResolvedTarget::parse_cli(val) {
+                    Ok(resolved) => opts.compile.target = resolved.to_profile(),
+                    Err(err) => return unsupported_cli(&err.message, json),
+                }
+            }
             "--release-baseline" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -1654,5 +1682,11 @@ fn run_prove_cli(args: &[String], json: bool) -> ExitCode {
             eprintln!("error[{}]: {}", d.code, d.message);
         }
     }
-    ExitCode::from(1)
+    ExitCode::from(match report.status {
+        ResultCategory::Unsupported => 3,
+        ResultCategory::ResourceLimit => 4,
+        ResultCategory::InfraError => 2,
+        ResultCategory::Cancelled => 5,
+        _ => 1,
+    })
 }

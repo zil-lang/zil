@@ -396,6 +396,7 @@ fn main() -> i32 { return 0; }
         ],
     };
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "forged_cb".into(),

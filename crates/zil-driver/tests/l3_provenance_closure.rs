@@ -625,6 +625,7 @@ fn build_scoped_provider_module(mode: &str) -> Module {
     };
 
     Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![
             Function {

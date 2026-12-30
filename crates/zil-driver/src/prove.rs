@@ -699,6 +699,32 @@ pub(crate) fn prove_verified_with_cache_and_input(
         })
         .collect();
 
+    // Cross-target `prove` (e.g. wasm32-unknown-unknown) is explicitly Unsupported in v1.
+    if program.context().target.triple != zil_base::TargetProfile::host_llvm().triple {
+        let counts = telemetry.elapsed();
+        return ProveReport {
+            proved: None,
+            phase: Phase::Verify,
+            status: ResultCategory::Unsupported,
+            diagnostics: vec![Diagnostic::new(
+                Phase::Verify,
+                ResultCategory::Unsupported,
+                "E-PROVE-TARGET-UNSUPPORTED",
+                format!(
+                    "cross-target prove is unsupported for target '{}'",
+                    program.context().target.triple
+                ),
+                None,
+            )],
+            seconds: start.elapsed().as_secs_f64(),
+            sidecar_files,
+            observed_inputs,
+            verification_runs: 0,
+            prover_calls: counts.prover_calls,
+            external_solver_invocations: counts.external_solver_invocations,
+        };
+    }
+
     // Unconditionally bind `pointer_width` to Layer-1's frozen compilation target so
     // a 64-bit `VerifiedProgram` can never be proved under a narrower 32-bit override.
     let target_pw = u32::from(program.context().target.pointer_width);

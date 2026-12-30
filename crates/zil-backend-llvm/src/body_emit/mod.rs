@@ -25,9 +25,20 @@ mod stackless_rt;
 mod stackless_try_join;
 mod tbaa;
 
-pub use runtime::{prepare_verified_body_units, prepare_verified_body_units_with_no_heap};
+pub use runtime::{
+    prepare_verified_body_units, prepare_verified_body_units_for_wasm32,
+    prepare_verified_body_units_with_no_heap,
+};
 use stackless::*;
 use tbaa::*;
+
+/// Explicit Wasm32 freestanding entry-point wrapper specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WasmEntryEmitSpec {
+    pub(crate) fn_id: FnId,
+    pub(crate) abi: zil_base::WasmAbiKind,
+    pub(crate) input_window_cap: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BodyEmitError {
@@ -36,10 +47,18 @@ pub struct BodyEmitError {
 }
 
 impl BodyEmitError {
-    fn new(msg: impl Into<String>) -> Self {
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
             unsupported: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn unsupported(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            unsupported: true,
         }
     }
 }
@@ -115,7 +134,8 @@ pub fn emit_verified_body_units_for_target(
 /// ONLY for dirty (cache-miss) CGUs via [`PreparedBodyUnits::emit_unit_ir`].
 pub struct PreparedBodyUnits<'a> {
     pub(crate) module: &'a Module,
-    pub(crate) is_windows: bool,
+    pub(crate) target: zil_base::ResolvedTarget,
+    pub(crate) wasm_entry: Option<WasmEntryEmitSpec>,
     pub(crate) emit_c_main: bool,
     pub(crate) custom_entry: bool,
     pub(crate) actual_units: usize,
@@ -194,7 +214,7 @@ impl<'a> PreparedBodyUnits<'a> {
             &self.syms,
         )?;
         let fn_cfg = FnEmitConfig {
-            is_windows: self.is_windows,
+            target: self.target,
             internalize: self.single_exe,
             stackless_suspends: &self.stackless_suspends,
             closure_to_fn: &self.closure_fn_by_def,
@@ -235,8 +255,54 @@ impl<'a> PreparedBodyUnits<'a> {
             emit_slot_dtors(module, fn_cfg, &mut refs, &mut defs_buf)?;
         }
 
-        // Emit C `main()` wrapper in unit 0.
+        // Emit Wasm32 freestanding ABI export wrappers in unit 0 (external linkage; exported via wasm-ld --export).
         if unit_idx == 0
+            && let Some(ref wasm_spec) = self.wasm_entry
+        {
+            let entry_idx = wasm_spec.fn_id.index();
+            let entry_sym = self.syms.get(entry_idx).ok_or_else(|| {
+                BodyEmitError::new(format!(
+                    "wasm32 entry FnId({}) out of bounds",
+                    wasm_spec.fn_id.0
+                ))
+            })?;
+            refs.fns.push(entry_idx);
+            match wasm_spec.abi {
+                zil_base::WasmAbiKind::ScalarV1 { param_count } => {
+                    let mut sig_params = Vec::with_capacity(param_count as usize);
+                    let mut call_args = Vec::with_capacity(param_count as usize);
+                    for i in 0..param_count {
+                        sig_params.push(format!("i32 %p{i}"));
+                        call_args.push(format!("i32 %p{i}"));
+                    }
+                    let _ = writeln!(
+                        defs_buf,
+                        "define i32 @zil_entry({}) {{\nentry:\n  %res = call i32 @{entry_sym}({})\n  ret i32 %res\n}}",
+                        sig_params.join(", "),
+                        call_args.join(", "),
+                    );
+                }
+                zil_base::WasmAbiKind::BytesV1 => {
+                    let cap = wasm_spec.input_window_cap;
+                    let align = zil_base::WasmLinkConfig::INPUT_WINDOW_ALIGN;
+                    let _ = writeln!(
+                        defs_buf,
+                        "@__zil_wasm_input_buf = internal global [{cap} x i8] zeroinitializer, align {align}\n"
+                    );
+                    defs_buf.push_str(
+                        "define i32 @zil_input_ptr() {\nentry:\n  %p = ptrtoint ptr @__zil_wasm_input_buf to i32\n  ret i32 %p\n}\n\n",
+                    );
+                    let _ = writeln!(
+                        defs_buf,
+                        "define i32 @zil_input_cap() {{\nentry:\n  ret i32 {cap}\n}}\n"
+                    );
+                    let _ = writeln!(
+                        defs_buf,
+                        "define i32 @zil_entry(i32 %len) {{\nentry:\n  %bad = icmp ugt i32 %len, {cap}\n  br i1 %bad, label %reject, label %ok\nreject:\n  ret i32 -1\nok:\n  %len64 = zext i32 %len to i64\n  %s0 = insertvalue {{ ptr, i64 }} undef, ptr @__zil_wasm_input_buf, 0\n  %s1 = insertvalue {{ ptr, i64 }} %s0, i64 %len64, 1\n  %ok_b = call i1 @{entry_sym}({{ ptr, i64 }} %s1)\n  %ret = zext i1 %ok_b to i32\n  ret i32 %ret\n}}"
+                    );
+                }
+            }
+        } else if unit_idx == 0
             && self.emit_c_main
             && let Some((main_id, ref sym, res_ty)) = self.main_fn
         {
@@ -246,7 +312,7 @@ impl<'a> PreparedBodyUnits<'a> {
                 .get(main_id.index())
                 .copied()
                 .unwrap_or(false);
-            let ret = llvm_ty(&module.tys, res_ty)?;
+            let ret = llvm_ty(module, res_ty)?;
             let mut main_extra_defs = String::new();
             defs_buf.push_str(
                 "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  store i32 %argc, ptr @zil_process_argc\n  store ptr %argv, ptr @zil_process_argv\n",
@@ -259,8 +325,8 @@ impl<'a> PreparedBodyUnits<'a> {
             if let Some(TyKind::ErrorUnion { ok, err }) = module.tys.get(res_ty) {
                 let ok_ty = *ok;
                 let err_ty = *err;
-                let ok_llvm = llvm_ty(&module.tys, ok_ty)?;
-                let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
+                let ok_llvm = llvm_ty(module, ok_ty)?;
+                let ret_storage = llvm_storage_ty(module, res_ty)?;
                 let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
                 if main_is_stackless {
                     if let Some(ref fty) = main_stack_frame_ty {
@@ -336,7 +402,7 @@ impl<'a> PreparedBodyUnits<'a> {
                         module,
                         fn_id: FnId(0),
                         body: &empty_body,
-                        is_windows: self.is_windows,
+                        target: self.target,
                         is_stackless_frame: false,
                         has_serial_exec: false,
                         stackless_suspends: &self.stackless_suspends,
@@ -383,7 +449,7 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("  ret i32 0\n");
             } else {
                 if main_is_stackless {
-                    let ret_storage = llvm_storage_ty(&module.tys, res_ty)?;
+                    let ret_storage = llvm_storage_ty(module, res_ty)?;
                     let _ = writeln!(defs_buf, "  %__mret_slot = alloca {ret_storage}");
                     if let Some(ref fty) = main_stack_frame_ty {
                         let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
@@ -678,12 +744,19 @@ fn escape_llvm_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn llvm_int_ty(i: IntTy) -> &'static str {
+fn llvm_int_ty(i: IntTy, pointer_bits: u32) -> &'static str {
     match i {
         IntTy::I8 | IntTy::U8 => "i8",
         IntTy::I16 | IntTy::U16 => "i16",
         IntTy::I32 | IntTy::U32 => "i32",
-        IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => "i64",
+        IntTy::I64 | IntTy::U64 => "i64",
+        IntTy::Isize | IntTy::Usize => {
+            if pointer_bits == 32 {
+                "i32"
+            } else {
+                "i64"
+            }
+        }
     }
 }
 
@@ -722,14 +795,22 @@ fn niche_zero_option(
     }
 }
 
-fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
+fn llvm_ty(module: &Module, id: TyId) -> Result<String, BodyEmitError> {
+    llvm_ty_with_bits(&module.tys, module.target.pointer_width.bits(), id)
+}
+
+fn llvm_storage_ty(module: &Module, id: TyId) -> Result<String, BodyEmitError> {
+    llvm_storage_ty_with_bits(&module.tys, module.target.pointer_width.bits(), id)
+}
+
+fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<String, BodyEmitError> {
     let kind = tys
         .get(id)
         .ok_or_else(|| BodyEmitError::new(format!("missing type {id:?}")))?;
     Ok(match kind {
         TyKind::Unit | TyKind::Never => "void".into(),
         TyKind::Bool => "i1".into(),
-        TyKind::Int(i) => llvm_int_ty(*i).into(),
+        TyKind::Int(i) => llvm_int_ty(*i, pointer_bits).into(),
         TyKind::Float(FloatTy::F32) => "float".into(),
         TyKind::Float(FloatTy::F64) => "double".into(),
         TyKind::Ref { pointee, .. } => match tys.get(*pointee) {
@@ -755,14 +836,16 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
         TyKind::RawPtr { .. } => "ptr".into(),
         TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
-        TyKind::Opaque(OpaqueTy::Cell { inner }) => llvm_storage_ty(tys, *inner)?,
+        TyKind::Opaque(OpaqueTy::Cell { inner }) => {
+            llvm_storage_ty_with_bits(tys, pointer_bits, *inner)?
+        }
         TyKind::Opaque(OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. }) => {
             "{ ptr, i64, i64 }".into()
         }
         TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
-            let elem = llvm_storage_ty(tys, *element)?;
+            let elem = llvm_storage_ty_with_bits(tys, pointer_bits, *element)?;
             format!("[{length} x {elem}]")
         }
         TyKind::Tuple(items) => {
@@ -771,14 +854,14 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
             } else {
                 let mut fields = Vec::with_capacity(items.len());
                 for &item in items {
-                    fields.push(llvm_storage_ty(tys, item)?);
+                    fields.push(llvm_storage_ty_with_bits(tys, pointer_bits, item)?);
                 }
                 format!("{{ {} }}", fields.join(", "))
             }
         }
         TyKind::ErrorUnion { ok, err } => {
-            let ok_t = llvm_storage_ty(tys, *ok)?;
-            let err_t = llvm_storage_ty(tys, *err)?;
+            let ok_t = llvm_storage_ty_with_bits(tys, pointer_bits, *ok)?;
+            let err_t = llvm_storage_ty_with_bits(tys, pointer_bits, *err)?;
             format!("{{ i1, {ok_t}, {err_t} }}")
         }
         TyKind::Adt { adt, args } => {
@@ -801,7 +884,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                         let mut parts = Vec::with_capacity(fields.len());
                         for f in fields {
                             let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                            parts.push(llvm_storage_ty(tys, fty)?);
+                            parts.push(llvm_storage_ty_with_bits(tys, pointer_bits, fty)?);
                         }
                         format!("{{ {} }}", parts.join(", "))
                     }
@@ -817,7 +900,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                             let mut vfields = Vec::with_capacity(v.fields.len());
                             for f in &v.fields {
                                 let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                                vfields.push(llvm_storage_ty(tys, fty)?);
+                                vfields.push(llvm_storage_ty_with_bits(tys, pointer_bits, fty)?);
                             }
                             parts.push(format!("{{ {} }}", vfields.join(", ")));
                         }
@@ -836,7 +919,7 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
                 let mut parts = Vec::with_capacity(cdef.captures.len());
                 for &cap in &cdef.captures {
                     let cty = tys.subst_lookup(cap, *args).unwrap_or(cap);
-                    parts.push(llvm_storage_ty(tys, cty)?);
+                    parts.push(llvm_storage_ty_with_bits(tys, pointer_bits, cty)?);
                 }
                 format!("{{ {} }}", parts.join(", "))
             }
@@ -849,16 +932,217 @@ fn llvm_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
     })
 }
 
-fn llvm_storage_ty(tys: &TyTable, id: TyId) -> Result<String, BodyEmitError> {
-    let t = llvm_ty(tys, id)?;
+fn llvm_storage_ty_with_bits(
+    tys: &TyTable,
+    pointer_bits: u32,
+    id: TyId,
+) -> Result<String, BodyEmitError> {
+    let t = llvm_ty_with_bits(tys, pointer_bits, id)?;
     if t == "void" { Ok("i8".into()) } else { Ok(t) }
+}
+
+/// Computes exact `(storage_size, storage_align)` matching LLVM's target data layout
+/// for checked 32-bit index offset and linear-memory bounds calculation.
+fn target_storage_size_align(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    id: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), BodyEmitError> {
+    let (sz, al) = target_ty_size_align(tys, layout, id, seen)?;
+    if sz == 0 { Ok((1, 1)) } else { Ok((sz, al)) }
+}
+
+fn target_ty_size_align(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    id: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), BodyEmitError> {
+    let ptr_sz = u64::from(layout.pointer_bytes());
+    let ptr_al = u64::from(layout.pointer_abi_align);
+    let fat_ptr = (ptr_sz * 2, ptr_al);
+    let slice_lay = layout.slice_size_align();
+    let vec_lay = layout.vec_size_align();
+
+    if seen.contains(&id) {
+        return Ok((ptr_sz, ptr_al));
+    }
+    seen.push(id);
+    let layout_seq = |items: &[TyId], seen: &mut Vec<TyId>| -> Result<(u64, u64), BodyEmitError> {
+        let mut off = 0u64;
+        let mut max_al = 1u64;
+        for &ft in items {
+            let (sz, al) = target_storage_size_align(tys, layout, ft, seen)?;
+            max_al = max_al.max(al);
+            off = align_up_u64(off, al);
+            off = off
+                .checked_add(sz)
+                .ok_or_else(|| BodyEmitError::new("target type layout size overflow"))?;
+        }
+        Ok((align_up_u64(off, max_al), max_al))
+    };
+
+    let res = match tys.get(id) {
+        None | Some(TyKind::Unit | TyKind::Never) => Ok((0, 1)),
+        Some(TyKind::Bool) => Ok((1, 1)),
+        Some(TyKind::Int(i)) => Ok(match i {
+            IntTy::I8 | IntTy::U8 => (1, 1),
+            IntTy::I16 | IntTy::U16 => (2, 2),
+            IntTy::I32 | IntTy::U32 => (4, 4),
+            IntTy::I64 | IntTy::U64 => (8, 8),
+            IntTy::Isize | IntTy::Usize => (ptr_sz, ptr_al),
+        }),
+        Some(TyKind::Float(FloatTy::F32)) => Ok((4, 4)),
+        Some(TyKind::Float(FloatTy::F64)) => Ok((8, 8)),
+        Some(TyKind::Ref { pointee, .. }) => Ok(match tys.get(*pointee) {
+            Some(TyKind::Slice(_)) => slice_lay,
+            Some(TyKind::Dyn { .. }) => fat_ptr,
+            _ => (ptr_sz, ptr_al),
+        }),
+        Some(TyKind::ScopePtr { addr, pointee, .. }) => {
+            if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
+                Ok(fat_ptr)
+            } else {
+                Ok(match addr {
+                    ScopeAddr::Native => (ptr_sz, ptr_al),
+                    ScopeAddr::U32 => (4, 4),
+                    ScopeAddr::U16 => (2, 2),
+                })
+            }
+        }
+        Some(TyKind::RawPtr { .. } | TyKind::FnPtr { .. } | TyKind::Param(_)) => {
+            Ok((ptr_sz, ptr_al))
+        }
+        Some(TyKind::Slice(_)) => Ok(slice_lay),
+        Some(TyKind::Dyn { .. } | TyKind::BoxDyn { .. }) => Ok(fat_ptr),
+        Some(TyKind::Opaque(op)) => match op {
+            OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. } => Ok(vec_lay),
+            OpaqueTy::Cell { inner } => target_storage_size_align(tys, layout, *inner, seen),
+            OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. } => Ok((8, 8)),
+            OpaqueTy::Mutex { .. }
+            | OpaqueTy::MutexGuard { .. }
+            | OpaqueTy::ForeignHandle
+            | OpaqueTy::CWideString
+            | OpaqueTy::CVoid
+            | OpaqueTy::ForeignCallback { .. }
+            | OpaqueTy::ScopeArena { .. }
+            | OpaqueTy::Pool { .. }
+            | OpaqueTy::AsyncTaskScope { .. }
+            | OpaqueTy::AsyncTask { .. }
+            | OpaqueTy::AsyncTaskGroup
+            | OpaqueTy::AsyncTaskReservation { .. }
+            | OpaqueTy::SerialExec => Ok((ptr_sz, ptr_al)),
+        },
+        Some(TyKind::Array { element, length }) => {
+            let (es, ea) = target_storage_size_align(tys, layout, *element, seen)?;
+            let stride = align_up_u64(es, ea);
+            let total = stride
+                .checked_mul(*length as u64)
+                .ok_or_else(|| BodyEmitError::new("array layout size overflow"))?;
+            Ok((total, ea))
+        }
+        Some(TyKind::Tuple(elems)) => {
+            if elems.is_empty() {
+                Ok((0, 1))
+            } else {
+                layout_seq(elems, seen)
+            }
+        }
+        Some(TyKind::ErrorUnion { ok, err }) => {
+            let (osz, oal) = target_storage_size_align(tys, layout, *ok, seen)?;
+            let (esz, eal) = target_storage_size_align(tys, layout, *err, seen)?;
+            let mut off = 1u64;
+            let mut max_al = 1u64.max(oal).max(eal);
+            off = align_up_u64(off, oal);
+            off = off
+                .checked_add(osz)
+                .ok_or_else(|| BodyEmitError::new("error union layout overflow"))?;
+            off = align_up_u64(off, eal);
+            off = off
+                .checked_add(esz)
+                .ok_or_else(|| BodyEmitError::new("error union layout overflow"))?;
+            max_al = max_al.max(1);
+            Ok((align_up_u64(off, max_al), max_al))
+        }
+        Some(TyKind::Adt { adt, args }) => {
+            if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
+                return Ok(match lt {
+                    "ptr" => (ptr_sz, ptr_al),
+                    "i32" => (4, 4),
+                    "i16" => (2, 2),
+                    _ => (ptr_sz, ptr_al),
+                });
+            }
+            let Some(def) = tys.get_adt(*adt) else {
+                return Ok((ptr_sz, ptr_al));
+            };
+            match def.kind {
+                AdtKind::Record => {
+                    let fields = def
+                        .variants
+                        .first()
+                        .map(|v| v.fields.as_slice())
+                        .unwrap_or(&[]);
+                    if fields.is_empty() {
+                        Ok((1, 1))
+                    } else {
+                        let ftys: Vec<TyId> = fields
+                            .iter()
+                            .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                            .collect();
+                        layout_seq(&ftys, seen)
+                    }
+                }
+                AdtKind::Enum => {
+                    let mut off = 4u64;
+                    let mut max_al = 4u64;
+                    for v in &def.variants {
+                        let (vsz, val) = if v.fields.is_empty() {
+                            (1, 1)
+                        } else {
+                            let ftys: Vec<TyId> = v
+                                .fields
+                                .iter()
+                                .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                                .collect();
+                            layout_seq(&ftys, seen)?
+                        };
+                        max_al = max_al.max(val);
+                        off = align_up_u64(off, val);
+                        off = off
+                            .checked_add(vsz)
+                            .ok_or_else(|| BodyEmitError::new("enum layout overflow"))?;
+                    }
+                    Ok((align_up_u64(off, max_al), max_al))
+                }
+            }
+        }
+        Some(TyKind::Closure { def, args }) => {
+            let Some(cdef) = tys.closure(*def) else {
+                return Ok((ptr_sz, ptr_al));
+            };
+            if cdef.captures.is_empty() {
+                Ok((1, 1))
+            } else {
+                let ctys: Vec<TyId> = cdef
+                    .captures
+                    .iter()
+                    .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
+                    .collect();
+                layout_seq(&ctys, seen)
+            }
+        }
+    };
+    seen.pop();
+    res
 }
 
 struct FnEmitter<'a> {
     module: &'a Module,
     fn_id: FnId,
     body: &'a Body,
-    is_windows: bool,
+    target: zil_base::ResolvedTarget,
     is_stackless_frame: bool,
     has_serial_exec: bool,
     stackless_suspends: &'a [bool],
@@ -876,6 +1160,32 @@ struct FnEmitter<'a> {
 }
 
 impl FnEmitter<'_> {
+    fn is_windows(&self) -> bool {
+        self.target == zil_base::ResolvedTarget::WindowsX64
+    }
+
+    fn layout(&self) -> zil_base::TargetLayout {
+        self.target.layout()
+    }
+
+    fn pointer_bits(&self) -> u32 {
+        self.target.layout().pointer_bits()
+    }
+
+    fn emit_trap(&mut self) {
+        match self.target.trap_strategy() {
+            zil_base::TrapStrategy::LlvmTrap => {
+                self.refs
+                    .llvm_intrinsics
+                    .insert("declare void @llvm.trap() noreturn nounwind");
+                let _ = writeln!(self.out, "  call void @llvm.trap()");
+            }
+            zil_base::TrapStrategy::AbortCall => {
+                let _ = writeln!(self.out, "  call void @abort()");
+            }
+        }
+    }
+
     fn emit_stackless_ret_pending(&mut self) {
         if self.has_serial_exec {
             self.out.push_str("  br label %__zil_serial_pending_exit\n");
@@ -891,15 +1201,14 @@ fn emit_function_decl(
     sym: &str,
     out: &mut String,
 ) -> Result<(), BodyEmitError> {
-    let tys = &module.tys;
-    let ret = llvm_ty(tys, func.sig.result)?;
+    let ret = llvm_ty(module, func.sig.result)?;
     let noalias_flags = eligible_noalias_params(module, func);
     let mut param_tys = Vec::new();
     if func.body.closure.is_some() {
         param_tys.push("ptr".to_string());
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             if noalias_flags.get(i).copied().unwrap_or(false) && lt == "ptr" {
                 param_tys.push("ptr noalias".to_string());
@@ -914,7 +1223,7 @@ fn emit_function_decl(
 
 #[derive(Clone, Copy)]
 struct FnEmitConfig<'a> {
-    is_windows: bool,
+    target: zil_base::ResolvedTarget,
     internalize: bool,
     stackless_suspends: &'a [bool],
     closure_to_fn: &'a std::collections::HashMap<zil_ir::body::ClosureId, usize>,
@@ -940,17 +1249,15 @@ fn emit_function(
         return emit_stackless_function(module, fn_id, func, cfg, refs, out);
     }
     let sym = &cfg.syms[fn_id.index()];
-    let is_windows = cfg.is_windows;
     let internalize = cfg.internalize;
-    let tys = &module.tys;
-    let ret = llvm_ty(tys, func.sig.result)?;
+    let ret = llvm_ty(module, func.sig.result)?;
     let noalias_flags = eligible_noalias_params(module, func);
     let mut param_sigs = Vec::new();
     if func.body.closure.is_some() {
         param_sigs.push("ptr %__env".to_string());
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             if noalias_flags.get(i).copied().unwrap_or(false) && lt == "ptr" {
                 param_sigs.push(format!("ptr noalias %p{i}"));
@@ -967,11 +1274,11 @@ fn emit_function(
     );
     out.push_str("entry:\n");
     for (i, local) in func.body.locals.iter().enumerate() {
-        let st = llvm_storage_ty(tys, local.ty)?;
+        let st = llvm_storage_ty(module, local.ty)?;
         let _ = writeln!(out, "  %l{i} = alloca {st}");
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             let _ = writeln!(out, "  store {lt} %p{i}, ptr %l{i}");
         }
@@ -983,7 +1290,7 @@ fn emit_function(
             module,
             fn_id,
             body: &func.body,
-            is_windows,
+            target: cfg.target,
             is_stackless_frame: false,
             has_serial_exec: false,
             stackless_suspends: cfg.stackless_suspends,
@@ -1143,7 +1450,7 @@ fn emit_dyn_vtables(
                 module,
                 fn_id: FnId(0),
                 body: &empty_body,
-                is_windows: cfg.is_windows,
+                target: cfg.target,
                 is_stackless_frame: false,
                 has_serial_exec: false,
                 stackless_suspends: cfg.stackless_suspends,
@@ -1177,11 +1484,11 @@ fn emit_dyn_vtables(
             .sum::<usize>();
         let mut entries = Vec::with_capacity(total_entries);
         entries.push(format!("ptr @{drop_sym}"));
-        let concrete_llvm = llvm_ty(&module.tys, dimpl.concrete_ty)?;
+        let concrete_llvm = llvm_ty(module, dimpl.concrete_ty)?;
         for (slot_idx, (slot, &fn_id)) in def.slots.iter().zip(&dimpl.methods).enumerate() {
             refs.fns.push(fn_id.index());
             let target_sym = &cfg.syms[fn_id.index()];
-            let ret_llvm = llvm_ty(&module.tys, slot.result)?;
+            let ret_llvm = llvm_ty(module, slot.result)?;
             let mut thunk_params = vec!["ptr %data".to_string()];
             let mut call_args = Vec::with_capacity(1 + slot.params.len());
             let mut body_prefix = String::new();
@@ -1195,7 +1502,7 @@ fn emit_dyn_vtables(
                 let _ = writeln!(body_prefix, "  call void @free(ptr %data)");
             }
             for (pi, &pty) in slot.params.iter().enumerate() {
-                let plt = llvm_ty(&module.tys, pty)?;
+                let plt = llvm_ty(module, pty)?;
                 if plt != "void" {
                     thunk_params.push(format!("{plt} %a{pi}"));
                     call_args.push(format!("{plt} %a{pi}"));
@@ -1334,7 +1641,7 @@ fn emit_slot_dtors(
                 module,
                 fn_id: FnId(0),
                 body: &empty_body,
-                is_windows: cfg.is_windows,
+                target: cfg.target,
                 is_stackless_frame: false,
                 has_serial_exec: false,
                 stackless_suspends: cfg.stackless_suspends,

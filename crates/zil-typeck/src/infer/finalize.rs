@@ -6,14 +6,11 @@ pub(super) struct Finalizer<'c, 'a> {
     pub(super) types: &'c mut Types,
     pub(super) diags: &'c mut Vec<Diagnostic>,
     pub(super) generics: &'c [crate::items::GenericInfo],
+    pub(super) layout: zil_base::TargetLayout,
     pub(super) explicit_direct: bool,
     pub(super) reported_inference: bool,
     pub(super) reported_linear_generic: std::collections::HashSet<Span>,
 }
-
-/// Target pointer width used for literal ranges. The body IR carries
-/// `isize`/`usize` symbolically; only literal range checks need a width.
-pub const POINTER_BITS: u32 = 64;
 
 impl Finalizer<'_, '_> {
     pub(super) fn check_adt_linear_args(&mut self, ty: Ty, span: Span, depth: u32) {
@@ -679,7 +676,7 @@ impl Finalizer<'_, '_> {
     pub(super) fn literal(&mut self, l: Lit, ty: Ty, span: Span) {
         match (l, self.data(ty)) {
             (Lit::Int(v), TyData::Int(t)) => {
-                if !literal::int_fits(v, t, POINTER_BITS) {
+                if !literal::int_fits(v, t, self.layout.pointer_bits()) {
                     self.diags.push(diag::error(
                         diag::LITERAL_RANGE,
                         span,
@@ -759,6 +756,8 @@ impl Finalizer<'_, '_> {
         if depth > 16 {
             return 1;
         }
+        let ptr_align = self.layout.pointer_abi_align;
+        let i64_align = self.layout.i64_align;
         match self.data(ty) {
             TyData::Adt { adt, args, .. } => {
                 let decl = self.items.adt(adt);
@@ -786,30 +785,55 @@ impl Finalizer<'_, '_> {
                 IntTy::I8 | IntTy::U8 => 1,
                 IntTy::I16 | IntTy::U16 => 2,
                 IntTy::I32 | IntTy::U32 => 4,
-                IntTy::I64 | IntTy::U64 | IntTy::Isize | IntTy::Usize => 8,
+                IntTy::I64 | IntTy::U64 => i64_align,
+                IntTy::Isize | IntTy::Usize => ptr_align,
             },
             TyData::Float(FloatTy::F32) => 4,
             TyData::Float(FloatTy::F64) => 8,
-            TyData::Ref { .. }
-            | TyData::RawPtr { .. }
+            TyData::Ref { pointee, .. } => {
+                if matches!(
+                    self.types.data(self.types.shallow(pointee)),
+                    TyData::Slice(_)
+                ) {
+                    ptr_align.max(i64_align)
+                } else {
+                    ptr_align
+                }
+            }
+            TyData::RawPtr { .. }
             | TyData::FnPtr { .. }
             | TyData::Dyn { .. }
             | TyData::DynCallable { .. }
-            | TyData::BoxDyn { .. }
-            | TyData::Opaque(_) => 8,
+            | TyData::BoxDyn { .. } => ptr_align,
+            TyData::Opaque(op) => match op {
+                OpaqueKind::Vec(_) | OpaqueKind::VecIntoIter(_) => ptr_align.max(i64_align),
+                OpaqueKind::SyncCell(_) | OpaqueKind::PoolKey(_) => i64_align,
+                OpaqueKind::Cell(inner) => self.type_min_align(inner, depth + 1),
+                OpaqueKind::Mutex(_)
+                | OpaqueKind::MutexGuard(_)
+                | OpaqueKind::ForeignHandle
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::ScopeArena(_)
+                | OpaqueKind::Pool(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTask { .. }
+                | OpaqueKind::AsyncTaskGroup
+                | OpaqueKind::AsyncTaskReservation { .. } => ptr_align,
+            },
             TyData::ScopePtr { addr, pointee, .. } => {
                 if matches!(
                     self.types.data(self.types.shallow(pointee)),
                     TyData::Dyn { .. } | TyData::DynCallable { .. }
                 ) {
-                    8
+                    ptr_align
                 } else {
                     match self.types.zonk_scope_addr(addr) {
                         ScopeAddrSpec::Concrete(ScopeAddr::U16) => 2,
                         ScopeAddrSpec::Concrete(ScopeAddr::U32) => 4,
                         ScopeAddrSpec::Concrete(ScopeAddr::Native)
                         | ScopeAddrSpec::Param(_)
-                        | ScopeAddrSpec::Var(_) => 8,
+                        | ScopeAddrSpec::Var(_) => ptr_align,
                     }
                 }
             }

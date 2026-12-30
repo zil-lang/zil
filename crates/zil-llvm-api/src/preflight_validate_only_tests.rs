@@ -950,15 +950,9 @@ int main(void) {
         (crate::Optimization::O0, "-O0"),
         (crate::Optimization::O2, "-O2"),
     ] {
-        let object = crate::compile_module(
-            &source,
-            &crate::Config {
-                triple: host_triple,
-                optimization: opt,
-            },
-            &|| false,
-        )
-        .unwrap();
+        let object =
+            crate::compile_module(&source, &crate::Config::x86_64(host_triple, opt), &|| false)
+                .unwrap();
         let object_path = scratch.join(format!("api{flag}.{obj_ext}"));
         fs::write(&object_path, object.bytes).unwrap();
         for (name, input) in [("api", object_path), ("text", scratch.join("atomic.ll"))] {
@@ -1180,10 +1174,7 @@ fn strong_compare_exchange_has_exact_result_and_c11_order_matrix() {
                 assert_eq!(
                     crate::compile_module(
                         &source,
-                        &crate::Config {
-                            triple: "x86_64-unknown-linux-gnu",
-                            optimization: crate::Optimization::O0
-                        },
+                        &crate::Config::x86_64("x86_64-unknown-linux-gnu", crate::Optimization::O0),
                         &|| false
                     )
                     .unwrap_err()
@@ -1260,10 +1251,7 @@ fn strong_compare_exchange_native_observes_failure_and_real_contention() {
     assert_eq!(
         crate::compile_module(
             &source,
-            &crate::Config {
-                triple: "x86_64-unknown-linux-gnu",
-                optimization: crate::Optimization::O0
-            },
+            &crate::Config::x86_64("x86_64-unknown-linux-gnu", crate::Optimization::O0),
             &|| true
         )
         .unwrap_err()
@@ -1358,10 +1346,7 @@ int main(void) {
     ] {
         let object = crate::compile_module(
             &host_source,
-            &crate::Config {
-                triple: host_triple,
-                optimization,
-            },
+            &crate::Config::x86_64(host_triple, optimization),
             &|| false,
         )
         .unwrap();

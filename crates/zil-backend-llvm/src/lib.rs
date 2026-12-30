@@ -9,17 +9,23 @@ mod body_build;
 mod body_emit;
 mod body_structured;
 mod body_unit_hash;
+pub mod wasm_validate;
 
 pub use body_build::{
-    BodyBuildError, BodyBuildOptions, BodyBuildOutput, build_verified_body, default_clang_path,
+    BodyBuildError, BodyBuildErrorKind, BodyBuildOptions, BodyBuildOutput, WasmBuildReceipt,
+    WasmEntryBuildSpec, build_verified_body, default_clang_path, resolve_wasm_ld_path,
 };
 pub use body_emit::{
     BodyEmitError, PreparedBodyUnits, emit_verified_body, emit_verified_body_for_target,
     emit_verified_body_units, emit_verified_body_units_for_target,
     emit_verified_body_units_with_no_heap_for_target, prepare_verified_body_units,
-    prepare_verified_body_units_with_no_heap,
+    prepare_verified_body_units_for_wasm32, prepare_verified_body_units_with_no_heap,
 };
 pub use body_structured::{StructuredBuildError, build_structured_module, preflight_structured_ir};
+pub use wasm_validate::{
+    WASM_VALIDATION_POLICY_VERSION, WasmExportSummary, WasmValidationBudget, WasmValidationError,
+    WasmValidationReport, validate_wasm32_module, wasmparser_features,
+};
 pub use zil_llvm_api::FunctionMerging;
 
 use std::path::PathBuf;

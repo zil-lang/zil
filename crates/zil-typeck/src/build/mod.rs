@@ -9,7 +9,7 @@
 //! exhaustive tag switches send the remaining edge to `Unreachable`; the
 //! kernel proves that edge infeasible.
 
-use crate::infer::{POINTER_BITS, resolve_closure_for_suspend};
+use crate::infer::resolve_closure_for_suspend;
 use crate::items::{FnRoleSpec, Items};
 use crate::literal;
 use crate::thir::*;
@@ -451,6 +451,9 @@ pub struct Limits {
     /// Enable safe domain-erased generic code sharing across layout-equivalent scopes
     /// (default `true`; disabling is intended only for A/B compile/size benchmarking).
     pub share_generics: bool,
+    /// Resolved compilation target driving target-dependent integer widths, layout,
+    /// and Body IR target headers.
+    pub target: zil_base::ResolvedTarget,
 }
 
 impl Default for Limits {
@@ -458,6 +461,7 @@ impl Default for Limits {
         Limits {
             instances: 4096,
             share_generics: true,
+            target: zil_base::ResolvedTarget::LinuxX64,
         }
     }
 }
@@ -748,7 +752,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             limits,
             ct,
             is_ct_eval: false,
-            module: Module::default(),
+            module: Module {
+                target: zil_ir::body::ModuleTargetHeader::for_target(limits.target),
+                ..Module::default()
+            },
             source_map: SourceMap::default(),
             instances: HashMap::new(),
             queue: VecDeque::new(),
@@ -1523,6 +1530,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     self.missing_maps += 1;
                     continue;
                 };
+                let has_mono_args = !key.args.is_empty();
                 let sig = self.module.functions[id.index()].sig.clone();
                 let prev_scope_ctx = self.active_scope_ctx.replace((
                     f,
@@ -1534,10 +1542,30 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 b.function(&thir);
                 let (body, eval_rels) = b.finish();
                 self.active_scope_ctx = prev_scope_ctx;
-                let decl_span = self.items.func(f).ast.span;
-                self.source_map
-                    .functions
-                    .push(build_fn_source_map(id, decl_span, &body, eval_rels));
+                let decl = self.items.func(f);
+                let decl_span = decl.ast.span;
+                let module_path = self.items.modules[decl.module.0 as usize].path.clone();
+                let origin = if decl.self_ty.is_some() {
+                    zil_ir::body::FunctionOrigin::Method
+                } else if has_mono_args
+                    || !decl.generics.is_empty()
+                    || !decl.region_params.is_empty()
+                    || !decl.ast.generics.is_empty()
+                {
+                    zil_ir::body::FunctionOrigin::Specialized
+                } else if matches!(decl.role, FnRoleSpec::Normal) {
+                    zil_ir::body::FunctionOrigin::TopLevel
+                } else {
+                    zil_ir::body::FunctionOrigin::Synthesized
+                };
+                self.source_map.functions.push(build_fn_source_map(
+                    id,
+                    module_path,
+                    decl_span,
+                    origin,
+                    &body,
+                    eval_rels,
+                ));
                 self.module.functions[id.index()].body = body;
                 self.rebuilt_instances += 1;
             }
@@ -1617,9 +1645,14 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                     cname.push_str(&format_scope_eq_tag(&name_eq));
                 }
                 let closure_fn_id = FnId::from_index(self.module.functions.len());
+                let owner_mod_path = self.items.modules[owner_decl.module.0 as usize]
+                    .path
+                    .clone();
                 self.source_map.functions.push(build_fn_source_map(
                     closure_fn_id,
+                    owner_mod_path,
                     owner_decl.ast.span,
+                    zil_ir::body::FunctionOrigin::Synthesized,
                     &cbody,
                     ceval_rels,
                 ));
@@ -1670,10 +1703,19 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 cb.function(&cthir);
                 let (cbody, ceval_rels) = cb.finish();
                 self.active_scope_ctx = prev_scope_ctx;
-                let decl_span = self.items.func(owner).ast.span;
-                self.source_map
-                    .functions
-                    .push(build_fn_source_map(fn_id, decl_span, &cbody, ceval_rels));
+                let owner_decl = self.items.func(owner);
+                let decl_span = owner_decl.ast.span;
+                let owner_mod_path = self.items.modules[owner_decl.module.0 as usize]
+                    .path
+                    .clone();
+                self.source_map.functions.push(build_fn_source_map(
+                    fn_id,
+                    owner_mod_path,
+                    decl_span,
+                    zil_ir::body::FunctionOrigin::Synthesized,
+                    &cbody,
+                    ceval_rels,
+                ));
                 self.module.functions[fn_id.index()].body = cbody;
                 self.rebuilt_instances += 1;
             }
@@ -2538,7 +2580,10 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         });
         self.source_map.functions.push(FunctionSourceMap {
             function: fn_id,
+            module_path: String::new(),
             declaration: NodeId(span.start as u32),
+            declaration_span: span,
+            origin: zil_ir::body::FunctionOrigin::Synthesized,
             spans: Vec::new(),
             relations: Vec::new(),
         });

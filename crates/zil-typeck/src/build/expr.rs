@@ -4310,7 +4310,9 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
     pub(super) fn lit_bits(&self, lit: Lit, ty: TyId) -> u128 {
         match (lit, self.tys().kind(ty)) {
             (Lit::Bool(b), _) => u128::from(b),
-            (Lit::Int(v), TyKind::Int(t)) => literal::int_bits(v, *t, POINTER_BITS),
+            (Lit::Int(v), TyKind::Int(t)) => {
+                literal::int_bits(v, *t, self.mono.limits.target.layout().pointer_bits())
+            }
             (Lit::Unit | Lit::Int(_) | Lit::Float(_), _) => 0,
         }
     }

@@ -474,6 +474,7 @@ fn build_vec_borrow_module(same_vec: bool, exclusive_first: bool) -> Module {
     };
 
     Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "vec_borrow_case".into(),

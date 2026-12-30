@@ -1176,7 +1176,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             (Lit::Bool(b), _) => ConstValue::Bool(b),
             (Lit::Int(v), TyKind::Int(t)) => ConstValue::Int {
                 ty: t,
-                bits: literal::int_bits(v, t, POINTER_BITS),
+                bits: literal::int_bits(v, t, self.mono.limits.target.layout().pointer_bits()),
             },
             (Lit::Float(fl), TyKind::Float(FloatTy::F64)) => ConstValue::Float {
                 ty: FloatTy::F64,

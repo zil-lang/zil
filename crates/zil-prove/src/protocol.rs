@@ -3396,6 +3396,7 @@ mod tests {
             },
         };
         let ir = IrModule {
+            target: Default::default(),
             tys,
             functions: vec![func.clone()],
             foreigns: Vec::new(),

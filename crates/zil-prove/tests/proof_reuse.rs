@@ -217,6 +217,7 @@ fn mk_two_target_verified() -> VerifiedModule {
     let mut tys = TyTable::new();
     let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
     let ir = IrModule {
+        target: Default::default(),
         tys,
         functions: vec![
             mk_add_const_i64_fn("target_a", "x", 1, ty_i64),
@@ -429,6 +430,7 @@ fn mk_domain_verified(include_host_writer: bool) -> VerifiedModule {
     }
 
     let ir = IrModule {
+        target: Default::default(),
         tys,
         functions,
         foreigns: Vec::new(),
@@ -648,6 +650,7 @@ fn mk_dyn_verified(include_second_impl: bool) -> VerifiedModule {
     }
 
     let ir = IrModule {
+        target: Default::default(),
         tys,
         functions,
         foreigns: Vec::new(),
@@ -1538,6 +1541,7 @@ fn gate9_pointer_width_64_to_32_invalidates_and_enforces_exact_bounds() {
     let mut tys = TyTable::new();
     let ty_usize = tys.intern(TyKind::Int(IntTy::Usize));
     let ir = IrModule {
+        target: Default::default(),
         tys,
         functions: vec![mk_shl_usize_fn("shift40", 40, ty_usize)],
         foreigns: Vec::new(),
@@ -2094,6 +2098,7 @@ fn gate1b_non_inlined_callee_body_edit_cutoff_and_span_independence() {
         };
 
         verify_ir(IrModule {
+            target: Default::default(),
             tys,
             functions: vec![provider, consumer],
             foreigns: Vec::new(),
@@ -2544,6 +2549,7 @@ fn audit2_pointer_width_in_pure_inlined_helper_and_extern_spec() {
         },
     };
     let verified_wrap = verify_ir(IrModule {
+        target: Default::default(),
         tys,
         functions: vec![wrap_u, target_wrap],
         foreigns: Vec::new(),
@@ -2659,6 +2665,7 @@ fn audit2_pointer_width_in_pure_inlined_helper_and_extern_spec() {
         },
     };
     let verified_ffi = verify_ir(IrModule {
+        target: Default::default(),
         tys: ftys,
         functions: vec![call_c],
         foreigns: vec![ForeignDecl {
@@ -3093,6 +3100,7 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
             },
         };
         IrModule {
+            target: Default::default(),
             tys,
             functions: vec![provider, consumer],
             foreigns: Vec::new(),
@@ -3156,6 +3164,7 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
         let mut tys = TyTable::new();
         let ty_i64 = tys.intern(TyKind::Int(IntTy::I64));
         IrModule {
+            target: Default::default(),
             tys,
             functions: vec![
                 mk_add_const_i64_fn("caller", "x", 1, ty_i64),
@@ -3343,6 +3352,7 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
         },
     };
     let ir44 = IrModule {
+        target: Default::default(),
         tys: tys44,
         functions: vec![ffi_caller],
         foreigns: vec![ForeignDecl {

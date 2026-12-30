@@ -1388,7 +1388,7 @@ fn validate_metered<const COLLECT_SCHEDULE: bool>(
     meter.pay(1 + module.triple.len() + module.fingerprint.len())?;
     if !matches!(
         module.triple.as_str(),
-        "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
+        "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc" | "wasm32-unknown-unknown"
     ) {
         return fail("machine module target is not supported");
     }

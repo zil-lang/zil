@@ -17,23 +17,24 @@ use super::ids::{
 use super::inst::{
     AggregateKind, BinOp, Block, Body, Callee, ClosureCallMode, ConstValue, ContractFieldPath,
     DropFlag, DynImpl, FnRole, FnSig, ForeignAbi, ForeignCallbackRole, ForeignDecl, Function,
-    Instruction, InstructionKind, IntrinsicOp, LocalDecl, Module, Operand, ProtocolStateSet,
-    ResumeMode, Rvalue, ScopeExit, StateContractClause, Terminator, TrapKind, UnOp,
+    Instruction, InstructionKind, IntrinsicOp, LocalDecl, Module, ModuleTargetHeader, Operand,
+    ProtocolStateSet, ResumeMode, Rvalue, ScopeExit, StateContractClause, Terminator, TrapKind,
+    UnOp,
 };
 use super::place::{FieldRef, Place, PlaceRoot, Projection};
-use super::source_map::{FunctionSourceMap, OpLocation, SourceMap, SourceRelation};
+use super::source_map::{FunctionOrigin, FunctionSourceMap, OpLocation, SourceMap, SourceRelation};
 use super::ty::{
     AdtDef, AdtKind, ClosureDef, ClosureKind, DynDef, DynSlotSig, FieldDef, FloatTy, GenericArgs,
     IntTy, Mutability, OpaqueTy, ParamEnv, Region, ScopeAccessContract, ScopeAddr, SyncCellKind,
     TyKind, TyTable, VariantDef,
 };
-use zil_base::{FileId, Fingerprint, NodeId, Span};
+use zil_base::{FileId, Fingerprint, NodeId, PointerWidth, ResolvedTarget, Span};
 
 const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 8;
+pub const WIRE_VERSION: u32 = 9;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -46,15 +47,46 @@ pub enum WireError {
     UnexpectedEof,
     InvalidTag(&'static str, u8),
     InvalidBool(u8),
+    InvalidTarget,
+    InvalidPointerWidth(u32),
     InvalidUtf8,
     SequenceTooLong(usize),
     TrailingBytes(usize),
+}
+
+fn encode_target_header(w: &mut Writer, header: &ModuleTargetHeader) {
+    w.u32(u32::from(header.target.wire_id()));
+    w.u32(header.layout_rule_version);
+    w.u32(header.pointer_width.bits());
+}
+
+fn decode_target_header(r: &mut Reader<'_>) -> Result<ModuleTargetHeader, WireError> {
+    let raw_target = r.u32()?;
+    let target = u16::try_from(raw_target)
+        .ok()
+        .and_then(ResolvedTarget::from_wire_id)
+        .ok_or(WireError::InvalidTarget)?;
+    let layout_rule_version = r.u32()?;
+    let raw_pw = r.u32()?;
+    let pointer_width =
+        PointerWidth::from_u32(raw_pw).ok_or(WireError::InvalidPointerWidth(raw_pw))?;
+    if pointer_width != target.pointer_width()
+        || layout_rule_version != target.layout().layout_rule_version
+    {
+        return Err(WireError::InvalidTarget);
+    }
+    Ok(ModuleTargetHeader {
+        target,
+        layout_rule_version,
+        pointer_width,
+    })
 }
 
 pub fn encode_module(module: &Module) -> Vec<u8> {
     let mut w = Writer::default();
     w.bytes(MODULE_MAGIC);
     w.u32(WIRE_VERSION);
+    encode_target_header(&mut w, &module.target);
     let parts = module.tys.raw_parts();
     w.vec(parts.kinds, encode_ty_kind);
     w.vec(parts.args, encode_generic_args);
@@ -89,6 +121,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, WireError> {
     let mut r = Reader::new(bytes)?;
     r.expect_magic(MODULE_MAGIC)?;
     r.expect_version()?;
+    let target = decode_target_header(&mut r)?;
     let kinds = r.vec(decode_ty_kind)?;
     let args = r.vec(decode_generic_args)?;
     let adts = r.vec(decode_adt_def)?;
@@ -100,6 +133,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, WireError> {
     let dyn_impls = r.vec(decode_dyn_impl)?;
     r.finish()?;
     Ok(Module {
+        target,
         tys: TyTable::from_raw_parts(kinds, args, adts, closures, dyns),
         functions,
         foreigns,
@@ -2396,7 +2430,15 @@ fn decode_source_relation(r: &mut Reader<'_>) -> Result<SourceRelation, WireErro
 
 fn encode_fn_source_map(w: &mut Writer, f: &FunctionSourceMap) {
     w.u32(f.function.0);
+    w.str(&f.module_path);
     w.u32(f.declaration.0);
+    encode_span(w, f.declaration_span);
+    w.u8(match f.origin {
+        FunctionOrigin::TopLevel => 0,
+        FunctionOrigin::Method => 1,
+        FunctionOrigin::Specialized => 2,
+        FunctionOrigin::Synthesized => 3,
+    });
     w.vec(&f.relations, encode_source_relation);
     w.vec(&f.spans, |w, (loc, sp)| {
         encode_op_loc(w, *loc);
@@ -2405,9 +2447,23 @@ fn encode_fn_source_map(w: &mut Writer, f: &FunctionSourceMap) {
 }
 
 fn decode_fn_source_map(r: &mut Reader<'_>) -> Result<FunctionSourceMap, WireError> {
+    let function = FnId(r.u32()?);
+    let module_path = r.string()?;
+    let declaration = NodeId(r.u32()?);
+    let declaration_span = decode_span(r)?;
+    let origin = match r.u8()? {
+        0 => FunctionOrigin::TopLevel,
+        1 => FunctionOrigin::Method,
+        2 => FunctionOrigin::Specialized,
+        3 => FunctionOrigin::Synthesized,
+        t => return Err(WireError::InvalidTag("FunctionOrigin", t)),
+    };
     Ok(FunctionSourceMap {
-        function: FnId(r.u32()?),
-        declaration: NodeId(r.u32()?),
+        function,
+        module_path,
+        declaration,
+        declaration_span,
+        origin,
         relations: r.vec(decode_source_relation)?,
         spans: r.vec(|r| Ok((decode_op_loc(r)?, decode_span(r)?)))?,
     })
@@ -2652,6 +2708,7 @@ pub fn function_solve_cache_key(
     let mut w = Writer::default();
     w.bytes(b"ZFNK");
     w.u32(WIRE_VERSION);
+    encode_target_header(&mut w, &module.target);
     w.bytes(ty_fp);
     w.u32(module.statics.len() as u32);
     encode_function(&mut w, func);

@@ -202,7 +202,7 @@ fn resolve_try_join_arms(
 }
 
 fn build_select_race_state_ty(
-    tys: &TyTable,
+    module: &Module,
     arms: &[(TyId, TyId, FnId)],
     syms: &[String],
     stackless_suspends: &[bool],
@@ -211,8 +211,8 @@ fn build_select_race_state_ty(
     let mut st_fields = vec!["i32".to_string(), "i32".to_string()];
     let mut arm_inline = Vec::with_capacity(arms.len());
     for &(cl_ty, res_ty, c_fn_id) in arms {
-        let res_stor = llvm_storage_ty(tys, res_ty)?;
-        let cl_stor = llvm_storage_ty(tys, cl_ty)?;
+        let res_stor = llvm_storage_ty(module, res_ty)?;
+        let cl_stor = llvm_storage_ty(module, cl_ty)?;
         let is_susp = stackless_suspends
             .get(c_fn_id.index())
             .copied()
@@ -407,7 +407,6 @@ pub(super) fn build_unit_inline_frame_plan(
 
     // 4. Build %__zil_frame_<sym> definitions in topological order (every embedded
     //    child frame %__zil_frame_<v> is guaranteed to be defined before %__zil_frame_<u>).
-    let tys = &module.tys;
     let mut plan = UnitInlineFramePlan {
         type_defs: String::with_capacity(ordered_fns.len() * 128),
         layouts: HashMap::with_capacity(ordered_fns.len()),
@@ -426,7 +425,7 @@ pub(super) fn build_unit_inline_frame_plan(
             "i8".to_string()
         });
         for local in &func.body.locals {
-            frame_fields.push(llvm_storage_ty(tys, local.ty)?);
+            frame_fields.push(llvm_storage_ty(module, local.ty)?);
         }
 
         let mut call_child_field = HashMap::new();
@@ -470,7 +469,7 @@ pub(super) fn build_unit_inline_frame_plan(
                         resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
                     {
                         let (st_ty, arm_inline) = build_select_race_state_ty(
-                            tys,
+                            module,
                             &arms,
                             syms,
                             stackless_suspends,
@@ -486,7 +485,7 @@ pub(super) fn build_unit_inline_frame_plan(
                         resolve_try_join_arms(module, &func.body, args, closure_to_fn)
                     {
                         let (st_ty, arm_inline) = build_select_race_state_ty(
-                            tys,
+                            module,
                             &arms,
                             syms,
                             stackless_suspends,
@@ -651,13 +650,12 @@ pub(super) fn emit_stackless_function_decls(
     sym: &str,
     out: &mut String,
 ) -> Result<(), BodyEmitError> {
-    let tys = &module.tys;
     let mut param_tys = Vec::new();
     if func.body.closure.is_some() {
         param_tys.push("ptr".to_string());
     }
     for &pt in &func.sig.params {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             param_tys.push(lt);
         }
@@ -711,7 +709,6 @@ pub(super) fn emit_stackless_function(
     out: &mut String,
 ) -> Result<(), BodyEmitError> {
     let sym = &cfg.syms[fn_id.index()];
-    let tys = &module.tys;
     let linkage = if cfg.internalize { "internal " } else { "" };
 
     let layout = cfg
@@ -729,7 +726,7 @@ pub(super) fn emit_stackless_function(
         forward_args.push("ptr %__env".to_string());
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             param_sigs.push(format!("{lt} %p{i}"));
             forward_args.push(format!("{lt} %p{i}"));
@@ -803,7 +800,7 @@ pub(super) fn emit_stackless_function(
         out.push_str("  store { ptr, ptr } zeroinitializer, ptr %se_p\n");
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
-        let lt = llvm_ty(tys, pt)?;
+        let lt = llvm_ty(module, pt)?;
         if lt != "void" {
             let field_idx = 4 + i;
             let _ = writeln!(
@@ -976,7 +973,7 @@ pub(super) fn emit_stackless_function(
             module,
             fn_id,
             body: &func.body,
-            is_windows: cfg.is_windows,
+            target: cfg.target,
             is_stackless_frame: true,
             has_serial_exec,
             stackless_suspends: cfg.stackless_suspends,
@@ -1356,7 +1353,7 @@ impl<'a> FnEmitter<'a> {
                 let dest_ty = type_place(dest, &cx)
                     .map_err(|_| BodyEmitError::new("failed to type resumable DynSlot dest"))?
                     .ty();
-                let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+                let dest_llvm = llvm_ty(self.module, dest_ty)?;
                 let out_ptr = if dest_llvm == "void" {
                     "null".to_string()
                 } else {
@@ -1504,7 +1501,7 @@ impl<'a> FnEmitter<'a> {
         let dest_ty = type_place(dest, &cx)
             .map_err(|_| BodyEmitError::new("failed to type stackless call dest"))?
             .ty();
-        let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+        let dest_llvm = llvm_ty(self.module, dest_ty)?;
         let out_ptr = if dest_llvm == "void" {
             "null".to_string()
         } else {
@@ -1748,7 +1745,7 @@ impl<'a> FnEmitter<'a> {
         let dest_ty = type_place(dest, &cx)
             .map_err(|_| BodyEmitError::new("failed to type TaskWait dest"))?
             .ty();
-        let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+        let dest_llvm = llvm_ty(self.module, dest_ty)?;
         if dest_llvm != "void" {
             let (d_ptr, _) = self.emit_place_ptr(dest)?;
             let rp_p = self.fresh();
@@ -1893,8 +1890,8 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(self.out, "  br label %bb{}", target.0);
         } else {
-            let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
-            let elem_lt = llvm_ty(self.tys(), elem_ty)?;
+            let d_llvm = llvm_storage_ty(self.module, d_ty)?;
+            let elem_lt = llvm_ty(self.module, elem_ty)?;
             let _ = writeln!(self.out, "__zil_tc_some_{state_id}:");
             let rc_p = self.fresh();
             let tag1 = self.fresh();
@@ -1969,7 +1966,7 @@ impl<'a> FnEmitter<'a> {
         let dest_ty = type_place(dest, &cx)
             .map_err(|_| BodyEmitError::new("failed to type SelectRace dest"))?
             .ty();
-        let dest_stor = llvm_storage_ty(self.tys(), dest_ty)?;
+        let dest_stor = llvm_storage_ty(self.module, dest_ty)?;
         let Some(TyKind::Adt {
             adt: out_adt,
             args: out_args,
@@ -2044,9 +2041,9 @@ impl<'a> FnEmitter<'a> {
                     out_args,
                 )
                 .ok_or_else(|| BodyEmitError::new("SelectOutcome variant field missing"))?;
-            let res_lt = llvm_ty(self.tys(), res_ty)?;
-            let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
-            let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
+            let res_lt = llvm_ty(self.module, res_ty)?;
+            let res_stor = llvm_storage_ty(self.module, res_ty)?;
+            let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
             // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> [, %__zil_frame_<csym>] }`
             // status: 0 = unstarted, 1 = running, 2 = ready, 3 = cancelled
             if is_inline {
@@ -2724,7 +2721,7 @@ impl<'a> FnEmitter<'a> {
         let dest_ty = type_place(dest, &cx)
             .map_err(|_| BodyEmitError::new("failed to type AsyncBlocking dest"))?
             .ty();
-        let dest_llvm = llvm_ty(self.tys(), dest_ty)?;
+        let dest_llvm = llvm_ty(self.module, dest_ty)?;
 
         let (f_v, f_lt, f_ty_opt) = self.emit_operand(&args[0])?;
         let f_ty = f_ty_opt
@@ -2745,7 +2742,7 @@ impl<'a> FnEmitter<'a> {
                         BodyEmitError::new("AsyncBlocking closure body function missing")
                     })?;
                 let csym = self.use_fn(c_fn_id).to_owned();
-                let cl_stor = llvm_storage_ty(self.tys(), f_ty)?;
+                let cl_stor = llvm_storage_ty(self.module, f_ty)?;
                 let sz_p = self.fresh();
                 let sz = self.fresh();
                 let ep = self.fresh();
@@ -2850,7 +2847,7 @@ entry:\n\
         let res_ptr = if dest_llvm == "void" {
             "null".to_string()
         } else {
-            let dest_stor = llvm_storage_ty(self.tys(), dest_ty)?;
+            let dest_stor = llvm_storage_ty(self.module, dest_ty)?;
             let r_sz_p = self.fresh();
             let r_sz = self.fresh();
             let rp = self.fresh();

@@ -42,12 +42,15 @@ impl TbaaScalarKind {
         }
     }
 
-    pub(super) fn size_align(self) -> (u64, u64) {
+    pub(super) fn size_align(self, layout: zil_base::TargetLayout) -> (u64, u64) {
+        let ptr_sz = u64::from(layout.pointer_bytes());
+        let ptr_al = u64::from(layout.pointer_abi_align);
         match self {
             Self::Bool | Self::I8 | Self::U8 => (1, 1),
             Self::I16 | Self::U16 | Self::ScopePtrU16 => (2, 2),
             Self::I32 | Self::U32 | Self::F32 | Self::ScopePtrU32 => (4, 4),
-            Self::I64 | Self::Isize | Self::U64 | Self::Usize | Self::F64 | Self::Ptr => (8, 8),
+            Self::I64 | Self::U64 | Self::F64 => (8, 8),
+            Self::Isize | Self::Usize | Self::Ptr => (ptr_sz, ptr_al),
         }
     }
 }
@@ -123,11 +126,12 @@ pub(super) fn align_up_u64(val: u64, align: u64) -> u64 {
     }
 }
 
-/// Computes exact x86_64 LLVM struct layout for a TBAA-eligible `AdtKind::Record`.
+/// Computes exact target LLVM struct layout for a TBAA-eligible `AdtKind::Record`.
 /// Returns `None` if the type is not an eligible record (for example, enums,
 /// interior-mutable types, raw pointers, arrays/slices, or zero-sized fields).
 pub(super) fn tbaa_record_layout(
     tys: &TyTable,
+    layout: zil_base::TargetLayout,
     id: TyId,
     visiting: &mut Vec<TyId>,
 ) -> Option<TbaaRecordLayout> {
@@ -156,8 +160,8 @@ pub(super) fn tbaa_record_layout(
     for f in fields {
         let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
         let (fsz, fal) = if let Some(sc) = tbaa_scalar_kind(tys, fty) {
-            sc.size_align()
-        } else if let Some(sub) = tbaa_record_layout(tys, fty, visiting) {
+            sc.size_align(layout)
+        } else if let Some(sub) = tbaa_record_layout(tys, layout, fty, visiting) {
             (sub.size, sub.align)
         } else {
             visiting.pop();
@@ -436,7 +440,12 @@ impl TbaaTable {
         id
     }
 
-    pub(super) fn struct_node(&mut self, tys: &TyTable, id: TyId) -> Option<u32> {
+    pub(super) fn struct_node(
+        &mut self,
+        tys: &TyTable,
+        target_layout: zil_base::TargetLayout,
+        id: TyId,
+    ) -> Option<u32> {
         let mut label = String::from("zil.struct.");
         let mut label_vis = Vec::new();
         format_tbaa_erased_ty(tys, id, &mut label_vis, &mut label);
@@ -444,13 +453,13 @@ impl TbaaTable {
             return Some(nid);
         }
         let mut visiting = Vec::new();
-        let layout = tbaa_record_layout(tys, id, &mut visiting)?;
+        let layout = tbaa_record_layout(tys, target_layout, id, &mut visiting)?;
         let mut entries = Vec::with_capacity(layout.field_tys.len());
         for (&fty, &off) in layout.field_tys.iter().zip(layout.field_offsets.iter()) {
             let fnid = if let Some(sc) = tbaa_scalar_kind(tys, fty) {
                 self.scalar_node(sc)
             } else {
-                self.struct_node(tys, fty)?
+                self.struct_node(tys, target_layout, fty)?
             };
             entries.push((fnid, off));
         }
@@ -467,11 +476,12 @@ impl TbaaTable {
     pub(super) fn access_tag(
         &mut self,
         tys: &TyTable,
+        target_layout: zil_base::TargetLayout,
         base_struct: TyId,
         scalar: TbaaScalarKind,
         offset: u64,
     ) -> Option<u32> {
-        let base_nid = self.struct_node(tys, base_struct)?;
+        let base_nid = self.struct_node(tys, target_layout, base_struct)?;
         let scalar_nid = self.scalar_node(scalar);
         let key = (base_nid, scalar_nid, offset);
         if let Some(&tid) = self.access_tags.get(&key) {

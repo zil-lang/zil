@@ -106,11 +106,19 @@ impl ContextKey {
     }
 }
 
-/// Outcome of deployment-specific static checks (`spec/async.md §10.3–§10.4`).
+/// Outcome of deployment-specific static checks (`spec/async.md §10.3–§10.4` & Wasm32 freestanding).
 #[derive(Clone, Debug, Default)]
 pub struct DeploymentResult {
     pub no_heap_async_storage: Option<NoHeapAsyncStoragePlan>,
     pub capacity_report: Option<AsyncCapacityReport>,
+    pub(crate) wasm_entry: Option<zil_backend_llvm::WasmEntryBuildSpec>,
+}
+
+impl DeploymentResult {
+    /// Sealed Wasm32 entry deployment specification bound to the owning [`VerifiedProgram`].
+    pub fn wasm_entry(&self) -> Option<&zil_backend_llvm::WasmEntryBuildSpec> {
+        self.wasm_entry.as_ref()
+    }
 }
 
 /// Private-constructed, read-only verified program ready for downstream
@@ -119,6 +127,7 @@ pub struct DeploymentResult {
 #[derive(Debug)]
 pub struct VerifiedProgram {
     checked: VerifiedModule,
+    entries: zil_check::VerifiedEntryTable,
     sources: Option<SourceSnapshot>,
     source_map: Option<Arc<SourceMap>>,
     context: ContextKey,
@@ -129,14 +138,26 @@ pub struct VerifiedProgram {
 impl VerifiedProgram {
     pub(crate) fn new(
         checked: VerifiedModule,
+        entries: zil_check::VerifiedEntryTable,
         sources: Option<SourceSnapshot>,
         source_map: Option<Arc<SourceMap>>,
         context: ContextKey,
         deployment: DeploymentResult,
         snapshot_key: Fingerprint,
     ) -> Self {
+        assert!(
+            entries.belongs_to(&checked),
+            "VerifiedEntryTable must share the exact VerifiedModule snapshot seal"
+        );
+        if let Some(ref wasm_entry) = deployment.wasm_entry {
+            assert!(
+                wasm_entry.belongs_to(&checked),
+                "DeploymentResult wasm_entry must share the exact VerifiedModule snapshot seal"
+            );
+        }
         Self {
             checked,
+            entries,
             sources,
             source_map,
             context,
@@ -154,6 +175,11 @@ impl VerifiedProgram {
     /// The underlying independently verified module capability from `zil-check`.
     pub fn verified_module(&self) -> &VerifiedModule {
         &self.checked
+    }
+
+    /// Sealed AST-reconciled entry-point table produced by independent fidelity checking.
+    pub fn entries(&self) -> &zil_check::VerifiedEntryTable {
+        &self.entries
     }
 
     /// Authoritative read-only Body IR module.
@@ -176,7 +202,8 @@ impl VerifiedProgram {
         &self.context
     }
 
-    /// Static async deployment check outcome for this request.
+    /// Static deployment check outcome from initial verification.
+    /// Note: `build_verified` always re-runs deployment checks for the active `options.entry`.
     pub fn deployment(&self) -> &DeploymentResult {
         &self.deployment
     }

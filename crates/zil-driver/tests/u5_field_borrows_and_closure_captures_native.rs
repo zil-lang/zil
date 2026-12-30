@@ -749,6 +749,7 @@ fn build_raw_pair_field_overwrite_module(mutate_y: bool) -> Module {
     };
 
     Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "main".into(),
@@ -1171,6 +1172,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
     };
 
     let module = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys,
         functions: vec![Function {
             name: "forged_fnmut".into(),
@@ -1414,6 +1416,7 @@ fn main() -> i32 {
             .collect(),
     };
     let forged_only = Module {
+        target: zil_ir::body::ModuleTargetHeader::default(),
         tys: forged_mod.tys,
         functions: keep_fns,
         foreigns: Vec::new(),

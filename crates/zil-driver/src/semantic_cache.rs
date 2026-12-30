@@ -45,7 +45,7 @@ const BASELINE_MAX_RECORDS: usize = 16_384;
 /// Explicit typeck/lowering semantic cache ABI version. Bump whenever typeck,
 /// lowering, or semantic-candidate representation changes even if `WIRE_VERSION`
 /// stays unchanged.
-pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 24;
+pub const SEMANTIC_CACHE_ABI_VERSION: u32 = 25;
 
 /// Canonical fingerprint of the complete source module graph, compiler/ABI
 /// identity, target, and limits.
@@ -74,7 +74,7 @@ pub(crate) fn program_semantic_key_with_abi(
     wire_version: u32,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-sem-cache-v2\0");
+    h.update(b"zil-sem-cache-v3\0");
     h.update(&abi_version.to_le_bytes());
     h.update(&wire_version.to_le_bytes());
     h.update(compiler_version.as_bytes());
@@ -82,6 +82,13 @@ pub(crate) fn program_semantic_key_with_abi(
     h.update(target.triple.as_bytes());
     h.update(b"\0");
     h.update(&target.pointer_width.to_le_bytes());
+    h.update(&[match target.endian {
+        zil_base::Endian::Little => 1,
+        zil_base::Endian::Big => 2,
+    }]);
+    if let Ok(resolved) = target.resolve() {
+        h.update(&resolved.wire_id().to_le_bytes());
+    }
     hash_limits(&mut h, limits);
     h.update(&(modules.len() as u64).to_le_bytes());
     for (path, fp) in modules {
@@ -101,7 +108,7 @@ pub(crate) fn baseline_scope_key(
     limits: &Limits,
 ) -> Fingerprint {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-inc-base-v1\0");
+    h.update(b"zil-inc-base-v2\0");
     h.update(&SEMANTIC_CACHE_ABI_VERSION.to_le_bytes());
     h.update(&WIRE_VERSION.to_le_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -109,6 +116,10 @@ pub(crate) fn baseline_scope_key(
     h.update(target.triple.as_bytes());
     h.update(b"\0");
     h.update(&target.pointer_width.to_le_bytes());
+    h.update(&[match target.endian {
+        zil_base::Endian::Little => 1,
+        zil_base::Endian::Big => 2,
+    }]);
     hash_limits(&mut h, limits);
     h.update(entry_path.as_bytes());
     h.update(b"\0");

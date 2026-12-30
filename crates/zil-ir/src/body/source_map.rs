@@ -37,11 +37,31 @@ pub enum SourceRelation {
     ResourceOp { node: NodeId, at: OpLocation },
 }
 
+/// How a Body IR function originated from source syntax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FunctionOrigin {
+    /// Top-level `fn` item declared directly in `module_path`.
+    TopLevel,
+    /// Method declared in an `impl` or `trait` block.
+    Method,
+    /// Generic monomorphized specialization of a generic declaration.
+    Specialized,
+    /// Compiler-synthesized helper (closure, drop/abandon shim, dyn slot, test wrapper, etc.).
+    #[default]
+    Synthesized,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionSourceMap {
     pub function: FnId,
+    /// Logical module path of the defining source module (`""` for root / single-file).
+    pub module_path: String,
     /// Source node of the function declaration.
     pub declaration: NodeId,
+    /// Span of the original declaration item in the source file.
+    pub declaration_span: Span,
+    /// Source origin category checked independently by `zil-check::fidelity`.
+    pub origin: FunctionOrigin,
     pub relations: Vec<SourceRelation>,
     pub spans: Vec<(OpLocation, Span)>,
 }

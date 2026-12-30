@@ -8,7 +8,14 @@ This is a deliberate reviewed-by-author boundary, NOT a claim of independent sec
 ## Ownership audit
 Context/Module/Machine/Layout/PassOptions/Buffer have unique RAII owners. Locals drop in
 reverse order, module before its context. No raw handle is public or implements Send/Sync.
-The target registry is initialized with Once, contexts never shared between CGUs.
+The target registry is initialized once behind a single process-level `OnceLock<RegistryState>`
+barrier before any worker performs target lookups; contexts are never shared between CGUs.
+X86 initializers remain directly linked; on Linux x86_64, the optional WebAssembly target
+initializers (`TargetInfo`, `Target`, `TargetMC`, `AsmPrinter`, `AsmParser`) are resolved
+strictly from the already-loaded pinned `libLLVM-23.so` handle (`dladdr(LLVMGetVersion)` +
+`dlopen(RTLD_NOW | RTLD_NOLOAD)` + `dlsym` + per-symbol `dladdr` base verification + RAII
+`dlclose`), invoked all-or-nothing inside that single `OnceLock` so X86-only DSOs and Windows
+builds never fail to load and partial symbol sets never half-register.
 LLVMParseIRInContext consumes the buffer on BOTH success and failure (verified in
 llvmorg-23.1.4 llvm/lib/IRReader/IRReader.cpp). Messages use LLVMDisposeMessage;
 LLVMGetErrorMessage consumes the LLVMErrorRef and uses LLVMDisposeErrorMessage.

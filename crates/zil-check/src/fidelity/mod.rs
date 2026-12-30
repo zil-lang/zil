@@ -6,6 +6,12 @@
 //! complete coverage of every function and every resource operation, checks
 //! evaluation ordering, and rejects missing or forged relations.
 
+mod entries;
+pub use entries::{
+    EntryResolveError, VerifiedEntryCandidate, VerifiedEntryTable, VerifiedWasmEntry,
+    verify_fidelity_and_entries,
+};
+
 use std::collections::{HashMap, HashSet};
 use zil_ir::body::{
     BlockId, Body, Callee, FieldIdx, FnId, FnRole, InstructionKind, Module, OpLocation, Projection,
@@ -3181,6 +3187,7 @@ mod tests {
             }],
         };
         let module = Module {
+            target: Default::default(),
             tys,
             functions: vec![Function {
                 name: "main".into(),
@@ -3216,6 +3223,9 @@ mod tests {
             functions: vec![FunctionSourceMap {
                 function: FnId(0),
                 declaration: NodeId(0),
+                module_path: String::new(),
+                declaration_span: Span::new(FileId(0), 0, 0),
+                origin: zil_ir::body::FunctionOrigin::TopLevel,
                 relations: vec![SourceRelation::FieldSelect {
                     node: NodeId(1),
                     field: field_ref,
@@ -3253,6 +3263,9 @@ mod tests {
             functions: vec![FunctionSourceMap {
                 function: FnId(0),
                 declaration: NodeId(0),
+                module_path: String::new(),
+                declaration_span: Span::new(FileId(0), 0, 0),
+                origin: zil_ir::body::FunctionOrigin::TopLevel,
                 relations: vec![
                     SourceRelation::Evaluation {
                         node: NodeId(42),
@@ -3294,6 +3307,9 @@ mod tests {
             functions: vec![FunctionSourceMap {
                 function: FnId(0),
                 declaration: NodeId(0),
+                module_path: String::new(),
+                declaration_span: Span::new(FileId(0), 0, 0),
+                origin: zil_ir::body::FunctionOrigin::TopLevel,
                 relations: Vec::new(),
                 spans: Vec::new(),
             }],

@@ -76,6 +76,8 @@ def main():
         # The default Win64 link driver is selected from this PATH entry.
         report['checks']['lld_link'] = command(
             'lld-link', r'\bLLD ([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)', version_pin)
+        report['checks']['wasm_ld'] = command(
+            'wasm-ld', r'\bLLD ([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)', version_pin)
         report['checks']['rustc'] = command(
             'rustc', r'^rustc ([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)', rust_pin)
         report['checks']['cargo'] = command(

@@ -136,10 +136,7 @@ fn imported_body_never_emits_a_second_symbol_and_retains_canonical_address() {
     }
     let _cleanup = Cleanup(dir.clone());
     for optimization in [Optimization::O0, Optimization::O2] {
-        let config = Config {
-            triple: "x86_64-unknown-linux-gnu",
-            optimization,
-        };
+        let config = Config::x86_64("x86_64-unknown-linux-gnu", optimization);
         for (name, module) in [("owner", &owner), ("caller", &caller)] {
             let object = compile_module(module, &config, &|| false).unwrap();
             assert!(object.receipt.verify_before_after);

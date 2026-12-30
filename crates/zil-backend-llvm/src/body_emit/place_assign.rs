@@ -126,7 +126,7 @@ impl<'a> FnEmitter<'a> {
                         .first()
                         .and_then(|v| v.fields.len().checked_sub(1))
                         .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
-                    let st_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                    let st_llvm = llvm_storage_ty(self.module, pointee)?;
                     let sptr = self.fresh();
                     let _ = writeln!(self.out, "  {sptr} = load ptr, ptr {local_ptr}");
                     let fptr = self.fresh();
@@ -150,7 +150,7 @@ impl<'a> FnEmitter<'a> {
                     .first()
                     .and_then(|v| v.fields.len().checked_sub(1))
                     .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
-                let st_llvm = llvm_storage_ty(self.tys(), local_ty)?;
+                let st_llvm = llvm_storage_ty(self.module, local_ty)?;
                 let fptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -192,7 +192,7 @@ impl<'a> FnEmitter<'a> {
                     .ok_or_else(|| BodyEmitError::new("missing closure def"))?;
                 let mut fields = Vec::with_capacity(cdef.captures.len());
                 for &ct in &cdef.captures {
-                    fields.push(llvm_storage_ty(self.tys(), ct)?);
+                    fields.push(llvm_storage_ty(self.module, ct)?);
                 }
                 let env_ty = if fields.is_empty() {
                     "{ i8 }".to_string()
@@ -209,7 +209,7 @@ impl<'a> FnEmitter<'a> {
         };
 
         for step in &place.projections {
-            let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+            let base_llvm = llvm_storage_ty(self.module, ty)?;
             match *step {
                 Projection::Deref => {
                     let is_transparent = match self.tys().get(ty) {
@@ -319,7 +319,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 Projection::ConstIndex(idx) => {
                     let elem_ty = self.step_ty(ty, *step)?;
-                    let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
+                    let elem_llvm = llvm_storage_ty(self.module, elem_ty)?;
                     if matches!(self.tys().get(ty), Some(TyKind::Slice(_))) {
                         let data_ptr_slot = self.fresh();
                         let _ = writeln!(
@@ -328,17 +328,23 @@ impl<'a> FnEmitter<'a> {
                         );
                         let data_ptr = self.fresh();
                         let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {data_ptr_slot}");
+                        let idx_str = idx.to_string();
+                        let (gep_idx_ty, gep_idx_val) =
+                            self.emit_checked_gep_index(&data_ptr, &idx_str, elem_ty)?;
                         let gep = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, i64 {idx}"
+                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, {gep_idx_ty} {gep_idx_val}"
                         );
                         ptr = gep;
                     } else {
+                        let idx_str = idx.to_string();
+                        let (gep_idx_ty, gep_idx_val) =
+                            self.emit_checked_gep_index(&ptr, &idx_str, elem_ty)?;
                         let gep = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i64 0, i64 {idx}"
+                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, {gep_idx_ty} 0, {gep_idx_ty} {gep_idx_val}"
                         );
                         ptr = gep;
                     }
@@ -346,9 +352,22 @@ impl<'a> FnEmitter<'a> {
                 }
                 Projection::Index(idx_local) => {
                     let elem_ty = self.step_ty(ty, *step)?;
-                    let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
-                    let idx_val = self.fresh();
-                    let _ = writeln!(self.out, "  {idx_val} = load i64, ptr %l{}", idx_local.0);
+                    let elem_llvm = llvm_storage_ty(self.module, elem_ty)?;
+                    let idx_local_ty = self.local_ty(idx_local)?;
+                    let idx_lt = llvm_ty(self.module, idx_local_ty)?;
+                    let raw_idx = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {raw_idx} = load {idx_lt}, ptr %l{}",
+                        idx_local.0
+                    );
+                    let idx_val = if idx_lt == "i32" {
+                        let ext = self.fresh();
+                        let _ = writeln!(self.out, "  {ext} = zext i32 {raw_idx} to i64");
+                        ext
+                    } else {
+                        raw_idx
+                    };
                     let tid = self.tmp;
                     self.tmp += 1;
                     let l_ok = format!("idx_ok_{tid}");
@@ -380,7 +399,7 @@ impl<'a> FnEmitter<'a> {
                             "  br i1 {in_bounds}, label %{l_ok}, label %{l_oob}"
                         );
                         let _ = writeln!(self.out, "{l_oob}:");
-                        let _ = writeln!(self.out, "  call void @abort()");
+                        self.emit_trap();
                         let _ = writeln!(self.out, "  unreachable");
                         let _ = writeln!(self.out, "{l_ok}:");
                         let data_ptr_slot = self.fresh();
@@ -390,10 +409,12 @@ impl<'a> FnEmitter<'a> {
                         );
                         let data_ptr = self.fresh();
                         let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {data_ptr_slot}");
+                        let (gep_idx_ty, gep_idx_val) =
+                            self.emit_checked_gep_index(&data_ptr, &idx_val, elem_ty)?;
                         let gep = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, i64 {idx_val}"
+                            "  {gep} = getelementptr inbounds {elem_llvm}, ptr {data_ptr}, {gep_idx_ty} {gep_idx_val}"
                         );
                         ptr = gep;
                     } else {
@@ -409,14 +430,16 @@ impl<'a> FnEmitter<'a> {
                                 "  br i1 {in_bounds}, label %{l_ok}, label %{l_oob}"
                             );
                             let _ = writeln!(self.out, "{l_oob}:");
-                            let _ = writeln!(self.out, "  call void @abort()");
+                            self.emit_trap();
                             let _ = writeln!(self.out, "  unreachable");
                             let _ = writeln!(self.out, "{l_ok}:");
                         }
+                        let (gep_idx_ty, gep_idx_val) =
+                            self.emit_checked_gep_index(&ptr, &idx_val, elem_ty)?;
                         let gep = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i64 0, i64 {idx_val}"
+                            "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, {gep_idx_ty} 0, {gep_idx_ty} {gep_idx_val}"
                         );
                         ptr = gep;
                     }
@@ -427,11 +450,72 @@ impl<'a> FnEmitter<'a> {
         Ok((ptr, ty))
     }
 
+    /// Checked 32-bit narrowing and linear-memory bounds verification for non-ZST
+    /// element indexing (`offset = i * stride`, `end = base + offset + access_size <= 2^32`)
+    /// before forming any `inbounds` GEP. On 64-bit targets this is a zero-overhead no-op.
+    fn emit_checked_gep_index(
+        &mut self,
+        base_ptr: &str,
+        idx_val: &str,
+        elem_ty: TyId,
+    ) -> Result<(&'static str, String), BodyEmitError> {
+        if self.pointer_bits() != 32 {
+            return Ok(("i64", idx_val.to_owned()));
+        }
+        let mut seen = Vec::new();
+        let (elem_sz, elem_al) =
+            target_storage_size_align(self.tys(), self.layout(), elem_ty, &mut seen)?;
+        let stride = align_up_u64(elem_sz, elem_al);
+
+        let idx_ok = self.fresh();
+        let _ = writeln!(self.out, "  {idx_ok} = icmp ule i64 {idx_val}, 2147483647");
+        self.emit_trap_unless("idx32", &idx_ok);
+
+        let offset = if stride <= 1 {
+            idx_val.to_owned()
+        } else {
+            self.refs
+                .llvm_intrinsics
+                .insert("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)");
+            let pair = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {pair} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {idx_val}, i64 {stride})"
+            );
+            let off = self.fresh();
+            let _ = writeln!(self.out, "  {off} = extractvalue {{ i64, i1 }} {pair}, 0");
+            let ov = self.fresh();
+            let _ = writeln!(self.out, "  {ov} = extractvalue {{ i64, i1 }} {pair}, 1");
+            self.emit_trap_if("idx32_mul", &ov);
+            let off_ok = self.fresh();
+            let _ = writeln!(self.out, "  {off_ok} = icmp ule i64 {off}, 2147483647");
+            self.emit_trap_unless("idx32_off", &off_ok);
+            off
+        };
+
+        let base32 = self.fresh();
+        let _ = writeln!(self.out, "  {base32} = ptrtoint ptr {base_ptr} to i32");
+        let base64 = self.fresh();
+        let _ = writeln!(self.out, "  {base64} = zext i32 {base32} to i64");
+        let addr64 = self.fresh();
+        let _ = writeln!(self.out, "  {addr64} = add i64 {base64}, {offset}");
+        let end64 = self.fresh();
+        let _ = writeln!(self.out, "  {end64} = add i64 {addr64}, {elem_sz}");
+        let mem_ok = self.fresh();
+        let _ = writeln!(self.out, "  {mem_ok} = icmp ule i64 {end64}, 4294967296");
+        self.emit_trap_unless("idx32_mem", &mem_ok);
+
+        let idx32 = self.fresh();
+        let _ = writeln!(self.out, "  {idx32} = trunc i64 {idx_val} to i32");
+        Ok(("i32", idx32))
+    }
+
     pub(super) fn place_tbaa_tag(&mut self, place: &Place) -> Option<u32> {
         let mut ty = match place.root {
             PlaceRoot::Local(l) => self.local_ty(l).ok()?,
             PlaceRoot::Capture(i) => *self.body.captures.get(i as usize)?,
         };
+        let target_layout = self.layout();
         let mut base_struct: Option<(TyId, u64)> = None;
         for step in &place.projections {
             match *step {
@@ -448,7 +532,8 @@ impl<'a> FnEmitter<'a> {
                 }
                 Projection::Field(FieldRef { field, .. }) => {
                     let mut visiting = Vec::new();
-                    if let Some(layout) = tbaa_record_layout(self.tys(), ty, &mut visiting)
+                    if let Some(layout) =
+                        tbaa_record_layout(self.tys(), target_layout, ty, &mut visiting)
                         && let Some(&off) = layout.field_offsets.get(field.0 as usize)
                     {
                         base_struct = match base_struct {
@@ -473,7 +558,7 @@ impl<'a> FnEmitter<'a> {
         let scalar = tbaa_scalar_kind(self.tys(), ty)?;
         self.refs
             .tbaa
-            .access_tag(&self.module.tys, base_ty, scalar, total_off)
+            .access_tag(&self.module.tys, target_layout, base_ty, scalar, total_off)
     }
 
     pub(super) fn emit_operand(
@@ -483,7 +568,7 @@ impl<'a> FnEmitter<'a> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => {
                 let (ptr, ty) = self.emit_place_ptr(p)?;
-                let lt = llvm_ty(self.tys(), ty)?;
+                let lt = llvm_ty(self.module, ty)?;
                 if lt == "void" {
                     Ok(("0".into(), "void".into(), Some(ty)))
                 } else {
@@ -500,16 +585,31 @@ impl<'a> FnEmitter<'a> {
                 ConstValue::Unit => Ok(("0".into(), "void".into(), None)),
                 ConstValue::Bool(b) => Ok((if *b { "1" } else { "0" }.into(), "i1".into(), None)),
                 ConstValue::Int { ty, bits } => {
-                    let lt = llvm_int_ty(*ty);
+                    let pbits = self.pointer_bits();
+                    let lt = llvm_int_ty(*ty, pbits);
                     let val = match ty {
                         IntTy::I8 => (*bits as i8).to_string(),
                         IntTy::I16 => (*bits as i16).to_string(),
                         IntTy::I32 => (*bits as i32).to_string(),
-                        IntTy::I64 | IntTy::Isize => (*bits as i64).to_string(),
+                        IntTy::I64 => (*bits as i64).to_string(),
+                        IntTy::Isize => {
+                            if pbits == 32 {
+                                (*bits as i32).to_string()
+                            } else {
+                                (*bits as i64).to_string()
+                            }
+                        }
                         IntTy::U8 => (*bits as u8).to_string(),
                         IntTy::U16 => (*bits as u16).to_string(),
                         IntTy::U32 => (*bits as u32).to_string(),
-                        IntTy::U64 | IntTy::Usize => (*bits as u64).to_string(),
+                        IntTy::U64 => (*bits as u64).to_string(),
+                        IntTy::Usize => {
+                            if pbits == 32 {
+                                (*bits as u32).to_string()
+                            } else {
+                                (*bits as u64).to_string()
+                            }
+                        }
                     };
                     Ok((val, lt.into(), None))
                 }
@@ -539,7 +639,7 @@ impl<'a> FnEmitter<'a> {
             }
             InstructionKind::Replace { place, value, old } => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
-                let lt = llvm_ty(self.tys(), p_ty)?;
+                let lt = llvm_ty(self.module, p_ty)?;
                 let (new_val, _, _) = self.emit_operand(value)?;
                 if lt != "void" {
                     let old_val = self.fresh();
@@ -552,7 +652,7 @@ impl<'a> FnEmitter<'a> {
             InstructionKind::Swap { left, right } => {
                 let (l_ptr, l_ty) = self.emit_place_ptr(left)?;
                 let (r_ptr, _) = self.emit_place_ptr(right)?;
-                let lt = llvm_ty(self.tys(), l_ty)?;
+                let lt = llvm_ty(self.module, l_ty)?;
                 if lt != "void" {
                     let lv = self.fresh();
                     let rv = self.fresh();
@@ -645,7 +745,7 @@ impl<'a> FnEmitter<'a> {
                 // does NOT auto-forward fields (custom `abandon` handles its own fields).
                 if abandon_mode && let Some(abandon_fn_id) = self.module.abandon_fn(adt) {
                     let sym = self.use_fn(abandon_fn_id);
-                    let lt = llvm_ty(self.tys(), ty)?;
+                    let lt = llvm_ty(self.module, ty)?;
                     if lt == "void" {
                         let _ = writeln!(self.out, "  call void @{sym}()");
                     } else {
@@ -664,7 +764,7 @@ impl<'a> FnEmitter<'a> {
                             let sym = self.use_fn(drop_fn_id);
                             let _ = writeln!(self.out, "  call void @{sym}(ptr {ptr})");
                         }
-                        let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                        let base_llvm = llvm_storage_ty(self.module, ty)?;
                         if let Some(v) = def.variants.first() {
                             for (fi, f) in v.fields.iter().enumerate() {
                                 let fty = self.tys().subst_lookup(f.ty, args).unwrap_or(f.ty);
@@ -679,7 +779,7 @@ impl<'a> FnEmitter<'a> {
                         Ok(())
                     }
                     AdtKind::Enum => {
-                        let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                        let base_llvm = llvm_storage_ty(self.module, ty)?;
                         let variants: Vec<(usize, Vec<TyId>)> = def
                             .variants
                             .iter()
@@ -698,7 +798,7 @@ impl<'a> FnEmitter<'a> {
                         for (vi, ftys) in variants {
                             let mut v_parts = Vec::with_capacity(ftys.len());
                             for &fty in &ftys {
-                                v_parts.push(llvm_storage_ty(self.tys(), fty)?);
+                                v_parts.push(llvm_storage_ty(self.module, fty)?);
                             }
                             let v_llvm = format!("{{ {} }}", v_parts.join(", "));
                             let vp = self.fresh();
@@ -764,7 +864,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             TyKind::Tuple(elems) => {
-                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                let base_llvm = llvm_storage_ty(self.module, ty)?;
                 for (i, ety) in elems.into_iter().enumerate().rev() {
                     let gep = self.fresh();
                     let _ = writeln!(
@@ -777,7 +877,7 @@ impl<'a> FnEmitter<'a> {
             }
             TyKind::Array { element, length } => {
                 if self.tys().needs_cleanup(element, &ParamEnv::default()) && length > 0 {
-                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let elem_llvm = llvm_storage_ty(self.module, element)?;
                     let idx_slot = self.alloc_entry("i64");
                     let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
                     let head = self.fresh();
@@ -810,7 +910,7 @@ impl<'a> FnEmitter<'a> {
                 let Some(cdef) = self.tys().closure(def).cloned() else {
                     return Ok(());
                 };
-                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                let base_llvm = llvm_storage_ty(self.module, ty)?;
                 for (i, &cty) in cdef.captures.iter().enumerate() {
                     let fty = self.tys().subst_lookup(cty, args).unwrap_or(cty);
                     let gep = self.fresh();
@@ -823,7 +923,7 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             TyKind::ErrorUnion { ok, err } => {
-                let base_llvm = llvm_storage_ty(self.tys(), ty)?;
+                let base_llvm = llvm_storage_ty(self.module, ty)?;
                 let tag_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -858,7 +958,7 @@ impl<'a> FnEmitter<'a> {
             TyKind::Opaque(OpaqueTy::Mutex { payload: elem }) => {
                 let handle = self.fresh();
                 let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
-                if !self.is_windows {
+                if !self.is_windows() {
                     let rc = self.fresh();
                     let ok = self.fresh();
                     let tid = self.tmp;
@@ -872,7 +972,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
                     let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
                     let _ = writeln!(self.out, "{l_ab}:");
-                    let _ = writeln!(self.out, "  call void @abort()");
+                    self.emit_trap();
                     let _ = writeln!(self.out, "  unreachable");
                     let _ = writeln!(self.out, "{l_ok}:");
                 }
@@ -888,7 +988,7 @@ impl<'a> FnEmitter<'a> {
             TyKind::Opaque(OpaqueTy::MutexGuard { .. }) => {
                 let handle = self.fresh();
                 let _ = writeln!(self.out, "  {handle} = load ptr, ptr {ptr}");
-                if self.is_windows {
+                if self.is_windows() {
                     let _ = writeln!(
                         self.out,
                         "  call void @ReleaseSRWLockExclusive(ptr {handle})"
@@ -907,7 +1007,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {ok} = icmp eq i32 {rc}, 0");
                     let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_ab}");
                     let _ = writeln!(self.out, "{l_ab}:");
-                    let _ = writeln!(self.out, "  call void @abort()");
+                    self.emit_trap();
                     let _ = writeln!(self.out, "  unreachable");
                     let _ = writeln!(self.out, "{l_ok}:");
                 }
@@ -954,7 +1054,7 @@ impl<'a> FnEmitter<'a> {
                     );
                     let len = self.fresh();
                     let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let elem_llvm = llvm_storage_ty(self.module, element)?;
                     let idx_slot = self.alloc_entry("i64");
                     let _ = writeln!(self.out, "  store i64 0, ptr {idx_slot}");
                     let head = self.fresh();
@@ -1007,7 +1107,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {head_val} = load i64, ptr {head_slot}");
                     let len = self.fresh();
                     let _ = writeln!(self.out, "  {len} = load i64, ptr {len_slot}");
-                    let elem_llvm = llvm_storage_ty(self.tys(), element)?;
+                    let elem_llvm = llvm_storage_ty(self.module, element)?;
                     let idx_slot = self.alloc_entry("i64");
                     let _ = writeln!(self.out, "  store i64 {len}, ptr {idx_slot}");
                     let head_bb = self.fresh();
@@ -1145,7 +1245,7 @@ impl<'a> FnEmitter<'a> {
         tbaa_dest: Option<&Place>,
         value: &Rvalue,
     ) -> Result<(), BodyEmitError> {
-        let d_llvm = llvm_ty(self.tys(), d_ty)?;
+        let d_llvm = llvm_ty(self.module, d_ty)?;
         match value {
             Rvalue::Use(op) => {
                 let (v, lt, _) = self.emit_operand(op)?;
@@ -1264,11 +1364,29 @@ impl<'a> FnEmitter<'a> {
                     _ => return Err(BodyEmitError::new("SliceRef on non-array/slice")),
                 };
                 let start_v = match start {
-                    Some(op) => self.emit_operand(op)?.0,
+                    Some(op) => {
+                        let (v, lt, _) = self.emit_operand(op)?;
+                        if lt == "i32" {
+                            let ext = self.fresh();
+                            let _ = writeln!(self.out, "  {ext} = zext i32 {v} to i64");
+                            ext
+                        } else {
+                            v
+                        }
+                    }
                     None => "0".into(),
                 };
                 let end_v = match end {
-                    Some(op) => self.emit_operand(op)?.0,
+                    Some(op) => {
+                        let (v, lt, _) = self.emit_operand(op)?;
+                        if lt == "i32" {
+                            let ext = self.fresh();
+                            let _ = writeln!(self.out, "  {ext} = zext i32 {v} to i64");
+                            ext
+                        } else {
+                            v
+                        }
+                    }
                     None => base_len.clone(),
                 };
                 let tid = self.tmp;
@@ -1283,14 +1401,59 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {ok} = and i1 {ok1}, {ok2}");
                 let _ = writeln!(self.out, "  br i1 {ok}, label %{l_ok}, label %{l_oob}");
                 let _ = writeln!(self.out, "{l_oob}:");
-                let _ = writeln!(self.out, "  call void @abort()");
+                self.emit_trap();
                 let _ = writeln!(self.out, "  unreachable");
                 let _ = writeln!(self.out, "{l_ok}:");
-                let elem_llvm = llvm_storage_ty(self.tys(), elem_ty)?;
+                let elem_llvm = llvm_storage_ty(self.module, elem_ty)?;
+                let (gep_idx_ty, gep_start_val) = if self.pointer_bits() == 32 {
+                    let mut seen = Vec::new();
+                    let (elem_sz, elem_al) =
+                        target_storage_size_align(self.tys(), self.layout(), elem_ty, &mut seen)?;
+                    let stride = align_up_u64(elem_sz, elem_al);
+                    let end_ok = self.fresh();
+                    let _ = writeln!(self.out, "  {end_ok} = icmp ule i64 {end_v}, 2147483647");
+                    self.emit_trap_unless("sl32_end", &end_ok);
+                    let end_off = if stride <= 1 {
+                        end_v.clone()
+                    } else {
+                        self.refs
+                            .llvm_intrinsics
+                            .insert("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)");
+                        let pair = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {pair} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {end_v}, i64 {stride})"
+                        );
+                        let off = self.fresh();
+                        let _ =
+                            writeln!(self.out, "  {off} = extractvalue {{ i64, i1 }} {pair}, 0");
+                        let ov = self.fresh();
+                        let _ = writeln!(self.out, "  {ov} = extractvalue {{ i64, i1 }} {pair}, 1");
+                        self.emit_trap_if("sl32_mul", &ov);
+                        let off_ok = self.fresh();
+                        let _ = writeln!(self.out, "  {off_ok} = icmp ule i64 {off}, 2147483647");
+                        self.emit_trap_unless("sl32_off", &off_ok);
+                        off
+                    };
+                    let base32 = self.fresh();
+                    let _ = writeln!(self.out, "  {base32} = ptrtoint ptr {base_data} to i32");
+                    let base64 = self.fresh();
+                    let _ = writeln!(self.out, "  {base64} = zext i32 {base32} to i64");
+                    let end_addr = self.fresh();
+                    let _ = writeln!(self.out, "  {end_addr} = add i64 {base64}, {end_off}");
+                    let mem_ok = self.fresh();
+                    let _ = writeln!(self.out, "  {mem_ok} = icmp ule i64 {end_addr}, 4294967296");
+                    self.emit_trap_unless("sl32_mem", &mem_ok);
+                    let start32 = self.fresh();
+                    let _ = writeln!(self.out, "  {start32} = trunc i64 {start_v} to i32");
+                    ("i32", start32)
+                } else {
+                    ("i64", start_v.clone())
+                };
                 let new_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {new_ptr} = getelementptr inbounds {elem_llvm}, ptr {base_data}, i64 {start_v}"
+                    "  {new_ptr} = getelementptr inbounds {elem_llvm}, ptr {base_data}, {gep_idx_ty} {gep_start_val}"
                 );
                 let new_len = self.fresh();
                 let _ = writeln!(self.out, "  {new_len} = sub i64 {end_v}, {start_v}");
@@ -1314,17 +1477,17 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::PtrCast { operand, to } => {
                 let (v, from_lt, _) = self.emit_operand(operand)?;
-                let to_lt = llvm_ty(self.tys(), *to)?;
+                let to_lt = llvm_ty(self.module, *to)?;
                 if from_lt == to_lt {
                     let _ = writeln!(self.out, "  store {to_lt} {v}, ptr {d_ptr}");
                 } else if from_lt == "{ ptr, i64 }" && to_lt == "ptr" {
                     let data = self.fresh();
                     let _ = writeln!(self.out, "  {data} = extractvalue {{ ptr, i64 }} {v}, 0");
                     let _ = writeln!(self.out, "  store ptr {data}, ptr {d_ptr}");
-                } else if from_lt == "ptr" && to_lt == "i64" {
+                } else if from_lt == "ptr" && (to_lt == "i64" || to_lt == "i32") {
                     let addr = self.fresh();
-                    let _ = writeln!(self.out, "  {addr} = ptrtoint ptr {v} to i64");
-                    let _ = writeln!(self.out, "  store i64 {addr}, ptr {d_ptr}");
+                    let _ = writeln!(self.out, "  {addr} = ptrtoint ptr {v} to {to_lt}");
+                    let _ = writeln!(self.out, "  store {to_lt} {addr}, ptr {d_ptr}");
                 } else {
                     return Err(BodyEmitError::new(format!(
                         "unsupported PtrCast from {from_lt} to {to_lt}"
@@ -1334,16 +1497,16 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::PtrAdd { ptr, count } => {
                 let (p_val, _, p_ty) = self.emit_operand(ptr)?;
-                let (c_val, _, _) = self.emit_operand(count)?;
+                let (c_val, c_lt, _) = self.emit_operand(count)?;
                 let pointee = match p_ty.and_then(|t| self.tys().get(t)) {
                     Some(TyKind::RawPtr { pointee, .. }) => *pointee,
                     _ => return Err(BodyEmitError::new("PtrAdd on non-raw-pointer")),
                 };
-                let elem_llvm = llvm_storage_ty(self.tys(), pointee)?;
+                let elem_llvm = llvm_storage_ty(self.module, pointee)?;
                 let res = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {res} = getelementptr {elem_llvm}, ptr {p_val}, i64 {c_val}"
+                    "  {res} = getelementptr {elem_llvm}, ptr {p_val}, {c_lt} {c_val}"
                 );
                 let _ = writeln!(self.out, "  store ptr {res}, ptr {d_ptr}");
                 Ok(())
@@ -1632,7 +1795,7 @@ impl<'a> FnEmitter<'a> {
                                 "  br i1 {is_zero}, label %{l_fail}, label %{l_nz}"
                             );
                             let _ = writeln!(self.out, "{l_fail}:");
-                            let _ = writeln!(self.out, "  call void @abort()");
+                            self.emit_trap();
                             let _ = writeln!(self.out, "  unreachable");
                             let _ = writeln!(self.out, "{l_nz}:");
                             let is_min = self.fresh();
@@ -1792,7 +1955,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Convert { operand, to } => {
                 let (v, from_lt, from_ty) = self.emit_operand(operand)?;
-                let to_lt = llvm_ty(self.tys(), *to)?;
+                let to_lt = llvm_ty(self.module, *to)?;
                 let from_int = match operand {
                     Operand::Const(ConstValue::Int { ty, .. }) => Some(*ty),
                     Operand::Copy(_)
@@ -1823,14 +1986,12 @@ impl<'a> FnEmitter<'a> {
                 let to_kind = self.tys().get(*to);
                 match (from_int, from_float, to_kind) {
                     (Some(a), _, Some(TyKind::Int(b))) => {
-                        let a_spec = a.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
-                        let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+                        let a_spec = a.spec(self.pointer_bits());
+                        let b_spec = b.spec(self.pointer_bits());
                         let ab = a_spec.bits;
                         let bb = b_spec.bits;
                         if let Operand::Const(ConstValue::Int { ty: cty, bits }) = operand {
-                            let val = cty
-                                .spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS)
-                                .decode_twos_complement(*bits);
+                            let val = cty.spec(self.pointer_bits()).decode_twos_complement(*bits);
                             if b_spec.contains(val) {
                                 let _ = writeln!(self.out, "  store {to_lt} {val}, ptr {d_ptr}");
                                 return Ok(());
@@ -1940,7 +2101,7 @@ impl<'a> FnEmitter<'a> {
                     (_, Some(_), Some(TyKind::Int(b))) => {
                         // Float -> Int: check finite, in half-open range [min, upper_excl), AND
                         // exact integer (v == trunc(v)) BEFORE executing fptosi/fptoui (`-0.0 -> 0`).
-                        let b_spec = b.spec(zil_base::numeric::DEFAULT_TARGET_POINTER_BITS);
+                        let b_spec = b.spec(self.pointer_bits());
                         let min_f = b_spec.float_lower_inclusive();
                         let upper_excl_f = b_spec.float_upper_exclusive();
                         let min_hex = format!("0x{:016X}", min_f.to_bits());
@@ -2003,7 +2164,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  store i32 {tag}, ptr {d_ptr}");
                     return Ok(());
                 }
-                let p_llvm = llvm_storage_ty(self.tys(), p_ty)?;
+                let p_llvm = llvm_storage_ty(self.module, p_ty)?;
                 let tag_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -2016,7 +2177,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::ErrorArm(place) => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
-                let p_llvm = llvm_storage_ty(self.tys(), p_ty)?;
+                let p_llvm = llvm_storage_ty(self.module, p_ty)?;
                 let tag_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -2029,9 +2190,10 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Len(place) => {
                 let (p_ptr, p_ty) = self.emit_place_ptr(place)?;
+                let dst_lt = llvm_ty(self.module, d_ty)?;
                 match self.tys().get(p_ty) {
                     Some(TyKind::Array { length, .. }) => {
-                        let _ = writeln!(self.out, "  store i64 {length}, ptr {d_ptr}");
+                        let _ = writeln!(self.out, "  store {dst_lt} {length}, ptr {d_ptr}");
                     }
                     Some(TyKind::Slice(_)) => {
                         let len_ptr = self.fresh();
@@ -2045,7 +2207,16 @@ impl<'a> FnEmitter<'a> {
                             self.out,
                             "  {len} = load i64, ptr {len_ptr}, !range !{len_range}"
                         );
-                        let _ = writeln!(self.out, "  store i64 {len}, ptr {d_ptr}");
+                        if dst_lt == "i32" {
+                            let ok = self.fresh();
+                            let _ = writeln!(self.out, "  {ok} = icmp ule i64 {len}, 4294967295");
+                            self.emit_trap_unless("len32", &ok);
+                            let len32 = self.fresh();
+                            let _ = writeln!(self.out, "  {len32} = trunc i64 {len} to i32");
+                            let _ = writeln!(self.out, "  store i32 {len32}, ptr {d_ptr}");
+                        } else {
+                            let _ = writeln!(self.out, "  store {dst_lt} {len}, ptr {d_ptr}");
+                        }
                     }
                     _ => return Err(BodyEmitError::new("Len on non-array/slice")),
                 }
@@ -2127,7 +2298,7 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
                 let (d_ptr, d_ty) = self.emit_place_ptr(dest)?;
-                let d_llvm = llvm_ty(self.tys(), d_ty)?;
+                let d_llvm = llvm_ty(self.module, d_ty)?;
                 match callee {
                     Callee::Direct(fid) => {
                         let mut arg_strs = Vec::new();
@@ -2314,10 +2485,9 @@ impl<'a> FnEmitter<'a> {
                         target.0
                     );
                 }
-                let _ = writeln!(
-                    self.out,
-                    "{fail_label}:\n  call void @abort()\n  unreachable"
-                );
+                let _ = writeln!(self.out, "{fail_label}:");
+                self.emit_trap();
+                let _ = writeln!(self.out, "  unreachable");
                 Ok(())
             }
             Terminator::Unreachable => {
@@ -2330,7 +2500,7 @@ impl<'a> FnEmitter<'a> {
                     self.out.push_str("  ret i32 2\n");
                     return Ok(());
                 }
-                let ret_llvm = llvm_ty(self.tys(), self.body.result)?;
+                let ret_llvm = llvm_ty(self.module, self.body.result)?;
                 if ret_llvm == "void" {
                     self.out.push_str("  ret void\n");
                 } else {
@@ -2345,7 +2515,8 @@ impl<'a> FnEmitter<'a> {
                 | TrapKind::Conversion
                 | TrapKind::Explicit,
             ) => {
-                self.out.push_str("  call void @abort()\n  unreachable\n");
+                self.emit_trap();
+                self.out.push_str("  unreachable\n");
                 Ok(())
             }
         }
@@ -2358,7 +2529,7 @@ impl<'a> FnEmitter<'a> {
         let l_fail = format!("{prefix}_fail_{tid}");
         let _ = writeln!(self.out, "  br i1 {cond}, label %{l_ok}, label %{l_fail}");
         let _ = writeln!(self.out, "{l_fail}:");
-        let _ = writeln!(self.out, "  call void @abort()");
+        self.emit_trap();
         let _ = writeln!(self.out, "  unreachable");
         let _ = writeln!(self.out, "{l_ok}:");
     }
@@ -2373,7 +2544,7 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {trap_cond}, label %{l_fail}, label %{l_ok}"
         );
         let _ = writeln!(self.out, "{l_fail}:");
-        let _ = writeln!(self.out, "  call void @abort()");
+        self.emit_trap();
         let _ = writeln!(self.out, "  unreachable");
         let _ = writeln!(self.out, "{l_ok}:");
     }

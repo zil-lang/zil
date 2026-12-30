@@ -17,6 +17,7 @@ mod paths;
 pub mod protocol;
 mod serial_verify;
 mod state;
+mod target_deployment;
 mod transfer;
 
 pub use arith_cert::{
@@ -33,6 +34,7 @@ pub use async_deployment::{
     HOST_SCOPE_SLAB_HEADER_BYTES, HOST_SCOPE_SLAB_MAX_BYTES, HOST_SCOPE_SLAB_MIN_BYTES,
     NO_HEAP_TIMER_POOL_BYTES, host_heterogeneous_scope_slabs_upper_bound,
     host_multi_scope_slabs_upper_bound, host_single_scope_slabs_bytes, verify_async_deployment,
+    verify_async_deployment_for_entry,
 };
 pub use async_verify::{
     compute_stackless_suspend_summary, dyn_slot_suspends, is_stackless_suspend_intrinsic,
@@ -47,6 +49,9 @@ pub use protocol::{
     vec_element_proto_info,
 };
 pub use state::{BitSet, Carries, InitState, MustFacts, State};
+pub use target_deployment::{
+    TargetDeploymentViolation, Wasm32DeploymentReport, verify_wasm32_deployment,
+};
 pub use transfer::{Kernel, Successor, Violation, ViolationKind};
 
 /// Reference to the base crate keeps spans available to violation
@@ -3243,6 +3248,7 @@ mod tests {
             },
         };
         let module = Module {
+            target: Default::default(),
             tys,
             functions: vec![func],
             foreigns: vec![],

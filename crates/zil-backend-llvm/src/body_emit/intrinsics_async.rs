@@ -37,8 +37,8 @@ impl<'a> FnEmitter<'a> {
                             "BoxDynCreate missing DynImpl for ({dyn_id:?}, {concrete_ty:?})"
                         ))
                     })?;
-                let d_llvm = llvm_ty(self.tys(), d_ty)?;
-                let c_stor = llvm_storage_ty(self.tys(), concrete_ty)?;
+                let d_llvm = llvm_ty(self.module, d_ty)?;
+                let c_stor = llvm_storage_ty(self.module, concrete_ty)?;
                 let tmp_slot = self.alloc_entry(&c_stor);
                 if lt0 != "void" {
                     let _ = writeln!(self.out, "  store {lt0} {v0}, ptr {tmp_slot}");
@@ -389,7 +389,7 @@ reject:\n\
 
                 // Allocate one contiguous zeroed block `(task + env + res + inline_frame)`
                 // from the owning scope (reusing finished detached task blocks in O(1)).
-                let cl_stor = llvm_storage_ty(self.tys(), cl_ty)?;
+                let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
                 let tid = self.tmp;
                 self.tmp += 1;
 
@@ -419,11 +419,11 @@ reject:\n\
                 let _ = writeln!(self.out, "  {cl_sz_al} = and i64 {cl_sz_a0}, -16");
                 let _ = writeln!(self.out, "  {res_off} = add i64 {env_off}, {cl_sz_al}");
 
-                let res_llvm = llvm_ty(self.tys(), res_ty)?;
+                let res_llvm = llvm_ty(self.module, res_ty)?;
                 let frame_off = if res_llvm == "void" {
                     res_off.clone()
                 } else {
-                    let res_stor = llvm_storage_ty(self.tys(), res_ty)?;
+                    let res_stor = llvm_storage_ty(self.module, res_ty)?;
                     let r_sz_p = self.fresh();
                     let r_sz_raw = self.fresh();
                     let r_sz_a0 = self.fresh();
@@ -647,7 +647,7 @@ run:\n\
                 if niche.is_some() {
                     let _ = writeln!(self.out, "  store ptr {res_h}, ptr {d_ptr}");
                 } else {
-                    let d_llvm = llvm_storage_ty(self.tys(), d_ty)?;
+                    let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                     let tid = self.tmp;
                     self.tmp += 1;
                     let l_some = format!("tr_some_{tid}");

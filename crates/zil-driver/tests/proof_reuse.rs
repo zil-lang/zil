@@ -532,44 +532,49 @@ pub fn main() -> i32 {
 }
 "#;
 
-    let mut opts_32 = strict_prove_opts();
-    opts_32.compile.target = TargetProfile {
+    // 1. Contradictory TargetProfile (x86_64 triple with pointer_width=32) must be rejected fail-closed.
+    let mut opts_contradictory = strict_prove_opts();
+    opts_contradictory.compile.target = TargetProfile {
         pointer_width: 32,
         ..TargetProfile::default()
     };
-    let r32 = session.prove_source("pw_prop", src, None, &opts_32);
-    assert!(
-        r32.is_proved(),
-        "32-bit target profile MUST prove `usize <= 2^32 - 1`: verdict={:?} failures={:?}",
-        r32.verdict(),
-        r32.proved.as_ref().map(|p| &p.trust_ledger.failures)
+    let r_contra = session.prove_source("pw_prop", src, None, &opts_contradictory);
+    assert_eq!(
+        r_contra.status,
+        ResultCategory::SafeReject,
+        "contradictory x86_64 + pointer_width=32 target profile must be rejected fail-closed: {:?}",
+        r_contra.diagnostics
     );
 
-    // Switch ONLY `compile.target.pointer_width` to 64 (leaving `opts.prove.pointer_width` at
-    // default 64) on the SAME session -> MUST NOT reuse 32-bit proof and MUST fail!
+    // 2. Cross-target `wasm32-unknown-unknown` prove is explicitly Unsupported in v1.
+    let mut opts_wasm = strict_prove_opts();
+    opts_wasm.compile.target = zil_base::ResolvedTarget::Wasm32Unknown.to_profile();
+    let r_wasm = session.prove_source("pw_prop", src, None, &opts_wasm);
+    assert_eq!(
+        r_wasm.status,
+        ResultCategory::Unsupported,
+        "cross-target wasm32 prove must return Unsupported: {:?}",
+        r_wasm.diagnostics
+    );
+
+    // 3. 64-bit host target MUST reject `usize <= 2^32 - 1`.
     let mut opts_64 = strict_prove_opts();
-    opts_64.compile.target = TargetProfile {
-        pointer_width: 64,
-        ..TargetProfile::default()
-    };
+    opts_64.compile.target = TargetProfile::host_llvm();
     let r64 = session.prove_source("pw_prop", src, None, &opts_64);
     assert_eq!(
         r64.verdict(),
         Some(ProveVerdict::Failed),
-        "64-bit target profile MUST reject `usize <= 2^32 - 1` and never reuse 32-bit cache!"
+        "64-bit target profile MUST reject `usize <= 2^32 - 1`"
     );
     assert_eq!(
         r64.proved.as_ref().unwrap().reuse_stats.vc_replayed_alethe,
         0
     );
 
-    // Even if a caller explicitly passes `prove.pointer_width = 32` against a 64-bit
-    // `VerifiedProgram`, the driver MUST bind to the program's 64-bit target and reject!
+    // 4. Even if a caller explicitly passes `prove.pointer_width = 32` against a 64-bit
+    //    `VerifiedProgram`, the driver MUST bind to the program's 64-bit target and reject!
     let mut opts_64_forged_32 = strict_prove_opts();
-    opts_64_forged_32.compile.target = TargetProfile {
-        pointer_width: 64,
-        ..TargetProfile::default()
-    };
+    opts_64_forged_32.compile.target = TargetProfile::host_llvm();
     opts_64_forged_32.prove.pointer_width = 32;
     let r64_forged = session.prove_source("pw_prop", src, None, &opts_64_forged_32);
     assert_eq!(

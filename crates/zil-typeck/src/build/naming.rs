@@ -80,7 +80,9 @@ pub(super) fn prune(blocks: Vec<Block>) -> (Vec<Block>, Vec<BlockId>) {
 
 pub(super) fn build_fn_source_map(
     function: FnId,
+    module_path: String,
     decl_span: Span,
+    origin: zil_ir::body::FunctionOrigin,
     body: &Body,
     eval_rels: Vec<SourceRelation>,
 ) -> FunctionSourceMap {
@@ -157,7 +159,10 @@ pub(super) fn build_fn_source_map(
     }
     FunctionSourceMap {
         function,
+        module_path,
         declaration: NodeId(decl_start),
+        declaration_span: decl_span,
+        origin,
         relations,
         spans,
     }
