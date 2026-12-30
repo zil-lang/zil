@@ -67,7 +67,13 @@ fn run_dual_native(dir: &Path, label: &str, src: &str, expected_exit: i32) {
     }
 }
 
-fn expect_safe_reject(dir: &Path, label: &str, src: &str) {
+fn expect_safe_reject(
+    dir: &Path,
+    label: &str,
+    src: &str,
+    expected_code: &str,
+    expected_substr: &str,
+) {
     let entry = dir.join(format!("{label}.zil"));
     std::fs::write(&entry, src).expect("write source");
     let mut session = CompilationSession::new();
@@ -81,6 +87,14 @@ fn expect_safe_reject(dir: &Path, label: &str, src: &str) {
         ResultCategory::SafeReject,
         "expected SafeReject for {label}, got {:?}: {:?}",
         report.status,
+        report.diagnostics
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == expected_code && d.message.contains(expected_substr)),
+        "expected diagnostic ({expected_code:?}, containing {expected_substr:?}) for {label}, got: {:?}",
         report.diagnostics
     );
 }
@@ -210,6 +224,62 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn pool_key_struct_owned_pool_vec_slots_dual_native() {
+    // Minimal ZUI virtual-list pattern: struct owns a unique `Pool<T>` field and a
+    // sibling `Vec<Slot<@self.pool>>` storing keys from that pool.
+    let dir = temp_dir("struct_owned_pool_vec");
+    let src = r#"
+struct Slot<@p> {
+    id: i64,
+    key: Key<@p>,
+}
+
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+
+impl Holder {
+    fn push_item(self~, id: i64, value: i64) {
+        let k = .pool.put(value);
+        .slots.push(Slot { id: id, key: k });
+    }
+
+    fn read_slot(self^, idx: i64) -> i64 {
+        let s = .slots.at(idx).*;
+        return .pool.get(s.key) match {
+            Option.Some(r) => r.*,
+            Option.None() => -1,
+        };
+    }
+
+    fn remove_last(self~) -> i64 {
+        return .slots.pop() match {
+            Option.Some(s) => .pool.remove(s.key) match {
+                Option.Some(v) => v,
+                Option.None() => -2,
+            },
+            Option.None() => -3,
+        };
+    }
+}
+
+pub fn main() -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    h.push_item(1, 42);
+    h.push_item(2, 99);
+    let first = h.read_slot(0);
+    let popped = h.remove_last();
+    if popped != 99 {
+        return 1;
+    }
+    return i32(first);
+}
+"#;
+    run_dual_native(&dir, "struct_owned_pool_vec", src, 42);
+}
+
+#[test]
 fn pool_key_async_go_wait_composite_and_vec_loop_dual_native() {
     let dir = temp_dir("async_and_vec");
     let src = r#"
@@ -297,6 +367,8 @@ pub fn main() -> i32 {
 #[test]
 fn pool_key_composite_and_origin_counterexamples_rejected() {
     let dir = temp_dir("negatives");
+    const WRONG_POOL: &str = "Pool key does not belong to this Pool instance";
+    const ESCAPING_BORROW: &str = "EscapingLocalBorrow";
 
     // 1. Struct fields swapped across two same-type pools.
     expect_safe_reject(
@@ -317,6 +389,8 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
     // 2. Tuple fields swapped across two same-type pools.
@@ -334,6 +408,8 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
     // 3. Ambiguous branch join between two distinct pools (plain key).
@@ -352,6 +428,8 @@ fn pick(cond: bool) -> i32 {
 }
 pub fn main() -> i32 { return pick(true); }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
     // 4. Ambiguous Option.Some(ka) vs Option.Some(kb) join.
@@ -375,9 +453,11 @@ fn pick_opt(cond: bool) -> i32 {
 }
 pub fn main() -> i32 { return pick_opt(true); }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
-    // 5. Pool replaced via `&mut Pool` invalidates pre-existing key on original owner.
+    // 5. Pool replaced via `&mut Pool` closes `pa`'s prior scope while `k` is live.
     expect_safe_reject(
         &dir,
         "replace_via_mut_ref",
@@ -385,7 +465,7 @@ pub fn main() -> i32 { return pick_opt(true); }
 pub fn main() -> i32 {
     var pa = Pool.<i64>.new();
     let k = pa.put(42);
-    let r = pa.~;
+    let r = pa~;
     r.* = Pool.<i64>.new();
     pa.remove(k) match {
         Option.Some(v) => { return i32(v); }
@@ -393,9 +473,11 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
     );
 
-    // 6. Pool replaced via helper `reset(pa~)` invalidates pre-existing key.
+    // 6. Pool replaced via helper `reset(pa~)` closes `pa`'s prior scope while `k` is live.
     expect_safe_reject(
         &dir,
         "replace_via_helper",
@@ -413,6 +495,8 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
     );
 
     // 7. `swap(pa, pb)` invalidates pre-existing keys against original variable names.
@@ -432,6 +516,8 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
     // 8. Async task returning composite key used on wrong pool.
@@ -453,6 +539,8 @@ pub fn main() -> i32 {
     };
 }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 
     // 9. Vec<Key<@p>> mixing keys from two pools across branches.
@@ -476,5 +564,41 @@ fn mix(cond: bool) -> i32 {
 }
 pub fn main() -> i32 { return mix(true); }
 "#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 10. Struct owning TWO pools cannot implicitly bind elided sibling Vec<Slot<@self.p1>> keys
+    // to either pool (must fail closed on wrong-pool read).
+    expect_safe_reject(
+        &dir,
+        "two_pools_struct_fails_closed",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct TwoPools {
+    p1: Pool<i64>,
+    p2: Pool<i64>,
+    slots: Vec<Slot<@self.p1>>,
+}
+impl TwoPools {
+    fn read_from_p2(self^) -> i32 {
+        let s = .slots.at(0).*;
+        return .p2.get(s.key) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+pub fn main() -> i32 {
+    var t = TwoPools { p1: Pool.<i64>.new(), p2: Pool.<i64>.new(), slots: Vec.new() };
+    let k = t.p1.put(1);
+    t.slots.push(Slot { key: k });
+    return t.read_from_p2();
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
     );
 }

@@ -130,7 +130,7 @@ Linux x86_64 宿主上的当前 `main` 分支支持将受限无宿主子集编�
 - **入口与 ABI**：仅接受根模块顶层、非泛型、同步的 `pub fn`。省略 `--entry` 时仅接受 `pub fn main() -> i32`。首版固定两套导出合同：
   - `scalar-v1`（0..=4 个 `i32` 参数返回 `i32`）：导出 `memory`、`zil_entry`。
   - `bytes-v1`（单个 `[u8]^` 参数返回 `bool`）：导出 `memory`、`zil_entry(i32) -> i32`、`zil_input_ptr() -> i32`、`zil_input_cap() -> i32`；提供 65,536 字节、16 字节对齐的独占输入窗口，非法长度返回 `-1`，合法结果返回 `0`/`1`。
-- **特性与链接**：固定 `cpu=mvp`、`+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory`、`RelocationModel::Static`；固定 128 KiB 栈前置线性内存、禁止动态增长、零宿主导入。发布前始终经锁定的 `wasmparser` 独立核验（含参考构建 `--no-default-features`），核验通过后在取消复查后以单点原子重命名发布 `.wasm`，失败或取消保留原有文件。
+- **特性与链接**：固定 `cpu=mvp`、`+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory`、`RelocationModel::Static`；默认 128 KiB 栈大小（`-z stack-size=131072`）的栈前置线性内存、禁止动态增长（无 `memory.grow`，实测 `scalar-v1` 为 128 KiB / 2 页、`bytes-v1` 为 192 KiB / 3 页）、零宿主导入。发布前始终经锁定的 `wasmparser` 独立核验（含参考构建 `--no-default-features`），核验通过后在取消复查后以单点原子重命名发布 `.wasm`，失败或取消保留原有文件。
 - **能力边界**：`wasm32-unknown-unknown` 仅允许标量、直接调用、分支、循环与只读字节窗口所需子集；堆、递归、动态栈分配、未知动态派发、线程、异步、FFI、WASI 及跨目标 `run`/`test`/`prove` 均显式返回 `Unsupported`。未选中函数仍须通过 Layer-1 安全核验。
 - **工具链**：`tools/llvm/install.py` 在 Linux x86_64 默认将 `X86` 与 `WebAssembly` 组件联编入 `libLLVM-23.so` 并安装 `wasm-ld`（可通过 `--wasm-ld` 或 `ZIL_WASM_LD` 覆盖）。仅含 X86 的旧版 `libLLVM-23.so` 可正常装载并编译原生程序，显式请求 Wasm32 LLVM API 时返回 `Unsupported`，不静默回退。
 

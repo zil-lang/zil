@@ -363,4 +363,117 @@ pub fn main() -> i32 {
         "pub fn main() -> bool { return true; }\n",
         "E-ENTRY-SIGNATURE",
     );
+
+    // PP08: non-tuple spread argument must emit registered diagnostic `E-SPREAD-NOT-TUPLE`.
+    expect_safe_reject(
+        &dir,
+        "pp08_spread_not_tuple",
+        "fn add2(a: i32, b: i32) -> i32 { return a + b; }\npub fn main() -> i32 { let xs = [1, 2]; return add2(...xs); }\n",
+        "E-SPREAD-NOT-TUPLE",
+    );
+}
+
+#[test]
+fn spread_argument_preserves_receiver_and_callee_first_eval_order_dual_native() {
+    let dir = temp_dir("spread_eval_order");
+
+    // Receiver expression MUST evaluate before `...tuple` argument (`12`, never `21`),
+    // matching ordinary non-spread method calls across both Clang and LLVM-API at O0/O2.
+    let recv_order = r#"
+struct Acc {
+    base: i32,
+}
+
+impl Acc {
+    fn add(self^, a: i32, b: i32) -> i32 {
+        return .base + a + b;
+    }
+
+    fn bump(self~, a: i32, b: i32) -> i32 {
+        .base = .base + a + b;
+        return .base;
+    }
+}
+
+fn get_recv(log: i32~) -> Acc {
+    log.* = log.* * 10 + 1;
+    return Acc { base: 100 };
+}
+
+fn make_pair(log: i32~) -> (i32, i32) {
+    log.* = log.* * 10 + 2;
+    return (3, 4);
+}
+
+fn next_idx(log: i32~) -> i64 {
+    log.* = log.* * 10 + 1;
+    return 1;
+}
+
+fn get_adder(log: i32~) -> fn(i32, i32) -> i32 {
+    log.* = log.* * 10 + 1;
+    return add2;
+}
+
+fn add2(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn add4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    return a + b + c + d;
+}
+
+fn mark(log: i32~, digit: i32, val: i32) -> i32 {
+    log.* = log.* * 10 + digit;
+    return val;
+}
+
+pub fn main() -> i32 {
+    // 1. Expression receiver vs `...tuple` argument: must match non-spread call (`12`).
+    var log_plain: i32 = 0;
+    let r_plain = get_recv(log_plain~).add(mark(log_plain~, 2, 3), 4);
+    var log_spread: i32 = 0;
+    let r_spread = get_recv(log_spread~).add(...make_pair(log_spread~));
+    if log_plain != 12 || log_spread != 12 || r_plain != 107 || r_spread != 107 {
+        return 1;
+    }
+
+    // 2. Indirect function expression callee vs `...tuple` argument (`12`).
+    var log_fn: i32 = 0;
+    let r_fn = get_adder(log_fn~)(...make_pair(log_fn~));
+    if log_fn != 12 || r_fn != 7 {
+        return 2;
+    }
+
+    // 3. Indexed receiver place evaluates index before `...tuple` AND mutates element in place.
+    var arr = [Acc { base: 10 }, Acc { base: 20 }];
+    var log_idx: i32 = 0;
+    let r_idx = arr[next_idx(log_idx~)].bump(...make_pair(log_idx~));
+    if log_idx != 12 || r_idx != 27 || arr[1].base != 27 {
+        return 3;
+    }
+
+    // 4. Plain local receiver mutates in place with spread arguments.
+    var local = Acc { base: 50 };
+    var log_local: i32 = 0;
+    let r_local = local.bump(...make_pair(log_local~));
+    if log_local != 2 || r_local != 57 || local.base != 57 {
+        return 4;
+    }
+
+    // 5. Mixed leading, spread, and trailing arguments preserve strict left-to-right order (`123`).
+    var log_args: i32 = 0;
+    let r_args = add4(
+        mark(log_args~, 1, 10),
+        ...make_pair(log_args~),
+        mark(log_args~, 3, 20),
+    );
+    if log_args != 123 || r_args != 37 {
+        return 5;
+    }
+
+    return 0;
+}
+"#;
+    run_dual_native(&dir, "spread_eval_order", recv_order, 0);
 }

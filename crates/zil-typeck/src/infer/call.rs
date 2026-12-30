@@ -10,6 +10,156 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.call_with_expected(callee, arguments, None, span)
     }
 
+    fn restore_hidden_locals(&mut self, saved_hidden: Vec<(String, Option<LocalId>)>) {
+        for (key, prev) in saved_hidden.into_iter().rev() {
+            if let Some(old) = prev {
+                self.hidden_pipe_locals.insert(key, old);
+            } else {
+                self.hidden_pipe_locals.remove(&key);
+            }
+        }
+    }
+
+    fn is_static_callee_target(&self, expr: &ast::Expr) -> bool {
+        if let ast::ExprKind::Group(inner) = &expr.kind {
+            return self.is_static_callee_target(inner);
+        }
+        if let Some(path) = Self::expr_path(expr)
+            && !self.path_is_value(&path)
+        {
+            return true;
+        }
+        if let ast::ExprKind::TypeApply { callee, .. } = &expr.kind {
+            return self.is_static_callee_target(callee);
+        }
+        false
+    }
+
+    fn hoist_spread_value(
+        &mut self,
+        expr: &ast::Expr,
+        prefix: &str,
+        mutable: bool,
+        stmts: &mut Vec<Stmt>,
+        saved_hidden: &mut Vec<(String, Option<LocalId>)>,
+    ) -> ast::Expr {
+        let inferred = self.infer(expr);
+        let ty = inferred.ty;
+        let local = self.declare_hidden(prefix, ty, mutable, expr.span);
+        stmts.push(Stmt::Let {
+            pattern: Pat {
+                kind: PatKind::Binding(local),
+                ty,
+                span: expr.span,
+            },
+            init: inferred,
+        });
+        let synth_key = format!("\0{prefix}_{}", local.0);
+        let prev = self.hidden_pipe_locals.insert(synth_key.clone(), local);
+        saved_hidden.push((synth_key.clone(), prev));
+        ast::Expr {
+            kind: ast::ExprKind::Name(synth_key),
+            span: expr.span,
+            semantic: expr.semantic,
+        }
+    }
+
+    fn hoist_spread_place(
+        &mut self,
+        expr: &ast::Expr,
+        stmts: &mut Vec<Stmt>,
+        saved_hidden: &mut Vec<(String, Option<LocalId>)>,
+    ) -> ast::Expr {
+        if let ast::ExprKind::Group(inner) = &expr.kind {
+            return self.hoist_spread_place(inner, stmts, saved_hidden);
+        }
+        if matches!(
+            &expr.kind,
+            ast::ExprKind::Name(_) | ast::ExprKind::ReceiverMember(_)
+        ) {
+            return expr.clone();
+        }
+        if let ast::ExprKind::Member { object, member } = &expr.kind {
+            let hoisted_obj = self.hoist_spread_place(object, stmts, saved_hidden);
+            return ast::Expr {
+                kind: ast::ExprKind::Member {
+                    object: Box::new(hoisted_obj),
+                    member: member.clone(),
+                },
+                span: expr.span,
+                semantic: expr.semantic,
+            };
+        }
+        if let ast::ExprKind::Index { object, index } = &expr.kind {
+            let hoisted_obj = self.hoist_spread_place(object, stmts, saved_hidden);
+            let hoisted_idx =
+                self.hoist_spread_value(index, "__spread_idx", false, stmts, saved_hidden);
+            return ast::Expr {
+                kind: ast::ExprKind::Index {
+                    object: Box::new(hoisted_obj),
+                    index: Box::new(hoisted_idx),
+                },
+                span: expr.span,
+                semantic: expr.semantic,
+            };
+        }
+        if let ast::ExprKind::Deref { expr: inner } = &expr.kind {
+            let hoisted_inner = self.hoist_spread_place(inner, stmts, saved_hidden);
+            return ast::Expr {
+                kind: ast::ExprKind::Deref {
+                    expr: Box::new(hoisted_inner),
+                },
+                span: expr.span,
+                semantic: expr.semantic,
+            };
+        }
+        self.hoist_spread_value(expr, "__spread_recv", true, stmts, saved_hidden)
+    }
+
+    fn hoist_spread_callee(
+        &mut self,
+        callee: &ast::Expr,
+        stmts: &mut Vec<Stmt>,
+        saved_hidden: &mut Vec<(String, Option<LocalId>)>,
+    ) -> ast::Expr {
+        if let ast::ExprKind::Group(inner) = &callee.kind {
+            return self.hoist_spread_callee(inner, stmts, saved_hidden);
+        }
+        if let ast::ExprKind::TypeApply {
+            callee: inner,
+            arguments: type_args,
+        } = &callee.kind
+        {
+            let hoisted = self.hoist_spread_callee(inner, stmts, saved_hidden);
+            return ast::Expr {
+                kind: ast::ExprKind::TypeApply {
+                    callee: Box::new(hoisted),
+                    arguments: type_args.clone(),
+                },
+                span: callee.span,
+                semantic: callee.semantic,
+            };
+        }
+        if self.is_static_callee_target(callee) {
+            return callee.clone();
+        }
+        if let ast::ExprKind::Member { object, member } = &callee.kind {
+            if self.is_static_callee_target(object) {
+                return callee.clone();
+            }
+            let hoisted_obj = self.hoist_spread_place(object, stmts, saved_hidden);
+            return ast::Expr {
+                kind: ast::ExprKind::Member {
+                    object: Box::new(hoisted_obj),
+                    member: member.clone(),
+                },
+                span: callee.span,
+                semantic: callee.semantic,
+            };
+        }
+        self.hoist_spread_place(callee, stmts, saved_hidden)
+    }
+
     fn call_with_spread_arguments(
         &mut self,
         callee: &ast::Expr,
@@ -21,6 +171,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let mut saved_hidden: Vec<(String, Option<LocalId>)> = Vec::new();
         let mut expanded: Vec<ast::Argument> = Vec::new();
 
+        // Preserve left-to-right receiver/callee-before-arguments evaluation order.
+        let hoisted_callee = self.hoist_spread_callee(callee, &mut stmts, &mut saved_hidden);
+
         for arg in arguments {
             let val_expr = self.infer(&arg.value);
             if arg.spread {
@@ -28,13 +181,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 let elem_tys = if let TyData::Tuple(elems) = self.types.data(vt).clone() {
                     elems
                 } else if matches!(self.types.data(vt), TyData::Error) {
+                    self.restore_hidden_locals(saved_hidden);
                     return self.err_expr(span);
                 } else {
                     self.error(
-                        diag::TYPE_MISMATCH,
+                        diag::SPREAD_NOT_TUPLE,
                         arg.span,
                         "spread argument `...expr` requires a tuple expression",
                     );
+                    self.restore_hidden_locals(saved_hidden);
                     return self.err_expr(span);
                 };
                 let spread_local = self.declare_hidden("__spread", vt, false, arg.span);
@@ -97,14 +252,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
         }
 
-        let call_expr = self.call_with_expected(callee, &expanded, expected, span);
-        for (key, prev) in saved_hidden.into_iter().rev() {
-            if let Some(old) = prev {
-                self.hidden_pipe_locals.insert(key, old);
-            } else {
-                self.hidden_pipe_locals.remove(&key);
-            }
-        }
+        let call_expr = self.call_with_expected(&hoisted_callee, &expanded, expected, span);
+        self.restore_hidden_locals(saved_hidden);
         let ty = call_expr.ty;
         stmts.push(Stmt::Expr(call_expr));
         Expr {

@@ -68,7 +68,7 @@ fn main() -> i32 {
 ZIL 采用**无色无栈异步（Colorless Stackless Async）**：
 
 - 没有 `async fn` / 同步 `fn` 两套世界——普通函数只要内部触发挂起，编译器自动推导并降级为双 ABI 无栈状态机，运行在无锁 M:N 调度器之上；需要强制不挂起的底层路径用 `with sync` 一行锁死。
-- 对 GUI / 事件循环状态，ZIL 提供词法串行执行器 **`serial @w { ... }`**：后台任务并发计算，状态回写自动串行化且在挂起点平滑交还执行权，零锁竞争、不卡帧。
+- 对 GUI / 事件循环状态，ZIL 提供词法串行执行器 **`serial @w { ... }`**：后台任务并发计算，状态回写自动串行化且在挂起点平滑交还执行权，避免界面状态加锁竞争与主线程阻塞。
 - 真实源码入口：[**万条列表异步搜索 ZUI 示例 (`examples/mainline/zui-integrated/app.zil`)**](examples/mainline/zui-integrated/app.zil) · [**无色异步指南**](docs/guide/async-guide.md)
 
 ### 3. 编译器如何把“安全承诺”落到不可绕过的边界？
@@ -90,7 +90,7 @@ fn main() -> i32 {
 
 - **显式信任边界**：裸指针解引用与未受契约约束的 C FFI 必须写在 `trust { ... }` 或 `with trust` 函数中；`with trust` 合同不可经函数指针、泛型、闭包、Trait、`dyn` 或跨包重导出被静默擦除。
 - **三层验证清晰分离**（绝不混淆）：
-  1. **常驻编译期安全核验（Layer-1 `zil-check`）**：每次编译无条件执行，零开销接入日常开发。
+  1. **常驻编译期安全核验（Layer-1 `zil-check`）**：每次编译无条件执行，直接内嵌于日常开发闭环。
   2. **可选程序级形式化验证（Layer-2 `zil prove`）**：对关键函数标注 `#spec` / `#proof` / `#model` / `#law`，按需调用 Z3 / cvc5（严格 Alethe 证明复检）或 Lean 4 核验，与普通 CLI / `zil-lsp` 完全隔离。
   3. **核心语义模型机械化证明（[`validation/lean/`](validation/lean)）**：针对一等域核心内存安全模型的 Lean 4.37.1 零 `sorry` 证明（不代表整个编译器实现已被形式化证明）。
 
@@ -104,7 +104,7 @@ fn main() -> i32 {
 | --- | --- | --- | --- |
 | **Linux x86_64 原生** | LLVM 23.1.4 + Clang 双后端（O0/O2） | **主力支持**（`v0.10.0` & `main`） | 完整语言、标准库、8 类多模块应用、`zil-lsp` 与独立 `zil-check` |
 | **Windows x64 原生** | MSVC UCRT + LLVM-C.dll / Clang（O0/O2） | **主力支持**（`v0.10.0` & `main`） | 原生 PE 链接、Win32 ZUI 窗口宿主与 `zil-lsp` 跨平台验证 |
-| **`wasm32-unknown-unknown`** | Linux x86_64 宿主，Node 22/24 & Bun 校验 | **Experimental**（仅 `main`） | 零导入无宿主子集（`scalar-v1` / `bytes-v1`、128 KiB 固定内存、独立 `wasmparser` 核验）；暂不含堆/异步/WASI |
+| **`wasm32-unknown-unknown`** | Linux x86_64 宿主，Node 22/24 & Bun 校验 | **Experimental**（仅 `main`） | 零导入无宿主子集（`scalar-v1` / `bytes-v1`、默认 128 KiB 栈大小、禁止动态 `memory.grow`，实测 `scalar` 128 KiB / `bytes` 192 KiB、独立 `wasmparser` 核验）；暂不含堆/异步/WASI |
 | **ZUI 桌面界面核** | Linux / Win32 软件光栅 + 保留式 `WidgetHost` | **预览深化中** | 已打通 `ui_scene` + `ui_font` + `serial @w {}` 万条虚拟列表；不承诺完整 Web UI 或全量桌面控件库 |
 | **ARM64 / macOS / WASI** | — | **规划中** | 多目标基建已就绪，按独立专项逐步开放 |
 
