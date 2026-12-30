@@ -57,7 +57,7 @@ fn write_split_project(root: &Path, modules: usize, functions: usize) -> PathBuf
     for i in 1..modules {
         main.push_str(&format!("import m{i};\n"));
     }
-    main.push_str("pub fn value() -> i32 {\n    var total: i32 = 0;\n");
+    main.push_str("pub fn total_value() -> i32 {\n    var total: i32 = 0;\n");
     for i in 1..modules {
         main.push_str(&format!("    total = total + m{i}.value();\n"));
     }
@@ -170,7 +170,7 @@ fn main() {
             let mut build_opts = CompileOptions::default();
             build_opts.stop_after = Stage::Build;
             build_opts.backend = NativeBackend::LlvmApi;
-            build_opts.entry = Some("value".to_string());
+            build_opts.entry = Some("total_value".to_string());
             let exe_name = if cfg!(windows) {
                 "program.exe"
             } else {
