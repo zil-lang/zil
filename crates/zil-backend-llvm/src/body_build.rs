@@ -951,6 +951,34 @@ fn compute_wasm_codegen_link_key(
     h.digest().to_hex()
 }
 
+/// Exclusively creates a fresh `.zil-wasm-tmp-{pid}-{seq}` directory inside `out_parent`
+/// using `fs::create_dir`, retrying with incremented sequence numbers on `AlreadyExists`.
+/// Because the caller exclusively owns the created directory, the returned [`StageDirGuard`]
+/// can never delete any pre-existing directory or files belonging to another build.
+fn create_exclusive_wasm_temp_dir(
+    out_parent: &Path,
+    pid: u32,
+) -> Result<(PathBuf, u64, StageDirGuard), BodyBuildError> {
+    loop {
+        let seq = CACHE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = out_parent.join(format!(".zil-wasm-tmp-{pid}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                let guard = StageDirGuard {
+                    path: candidate.clone(),
+                };
+                return Ok((candidate, seq, guard));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(BodyBuildError::infra(format!(
+                    "failed to create exclusive private temp dir: {e}"
+                )));
+            }
+        }
+    }
+}
+
 /// Dedicated freestanding Wasm32 codegen, link, `wasmparser` pre-publish validation,
 /// and single-commit-point atomic publication pipeline covering both `clang` and `llvm-api`.
 fn build_verified_body_wasm32(
@@ -1006,15 +1034,12 @@ fn build_verified_body_wasm32(
     fs::create_dir_all(out_parent)
         .map_err(|e| BodyBuildError::infra(format!("failed to create output directory: {e}")))?;
 
-    // Private temporary directory on the SAME filesystem as `options.output` for atomic rename.
+    // Exclusive private temporary directory on the SAME filesystem as `options.output`
+    // for atomic rename. Created strictly with `fs::create_dir` so pre-existing
+    // directories (e.g., after PID reuse or shared output dirs) are never adopted
+    // or deleted by `StageDirGuard`.
     let pid = std::process::id();
-    let seq = CACHE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp_dir = out_parent.join(format!(".zil-wasm-tmp-{pid}-{seq}"));
-    fs::create_dir_all(&temp_dir)
-        .map_err(|e| BodyBuildError::infra(format!("failed to create private temp dir: {e}")))?;
-    let _temp_guard = StageDirGuard {
-        path: temp_dir.clone(),
-    };
+    let (temp_dir, seq, _temp_guard) = create_exclusive_wasm_temp_dir(out_parent, pid)?;
 
     let emit_started = std::time::Instant::now();
     let plan = prepare_verified_body_units_for_wasm32(verified, spec.deployment())?;
@@ -2081,5 +2106,62 @@ mod tests {
         assert_ne!(k2, k3, "in-place ld.lld upgrade must invalidate link key");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wasm_temp_dir_tests {
+    use super::*;
+
+    #[test]
+    fn create_exclusive_wasm_temp_dir_skips_preexisting_and_preserves_files() {
+        let root = std::env::temp_dir().join(format!(
+            "zil_wasm_exclusive_tmp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir root");
+
+        let pid = std::process::id();
+        let start = CACHE_STAGE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let occupied_0 = root.join(format!(".zil-wasm-tmp-{pid}-{start}"));
+        let occupied_1 = root.join(format!(".zil-wasm-tmp-{pid}-{}", start + 1));
+        fs::create_dir_all(&occupied_0).expect("mkdir occupied 0");
+        fs::create_dir_all(&occupied_1).expect("mkdir occupied 1");
+        let sentinel_0 = occupied_0.join("foreign-artifact.txt");
+        let sentinel_1 = occupied_1.join("foreign-artifact.txt");
+        fs::write(&sentinel_0, b"keep-0").expect("write sentinel 0");
+        fs::write(&sentinel_1, b"keep-1").expect("write sentinel 1");
+
+        let allocated_path = {
+            let (tmp_dir, seq, guard) =
+                create_exclusive_wasm_temp_dir(&root, pid).expect("allocate exclusive temp dir");
+            assert!(
+                seq >= start + 2,
+                "exclusive allocator must skip occupied sequence numbers ({start}, {})",
+                start + 1
+            );
+            assert_ne!(tmp_dir, occupied_0);
+            assert_ne!(tmp_dir, occupied_1);
+            assert!(tmp_dir.is_dir());
+            fs::write(tmp_dir.join("owned.tmp"), b"temp").expect("write owned temp file");
+            drop(guard);
+            tmp_dir
+        };
+
+        assert!(
+            !allocated_path.exists(),
+            "StageDirGuard must clean up the exclusively created temp dir"
+        );
+        assert_eq!(
+            fs::read(&sentinel_0).expect("occupied_0 sentinel must survive"),
+            b"keep-0"
+        );
+        assert_eq!(
+            fs::read(&sentinel_1).expect("occupied_1 sentinel must survive"),
+            b"keep-1"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

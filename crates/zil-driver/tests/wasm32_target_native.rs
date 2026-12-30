@@ -1567,3 +1567,86 @@ fn wasm32_linker_execution_failure_classifies_as_infra_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wasm32_temp_dir_collision_preserves_preexisting_files_both_backends() {
+    if !require_wasm_toolchain_or_skip(
+        "wasm32_temp_dir_collision_preserves_preexisting_files_both_backends",
+    ) {
+        return;
+    }
+
+    let dir = temp_dir("tmp-dir-collision");
+    let src_path = dir.join("main.zil");
+    fs::write(&src_path, "pub fn main() -> i32 { return 29; }\n").unwrap();
+
+    let pid = std::process::id();
+    for backend in active_backends() {
+        let sub = dir.join(backend.name());
+        fs::create_dir_all(&sub).unwrap();
+
+        // Pre-populate a wide range of `.zil-wasm-tmp-{pid}-{seq}` directories with sentinel
+        // files to guarantee collision regardless of test execution order inside this process.
+        let mut preexisting = Vec::new();
+        for seq in 0u64..=128 {
+            let d = sub.join(format!(".zil-wasm-tmp-{pid}-{seq}"));
+            fs::create_dir_all(&d).unwrap();
+            let f = d.join("sentinel.dat");
+            let payload = format!("preserve-{}-{seq}", backend.name());
+            fs::write(&f, payload.as_bytes()).unwrap();
+            preexisting.push((d, f, payload));
+        }
+
+        let out_wasm = sub.join("ok.wasm");
+        let rep = compile_path(
+            &src_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                target: wasm32_target(),
+                backend,
+                output: Some(out_wasm.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "wasm32 build ({}) failed under temp dir collisions: {:?}",
+            backend.name(),
+            rep.diagnostics
+        );
+        assert!(out_wasm.is_file());
+
+        // Every pre-existing `.zil-wasm-tmp-*` directory and sentinel file MUST remain intact.
+        for (d, f, payload) in &preexisting {
+            assert!(
+                d.is_dir(),
+                "pre-existing temp dir {} was deleted by {} build",
+                d.display(),
+                backend.name()
+            );
+            assert_eq!(
+                fs::read(f).expect("pre-existing sentinel file must remain intact"),
+                payload.as_bytes()
+            );
+        }
+
+        // No newly created `.zil-wasm-tmp-*` directory beyond the pre-populated set may leak.
+        let preexisting_names: std::collections::BTreeSet<String> = preexisting
+            .iter()
+            .map(|(d, _, _)| d.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for ent in fs::read_dir(&sub).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".zil-wasm-tmp-") {
+                assert!(
+                    preexisting_names.contains(&name),
+                    "leaked newly created temp dir {name} after {} build",
+                    backend.name()
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

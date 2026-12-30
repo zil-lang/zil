@@ -145,39 +145,42 @@ jobs:
           mkdir -p "$RT_CACHE" "$RUNNER_TEMP/receipts/wasm32"
           install_node_major() {
             local major="$1"
+            local out_file="$2"
             local dst="$RT_CACHE/node-v${major}"
             if [ -x "$dst/bin/node" ] && "$dst/bin/node" --version | grep -q "^v${major}\."; then
-              echo "$dst/bin/node"
-              return
+              printf '%s\n' "$dst/bin/node" > "$out_file"
+              return 0
             fi
             if command -v node >/dev/null 2>&1 && node --version | grep -q "^v${major}\."; then
-              command -v node
-              return
+              command -v node > "$out_file"
+              return 0
             fi
-            local tmpdir
+            local tmpdir tarball
             tmpdir="$(mktemp -d)"
             curl -fsSL "https://nodejs.org/dist/latest-v${major}.x/SHASUMS256.txt" -o "$tmpdir/SHASUMS256.txt"
-            local tarball
             tarball="$(awk '/linux-x64\.tar\.xz$/ { print $2; exit }' "$tmpdir/SHASUMS256.txt")"
             test -n "$tarball"
             curl -fsSL "https://nodejs.org/dist/latest-v${major}.x/${tarball}" -o "$tmpdir/${tarball}"
-            (cd "$tmpdir" && grep " ${tarball}$" SHASUMS256.txt | sha256sum -c -)
+            (set -euo pipefail; cd "$tmpdir"; grep " ${tarball}$" SHASUMS256.txt | sha256sum --check --quiet -)
             rm -rf "$dst"
             mkdir -p "$dst"
             tar -xJf "$tmpdir/${tarball}" -C "$dst" --strip-components=1
             rm -rf "$tmpdir"
-            echo "$dst/bin/node"
+            test -x "$dst/bin/node"
+            "$dst/bin/node" --version | grep -q "^v${major}\."
+            printf '%s\n' "$dst/bin/node" > "$out_file"
           }
           install_bun_pinned() {
+            local out_file="$1"
             local ver="1.2.14"
             local dst="$RT_CACHE/bun-${ver}"
             if [ -x "$dst/bun" ] && [ "$("$dst/bun" --version)" = "$ver" ]; then
-              echo "$dst/bun"
-              return
+              printf '%s\n' "$dst/bun" > "$out_file"
+              return 0
             fi
             if command -v bun >/dev/null 2>&1 && [ "$(bun --version)" = "$ver" ]; then
-              command -v bun
-              return
+              command -v bun > "$out_file"
+              return 0
             fi
             local tmpdir
             tmpdir="$(mktemp -d)"
@@ -188,11 +191,19 @@ jobs:
             mv "$tmpdir/unpack/bun-linux-x64/bun" "$dst/bun"
             chmod +x "$dst/bun"
             rm -rf "$tmpdir"
-            echo "$dst/bun"
+            test -x "$dst/bun"
+            [ "$("$dst/bun" --version)" = "$ver" ]
+            printf '%s\n' "$dst/bun" > "$out_file"
           }
-          NODE22_BIN="$(install_node_major 22)"
-          NODE24_BIN="$(install_node_major 24)"
-          BUN_BIN="$(install_bun_pinned)"
+          install_node_major 22 "$RUNNER_TEMP/node22.path"
+          install_node_major 24 "$RUNNER_TEMP/node24.path"
+          install_bun_pinned "$RUNNER_TEMP/bun.path"
+          NODE22_BIN="$(<"$RUNNER_TEMP/node22.path")"
+          NODE24_BIN="$(<"$RUNNER_TEMP/node24.path")"
+          BUN_BIN="$(<"$RUNNER_TEMP/bun.path")"
+          test -x "$NODE22_BIN"
+          test -x "$NODE24_BIN"
+          test -x "$BUN_BIN"
           WASM_RUNTIMES="${NODE22_BIN},${NODE24_BIN},${BUN_BIN}"
           ZIL_REQUIRE_WASM_TESTS=1 \
           ZIL_REQUIRE_WASM_LLVM_API=1 \
