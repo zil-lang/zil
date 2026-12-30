@@ -23,7 +23,7 @@
 | **G7** | 外部接口、C ABI 与裸指针 | ✅ 已就绪 | `T^&`/`T~&`/`c_void`（含空指针 niche）、`trust {}`/`with trust`/`trust extern` 不可擦除调用合同、Linux SysV & Win64 MSVC C ABI、`c_with_callback`、`AsyncRegistration`（**G1.7 已合入**） | 保持零退化 | 跨线程借入捕获回调、非 x86_64 目标 ABI |
 | **G8** | 无色无栈异步与并发 | ✅ 已就绪 | 自动挂起推导（含分支作用域、直接表达式回调与 THIR 动态回调）、双 ABI 稳定帧、无锁 Vyukov M:N 调度与统一 Dekker / Waker `in_flight` 回收（**G8.8 已合入**）、`Chan`、`go`/`select`/`sync`/`for` `close`、词法串行执行器 `serial @w {}`（**G8.7 已合入**）、零堆/裸机/RAM 上界、仿射 `Mutex`/原子 | ZUI 真实事件循环集成验证 | 更复杂跨模块无栈组合与泛型并发派生细节 |
 | **G9** | 标准库与 ZUI | 🔄 0.10 深化 | `Vec`/`Pool`/`Cell`/UTF-8 & `Str<@a>`/`iter`（`Map<I, F>`/`Filter<I, F>`）/`cmp`（`Eq`/`Hash`/`Ord`）/`HashMap`/`HashSet`/`graph`/`buffered_io`/`fs`/`path`/`env`/`time`/异步 `net` TCP+UDP；软件 UI 核（**G9.7**）、`serial @w {}` ZUI 虚拟列表与真实窗口集成（**G9.8-A/B/C/E**）、`ui_font`/`ui_scene`（**G9.9**）与保留式 `WidgetHost` / `paint_dirty`（**G9.10 已合入**） | 保持稳定，推进 **G9.11** ZUI 上层组件与应用深化 | `G9.4–G9.6` ZUI（OS 窗口/GPU/字体/IME/应用层）、TLS/Unicode 排版 |
-| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、统一多目标基建与实验性 `wasm32-unknown-unknown` 裸目标双后端（`#307` `94706b4`，`ResolvedTarget`/位宽参数化/独立快照入口封口/原子发布/成品校验）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/增量与形式化（**G10.11**）、`ResourceLimit`/取消（**G10.13 / G10.14**）、**G10.16** 普通 LSP（`ca04952`）与 **G10.17** 开发体验与智能编程支持（`8b673f6`） | Wasm32 维持 Experimental 待持续 CI 后评定 Tier 2；推进 CI 提速、**G10.11** 终签、**G10.18** ARM64、**G1.8** 与 **G9.11** | 格式化器、包生态、macOS/ARM64/WASI、`G10.6` 终态产品门（`1.0.0`） |
+| **G10** | 工具链、性能与产品交付 | 🔄 0.10 深化 | Linux x86_64 & Win64 双后端（LLVM 23 + Clang）、统一多目标基建与实验性 `wasm32-unknown-unknown` 裸目标双后端（`#307` `94706b4`，`ResolvedTarget`/位宽参数化/独立快照入口封口/原子发布/成品校验）、并行分片 CI 门禁（`#308` `444e0f6`）、8 类日常应用、双平台 `v0.10.0` 发布（**G10.8**）、统一 `VerifiedProgram`/增量与形式化（**G10.11**）、`ResourceLimit`/取消（**G10.13 / G10.14**）、**G10.16** 普通 LSP（`ca04952`）与 **G10.17** 开发体验与智能编程支持（`8b673f6`） | Wasm32 维持 Experimental 待持续 CI 后评定 Tier 2；推进 **G10.11** 终签、**G10.18** ARM64、**G1.8** 与 **G9.11** | 格式化器、包生态、macOS/ARM64/WASI、`G10.6` 终态产品门（`1.0.0`） |
 
 ---
 
@@ -51,6 +51,7 @@
 
 | 完成项 | 关联域 | PR | 提交 |
 | --- | --- | --- | --- |
+| CI 并行提速专项（`workspace-core` + 3 路 `zil-driver` 集成测试并行分片、测试 `opt-level=1`、`reference-and-consumer` 与 PR `research-llvm` 去重，保留全量测试与 nightly 覆盖） | G10 | [#308](https://github.com/zil-lang/zil/pull/308) | `444e0f6` |
 | 统一多目标基础建设与实验性 `wasm32-unknown-unknown` 裸目标双后端（`ResolvedTarget`、32/64 位参数化、Wire v9 目标头、封口快照入口与部署绑定、`wasmparser` 独立核验、独占原子发布、三运行时 CI 门禁；维持 Experimental） | G10 | [#307](https://github.com/zil-lang/zil/pull/307) | `94706b4` |
 | 一等域内存安全 Lean 4.37.1 机械化证明合入（`validation/lean/`，零 `sorry` 与公理审计）+ `research-llvm` CI 补齐 `z3`/`cvc5` 与分支清理 | G6 | [#306](https://github.com/zil-lang/zil/pull/306) | `51691fa` |
 | F 线一等形式化 v3（统一 Body-IR 证明、递归类型与结构体实参映射、`result` 身份、规格 `let`、传递依赖与公开 `#model`/`#law` 发布门 v4、浮点 `fmod`、过近似裁决分层、Lean SCC 互递归与超时回收、隔离形式化 LSP；受影响旧 v4 基线需重建评审） | G6 | [#305](https://github.com/zil-lang/zil/pull/305) | `5ab392d` |
@@ -60,7 +61,6 @@
 | E10 LSP 非阻塞查询、内容一致性修复与普通 CLI 冷路径隔离 | G10 | [#300](https://github.com/zil-lang/zil/pull/300) | `daa032c` |
 | Node 22/24 显式 TAP 报告格式兼容修复（`--test-reporter=tap`） | G10 | [#299](https://github.com/zil-lang/zil/pull/299) | `8b7f0b8` |
 | E9 显式 LSP 双平台 CI 与 fail-closed 真实进程 `zil-lsp` 产品门 | G10 | [#296](https://github.com/zil-lang/zil/pull/296) | `3db1ad4` |
-| Windows 文档路径与文件 URI 统一，恢复跨平台光标查询 | G10 | [#297](https://github.com/zil-lang/zil/pull/297) | `94fc82d` |
 
 ---
 
