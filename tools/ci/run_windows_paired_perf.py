@@ -177,9 +177,24 @@ def build_sha_binaries(
     target_dir: Path,
     env: dict[str, str],
 ) -> dict[str, object]:
-    resolved = subprocess.check_output(
-        ["git", "rev-parse", sha], cwd=ROOT, text=True
-    ).strip()
+    try:
+        resolved = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            cwd=ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError:
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", sha],
+            cwd=ROOT,
+            check=False,
+        )
+        resolved = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
     wt = worktrees_root / f"wt-{label}-{resolved[:8]}"
     if wt.exists():
         subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
@@ -243,6 +258,31 @@ def write_cold_split_project(project_dir: Path, modules: int = 32, functions: in
     return (sum(range(1, modules)) + edit) % 100
 
 
+def extract_report_telemetry(rep: dict[str, object]) -> dict[str, object]:
+    """Extract real verification/cache/incremental counters from CompileReport JSON."""
+    qevents = rep.get("query_events") or []
+    executed = sum(1 for ev in qevents if isinstance(ev, dict) and ev.get("disposition") == "executed")
+    reused = sum(1 for ev in qevents if isinstance(ev, dict) and ev.get("disposition") == "reused")
+    verify_events = sum(1 for ev in qevents if isinstance(ev, dict) and ev.get("phase") == "verify")
+    return {
+        "cache_hit": bool(rep.get("cache_hit", False)),
+        "verification_runs": int(rep.get("verification_runs", 0)),
+        "verification_attempts": rep.get("verification_attempts"),
+        "candidate_rejections": rep.get("candidate_rejections"),
+        "full_fallback_rebuilds": rep.get("full_fallback_rebuilds"),
+        "prover_calls": rep.get("prover_calls"),
+        "external_solver_invocations": rep.get("external_solver_invocations"),
+        "reused_typeck_fns": int(rep.get("reused_typeck_fns", 0)),
+        "total_typeck_fns": int(rep.get("total_typeck_fns", 0)),
+        "reused_cert_fns": int(rep.get("reused_cert_fns", 0)),
+        "incremental_reuse": rep.get("incremental_reuse"),
+        "fallback_reason": rep.get("fallback_reason"),
+        "query_events_executed": executed,
+        "query_events_reused": reused,
+        "query_events_verify": verify_events,
+    }
+
+
 def run_cli_scenario_once(
     zil_bin: Path,
     scenario: str,
@@ -263,7 +303,12 @@ def run_cli_scenario_once(
         rep = json.loads(out)
         if rep.get("status") != "Success":
             raise RuntimeError(f"cold_check non-Success: {rep}")
-        return {"elapsed_ns": elapsed_ns, "peak_rss_kib": peak_kib, "status": rep["status"]}
+        return {
+            "elapsed_ns": elapsed_ns,
+            "peak_rss_kib": peak_kib,
+            "status": rep["status"],
+            "telemetry": extract_report_telemetry(rep),
+        }
 
     if scenario in ("cold_debug_build", "cold_release_build"):
         opt = "O0" if scenario == "cold_debug_build" else "O2"
@@ -293,6 +338,7 @@ def run_cli_scenario_once(
             "peak_rss_kib": peak_kib,
             "status": rep["status"],
             "verified_exit": exec_r.returncode,
+            "telemetry": extract_report_telemetry(rep),
         }
 
     if scenario == "private_edit_disk_cache":
@@ -332,6 +378,7 @@ def run_cli_scenario_once(
             "peak_rss_kib": peak_kib,
             "status": rep["status"],
             "verified_exit": exec_r.returncode,
+            "telemetry": extract_report_telemetry(rep),
         }
 
     raise ValueError(f"unknown cli scenario: {scenario}")
@@ -363,6 +410,8 @@ def main() -> int:
     env = os.environ.copy()
     target_specs: list[tuple[str, str]] = []
     for item in args.targets.split(","):
+        if not item.strip():
+            continue
         label, sha = item.split("=", 1)
         target_specs.append((label.strip(), sha.strip()))
 
@@ -393,10 +442,9 @@ def main() -> int:
             "split.check.edit50",
             "split.build.edit",
             "zui.check.edit",
+            "zui.check.real_edit",
         ]
 
-        # Interleaved resident probes: run each scenario across all targets in balanced order
-        # (forward pass + reverse pass, combining samples symmetrically).
         resident_raw: dict[str, dict[str, dict[str, object]]] = {
             s: {} for s in resident_scenarios
         }
@@ -407,8 +455,21 @@ def main() -> int:
         for sc in resident_scenarios:
             per_label_ns: dict[str, list[int]] = {l: [] for l in labels}
             per_label_rss: dict[str, list[int]] = {l: [] for l in labels}
-            per_label_events: dict[str, dict[str, int]] = {
-                l: {"computed": 0, "reused": 0, "check": 0} for l in labels
+            per_label_telemetry: dict[str, dict[str, object]] = {
+                l: {
+                    "cache_hits": 0,
+                    "verification_runs": 0,
+                    "reused_typeck_fns": 0,
+                    "total_typeck_fns": 0,
+                    "reused_cert_fns": 0,
+                    "executed_events": 0,
+                    "reused_events": 0,
+                    "verify_phase_events": 0,
+                    "verify_executed_events": 0,
+                    "verify_reused_events": 0,
+                    "last_sample_report": None,
+                }
+                for l in labels
             }
             for pass_idx, (order, count) in enumerate(
                 [(labels, half_a), (list(reversed(labels)), half_b)]
@@ -424,7 +485,7 @@ def main() -> int:
                         str(args.resident_warmup),
                         str(wdir),
                     ]
-                    if sc == "zui.check.edit":
+                    if sc in ("zui.check.edit", "zui.check.real_edit"):
                         cmd.append(str(zui_app))
                     rc, out, err, _, peak_kib = run_with_peak_rss(cmd, ROOT, env, timeout=600)
                     if rc != 0:
@@ -433,14 +494,27 @@ def main() -> int:
                     per_label_ns[l].extend(payload["samples_ns"])
                     if peak_kib is not None:
                         per_label_rss[l].append(peak_kib)
-                    per_label_events[l]["computed"] += int(payload["computed_events"])
-                    per_label_events[l]["reused"] += int(payload["reused_events"])
-                    per_label_events[l]["check"] += int(payload["check_phase_events"])
+                    tel = per_label_telemetry[l]
+                    for k in (
+                        "cache_hits",
+                        "verification_runs",
+                        "reused_typeck_fns",
+                        "total_typeck_fns",
+                        "reused_cert_fns",
+                        "executed_events",
+                        "reused_events",
+                        "verify_phase_events",
+                        "verify_executed_events",
+                        "verify_reused_events",
+                    ):
+                        tel[k] = int(tel[k]) + int(payload[k])
+                    if isinstance(payload.get("last_report"), dict):
+                        tel["last_sample_report"] = extract_report_telemetry(payload["last_report"])
             for l in labels:
                 resident_raw[sc][l] = {
                     "summary": summarize_ms(per_label_ns[l]),
                     "peak_rss_kib_max": max(per_label_rss[l]) if per_label_rss[l] else None,
-                    "events": per_label_events[l],
+                    "telemetry": per_label_telemetry[l],
                     "samples_ns": per_label_ns[l],
                 }
             print(
@@ -479,11 +553,27 @@ def main() -> int:
                 "edit_128_over_median": round(edit128_ms / med, 2) if med > 0 else 0.0,
                 "max_over_median": round(float(summary["max_ms"]) / med, 2) if med > 0 else 0.0,
                 "peak_rss_kib": peak_kib,
+                "telemetry": {
+                    "cache_hits": int(payload["cache_hits"]),
+                    "verification_runs": int(payload["verification_runs"]),
+                    "reused_typeck_fns": int(payload["reused_typeck_fns"]),
+                    "total_typeck_fns": int(payload["total_typeck_fns"]),
+                    "reused_cert_fns": int(payload["reused_cert_fns"]),
+                    "executed_events": int(payload["executed_events"]),
+                    "reused_events": int(payload["reused_events"]),
+                    "verify_phase_events": int(payload["verify_phase_events"]),
+                    "verify_executed_events": int(payload["verify_executed_events"]),
+                    "verify_reused_events": int(payload["verify_reused_events"]),
+                    "last_sample_report": extract_report_telemetry(payload["last_report"])
+                    if isinstance(payload.get("last_report"), dict)
+                    else None,
+                },
                 "samples_ns": ns,
             }
             print(
                 f"[stall130] {l}: median={med}ms p95={summary['p95_ms']}ms "
-                f"edit64={edit64_ms}ms edit128={edit128_ms}ms max={summary['max_ms']}ms",
+                f"edit64={edit64_ms}ms edit128={edit128_ms}ms max={summary['max_ms']}ms "
+                f"vruns={payload['verification_runs']}",
                 flush=True,
             )
 
@@ -498,6 +588,7 @@ def main() -> int:
         for sc in cli_scenarios:
             per_label_ns = {l: [] for l in labels}
             per_label_rss = {l: [] for l in labels}
+            per_label_last_tel: dict[str, dict[str, object] | None] = {l: None for l in labels}
             for rep_idx in range(args.cli_warmup + args.cli_pairs):
                 order = labels if (rep_idx % 2 == 0) else list(reversed(labels))
                 for l in order:
@@ -507,6 +598,7 @@ def main() -> int:
                         per_label_ns[l].append(int(res["elapsed_ns"]))
                         if res["peak_rss_kib"] is not None:
                             per_label_rss[l].append(int(res["peak_rss_kib"]))
+                        per_label_last_tel[l] = res.get("telemetry")  # type: ignore[assignment]
                     shutil.rmtree(rdir, ignore_errors=True)
             for l in labels:
                 cli_raw[sc][l] = {
@@ -515,6 +607,7 @@ def main() -> int:
                     if per_label_rss[l]
                     else None,
                     "peak_rss_kib_max": max(per_label_rss[l]) if per_label_rss[l] else None,
+                    "last_sample_telemetry": per_label_last_tel[l],
                     "samples_ns": per_label_ns[l],
                     "samples_rss_kib": per_label_rss[l],
                 }
@@ -526,15 +619,13 @@ def main() -> int:
                 flush=True,
             )
 
-    # Build strict separated comparisons:
-    # 1. G10.11 acceptance: baseline_b (0fa88bd) vs g10_11 (076abb5)
-    # 2. v0.10.0 reference: v0_10_0 (fd29a73) vs g10_11 (076abb5)
-    # 3. Current main snapshot (reported strictly separately): baseline_b (0fa88bd) vs current_main
     comparisons: dict[str, dict[str, dict[str, object]]] = {}
     pair_defs = [
         ("g10_11_vs_baseline_b", "baseline_b", "g10_11"),
         ("g10_11_vs_v0_10_0", "v0_10_0", "g10_11"),
         ("current_main_vs_baseline_b", "baseline_b", "current_main"),
+        ("track_a_vs_current_main", "current_main", "track_a"),
+        ("track_a_vs_baseline_b", "baseline_b", "track_a"),
     ]
     for name, b_lbl, c_lbl in pair_defs:
         if b_lbl not in binaries or c_lbl not in binaries:
@@ -571,13 +662,13 @@ def main() -> int:
         comparisons[name] = comp
 
     report = {
-        "schema_version": 1,
-        "purpose": "G10.11 Windows x64 interleaved paired performance verification",
+        "schema_version": 2,
+        "purpose": "G10.11 + Track A Windows x64 interleaved paired performance verification with real CompileReport telemetry",
         "reconstruction_notes": (
-            "Original Linux G10.11 ad-hoc tight-profile script was not committed to main; "
-            "reconstructed from PR #284/#285 scenario set (small/split check/noop/edit/edit10/edit50, "
-            "split.build.edit, zui.check.edit, 130-edit stall #64/#128 probe) plus CLI cold/warm-cache "
-            "matrix on a single Windows x64 host. Independent zil-check runs unconditionally on every sample."
+            "Measures v0.10.0, Baseline B, G10.11, current main, and optional Track A candidate on a single "
+            "Windows x64 host with real CompileReport telemetry (verification_runs, cache_hits, query_events "
+            "executed/reused/verify counts, reused_typeck_fns/total_typeck_fns, reused_cert_fns, fallback_reason) "
+            "and both legacy zui.check.edit (private fn append) and zui.check.real_edit (paint_and_rasterize body mutation)."
         ),
         "machine": metadata,
         "binaries": binaries,
@@ -590,9 +681,8 @@ def main() -> int:
     out_json = args.out_dir / "windows_paired_perf.json"
     out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    # Also write compact human-readable markdown summary
     md_lines = [
-        "# G10.11 Windows x64 Paired Performance Report",
+        "# G10.11 Windows x64 Paired Performance Report (Real Telemetry v2)",
         "",
         f"- OS: `{metadata.get('os')}` | CPU: `{metadata.get('cpu_name', metadata.get('machine'))}` | Logical CPUs: `{metadata.get('cpu_count_logical')}` | RAM: `{metadata.get('ram_gb', 'n/a')} GB`",
         "",
@@ -618,15 +708,33 @@ def main() -> int:
     md_lines.extend(
         [
             "",
+            "## Real Verification & Cache Telemetry (Resident Matrix)",
+            "| Scenario | Target | Samples | Verify Runs | Cache Hits | Executed Ev | Reused Ev | Verify Ev (Exec/Reused) | Reused Typeck / Total | Reused Certs | Fallback |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
+    for sc in resident_scenarios:
+        for l in labels:
+            entry = resident_raw[sc][l]
+            t = entry["telemetry"]
+            lr = t.get("last_sample_report") or {}
+            fb = lr.get("fallback_reason") if isinstance(lr, dict) else None
+            md_lines.append(
+                f"| `{sc}` | `{l}` | {entry['summary']['n']} | {t['verification_runs']} | {t['cache_hits']} | {t['executed_events']} | {t['reused_events']} | {t['verify_executed_events']}/{t['verify_reused_events']} | {t['reused_typeck_fns']}/{t['total_typeck_fns']} | {t['reused_cert_fns']} | `{fb or '-'}` |"
+            )
+    md_lines.extend(
+        [
+            "",
             "## 130-Edit Resident Stall Probe (Edit #64 & #128)",
-            "| Target | Median (ms) | P95 (ms) | Edit #64 (ms) | Edit #128 (ms) | Max (ms) | Max/Med | Peak RSS (KiB) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Target | Median (ms) | P95 (ms) | Edit #64 (ms) | Edit #128 (ms) | Max (ms) | Max/Med | Peak RSS (KiB) | Verify Runs |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for l, s in stall_results.items():
         sm = s["summary"]
+        st = s["telemetry"]
         md_lines.append(
-            f"| `{l}` | {sm['median_ms']} | {sm['p95_ms']} | {s['edit_64_ms']} | {s['edit_128_ms']} | {sm['max_ms']} | {s['max_over_median']}x | {s['peak_rss_kib']} |"
+            f"| `{l}` | {sm['median_ms']} | {sm['p95_ms']} | {s['edit_64_ms']} | {s['edit_128_ms']} | {sm['max_ms']} | {s['max_over_median']}x | {s['peak_rss_kib']} | {st['verification_runs']} |"
         )
 
     out_md = args.out_dir / "summary.md"
