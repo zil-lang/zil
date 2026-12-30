@@ -93,7 +93,7 @@
         "V11"
       ],
       "owner": "T02",
-      "description": "package不能用spread隐式拆责任",
+      "description": "有整体清理责任（Drop/Linear/域）的 struct 不能用 spread 隐式拆解",
       "expected": {
         "reason": "spread requires plain struct without whole teardown"
       },

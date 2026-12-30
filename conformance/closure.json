@@ -91,7 +91,7 @@
         "entry": "check",
         "return_value": 31,
         "capture": "move(token) at closure creation",
-        "call_kind": "FnOnce",
+        "call_kind": "Fn",
         "noncopy_reason": "Token contains an exclusive Address"
       },
       "status": "NotRun"
@@ -273,12 +273,12 @@
         "V03"
       ],
       "owner": "T08",
-      "description": "复制 Desc 后写外部目标不改写环境；Fn 仍必须携带实际写入合同。",
+      "description": "复制域指针 Node@p 后写外部目标不改写闭包环境；Fn^ 仍必须携带实际写入合同（with @p~）。",
       "expected": {
         "entry": "check",
-        "input_contract": "node is live, initialized and writable for both sequential calls",
-        "capture": "describe(node)",
-        "call_kind": "Fn",
+        "input_contract": "node is live, initialized and writable via with @p~ for both sequential calls",
+        "capture": "copy_scope_ptr(node)",
+        "call_kind": "Fn^",
         "call_effects": [
           "write(node.value)"
         ],

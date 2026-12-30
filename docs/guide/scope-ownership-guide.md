@@ -1,6 +1,9 @@
 # ZIL 所有权、借用与域模型示例指南
 
-> 本指南对应 [`spec/scope.md`](../../spec/scope.md)（§1–§12）的示例与对照说明（非规范性指南）。示例按小节独立，省略无关定义。
+> 本指南对应 [`spec/scope.md`](../../spec/scope.md)（§1–§13）的示例与对照说明（非规范性指南）。
+>
+> - §14 中的「可运行验收示例」为完整源码（```` ```zil ```` / ```` ```zil-reject ````），由 CI 在 `O0` / `O2` 下自动编译、验证并执行。
+> - §13 中的对照片段为省略外围类型定义的概念片段（```` ```zil-snippet ````），聚焦与 Rust 在所有权、域指针和布局模型上的结构差异。
 
 ---
 
@@ -8,33 +11,33 @@
 
 ### 13.1 双向链表（按键删除）
 
-```zil
+```zil-snippet
 struct Node { val: i32, prev: Node@?, next: Node@? }
 struct @List { head: Node@?, tail: Node@?, spare: Node@?, live: Pool<Node@> }
 
 impl List {
     fn push_back(self~, v: i32) -> Key<@self.live> {
         let n = if let s? = self.spare {
-            self.spare = s.next
-            s.val = v
-            s.prev = self.tail
-            s.next = None
+            self.spare = s.next;
+            s.val = v;
+            s.prev = self.tail;
+            s.next = Option.None;
             s
         } else {
-            Node { val: v, prev: self.tail, next: None }@
-        }
-        if let t? = self.tail { t.next = n } else { self.head = n }
-        self.tail = n
-        return self.live.put(n)
+            Node { val: v, prev: self.tail, next: Option.None }@
+        };
+        if let t? = self.tail { t.next = Option.Some(n); } else { self.head = Option.Some(n); }
+        self.tail = Option.Some(n);
+        return self.live.put(n);
     }
 
     fn remove(self~, k: Key<@self.live>) -> i32? {
-        let n = self.live.remove(k)!
-        if let p? = n.prev { p.next = n.next } else { self.head = n.next }
-        if let q? = n.next { q.prev = n.prev } else { self.tail = n.prev }
-        n.next = self.spare
-        self.spare = n
-        return n.val
+        let n = self.live.remove(k)!;
+        if let p? = n.prev { p.next = n.next; } else { self.head = n.next; }
+        if let q? = n.next { q.prev = n.prev; } else { self.tail = n.prev; }
+        n.next = self.spare;
+        self.spare = Option.Some(n);
+        return Option.Some(n.val);
     }
 }
 ```
@@ -72,22 +75,22 @@ impl List {
 
 ### 13.2 本轮与跨轮
 
-```zil
+```zil-snippet
 fn serve(reqs: [Request]^) {
     for r in reqs {
-        let ast = parse(r.body^)         // parse 返回 Ast@，本轮析构并复用内存
-        respond(ast)
+        let ast = parse(r.body^);        // parse 返回 Ast@，本轮析构并复用内存
+        respond(ast);
     }
 }
 
 batch: {
-    var roots: Vec<Node@batch> = []
+    var roots: Vec<Node@batch> = Vec.<Node@batch>.new();
     for x in xs {
-        let a: Node@batch = ring()
-        a.v = x
-        roots.push(a)
+        let a: Node@batch = ring();
+        a.v = x;
+        roots.push(a);
     }
-    process(roots^)
+    process(roots^);
 }
 ```
 
@@ -127,7 +130,7 @@ process(&roots);
 
 ### 13.3 侵入式多链表
 
-```zil
+```zil-snippet
 struct Task { run_next: Task@?, wait_next: Task@?, }
 struct @Sched { run: Task@?, wait: Task@?, }
 
@@ -135,7 +138,7 @@ impl Sched {
     fn block(self~, t: Task@) {
         self.unlink_run(t);
         t.wait_next = self.wait;
-        self.wait = t;
+        self.wait = Option.Some(t);
     }
 }
 ```
@@ -159,7 +162,7 @@ impl Sched {
 
 ### 13.4 多图互连（`World` 作为值）
 
-```zil
+```zil-snippet
 struct Node { edges: Vec<Node@>, }
 struct Graph { roots: Vec<Node@>, }
 struct @World { a: Graph, b: Graph, }
@@ -205,10 +208,10 @@ impl World {
 
 ### 13.5 请求引用配置
 
-```zil
+```zil-snippet
 fn handle(conf: Config^, req: Request) {
     if let root? = conf.root {
-        let top = ReqNode { cfg: root, parent: None }@;
+        let top = ReqNode { cfg: root, parent: Option.None }@;
         process(req, top);
     }
 }
@@ -229,7 +232,7 @@ fn handle(conf: &Config, req: Request) {
 
 ### 13.6 遍历、修改与增长
 
-```zil
+```zil-snippet
 struct Edge { to: Node@, w: i64, label: String, }
 struct Node { dist: i64, edges: Vec<Edge>, inbox: Vec<(Node@, usize)>, }
 
@@ -288,7 +291,7 @@ Rust 下标版 `relax` 能编译，仅限于直接索引裸切片：参数换成
 
 ### 13.7 固定容量 LRU
 
-```zil
+```zil-snippet
 struct Entry { key: u32, val: Val, prev: Entry@?, next: Entry@?, }
 struct @Lru { cap: usize, map: HashMap<u32, Entry@>, head: Entry@?, tail: Entry@?, }
 
@@ -296,7 +299,7 @@ impl Lru {
     fn get(self~, k: u32) -> Val^self? {
         let e: Entry@ = self.map.get(k^)!;
         self.touch(e);
-        return e.val^;
+        return Option.Some(e.val^);
     }
 
     fn put(self~, k: u32, v: Val) {
@@ -305,7 +308,7 @@ impl Lru {
             e.val = v;
             self.touch(e);
         } else if self.map.len() < self.cap {
-            let e = Entry { key: k, val: v, prev: None, next: None }@;
+            let e = Entry { key: k, val: v, prev: Option.None, next: Option.None }@;
             self.map.insert(k, e);
             self.touch(e);
         } else if let t? = self.tail {
@@ -358,22 +361,22 @@ impl Lru {
 
 ### 13.8 存储回调与同步重入
 
-```zil
+```zil-snippet
 struct Bus {
-    hooks: Vec<Box<dyn Fn(u8) with @{Bus.hooks^, Bus.log~}>>,   // 闭包类型各异，显式装箱
-    log: Vec<String>
+    hooks: Vec<Box<dyn Fn^(u8) -> () with @b~>>,   // 闭包类型各异，显式装箱
+    log: Vec<String>,
 }
 
 fn wire(b: Bus@) {
-    b.hooks.push(Box.new(d => {
-        b.log.push(format("enter{}", d))
-        if d > 0 { dispatch(b, d - 1) }
-    }))
-    b.hooks.push(Box.new(d => b.log.push(format("exit{}", d))))
+    b.hooks.push(box_new.<dyn Fn^(u8) -> ()>(d => {
+        b.log.push(format("enter{}", d));
+        if d > 0 { dispatch(b, d - 1); }
+    }));
+    b.hooks.push(box_new.<dyn Fn^(u8) -> ()>(d => { b.log.push(format("exit{}", d)); }));
 }
 
 fn dispatch(b: Bus@, d: u8) {
-    for h in b.hooks^ { h(d) }
+    for h in b.hooks^ { h(d); }
 }
 ```
 
@@ -403,28 +406,28 @@ Rust 也可以把注册表与日志拆成两个值，回调签名改为 `Fn(&Hoo
 
 ### 13.9 借用字段与自引用
 
-```zil
-struct Parser { src: str^, pos: usize, }
+```zil-snippet
+struct Parser { src: Str, pos: usize, }
 
 impl Parser {
-    fn word(self~) -> str^self.src? {
+    fn word(self~) -> Str? {
         let rest = self.src[self.pos..].trim_start();
         let w = rest.split_whitespace().next()!;
         self.pos = self.src.len() - rest.len() + w.len();
-        return w;
+        return Option.Some(w);
     }
 }
 
-struct Doc { text: Box<str>, words: Vec<str^text>, }
+struct Doc { text: Box<Str>, words: Vec<Str>, }
 
-fn parse(text: Box<str>) -> Doc {
-    var d = Doc { text, words: [] };
+fn parse(text: Box<Str>) -> Doc {
+    var d = Doc { text, words: Vec.<Str>.new() };
     for w in d.text.split_whitespace() { d.words.push(w); }
     return d;
 }
 ```
 
-- `Doc` 可整体移动，因为 `Box<str>: StableAddr`（§6.1）。依赖存续期间，来源不得改写、替换、移出或拆散。
+- `Doc` 可整体移动，因为 `Box<Str>: StableAddr`（`spec/scope.md §6.1`）。依赖存续期间，来源不得改写、替换、移出或拆散。
 - 先析构 words，后析构 text。
 
 ```rust
@@ -447,10 +450,10 @@ Rust 不用宏时可存 `Vec<Range<usize>>`，每次使用再切片。
 
 ### 13.10 同时修改两个对象
 
-```zil
-swap(a.name, b.name)
-if a != b { merge(a.items~, b.items~) }
-if i != j { transfer(v[i]~, v[j]~) }
+```zil-snippet
+swap(a.name, b.name);
+if a != b { merge(a.items~, b.items~); }
+if i != j { transfer(v[i]~, v[j]~); }
 ```
 
 ```rust
@@ -465,12 +468,12 @@ if let Ok([x, y]) = v.get_disjoint_mut([i, j]) {
 
 ### 13.11 字段并行
 
-```zil
-let root = g.root
-let a = go sum_weights(root)
-let b = go reset_marks(root)
-let total = a.wait()
-b.wait()
+```zil-snippet
+let root = g.root;
+let a = go sum_weights(root);
+let b = go reset_marks(root);
+let total = a.wait();
+b.wait();
 ```
 
 两者共享读边表，前者读权重，后者写标记。若前者也读标记则拒绝。
@@ -490,13 +493,13 @@ Rust 用 `rayon::join` 写法相同。
 
 ### 13.12 并行构造后互连
 
-```zil
+```zil-snippet
 struct @Graph { nodes: Vec<Node@>, }
 
 fn build(g: Graph~, a: Part^, b: Part^) {   // g~ 提供安置权，拆成两个互斥子段随任务转交
-    let l = go { @g { load(a) } };        // load 返回 Vec<Node@>
+    let l = go { @g { load(a) } };          // load 返回 Vec<Node@>
     let r = go { @g { load(b) } };
-    let (xs, ys) = (l.wait(), r.wait());  // 子段归还，xs、ys 已是 Vec<Node@g>
+    let (xs, ys) = (l.wait(), r.wait());    // 子段归还，xs、ys 已是 Vec<Node@g>
     link(xs^, ys^);
     g.nodes.extend(xs);
     g.nodes.extend(ys);
@@ -517,12 +520,12 @@ Rust 也可以预先划分下标段，或在下标中留一位标明来源段，
 
 ### 13.13 紧凑图
 
-```zil
+```zil-snippet
 struct Node { val: i64, prev: Node@?, next: Node@?, }   // 普通域 24 字节，紧凑域 16 字节
 struct @Graph: u32 { head: Node@?, }
 
 fn sum(g: Graph^) -> i64 {
-    var s = 0;
+    var s: i64 = 0;
     var cur = g.head;
     while let n? = cur { s += n.val; cur = n.next; }
     return s;
@@ -557,7 +560,7 @@ fn sum(g: &Graph) -> i64 {
 
 ### 13.14 必须提交的事务
 
-```zil
+```zil-snippet
 impl Linear for Txn {
     fn abandon(self) { self.conn.rollback(); }
 }
@@ -567,6 +570,7 @@ fn transfer(db: Db~, a: Acct, b: Acct) -> ()!DbError {
     tx.debit(a, 10)!;          // 失败时传播，tx 走 abandon
     tx.credit(b, 10)!;
     tx.commit()!;              // 漏写此行则编译错误
+    return ();
 }
 ```
 
@@ -583,7 +587,74 @@ fn transfer(db: &mut Connection, a: Acct, b: Acct) -> rusqlite::Result<()> {
 
 ---
 
-## 14. 四项目标
+## 14. 可运行验收示例（CI 自动执行）
+
+### 14.1 自包含环状图 + 紧凑域 + `Pool<T>` / `Key<@p>`
+
+```zil
+struct Node {
+    val: i64,
+    next: Node@?,
+}
+
+struct @Ring: u32 {
+    head: Node@?,
+}
+
+fn build_ring() -> Ring {
+    var r = Ring { head: Option.None };
+    let a = Node { val: 10, next: Option.None }@r;
+    let b = Node { val: 32, next: Option.Some(a) }@r;
+    a.next = Option.Some(b);
+    r.head = Option.Some(a);
+    return r;
+}
+
+pub fn main() -> i32 {
+    let ring = build_ring();
+    var sum: i64 = 0;
+    ring.head match {
+        Option.Some(a) => {
+            sum = sum + a.val;
+            a.next match {
+                Option.Some(b) => { sum = sum + b.val; }
+                Option.None() => { return 1; }
+            };
+        }
+        Option.None() => { return 2; }
+    };
+
+    var pool = Pool.<i64>.new();
+    let k = pool.put(sum);
+    let got = pool.remove(k) match {
+        Option.Some(v) => v,
+        Option.None() => 0,
+    };
+    if got != 42 {
+        return 3;
+    }
+    return 0;
+}
+```
+
+### 14.2 跨池混用 `Key<@p>` 在编译期被独立核验器拒绝
+
+```zil-reject
+// expect-diag: E-SAFETY-SOLVE
+pub fn main() -> i32 {
+    var p1 = Pool.<i64>.new();
+    var p2 = Pool.<i64>.new();
+    let k1 = p1.put(10);
+    p2.get(k1) match {
+        Option.Some(v) => { return i32(v.*); }
+        Option.None() => { return 0; }
+    };
+}
+```
+
+---
+
+## 15. 四项目标
 
 以下是设计层面的判断，须由编译器实现与基准测试验证。
 

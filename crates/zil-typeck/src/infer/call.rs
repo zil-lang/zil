@@ -10,6 +10,110 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.call_with_expected(callee, arguments, None, span)
     }
 
+    fn call_with_spread_arguments(
+        &mut self,
+        callee: &ast::Expr,
+        arguments: &[ast::Argument],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Expr {
+        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut saved_hidden: Vec<(String, Option<LocalId>)> = Vec::new();
+        let mut expanded: Vec<ast::Argument> = Vec::new();
+
+        for arg in arguments {
+            let val_expr = self.infer(&arg.value);
+            if arg.spread {
+                let vt = self.normalize(val_expr.ty);
+                let elem_tys = if let TyData::Tuple(elems) = self.types.data(vt).clone() {
+                    elems
+                } else if matches!(self.types.data(vt), TyData::Error) {
+                    return self.err_expr(span);
+                } else {
+                    self.error(
+                        diag::TYPE_MISMATCH,
+                        arg.span,
+                        "spread argument `...expr` requires a tuple expression",
+                    );
+                    return self.err_expr(span);
+                };
+                let spread_local = self.declare_hidden("__spread", vt, false, arg.span);
+                stmts.push(Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(spread_local),
+                        ty: vt,
+                        span: arg.span,
+                    },
+                    init: val_expr,
+                });
+                let synth_key = format!("\0spread_{}", spread_local.0);
+                let prev = self
+                    .hidden_pipe_locals
+                    .insert(synth_key.clone(), spread_local);
+                saved_hidden.push((synth_key.clone(), prev));
+                for idx in 0..elem_tys.len() {
+                    expanded.push(ast::Argument {
+                        spread: false,
+                        ghost: arg.ghost,
+                        value: ast::Expr {
+                            kind: ast::ExprKind::Member {
+                                object: Box::new(ast::Expr {
+                                    kind: ast::ExprKind::Name(synth_key.clone()),
+                                    span: arg.span,
+                                    semantic: arg.value.semantic,
+                                }),
+                                member: ast::MemberName::TupleIndex(idx as u32),
+                            },
+                            span: arg.span,
+                            semantic: arg.value.semantic,
+                        },
+                        span: arg.span,
+                    });
+                }
+            } else {
+                let arg_ty = val_expr.ty;
+                let arg_local = self.declare_hidden("__spread_arg", arg_ty, false, arg.span);
+                stmts.push(Stmt::Let {
+                    pattern: Pat {
+                        kind: PatKind::Binding(arg_local),
+                        ty: arg_ty,
+                        span: arg.span,
+                    },
+                    init: val_expr,
+                });
+                let synth_key = format!("\0spread_arg_{}", arg_local.0);
+                let prev = self.hidden_pipe_locals.insert(synth_key.clone(), arg_local);
+                saved_hidden.push((synth_key.clone(), prev));
+                expanded.push(ast::Argument {
+                    spread: false,
+                    ghost: arg.ghost,
+                    value: ast::Expr {
+                        kind: ast::ExprKind::Name(synth_key),
+                        span: arg.span,
+                        semantic: arg.value.semantic,
+                    },
+                    span: arg.span,
+                });
+            }
+        }
+
+        let call_expr = self.call_with_expected(callee, &expanded, expected, span);
+        for (key, prev) in saved_hidden.into_iter().rev() {
+            if let Some(old) = prev {
+                self.hidden_pipe_locals.insert(key, old);
+            } else {
+                self.hidden_pipe_locals.remove(&key);
+            }
+        }
+        let ty = call_expr.ty;
+        stmts.push(Stmt::Expr(call_expr));
+        Expr {
+            kind: ExprKind::Block(stmts),
+            ty,
+            span,
+        }
+    }
+
     pub(super) fn call_with_expected(
         &mut self,
         callee: &ast::Expr,
@@ -17,9 +121,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         expected: Option<Ty>,
         span: Span,
     ) -> Expr {
-        if let Some(a) = arguments.iter().find(|a| a.spread) {
-            self.unsupported("spread arguments", a.span);
-            return self.err_expr(span);
+        if arguments.iter().any(|a| a.spread) {
+            return self.call_with_spread_arguments(callee, arguments, expected, span);
         }
         let (callee, explicit) =
             if let ast::ExprKind::TypeApply { callee, arguments } = &callee.kind {
@@ -1341,7 +1444,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             span: object.span,
                         }
                     };
-                    let key_ty = self.types.intern(TyData::Opaque(OpaqueKind::PoolKey(None)));
+                    let pool_region = if let TyData::Ref { region, .. } =
+                        *self.types.data(self.types.shallow(pool_ref.ty))
+                    {
+                        region
+                    } else {
+                        None
+                    };
+                    let key_ty = self
+                        .types
+                        .intern(TyData::Opaque(OpaqueKind::PoolKey(pool_region)));
                     match mname.as_str() {
                         "put" => {
                             let [v_arg] = arguments else {
@@ -1372,7 +1484,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             let key = self.coerce_value(key, key_ty, k_arg.span);
                             let is_mut = mname == "get_mut";
                             let ref_ty = self.types.intern(TyData::Ref {
-                                region: None,
+                                region: pool_region,
                                 mutable: is_mut,
                                 pointee: elem_ty,
                             });

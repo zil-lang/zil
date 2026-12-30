@@ -102,7 +102,7 @@
         "entry": "check",
         "return_value": 31,
         "capture": "move(token) at closure creation",
-        "call_kind": "FnOnce",
+        "call_kind": "Fn",
         "noncopy_reason": "Token contains an exclusive Address"
       },
       "status": "NotRun",
@@ -292,19 +292,19 @@
         "V03"
       ],
       "owner": "T08",
-      "description": "复制 Desc 后写外部目标不改写环境；Fn 仍必须携带实际写入合同。",
+      "description": "复制域指针 Node@p 后写外部目标不改写闭包环境；Fn^ 仍必须携带实际写入合同（with @p~）。",
       "expected": {
         "entry": "check",
-        "input_contract": "node is live, initialized and writable for both sequential calls",
-        "capture": "describe(node)",
-        "call_kind": "Fn",
+        "input_contract": "node is live, initialized and writable via with @p~ for both sequential calls",
+        "capture": "copy_scope_ptr(node)",
+        "call_kind": "Fn^",
         "call_effects": [
           "write(node.value)"
         ],
         "hold_address_window": false
       },
       "status": "NotRun",
-      "source_sha256": "ac8a47b7f2dd40d60af02756983e069455df5a2633b2746d1686afb7e2c2ef56"
+      "source_sha256": "d27f21b77f5e986a39561b2fc2df2b7c253a8e1a1fcb4dcefb1268d0aab5aa34"
     },
     {
       "id": "CL13",
@@ -1273,7 +1273,7 @@
       "description": "Type.method 是仍带 receiver 首参数的无绑定函数值。",
       "expected": {
         "expression": "Point.read",
-        "function_type": "fn(&Point) -> i32",
+        "function_type": "fn(Point^) -> i32",
         "bound_receiver_environment": false
       },
       "status": "NotRun",
@@ -1551,12 +1551,12 @@
         "V11"
       ],
       "owner": "T02",
-      "description": "package不能用spread隐式拆责任",
+      "description": "有整体清理责任（Drop/Linear/域）的 struct 不能用 spread 隐式拆解",
       "expected": {
         "reason": "spread requires plain struct without whole teardown"
       },
       "status": "NotRun",
-      "source_sha256": "3352b1c63247d1518d57bdb71b55a56e96a6ea25bf9479274a8061456d8adecb"
+      "source_sha256": "db48e205400c8a5bfd9ff96a785e6a7d52745cf9249eb855d9590f1756d1531f"
     },
     {
       "id": "RC06",
@@ -2123,7 +2123,7 @@
       "owner": "T04",
       "description": "main签名须符合驱动入口合同",
       "expected": {
-        "reason": "entry result must be void/i32 or supported error union"
+        "reason": "entry result must be ()/i32 or supported error union"
       },
       "status": "NotRun",
       "source_sha256": "35202edd074830987bb89d3d6b2178869f607a724578f496b7b507a4d46ff1d8"

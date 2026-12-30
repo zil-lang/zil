@@ -84,6 +84,8 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
                 }],
                 scope_owners: Vec::new(),
                 ptr_scopes: Vec::new(),
+                field_ptr_scopes: Vec::new(),
+                empty_containers: Vec::new(),
                 live_scopes: Vec::new(),
                 merge_parents: Vec::new(),
                 lin_facts: Vec::new(),
@@ -667,6 +669,8 @@ fn bad_after_join(flag: bool) -> i32 {
                     holder: Local(1),
                     identity: forged_scope,
                 }],
+                field_ptr_scopes: Vec::new(),
+                empty_containers: Vec::new(),
                 live_scopes: vec![forged_scope],
                 merge_parents: Vec::new(),
                 lin_facts: Vec::new(),
@@ -1933,5 +1937,206 @@ fn main() -> i32 {
     assert!(
         format!("{err_wire:?}").contains("Rvalue::Reserve"),
         "unexpected wire error: {err_wire:?}"
+    );
+}
+
+#[test]
+fn forged_composite_pool_key_field_ptr_scope_rejected_raw_and_wire() {
+    // Source program swaps Pool keys across two distinct pools inside a struct
+    // across a branch join, then passes the wrong field to `pa.get(...)`.
+    // Even if an attacker forges a certificate claiming `field_ptr_scopes` maps
+    // `pair.kb` to `pa`'s `ScopeIdentity`, independent `zil-check` must reject
+    // both the raw module+cert and the Wire v10 roundtripped module+cert.
+    let src = r#"
+struct Pair<@a, @b> {
+    ka: Key<@a>,
+    kb: Key<@b>,
+}
+
+fn bad(cond: bool) -> i32 {
+    var pa = Pool.<i64>.new();
+    var pb = Pool.<i64>.new();
+    let p = if cond {
+        Pair { ka: pa.put(1), kb: pb.put(2) }
+    } else {
+        Pair { ka: pa.put(3), kb: pb.put(4) }
+    };
+    pa.get(p.kb) match {
+        Option.Some(r) => { return i32(r.*); }
+        Option.None() => { return 0; }
+    };
+}
+"#;
+    let lowered = zil_typeck::lower_source("forged_pool_field.zil", src).expect("lowers");
+    assert!(
+        solve_module(&lowered.module, SolveBudget { steps: 300_000 }).is_err(),
+        "solver must reject cross-pool composite key use"
+    );
+
+    let f = &lowered.module.functions[0];
+    let preds = f.body.predecessors();
+    let forged_pa_scope = ScopeIdentity::Instance(zil_ir::body::OpLocation {
+        block: BlockId(0),
+        instruction: None,
+    });
+    // Locate the Pair local (`p`) to forge `field_ptr_scopes` for `p.1` (`kb`).
+    let (pair_local, pair_adt, pair_args) = f
+        .body
+        .locals
+        .iter()
+        .enumerate()
+        .find_map(|(i, d)| match lowered.module.tys.get(d.ty) {
+            Some(TyKind::Adt { adt, args })
+                if lowered.module.tys.adt(*adt).name.contains("Pair") =>
+            {
+                Some((Local(i as u32), *adt, *args))
+            }
+            _ => None,
+        })
+        .expect("expected Pair local");
+    let forged_field =
+        Place::local(pair_local).project(Projection::Field(zil_ir::body::FieldRef {
+            adt: pair_adt,
+            variant: zil_ir::body::VariantIdx(0),
+            field: zil_ir::body::FieldIdx(1),
+            args: pair_args,
+        }));
+    let mut forged_invs = Vec::new();
+    for (bi, ps) in preds.iter().enumerate() {
+        if ps.len() > 1 {
+            forged_invs.push(BlockInvariant {
+                block: BlockId::from_index(bi),
+                init: Vec::new(),
+                variants: Vec::new(),
+                tags: Vec::new(),
+                flags: Vec::new(),
+                loans: Vec::new(),
+                neq: Vec::new(),
+                scope_owners: Vec::new(),
+                ptr_scopes: Vec::new(),
+                field_ptr_scopes: vec![zil_ir::body::ScopeOwnerClaim {
+                    place: forged_field.clone(),
+                    identity: forged_pa_scope,
+                }],
+                empty_containers: Vec::new(),
+                live_scopes: vec![forged_pa_scope],
+                merge_parents: Vec::new(),
+                lin_facts: Vec::new(),
+                loan_idx_fresh: Vec::new(),
+            });
+        }
+    }
+    assert!(!forged_invs.is_empty(), "expected at least one join block");
+    let forged_cert = Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: forged_invs,
+            arith_certs: Vec::new(),
+        }],
+    };
+    let wire_mod_bytes = zil_ir::body::encode_module(&lowered.module);
+    let wire_cert_bytes = zil_ir::body::encode_certificate(&forged_cert);
+    let wire_mod = zil_ir::body::decode_module(&wire_mod_bytes).expect("wire mod roundtrip");
+    let wire_cert =
+        zil_ir::body::decode_certificate(&wire_cert_bytes).expect("wire cert roundtrip");
+    assert_eq!(
+        wire_cert, forged_cert,
+        "wire v10 cert roundtrip must be lossless"
+    );
+
+    assert!(
+        check_module(lowered.module, &forged_cert, CheckBudget { steps: 300_000 }).is_err(),
+        "zil-check must reject forged field_ptr_scopes on raw IR"
+    );
+    assert!(
+        check_module(wire_mod, &wire_cert, CheckBudget { steps: 300_000 }).is_err(),
+        "zil-check must reject forged field_ptr_scopes on Wire v10 IR"
+    );
+}
+
+#[test]
+fn forged_empty_container_claim_rejected_raw_and_wire() {
+    // An attacker pushes a key from `pb` into `keys` on one branch and claims
+    // `keys` is in `empty_containers` at the join so it can satisfy `pa`'s scope.
+    let src = r#"
+fn mix_vec(cond: bool) -> i32 {
+    var pa = Pool.<i64>.new();
+    var pb = Pool.<i64>.new();
+    var keys = Vec.<Key<@pa>>.new();
+    if cond {
+        keys.push(pa.put(1));
+    } else {
+        keys.push(pb.put(2));
+    }
+    pa.get(keys.at(0).*) match {
+        Option.Some(r) => { return i32(r.*); }
+        Option.None() => { return 0; }
+    };
+}
+"#;
+    let lowered = zil_typeck::lower_source("forged_empty_vec.zil", src).expect("lowers");
+    assert!(
+        solve_module(&lowered.module, SolveBudget { steps: 300_000 }).is_err(),
+        "solver must reject mixed-pool Vec<Key<@p>>"
+    );
+    let f = &lowered.module.functions[0];
+    let vec_local = f
+        .body
+        .locals
+        .iter()
+        .enumerate()
+        .find_map(|(i, d)| match lowered.module.tys.get(d.ty) {
+            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. })) => Some(Local(i as u32)),
+            _ => None,
+        })
+        .expect("expected Vec local");
+    let preds = f.body.predecessors();
+    let mut forged_invs = Vec::new();
+    for (bi, ps) in preds.iter().enumerate() {
+        if ps.len() > 1 {
+            forged_invs.push(BlockInvariant {
+                block: BlockId::from_index(bi),
+                init: Vec::new(),
+                variants: Vec::new(),
+                tags: Vec::new(),
+                flags: Vec::new(),
+                loans: Vec::new(),
+                neq: Vec::new(),
+                scope_owners: Vec::new(),
+                ptr_scopes: Vec::new(),
+                field_ptr_scopes: Vec::new(),
+                empty_containers: vec![vec_local],
+                live_scopes: Vec::new(),
+                merge_parents: Vec::new(),
+                lin_facts: Vec::new(),
+                loan_idx_fresh: Vec::new(),
+            });
+        }
+    }
+    assert!(!forged_invs.is_empty(), "expected at least one join block");
+    let forged_cert = Certificate {
+        functions: vec![FunctionCertificate {
+            function: FnId(0),
+            invariants: forged_invs,
+            arith_certs: Vec::new(),
+        }],
+    };
+    let wire_mod_bytes = zil_ir::body::encode_module(&lowered.module);
+    let wire_cert_bytes = zil_ir::body::encode_certificate(&forged_cert);
+    let wire_mod = zil_ir::body::decode_module(&wire_mod_bytes).expect("wire mod roundtrip");
+    let wire_cert =
+        zil_ir::body::decode_certificate(&wire_cert_bytes).expect("wire cert roundtrip");
+    assert_eq!(
+        wire_cert, forged_cert,
+        "wire v10 empty_containers roundtrip must be lossless"
+    );
+
+    assert!(
+        check_module(lowered.module, &forged_cert, CheckBudget { steps: 300_000 }).is_err(),
+        "zil-check must reject forged empty_containers on raw IR"
+    );
+    assert!(
+        check_module(wire_mod, &wire_cert, CheckBudget { steps: 300_000 }).is_err(),
+        "zil-check must reject forged empty_containers on Wire v10 IR"
     );
 }

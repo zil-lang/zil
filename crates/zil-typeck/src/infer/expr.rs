@@ -364,18 +364,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 mk(ExprKind::UnsafeBlock(Box::new(inner)), ty)
             }
             ast::ExprKind::ReceiverMember(name) => {
-                let Some(local) = self.lookup_local("self") else {
+                let self_expr = if let Some(local) = self.lookup_local("self") {
+                    Expr {
+                        kind: ExprKind::Local(local),
+                        ty: self.locals[local.0 as usize].ty,
+                        span,
+                    }
+                } else if let Some(cap) = self.capture_outer("self", span) {
+                    cap
+                } else {
                     self.error(
                         diag::NAME_UNRESOLVED,
                         span,
                         format!("receiver member `.{name}` requires `self` in scope"),
                     );
                     return self.err_expr(span);
-                };
-                let self_expr = Expr {
-                    kind: ExprKind::Local(local),
-                    ty: self.locals[local.0 as usize].ty,
-                    span,
                 };
                 self.member_on(self_expr, name, span)
             }
@@ -1968,6 +1971,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ty: c.orig_ty,
                     span,
                 },
+                CaptureSource::LocalField(l, proj) => {
+                    let base_ty = self.locals[l.0 as usize].ty;
+                    let base = Expr {
+                        kind: ExprKind::Local(l),
+                        ty: base_ty,
+                        span,
+                    };
+                    match proj {
+                        CaptureFieldProj::RecordField(adt, field) => {
+                            let args = if let TyData::Adt { args, .. } =
+                                self.types.data(self.types.shallow(base_ty))
+                            {
+                                args.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            Expr {
+                                kind: ExprKind::Field {
+                                    base: Box::new(base),
+                                    adt,
+                                    args,
+                                    variant: 0,
+                                    field,
+                                },
+                                ty: c.orig_ty,
+                                span,
+                            }
+                        }
+                        CaptureFieldProj::TupleField(index) => Expr {
+                            kind: ExprKind::TupleField {
+                                base: Box::new(base),
+                                index,
+                            },
+                            ty: c.orig_ty,
+                            span,
+                        },
+                    }
+                }
                 CaptureSource::OuterCapture(outer_idx) => {
                     let is_non_copy = ty_is_non_copy(self.items, self.types, c.orig_ty);
                     let outer_env = self
@@ -2756,12 +2797,178 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 return self.err_expr(span);
             }
+            let target_adt = if prefix == ["Self"] {
+                self.decl.self_ty.and_then(|st| {
+                    if let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(st)) {
+                        Some(adt)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                self.items
+                    .resolve_adt_of(self.decl.module, prefix, self.types)
+            };
+            if let Some(adt) = target_adt
+                && let Some(mname) = path.last()
+            {
+                let found_method = self.items.inherent_impls.iter().find_map(|imp| {
+                    let imp_adt = if let TyData::Adt { adt: a, .. } =
+                        *self.types.data(self.types.shallow(imp.target))
+                    {
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    if imp_adt == Some(adt) {
+                        imp.methods
+                            .iter()
+                            .find(|m| m.name == *mname)
+                            .map(|m| m.fn_ref)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(f) = found_method {
+                    return self.fn_value(f, span);
+                }
+            }
+        }
+        if !self.capture_stack.is_empty()
+            && let ast::ExprKind::Name(var_name) = &object.kind
+            && !self.hidden_pipe_locals.contains_key(var_name)
+            && self.lookup_local(var_name).is_none()
+            && let Some(cap_expr) = self.try_capture_outer_field(var_name, member, span)
+        {
+            return cap_expr;
         }
         let base = self.infer(object);
         if let Some(map) = self.tolerant_member_receivers.as_mut() {
             map.insert(object.span, base.ty);
         }
         self.member_on_kind(base, member, span)
+    }
+
+    fn try_capture_outer_field(
+        &mut self,
+        var_name: &str,
+        member: &ast::MemberName,
+        span: Span,
+    ) -> Option<Expr> {
+        let depth = self.capture_stack.len().checked_sub(1)?;
+        let env = &self.capture_stack[depth];
+        if env.move_capture
+            || env.usage.whole_used.contains(var_name)
+            || env.usage.moved.contains(var_name)
+            || env.usage.given.contains(var_name)
+            || env.usage.called.contains(var_name)
+            || env.usage.direct_methods.iter().any(|(v, _)| v == var_name)
+        {
+            return None;
+        }
+        let (local_id, orig_ty, outer_mut) = env
+            .outer
+            .iter()
+            .rev()
+            .find(|(n, _, _, _)| n == var_name)
+            .map(|(_, l, ty, m)| (*l, *ty, *m))?;
+        let ot = self.types.shallow(orig_ty);
+        let (proj, field_ty, field_key) = match (member, self.types.data(ot).clone()) {
+            (ast::MemberName::Name(fname), TyData::Adt { adt, args, .. }) => {
+                let decl = self.items.adt(adt);
+                if decl.kind != AdtKind::Record || decl.user_drop || decl.scope_addr.is_some() {
+                    return None;
+                }
+                let variant = decl.variants.first()?;
+                let (idx, f) = variant
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name == *fname)?;
+                if !f.public && decl.module != self.current_module {
+                    return None;
+                }
+                let fty = self.types.subst(f.ty, &args);
+                (
+                    CaptureFieldProj::RecordField(adt, idx as u32),
+                    fty,
+                    fname.clone(),
+                )
+            }
+            (ast::MemberName::TupleIndex(ti), TyData::Tuple(items)) => {
+                let fty = *items.get(*ti as usize)?;
+                (CaptureFieldProj::TupleField(*ti), fty, ti.to_string())
+            }
+            _ => return None,
+        };
+        let ft_shallow = self.types.shallow(field_ty);
+        if matches!(
+            self.types.data(ft_shallow),
+            TyData::Ref { .. } | TyData::ScopePtr { .. }
+        ) {
+            return None;
+        }
+        let source = CaptureSource::LocalField(local_id, proj);
+        let idx = if let Some(pos) = self.capture_stack[depth]
+            .captures
+            .iter()
+            .position(|c| c.source == source)
+        {
+            pos
+        } else {
+            let field_mutated = self.capture_stack[depth]
+                .usage
+                .mutated_fields
+                .contains(&(var_name.to_string(), field_key.clone()));
+            let field_in_value_pos = self.capture_stack[depth]
+                .usage
+                .value_field_paths
+                .iter()
+                .any(|(v, segs)| v == var_name && segs.first().is_some_and(|s| s == &field_key));
+            let is_non_copy = ty_is_non_copy(self.items, self.types, field_ty);
+            let by_value = is_non_copy && field_in_value_pos;
+            let mutable = if by_value {
+                outer_mut
+            } else {
+                outer_mut && field_mutated
+            };
+            let cap_field_ty = if by_value {
+                field_ty
+            } else {
+                self.types.intern(TyData::Ref {
+                    region: None,
+                    mutable,
+                    pointee: field_ty,
+                })
+            };
+            let env = &mut self.capture_stack[depth];
+            env.captures.push(CaptureEntry {
+                source,
+                orig_ty: field_ty,
+                by_value,
+                reborrow_mut: false,
+                mutable,
+                mutated: false,
+                consumed: false,
+                field_ty: cap_field_ty,
+            });
+            env.captures.len() - 1
+        };
+        let cap = &self.capture_stack[depth].captures[idx];
+        let cap_expr = Expr {
+            kind: ExprKind::Capture(idx as u32),
+            ty: cap.field_ty,
+            span,
+        };
+        if cap.by_value {
+            Some(cap_expr)
+        } else {
+            Some(Expr {
+                kind: ExprKind::Deref(Box::new(cap_expr)),
+                ty: cap.orig_ty,
+                span,
+            })
+        }
     }
 
     pub(super) fn member_on(&mut self, base: Expr, name: &str, span: Span) -> Expr {
@@ -3219,6 +3426,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
         let adt_kind = decl.kind;
         let user_drop = decl.user_drop;
+        let is_linear = decl.is_linear;
         let scope_struct_addr = decl.scope_addr;
         let user_field_count = decl.user_field_count(variant);
         let adt_name = decl.name.clone();
@@ -3237,13 +3445,16 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return self.err_expr(span);
         }
         if let Some(b) = base
-            && (adt_kind != AdtKind::Record || user_drop || scope_struct_addr.is_some())
+            && (adt_kind != AdtKind::Record
+                || user_drop
+                || is_linear
+                || scope_struct_addr.is_some())
         {
             self.error(
-                "E-RECORD-UPDATE",
+                "E-RECORD-SPREAD-CARRIER",
                 b.span,
                 format!(
-                    "record update syntax is only supported on plain `struct` types without custom teardown or owning scope (`{adt_name}`)"
+                    "record update syntax is only supported on plain `struct` types without custom teardown (`Drop`/`Linear`) or owning scope (`{adt_name}`)"
                 ),
             );
             return self.err_expr(span);

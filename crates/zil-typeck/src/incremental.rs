@@ -3374,6 +3374,13 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     identity: sc.identity,
                 });
             }
+            let mut field_ptr_scopes = Vec::with_capacity(inv.field_ptr_scopes.len());
+            for fp in &inv.field_ptr_scopes {
+                field_ptr_scopes.push(zil_ir::body::ScopeOwnerClaim {
+                    place: self.remap_place(&fp.place)?,
+                    identity: fp.identity,
+                });
+            }
             invariants.push(BlockInvariant {
                 block: inv.block,
                 init,
@@ -3386,6 +3393,8 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 loan_idx_fresh: inv.loan_idx_fresh.clone(),
                 scope_owners,
                 ptr_scopes: inv.ptr_scopes.clone(),
+                field_ptr_scopes,
+                empty_containers: inv.empty_containers.clone(),
                 live_scopes: inv.live_scopes.clone(),
                 merge_parents: inv.merge_parents.clone(),
             });

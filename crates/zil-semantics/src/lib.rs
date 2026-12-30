@@ -1365,7 +1365,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                         if matches!(
                             module.tys.get(ty),
                             Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
-                        ) {
+                        ) || ty_has_pool_key(&module.tys, ty)
+                        {
                             mask | (1 << i)
                         } else {
                             mask
@@ -1398,6 +1399,13 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     pairs.dedup();
                 }
             }
+            let next_pool_replace_params =
+                compute_pool_replace_params(module, body, &deps, &summaries);
+            let next_pool_ret_origins = if ty_has_pool_key(&module.tys, body.result) {
+                compute_pool_ret_origins(module, body, &summaries)
+            } else {
+                Vec::new()
+            };
             let next_field_masks = match &ret_fields {
                 FieldFlow::Known(v) => v.clone(),
                 FieldFlow::Unset | FieldFlow::Top => Vec::new(),
@@ -1409,6 +1417,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                 || addr_store_param != summaries[fi].addr_store_params
                 || addr_store_cap != summaries[fi].addr_store_captures
                 || next_field_masks != summaries[fi].ret_field_param_masks
+                || next_pool_replace_params != summaries[fi].pool_replace_params
+                || next_pool_ret_origins != summaries[fi].pool_ret_origins
                 || ret_fields != field_flows[fi]
             {
                 summaries[fi].param_mask = ret_param;
@@ -1418,6 +1428,8 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                 summaries[fi].addr_store_params = addr_store_param;
                 summaries[fi].addr_store_captures = addr_store_cap;
                 summaries[fi].ret_field_param_masks = next_field_masks;
+                summaries[fi].pool_replace_params = next_pool_replace_params;
+                summaries[fi].pool_ret_origins = next_pool_ret_origins;
                 field_flows[fi] = ret_fields;
                 changed = true;
                 for &dep in &dependents[fi] {
@@ -1434,6 +1446,572 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
     }
     compute_receiver_field_summaries(module, &dependents, &mut summaries);
     summaries
+}
+
+pub(crate) fn collect_pool_key_leaves(
+    tys: &zil_ir::body::TyTable,
+    ty: zil_ir::body::TyId,
+) -> Vec<(Vec<zil_ir::body::PoolLeafStep>, zil_ir::body::TyId)> {
+    use zil_ir::body::{OpaqueTy, PoolLeafStep, TyId, TyKind};
+    fn walk(
+        tys: &zil_ir::body::TyTable,
+        ty: TyId,
+        prefix: &mut Vec<PoolLeafStep>,
+        seen: &mut Vec<TyId>,
+        out: &mut Vec<(Vec<PoolLeafStep>, TyId)>,
+    ) {
+        if prefix.len() >= 8 || seen.contains(&ty) {
+            return;
+        }
+        match tys.get(ty) {
+            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. })) => {
+                out.push((prefix.clone(), ty));
+            }
+            Some(TyKind::Tuple(elems)) => {
+                seen.push(ty);
+                for (i, &elem) in elems.iter().enumerate() {
+                    prefix.push(PoolLeafStep::TupleField(i as u32));
+                    walk(tys, elem, prefix, seen, out);
+                    prefix.pop();
+                }
+                seen.pop();
+            }
+            Some(TyKind::ErrorUnion { ok, err }) => {
+                seen.push(ty);
+                prefix.push(PoolLeafStep::ErrorArm(true));
+                walk(tys, *ok, prefix, seen, out);
+                prefix.pop();
+                prefix.push(PoolLeafStep::ErrorArm(false));
+                walk(tys, *err, prefix, seen, out);
+                prefix.pop();
+                seen.pop();
+            }
+            Some(TyKind::Adt { adt, args }) => {
+                let Some(def) = tys.get_adt(*adt) else {
+                    return;
+                };
+                seen.push(ty);
+                for (vi, v) in def.variants.iter().enumerate() {
+                    for (fi, f) in v.fields.iter().enumerate() {
+                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                        prefix.push(PoolLeafStep::AdtField(vi as u32, fi as u32));
+                        walk(tys, fty, prefix, seen, out);
+                        prefix.pop();
+                    }
+                }
+                seen.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(tys, ty, &mut Vec::new(), &mut Vec::new(), &mut out);
+    out
+}
+
+pub(crate) fn ty_has_pool_key(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> bool {
+    !collect_pool_key_leaves(tys, ty).is_empty()
+}
+
+pub(crate) fn ty_only_pool_key_addrs(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> bool {
+    use zil_ir::body::{OpaqueTy, TyId, TyKind};
+    fn walk(tys: &zil_ir::body::TyTable, ty: TyId, seen: &mut Vec<TyId>) -> bool {
+        if !tys.holds_address(ty) {
+            return true;
+        }
+        if seen.contains(&ty) {
+            return false;
+        }
+        match tys.get(ty) {
+            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. })) => true,
+            Some(TyKind::Tuple(elems)) => {
+                seen.push(ty);
+                let ok = elems.iter().all(|&e| walk(tys, e, seen));
+                seen.pop();
+                ok
+            }
+            Some(TyKind::ErrorUnion { ok, err }) => {
+                seen.push(ty);
+                let res = walk(tys, *ok, seen) && walk(tys, *err, seen);
+                seen.pop();
+                res
+            }
+            Some(TyKind::Adt { adt, args }) => {
+                let Some(def) = tys.get_adt(*adt) else {
+                    return false;
+                };
+                seen.push(ty);
+                let mut ok = true;
+                for v in &def.variants {
+                    for f in &v.fields {
+                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                        if !walk(tys, fty, seen) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                seen.pop();
+                ok
+            }
+            _ => false,
+        }
+    }
+    walk(tys, ty, &mut Vec::new())
+}
+
+pub(crate) fn place_with_leaf_steps(
+    tys: &zil_ir::body::TyTable,
+    base: &zil_ir::body::Place,
+    base_ty: zil_ir::body::TyId,
+    steps: &[zil_ir::body::PoolLeafStep],
+) -> Option<zil_ir::body::Place> {
+    use zil_ir::body::{FieldIdx, FieldRef, PoolLeafStep, Projection, TyKind, VariantIdx};
+    let mut place = base.clone();
+    let mut cur_ty = base_ty;
+    for &step in steps {
+        match (step, tys.get(cur_ty)) {
+            (PoolLeafStep::AdtField(vi, fi), Some(TyKind::Adt { adt, args })) => {
+                let def = tys.get_adt(*adt)?;
+                let v = def.variants.get(vi as usize)?;
+                let f = v.fields.get(fi as usize)?;
+                let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                place.projections.push(Projection::Field(FieldRef {
+                    adt: *adt,
+                    variant: VariantIdx(vi),
+                    field: FieldIdx(fi),
+                    args: *args,
+                }));
+                cur_ty = fty;
+            }
+            (PoolLeafStep::TupleField(ti), Some(TyKind::Tuple(elems))) => {
+                let &fty = elems.get(ti as usize)?;
+                place.projections.push(Projection::TupleField(ti));
+                cur_ty = fty;
+            }
+            (PoolLeafStep::ErrorArm(ok), Some(TyKind::ErrorUnion { ok: ok_ty, err })) => {
+                place.projections.push(Projection::ErrorArm(ok));
+                cur_ty = if ok { *ok_ty } else { *err };
+            }
+            _ => return None,
+        }
+    }
+    Some(place)
+}
+
+fn compute_pool_replace_params(
+    module: &zil_ir::body::Module,
+    body: &zil_ir::body::Body,
+    deps: &[u64],
+    summaries: &[zil_ir::body::ReturnSummary],
+) -> u64 {
+    use zil_ir::body::{
+        Callee, InstructionKind, Mutability, OpaqueTy, Operand, PlaceRoot, Projection, Terminator,
+        TyKind,
+    };
+    let mut mut_pool_param_mask = 0u64;
+    for p in body.params() {
+        if p.index() < 64
+            && let Some(decl) = body.locals.get(p.index())
+            && let Some(TyKind::Ref {
+                mutability: Mutability::Exclusive,
+                pointee,
+                ..
+            }) = module.tys.get(decl.ty)
+            && matches!(
+                module.tys.get(*pointee),
+                Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+            )
+        {
+            mut_pool_param_mask |= 1u64 << p.index();
+        }
+    }
+    if mut_pool_param_mask == 0 {
+        return 0;
+    }
+    let place_root_deps = |place: &zil_ir::body::Place| -> u64 {
+        match place.root {
+            PlaceRoot::Local(l) if l.index() < deps.len() => deps[l.index()] & mut_pool_param_mask,
+            PlaceRoot::Local(_) | PlaceRoot::Capture(_) => 0,
+        }
+    };
+    let mut replaced = 0u64;
+    for block in &body.blocks {
+        for inst in &block.instructions {
+            if let InstructionKind::Replace { place, .. } = &inst.kind {
+                if place.projections.contains(&Projection::Deref) {
+                    replaced |= place_root_deps(place);
+                }
+            } else if let InstructionKind::Swap { left, right } = &inst.kind {
+                if left.projections.contains(&Projection::Deref) {
+                    replaced |= place_root_deps(left);
+                }
+                if right.projections.contains(&Projection::Deref) {
+                    replaced |= place_root_deps(right);
+                }
+            }
+        }
+        if let Terminator::Call {
+            callee: Callee::Direct(g),
+            args,
+            ..
+        } = &block.terminator
+            && let Some(gs) = summaries.get(g.index())
+            && gs.pool_replace_params != 0
+        {
+            for (ai, arg) in args.iter().enumerate() {
+                if ai < 64
+                    && (gs.pool_replace_params & (1u64 << ai)) != 0
+                    && let Operand::Copy(p) | Operand::Move(p) = arg
+                {
+                    replaced |= place_root_deps(p);
+                }
+            }
+        }
+    }
+    replaced & mut_pool_param_mask
+}
+
+fn compute_pool_ret_origins(
+    module: &zil_ir::body::Module,
+    body: &zil_ir::body::Body,
+    summaries: &[zil_ir::body::ReturnSummary],
+) -> Vec<(Vec<zil_ir::body::PoolLeafStep>, u32)> {
+    use std::collections::BTreeMap;
+    use zil_ir::body::{
+        AggregateKind, Callee, FieldIdx, FieldRef, InstructionKind, IntrinsicOp, OpaqueTy, Operand,
+        Place, PoolLeafStep, Projection, Rvalue, Terminator, TyKind, type_place,
+    };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Origin {
+        Single(u32),
+        Conflict,
+    }
+    impl Origin {
+        fn join(self, other: Self) -> Self {
+            if self == other {
+                self
+            } else {
+                Origin::Conflict
+            }
+        }
+    }
+
+    let is_closure = body.closure.is_some();
+    let cx = body.cx(&module.tys);
+    let mut facts: BTreeMap<Place, Origin> = BTreeMap::new();
+    let record = |map: &mut BTreeMap<Place, Origin>, place: Place, orig: Origin| -> bool {
+        match map.get(&place).copied() {
+            None => {
+                map.insert(place, orig);
+                true
+            }
+            Some(prev) => {
+                let next = prev.join(orig);
+                if next != prev {
+                    map.insert(place, next);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    };
+
+    if is_closure {
+        for (ci, &cap_ty) in body.captures.iter().enumerate() {
+            let is_pool_or_key = matches!(
+                module.tys.get(cap_ty),
+                Some(TyKind::Opaque(
+                    OpaqueTy::Pool { .. } | OpaqueTy::PoolKey { .. }
+                ))
+            ) || matches!(
+                module.tys.get(cap_ty),
+                Some(TyKind::Ref { pointee, .. })
+                    if matches!(module.tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Pool { .. })))
+            );
+            if is_pool_or_key {
+                facts.insert(Place::capture(ci as u32), Origin::Single(ci as u32));
+            }
+        }
+    } else {
+        for p in body.params() {
+            if let Some(decl) = body.locals.get(p.index()) {
+                let ty = decl.ty;
+                let is_pool_or_key = matches!(
+                    module.tys.get(ty),
+                    Some(TyKind::Opaque(
+                        OpaqueTy::Pool { .. } | OpaqueTy::PoolKey { .. }
+                    ))
+                ) || matches!(
+                    module.tys.get(ty),
+                    Some(TyKind::Ref { pointee, .. })
+                        if matches!(module.tys.get(*pointee), Some(TyKind::Opaque(OpaqueTy::Pool { .. })))
+                );
+                if is_pool_or_key {
+                    facts.insert(Place::local(p), Origin::Single(p.0));
+                }
+            }
+        }
+    }
+
+    let copy_subtree = |facts: &mut BTreeMap<Place, Origin>, src: &Place, dst: &Place| -> bool {
+        let mut updates: Vec<(Place, Origin)> = Vec::new();
+        for (k, &v) in facts.iter() {
+            if src.is_prefix_of(k) {
+                let mut np = dst.clone();
+                np.projections
+                    .extend_from_slice(&k.projections[src.projections.len()..]);
+                updates.push((np, v));
+            }
+        }
+        let mut ch = false;
+        for (p, o) in updates {
+            ch |= record(facts, p, o);
+        }
+        ch
+    };
+
+    let lookup_origin = |facts: &BTreeMap<Place, Origin>, place: &Place| -> Option<Origin> {
+        if let Some(&o) = facts.get(place) {
+            return Some(o);
+        }
+        if matches!(place.projections.as_slice(), [Projection::Deref])
+            && let Some(&o) = facts.get(&Place {
+                root: place.root,
+                projections: Vec::new(),
+            })
+        {
+            return Some(o);
+        }
+        if !place.projections.is_empty() {
+            for (k, &o) in facts.iter() {
+                if k.root == place.root
+                    && k.projections.len() == place.projections.len()
+                    && k.projections
+                        .iter()
+                        .zip(place.projections.iter())
+                        .all(|(a, b)| match (a, b) {
+                            (Projection::Field(fa), Projection::Field(fb)) => {
+                                fa.adt == fb.adt && fa.variant == fb.variant && fa.field == fb.field
+                            }
+                            _ => a == b,
+                        })
+                {
+                    return Some(o);
+                }
+            }
+        }
+        None
+    };
+
+    for _ in 0..16 {
+        let mut changed = false;
+        for block in &body.blocks {
+            for inst in &block.instructions {
+                if let InstructionKind::Assign { dest, value } = &inst.kind {
+                    match value {
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                            if !copy_subtree(&mut facts, src, dest)
+                                && let Some(o) = lookup_origin(&facts, src)
+                            {
+                                changed |= record(&mut facts, dest.clone(), o);
+                            }
+                        }
+                        Rvalue::Ref { place, .. } | Rvalue::Reserve { place, .. } => {
+                            if let Some(o) = lookup_origin(&facts, place) {
+                                changed |= record(&mut facts, dest.clone(), o);
+                            }
+                        }
+                        Rvalue::Aggregate { kind, operands } => match kind {
+                            AggregateKind::Adt { adt, variant, args } => {
+                                let field_args = type_place(dest, &cx)
+                                    .ok()
+                                    .and_then(|pt| match module.tys.get(pt.ty()) {
+                                        Some(TyKind::Adt {
+                                            adt: da,
+                                            args: dargs,
+                                        }) if da == adt => Some(*dargs),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(*args);
+                                for (i, op) in operands.iter().enumerate() {
+                                    if let Operand::Copy(src) | Operand::Move(src) = op {
+                                        let mut child = dest.clone();
+                                        child.projections.push(Projection::Field(FieldRef {
+                                            adt: *adt,
+                                            variant: *variant,
+                                            field: FieldIdx(i as u32),
+                                            args: field_args,
+                                        }));
+                                        changed |= copy_subtree(&mut facts, src, &child);
+                                    }
+                                }
+                            }
+                            AggregateKind::Tuple => {
+                                for (i, op) in operands.iter().enumerate() {
+                                    if let Operand::Copy(src) | Operand::Move(src) = op {
+                                        let mut child = dest.clone();
+                                        child.projections.push(Projection::TupleField(i as u32));
+                                        changed |= copy_subtree(&mut facts, src, &child);
+                                    }
+                                }
+                            }
+                            AggregateKind::Closure { def, .. } => {
+                                if let Some(csum) =
+                                    summaries.iter().find(|s| s.closure == Some(*def))
+                                    && let Some(env) = module.tys.closure(*def)
+                                {
+                                    for (leaf_steps, cap_idx) in &csum.pool_ret_origins {
+                                        if let Some(Operand::Copy(src) | Operand::Move(src)) =
+                                            operands.get(*cap_idx as usize)
+                                            && let Some(o) = lookup_origin(&facts, src)
+                                            && let Some(child) = place_with_leaf_steps(
+                                                &module.tys,
+                                                dest,
+                                                env.result,
+                                                leaf_steps,
+                                            )
+                                        {
+                                            changed |= record(&mut facts, child, o);
+                                        }
+                                    }
+                                }
+                            }
+                            AggregateKind::Array { .. } => {}
+                        },
+                        Rvalue::ErrorUnion {
+                            ok,
+                            value: Operand::Copy(src) | Operand::Move(src),
+                            ..
+                        } => {
+                            let mut child = dest.clone();
+                            child.projections.push(Projection::ErrorArm(*ok));
+                            changed |= copy_subtree(&mut facts, src, &child);
+                        }
+                        Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                        | Rvalue::ErrorUnion {
+                            value: Operand::Const(_) | Operand::Pooled(_),
+                            ..
+                        }
+                        | Rvalue::UnsizeDyn { .. }
+                        | Rvalue::SliceRef { .. }
+                        | Rvalue::AddrOf { .. }
+                        | Rvalue::PtrCast { .. }
+                        | Rvalue::PtrAdd { .. }
+                        | Rvalue::Unary { .. }
+                        | Rvalue::Binary { .. }
+                        | Rvalue::Convert { .. }
+                        | Rvalue::Discriminant(_)
+                        | Rvalue::ErrorArm(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::FnRef(_)
+                        | Rvalue::ForeignFnRef(_)
+                        | Rvalue::StaticUtf(_) => {}
+                    }
+                }
+            }
+            match &block.terminator {
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::PoolPut),
+                    args,
+                    dest,
+                    ..
+                } => {
+                    if let Some(Operand::Copy(p) | Operand::Move(p)) = args.first() {
+                        let o = lookup_origin(&facts, p).unwrap_or(Origin::Conflict);
+                        changed |= record(&mut facts, dest.clone(), o);
+                    }
+                }
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart),
+                    args,
+                    dest,
+                    ..
+                } => {
+                    if let Some(Operand::Copy(cl) | Operand::Move(cl)) = args.last() {
+                        changed |= copy_subtree(&mut facts, cl, dest);
+                    }
+                }
+                Terminator::Call {
+                    callee: Callee::Intrinsic(IntrinsicOp::TaskWait),
+                    args,
+                    dest,
+                    ..
+                } => {
+                    if let Some(Operand::Copy(task) | Operand::Move(task)) = args.first() {
+                        changed |= copy_subtree(&mut facts, task, dest);
+                    }
+                }
+                Terminator::Call {
+                    callee: Callee::Direct(g),
+                    args,
+                    dest,
+                    ..
+                } => {
+                    if let Some(gs) = summaries.get(g.index())
+                        && !gs.pool_ret_origins.is_empty()
+                        && let Ok(dt) = type_place(dest, &cx)
+                    {
+                        for (leaf_steps, param_idx) in &gs.pool_ret_origins {
+                            if let Some(Operand::Copy(src) | Operand::Move(src)) =
+                                args.get(*param_idx as usize)
+                                && let Some(o) = lookup_origin(&facts, src)
+                                && let Some(child) =
+                                    place_with_leaf_steps(&module.tys, dest, dt.ty(), leaf_steps)
+                            {
+                                changed |= record(&mut facts, child, o);
+                            }
+                        }
+                    }
+                }
+                Terminator::Call { .. }
+                | Terminator::Goto { .. }
+                | Terminator::Switch { .. }
+                | Terminator::Return { .. }
+                | Terminator::Unreachable
+                | Terminator::Trap(_)
+                | Terminator::Assert { .. } => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let leaves = collect_pool_key_leaves(&module.tys, body.result);
+    let mut ret_origins: BTreeMap<Vec<PoolLeafStep>, Origin> = BTreeMap::new();
+    for block in &body.blocks {
+        if let Terminator::Return {
+            value: Operand::Copy(ret) | Operand::Move(ret),
+        } = &block.terminator
+        {
+            let ret_ty = type_place(ret, &cx)
+                .ok()
+                .map(|t| t.ty())
+                .unwrap_or(body.result);
+            for (leaf_steps, _) in &leaves {
+                if let Some(lp) = place_with_leaf_steps(&module.tys, ret, ret_ty, leaf_steps)
+                    && let Some(o) = lookup_origin(&facts, &lp)
+                {
+                    ret_origins
+                        .entry(leaf_steps.clone())
+                        .and_modify(|prev| *prev = prev.join(o))
+                        .or_insert(o);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (steps, orig) in ret_origins {
+        if let Origin::Single(src_idx) = orig {
+            out.push((steps, src_idx));
+        }
+    }
+    out
 }
 
 fn compute_receiver_field_summaries(

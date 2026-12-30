@@ -1,22 +1,25 @@
 # ZIL 无色异步与任务示例指南
 
-> 本指南对应 [`spec/async.md`](../../spec/async.md)（§1–§12）的示例、Rust/Go 对照与目标说明（非规范性指南）。示例按小节独立，省略无关定义。
+> 本指南对应 [`spec/async.md`](../../spec/async.md)（§1–§13）的示例、Rust/Go 对照与目标说明（非规范性指南）。
+>
+> - 本页底部的「可运行验收示例」为完整源码（```` ```zil ````），由 CI 在 `O0` / `O2` 下自动编译、验证并执行。
+> - §13 中的对照片段为省略外围业务类型定义的概念示例（```` ```zil-snippet ````），聚焦异步与任务边界写法对比。
 
 ---
 
 ## 13. 示例与 Rust、Go 对照
 
-前八例保留常规用法。[Rust 与 Go 验证](checks/comparison/results.txt)列出已运行的独立行为。网络与数据库示例只展示接口用法。部署及容量见 §13.9 起。
+前八例保留常规用法；网络、数据库与设备示例展示接口形态，实际编译与执行回归见 `crates/zil-driver/tests/` 中异步与任务域原生测试。部署及容量见 §13.9 起。
 
 ### 13.1 同任务并发读取
 
-```zil
+```zil-snippet
 fn read_both(r1: Socket~, r2: Socket~) -> (usize, usize)!IoError {
-    var a = [0u8; 4096]
-    var b = [0u8; 4096]
-    let (m, n) = try_join(() => r1.read(a~), () => r2.read(b~))!
-    process(a[..m]^, b[..n]^)
-    return (m, n)
+    var a = [0u8; 4096];
+    var b = [0u8; 4096];
+    let (m, n) = try_join(() => r1.read(a~), () => r2.read(b~))!;
+    process(a[..m]^, b[..n]^);
+    return (m, n);
 }
 ```
 
@@ -29,11 +32,11 @@ process(&a[..m], &b[..n]);
 
 ### 13.2 竞速、超时与消息
 
-```zil
-fn fetch_fast(c: Client^, a: str^, b: str^) -> Bytes!HttpError {
+```zil-snippet
+fn fetch_fast(c: Client^, a: Str, b: Str) -> Bytes!HttpError {
     let end = now() + secs(3);
     return select {
-        _ = sleep_until(end) => HttpError.Timeout,
+        _ = sleep_until(end) => .err(HttpError.Timeout),
         r = c.get(a) => r,
         r = c.get(b) => r,
     };
@@ -54,13 +57,13 @@ tokio::select! {
 
 ### 13.3 游标与提前返回
 
-```zil
+```zil-snippet
 fn first_alert(rows: Cursor) -> Alert?!DbError {
     for r in rows {
         let a = parse_alert(r!)!;
-        if a.critical { return a; }
+        if a.critical { return Option.Some(a); }
     }
-    return None;
+    return Option.None;
 }
 ```
 
@@ -80,19 +83,19 @@ out
 
 ### 13.4 有限并发与停机
 
-```zil
+```zil-snippet
 fn serve(ln: TcpListener~, stop: Signal^) -> ()!IoError {
-    let limit = Limit(10_000)
+    let limit = Limit(10_000);
     loop {
         select {
             _ = stop.wait() => break,
             (p, accepted) = (limit.take(), ln.accept()) => {
-                let conn = accepted!
-                go handle(p, conn)
+                let conn = accepted!;
+                go handle(p, conn);
             },
         }
     }
-    return ()
+    return ();
 }
 ```
 
@@ -102,17 +105,17 @@ fn serve(ln: TcpListener~, stop: Signal^) -> ()!IoError {
 
 ### 13.5 让借用任务真正并行
 
-```zil
+```zil-snippet
 fn load(r: Reader~, idx: Index~) -> Data!IoError {
-    var buf = [0u8; 65536]
-    let t = go r.read(buf~)
-    idx.rebuild()
-    let n = t.wait()!
-    return decode(buf[..n]^)
+    var buf = [0u8; 65536];
+    let t = go r.read(buf~);
+    idx.rebuild();
+    let n = t.wait()!;
+    return decode(buf[..n]^);
 }
 ```
 
-把启动逻辑封装后可写 `let t = start_read(r, buf~)`，见 §4.2。只有工作线程和实际转交条件允许时才会并行。
+把启动逻辑封装后可写 `let t = start_read(r, buf~)`，见 `spec/async.md §4.2`。只有工作线程和实际转交条件允许时才会并行。
 
 ```rust
 let n = std::thread::scope(|s| {
@@ -127,12 +130,12 @@ decode(&buf[..n])
 
 ### 13.6 临界区
 
-```zil
+```zil-snippet
 fn enter(s: Stats^) {
     sync {
         let n = s.inflight.get() + 1;
         s.inflight.set(n);
-        s.peak.set(max(s.peak.get(), n))
+        s.peak.set(max(s.peak.get(), n));
     };
 }
 
@@ -148,11 +151,11 @@ fn lookup(c: OsMutex<Cache>^, k: Key) -> Val {
 
 ### 13.7 递归
 
-```zil
+```zil-snippet
 fn size(p: Path^) -> u64!IoError {
     let m = meta(p)!;
     if !m.is_dir { return m.len; }
-    var total = 0;
+    var total: u64 = 0;
     for e in read_dir(p)! { total += size(e!.path^)!; }
     return total;
 }
@@ -162,7 +165,7 @@ fn size(p: Path^) -> u64!IoError {
 
 ### 13.8 并行任务按完成次序处理
 
-```zil
+```zil-snippet
 fn batch(jobs: Vec<Job>) -> ()!JobError {
     let set = TaskSet.new();
     for j in jobs { set.add(go run(j)); }
@@ -177,13 +180,13 @@ fn batch(jobs: Vec<Job>) -> ()!JobError {
 
 ### 13.9 同一函数，两种部署
 
-```zil
+```zil-snippet
 fn sample(rx: Receiver~, stats: Stats~) -> u32!IoError {
-    var buf = [0u8; 128]
-    let t = go rx.read(buf~)
-    stats.update()
-    let n = t.wait()!
-    return checksum(buf[..n]^)
+    var buf = [0u8; 128];
+    let t = go rx.read(buf~);
+    stats.update();
+    let n = t.wait()!;
+    return checksum(buf[..n]^);
 }
 ```
 
@@ -199,7 +202,7 @@ fn sample(rx: Receiver~, stats: Stats~) -> u32!IoError {
 
 ### 13.10 容量不足时保留输入
 
-```zil
+```zil-snippet
 fn serve(rx: Inbox~) {
     while let job? = rx.recv() {
         if let start? = task.try_reserve(handle) {
@@ -217,16 +220,16 @@ fn serve(rx: Inbox~) {
 
 ### 13.11 只有一个启动位置
 
-```zil
+```zil-snippet
 for x in xs {
-    let t = go compute(x)
-    record(t.wait())
+    let t = go compute(x);
+    record(t.wait());
 }
 ```
 
 假设没有竞争者，且每项内部不再使用这一组。每轮正常继续前已归还，所需上限为一。若不需要独立任务，直接写 `record(compute(x))` 更简单。
 
-改成 `for x in xs { go compute(x) }` 后，所有任务可同时在途，丢弃句柄不提供上限。即使每个任务都没有挂起点，也不能假设它在下一次启动前必已执行。
+改成 `for x in xs { go compute(x); }` 后，所有任务可同时在途，丢弃句柄不提供上限。即使每个任务都没有挂起点，也不能假设它在下一次启动前必已执行。
 
 ```text
 一个位置    预留 → 派发 → 请求取消 → 驱动和子任务停止 → 清理 → 归还
@@ -237,7 +240,38 @@ for x in xs {
 
 **对照。** Rust 的 Embassy 可以为入口静态配置任务池。ZIL 希望沿用普通词法域借用和同一个 `go`。静态任务存储本身已有成熟先例。
 
-## 14. 四项目标
+---
+
+## 14. 可运行验收示例（CI 自动执行）
+
+下面是一段完整的结构化并发程序：子任务直接借用调用栈上的切片片段，父任务等待完成后继续读写，无需 `'static` 或 `Arc`：
+
+```zil
+fn partial_sum(xs: [i64]^) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < xs.len() {
+        acc = acc + xs[i];
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn main() -> i32 {
+    let data: [i64; 6] = [10, 20, 30, 40, 50, 60];
+    let left = go { partial_sum(data[0..3]^) };
+    let right = go { partial_sum(data[3..6]^) };
+    let total = left.wait() + right.wait();
+    if total != 210 {
+        return 1;
+    }
+    return 0;
+}
+```
+
+---
+
+## 15. 四项目标
 
 | 目标 | 可检验的主张 | 验收 |
 |---|---|---|

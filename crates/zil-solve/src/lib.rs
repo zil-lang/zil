@@ -1344,6 +1344,15 @@ pub fn invariant(kernel: &Kernel<'_>, block: BlockId, state: &State) -> BlockInv
                 identity: *id,
             })
             .collect(),
+        field_ptr_scopes: state
+            .field_ptr_scopes
+            .iter()
+            .map(|(p, id)| ScopeOwnerClaim {
+                place: p.clone(),
+                identity: *id,
+            })
+            .collect(),
+        empty_containers: state.empty_containers.iter().map(|(l, _)| *l).collect(),
         live_scopes: state.live_scopes.iter().map(|(id, _)| *id).collect(),
         merge_parents: state
             .merge_parents

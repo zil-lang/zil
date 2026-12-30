@@ -623,10 +623,8 @@ impl LoanTable {
                 ..
             } = &block.terminator
                 && let Ok(t) = type_place(dest, &cx)
-                && matches!(
-                    tys.get(t.ty()),
-                    Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey { .. }))
-                )
+                && crate::ty_has_pool_key(tys, t.ty())
+                && crate::ty_only_pool_key_addrs(tys, t.ty())
             {
                 task_keys.push(OpLocation {
                     block: zil_ir::body::BlockId::from_index(b),

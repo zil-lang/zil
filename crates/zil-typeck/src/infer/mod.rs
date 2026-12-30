@@ -75,8 +75,15 @@ struct ScopeFrame {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureFieldProj {
+    RecordField(AdtRef, u32),
+    TupleField(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureSource {
     Local(LocalId),
+    LocalField(LocalId, CaptureFieldProj),
     OuterCapture(u32),
 }
 
@@ -97,6 +104,8 @@ struct ClosureUsage {
     moved: std::collections::HashSet<String>,
     given: std::collections::HashSet<String>,
     called: std::collections::HashSet<String>,
+    whole_used: std::collections::HashSet<String>,
+    mutated_fields: std::collections::HashSet<(String, String)>,
     direct_methods: Vec<(String, String)>,
     value_field_paths: Vec<(String, Vec<String>)>,
 }
@@ -442,9 +451,35 @@ fn infer_fn_inner<'a>(
         tolerant_member_receivers: capture_receivers.then(HashMap::new),
         poisoned_vars: HashMap::new(),
     };
+    if decl.name == "main"
+        && decl.self_ty.is_none()
+        && decl.params.is_empty()
+        && decl.generics.is_empty()
+    {
+        let rt = cx.types.shallow(decl.result);
+        let ok_ty = if let TyData::ErrorUnion { ok, .. } = *cx.types.data(rt) {
+            cx.types.shallow(ok)
+        } else {
+            rt
+        };
+        let valid_entry = matches!(
+            cx.types.data(ok_ty),
+            TyData::Unit
+                | TyData::Int(zil_ir::body::IntTy::I32 | zil_ir::body::IntTy::I64)
+                | TyData::Error
+        );
+        if !valid_entry {
+            cx.error(
+                "E-ENTRY-SIGNATURE",
+                decl.ast.span,
+                "`main` entry return type must be `()`, `i32`, or a supported error union `()!E` / `i32!E`",
+            );
+        }
+    }
     let mut params = Vec::new();
-    for p in &decl.params {
-        let lid = cx.declare(&p.name, p.ty, p.mutable, p.span);
+    for (idx, p) in decl.params.iter().enumerate() {
+        let allow_self = idx == 0 && p.name == "self" && decl.self_ty.is_some();
+        let lid = cx.declare_with_self_policy(&p.name, p.ty, p.mutable, p.span, allow_self);
         params.push(lid);
         // Record `ScopePtr` parameter scope targets so `x@h` and compact `h.f` work.
         if let Some(rs) = cx.scope_from_param_ty(p.ty) {
@@ -643,7 +678,24 @@ fn infer_fn_inner<'a>(
 
 impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn declare(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
-        if name == "Some" || name == "None" {
+        self.declare_with_self_policy(name, ty, mutable, span, false)
+    }
+
+    fn declare_with_self_policy(
+        &mut self,
+        name: &str,
+        ty: Ty,
+        mutable: bool,
+        span: Span,
+        allow_self: bool,
+    ) -> LocalId {
+        if name == "self" && !allow_self {
+            self.error(
+                "E-RECEIVER-RESERVED-NAME",
+                span,
+                "`self` is a reserved receiver name and cannot be bound here",
+            );
+        } else if name == "Some" || name == "None" {
             self.error(
                 diag::NAME_DUPLICATE,
                 span,

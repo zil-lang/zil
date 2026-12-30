@@ -713,7 +713,7 @@ pub struct ClientPointerEvent {
     pub client_h: i64,
 }
 
-// Plain `@w`-resident callback flags mutated directly by `(dyn Fn^() -> void)@w`
+// Plain `@w`-resident callback flags mutated directly by `(dyn Fn^() -> ())@w`
 // inside `serial @w {}` — zero `Cell`, zero `Mutex`, zero `Atomic*`.
 pub struct ActionBridge {
     pub filter_toggled: bool,

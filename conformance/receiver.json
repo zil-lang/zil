@@ -455,7 +455,7 @@
       "description": "Type.method 是仍带 receiver 首参数的无绑定函数值。",
       "expected": {
         "expression": "Point.read",
-        "function_type": "fn(&Point) -> i32",
+        "function_type": "fn(Point^) -> i32",
         "bound_receiver_environment": false
       },
       "status": "NotRun"

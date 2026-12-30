@@ -155,6 +155,8 @@ pub fn check_function_with_cancel(
                 + inv.loan_idx_fresh.len()
                 + inv.scope_owners.len()
                 + inv.ptr_scopes.len()
+                + inv.field_ptr_scopes.len()
+                + inv.empty_containers.len()
                 + inv.live_scopes.len()
                 + inv.merge_parents.len()) as u64,
         )?;
@@ -284,6 +286,20 @@ pub fn check_function_with_cancel(
             cx.local_ty(p.holder)
                 .ok_or(err(CheckErrorKind::UnknownPlace))?;
             state.ptr_scopes.insert(p.holder, p.identity);
+        }
+        for fp in &inv.field_ptr_scopes {
+            type_place(&fp.place, &cx).map_err(|_| err(CheckErrorKind::UnknownPlace))?;
+            state.field_ptr_scopes.insert(fp.place.clone(), fp.identity);
+        }
+        for &local in &inv.empty_containers {
+            cx.local_ty(local)
+                .ok_or(err(CheckErrorKind::UnknownPlace))?;
+            if state.ptr_scopes.get(&local).is_some() {
+                return Err(err(CheckErrorKind::CertificateShape(
+                    "local cannot be both empty_container and ptr_scope",
+                )));
+            }
+            state.empty_containers.insert(local, ());
         }
         for &id in &inv.live_scopes {
             state.live_scopes.insert(id, ());

@@ -74,7 +74,7 @@
       "owner": "T04",
       "description": "main签名须符合驱动入口合同",
       "expected": {
-        "reason": "entry result must be void/i32 or supported error union"
+        "reason": "entry result must be ()/i32 or supported error union"
       },
       "status": "NotRun"
     },
