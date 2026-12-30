@@ -102,7 +102,7 @@ def event (q : Watch) : Source H → Watch
 
 -- A hidden copy cannot be discharged by last-use analysis of its source.
 def PreserveRoots (t : Static H) (k : Bool → Ctx) :=
-  ∀ j x, t.roots j = some x → ∀ b, (k b).env x = t.ctx.env x
+  ∀ j x, t.roots j = some x → ∀ b, ∃ u, (k b).env x = some u
 
 inductive Typed (L : Layout) (t : Static H) : Source H → (Bool → Static H) → Prop
   | base {i k} (ok : H.check t.base i k)

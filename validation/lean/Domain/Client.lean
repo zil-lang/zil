@@ -173,7 +173,8 @@ theorem hiddenRootRequired :
     cases bad with
     | graph ok keep =>
       cases ok
-      nomatch (show none = some (ptr 0) from keep 0 0 rfl false)
+      obtain ⟨u, hu⟩ := keep 0 0 rfl false
+      nomatch hu
   · intro q safe
     obtain ⟨v, hv⟩ := safe.2.2.2.1 0 7 rfl
     nomatch (show none = some v from hv)

@@ -41,7 +41,7 @@ theorem targetReady (h : BaseSound H) (i : Match L t s m) (ok : Typed L t a post
   | attach _ _ _ _ _ loan _ => exact h.resolve i.base loan
 
 private theorem unchanged {c : Ctx} {k : Bool → Ctx} {op : Op} {x : Reg} {u : Token}
-    (ok : Check L c op k) (root : c.env x = some u) (preserved : (k (taken m op)).env x = c.env x) :
+    (ok : Check L c op k) (root : c.env x = some u) (preserved : ∃ u', (k (taken m op)).env x = some u') :
     (run m op).reg x = m.reg x := by
   cases ok with
   | enter | move | exit => rfl
@@ -49,7 +49,10 @@ private theorem unchanged {c : Ctx} {k : Bool → Ctx} {op : Op} {x : Reg} {u : 
     have ne : x ≠ y := by rintro rfl; simp [free] at root
     simp [run, Mem.alloc, Mem.set, ne]
   | forget y =>
-    have ne : x ≠ y := by rintro rfl; simp [Ctx.bind, root] at preserved
+    have ne : x ≠ y := by
+      rintro rfl
+      obtain ⟨u', hu'⟩ := preserved
+      simp [Ctx.bind] at hu'
     simp [run, Mem.set, ne]
   | store y _ _ _ _ _ _ => cases hy : m.reg y <;> simp [run, Mem.write, hy]
 
@@ -106,9 +109,7 @@ theorem graphStep {k : Bool → Ctx} {op : Op} (i : Match L t s m)
   refine ⟨i.base, preservation i.inv ok, ?_, ?_, ?_, linksGraph i ok _⟩
   · simp only [execute, i.rep, lowerCorrect]
   · intro j x stored
-    simp only at stored ⊢
-    rw [keep j x stored]
-    exact i.root j x stored
+    exact keep j x stored _
   · intro j
     simp only [execute, i.saved]
     cases e : t.roots j with
@@ -152,9 +153,9 @@ theorem composeStep (h : BaseSound H) (i : Match L t s m) (ok : Typed L t a post
     have ready := Check.copy (L := L) x y d root free
     have keep : PreserveRoots t (fun _ => t.ctx.bind y (some (ptr d))) := by
       intro l z saved _
-      obtain ⟨_, hz⟩ := i.root l z saved
+      obtain ⟨u, hz⟩ := i.root l z saved
       have ne : z ≠ y := by rintro rfl; simp [free] at hz
-      simp [Ctx.bind, ne]
+      exact ⟨u, by simpa [Ctx.bind, ne] using hz⟩
     have eq : execute s (compile (.restore j y)) = execute s (.graph (lower (.copy x y))) := by
       simp [execute, compile, lower, exec, i.saved, old, i.rep, erase, transfer]
     refine ⟨observeStep ready false, run m (.copy x y), ?_⟩
