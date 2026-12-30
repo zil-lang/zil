@@ -178,9 +178,9 @@ fn run_compile(
 }
 
 fn mutate_zui_real_method(original: &str, edit: usize) -> String {
-    const NEEDLE: &str = "    app.frames_rasterized += 1;\n";
+    const NEEDLE: &str = "    app.frames_rasterized += 1;";
     let replacement = format!(
-        "    let __bench_tick: i64 = {edit};\n    app.frames_rasterized += 1 + (__bench_tick - __bench_tick);\n"
+        "    let __bench_tick: i64 = {edit}; app.frames_rasterized += 1 + (__bench_tick - __bench_tick);"
     );
     assert!(
         original.contains(NEEDLE),
