@@ -23,13 +23,15 @@ concurrency:
   group: zil-main-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  workspace:
+  workspace-core:
     runs-on: ubuntu-24.04
-    # Fast-fail formatting + all-target Clippy + full workspace tests + text-reference & CI self-tests,
-    # sharing one cached Cargo target directory and one cached LLVM 23.1.4 prefix.
-    timeout-minutes: 60
+    # Fast-fail formatting + all-target Clippy + all non-driver workspace crates +
+    # zil-driver unit/doc tests + Wasm32 dual-backend/3-runtime matrix + LSP gate +
+    # doc examples + text-reference & CI self-tests.
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_STRIP: 'symbols'
@@ -81,7 +83,7 @@ jobs:
           echo "ZIL_LLVM_LIB_DIR=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
-      - name: Cache Cargo registry and workspace build
+      - name: Cache Cargo registry and core workspace build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -89,10 +91,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ${{ runner.temp }}/target
-          key: zil-cargo-workspace-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: zil-cargo-core-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            zil-cargo-workspace-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            zil-cargo-workspace-v1-
+            zil-cargo-core-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-core-v2-opt1-
       - name: Record exact checkout and toolchain
         shell: bash
         run: |
@@ -123,13 +125,26 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/receipts/clippy.log"
-      - name: Complete workspace tests
+          cargo clippy --locked -p zil-driver --features llvm-api --all-targets -- -D warnings 2>&1 | tee -a "$RUNNER_TEMP/receipts/clippy.log"
+      - name: Core workspace tests (all non-driver crates + zil-driver lib/doc)
         id: workspace_tests
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
-          ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+          NON_DRIVER_FLAGS=()
+          while IFS= read -r pkg; do
+            NON_DRIVER_FLAGS+=(-p "$pkg")
+          done < <(python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--no-deps","--format-version","1"],text=True)); print("\n".join(sorted(p["name"] for p in m["packages"] if p["name"]!="zil-driver")))')
+          test "${#NON_DRIVER_FLAGS[@]}" -gt 0
+          {
+            ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+              cargo test --locked "${NON_DRIVER_FLAGS[@]}" --no-fail-fast
+            ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+              cargo test --locked -p zil-driver --lib --no-fail-fast
+            ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+              cargo test --locked -p zil-driver --doc --no-fail-fast
+          } 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
       - name: Cache Wasm32 runtime matrix (Node 22, Node 24, Bun 1.2.14)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -290,7 +305,7 @@ jobs:
         if: ${{ failure() || github.event_name == 'push' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: zil-main-${{ github.run_id }}-${{ github.run_attempt }}-workspace-summary
+          name: zil-main-${{ github.run_id }}-${{ github.run_attempt }}-workspace-core-summary
           path: |
             ${{ runner.temp }}/receipts/compact-results.json
             ${{ runner.temp }}/receipts/lsp-product-gate.json
@@ -302,13 +317,141 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  reference-and-consumer:
+  workspace-driver:
     runs-on: ubuntu-24.04
-    # Runs concurrently with `workspace`: verifies the Clang-only reference build
-    # (`--no-default-features`) and the Native API State/Store + allocation-failure suite.
-    timeout-minutes: 60
+    # Runs concurrently with `workspace-core` and `reference-and-consumer`: deterministically
+    # partitions 100% of `zil-driver` integration test targets across 3 parallel shards.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     env:
       CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_STRIP: 'symbols'
+      CARGO_PROFILE_DEV_STRIP: 'symbols'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: 'always'
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_TOTAL: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Reclaim hosted-runner disk space only if below 15 GiB
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipts"
+          AVAIL_GB="$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')"
+          if [ "${AVAIL_GB:-0}" -lt 15 ]; then
+            sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP,GITHUB_WORKSPACE python3 tools/ci/research_disk_space.py --apply
+          fi
+      - name: Cache LLVM 23.1.4 runtime prefix
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zil-llvm/23.1.4
+          key: zil-llvm-runtime-v1-${{ hashFiles('tools/llvm/release-linux-x86_64.json', 'tools/llvm/install.py') }}
+      - name: Install LLVM 23.1.4 and SMT solvers
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_PREFIX="$HOME/.cache/zil-llvm/23.1.4"
+          if ! command -v zstd >/dev/null 2>&1 || [ ! -f "$LLVM_PREFIX/install-receipt.json" ]; then
+            sudo apt-get update
+            sudo apt-get install -y g++ zstd binutils libzstd1 libxml2 zlib1g
+          fi
+          if ! command -v z3 >/dev/null 2>&1 || ! command -v cvc5 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends z3 cvc5
+          fi
+          if [ ! -f "$LLVM_PREFIX/install-receipt.json" ]; then
+            rm -rf "$LLVM_PREFIX"
+            mkdir -p "$(dirname "$LLVM_PREFIX")"
+            python3 tools/llvm/install.py --prefix "$LLVM_PREFIX"
+            rm -f "$LLVM_PREFIX"/lib/libLLVM*.a
+          fi
+          echo "ZIL_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+          echo "ZIL_WASM_LD=$LLVM_PREFIX/bin/wasm-ld" >> "$GITHUB_ENV"
+          echo "ZIL_LLVM_LIB_DIR=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+      - name: Cache Cargo registry and driver shard build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/target
+          key: zil-cargo-driver-v2-opt1-s${{ matrix.shard }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zil-cargo-driver-v2-opt1-s${{ matrix.shard }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-driver-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-driver-v2-opt1-
+      - name: Setup Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+          echo "ZIL_TEST_REPORT_DIR=$RUNNER_TEMP/native-evidence/driver-shard-$SHARD_INDEX" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/receipts"
+          rustup toolchain install 1.100.0 --profile minimal
+      - name: Driver integration tests (shard ${{ matrix.shard }}/3)
+        id: workspace_tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_FLAGS=()
+          while IFS= read -r target; do
+            TEST_FLAGS+=(--test "$target")
+          done < <(python3 - "$SHARD_INDEX" "$SHARD_TOTAL" <<'PY'
+          import json, subprocess, sys
+          idx, total = int(sys.argv[1]), int(sys.argv[2])
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
+          drv = next(p for p in meta["packages"] if p["name"] == "zil-driver")
+          tests = sorted(t["name"] for t in drv["targets"] if t["kind"] == ["test"])
+          selected = [name for i, name in enumerate(tests) if i % total == idx]
+          assert selected, f"empty zil-driver shard {idx}/{total}"
+          sys.stderr.write(f"zil-driver shard {idx}/{total}: {len(selected)}/{len(tests)} integration test targets\n")
+          print("\n".join(selected))
+          PY
+          )
+          ZIL_REQUIRE_WASM_TESTS=1 cargo test --locked -p zil-driver "${TEST_FLAGS[@]}" --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+      - name: Summarize driver shard results
+        if: ${{ always() }}
+        shell: bash
+        env:
+          OUTCOME_WORKSPACE: ${{ steps.workspace_tests.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipts"
+          python3 tools/ci/compact_results.py summary "$RUNNER_TEMP" "$(git rev-parse HEAD)"
+      - name: Upload failure or main-push receipts
+        continue-on-error: true
+        if: ${{ failure() || github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zil-main-${{ github.run_id }}-${{ github.run_attempt }}-driver-shard-${{ matrix.shard }}-summary
+          path: |
+            ${{ runner.temp }}/receipts/compact-results.json
+          retention-days: 7
+          if-no-files-found: warn
+
+  reference-and-consumer:
+    runs-on: ubuntu-24.04
+    # Runs concurrently with `workspace-core` and `workspace-driver`: verifies the Clang-only
+    # reference build (`--no-default-features`) across feature-sensitive crates/suites and the
+    # Native API State/Store + allocation-failure suite.
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_STRIP: 'symbols'
@@ -363,10 +506,10 @@ jobs:
             ~/.cargo/git/db
             ${{ runner.temp }}/target-reference
             ${{ runner.temp }}/target-consumer
-          key: zil-cargo-refcons-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: zil-cargo-refcons-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            zil-cargo-refcons-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            zil-cargo-refcons-v1-
+            zil-cargo-refcons-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-refcons-v2-opt1-
       - name: Setup Rust toolchain
         shell: bash
         run: |
@@ -381,11 +524,31 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/receipts/wasm32-ref"
-          ZIL_REQUIRE_WASM_TESTS=1 \
-          ZIL_WASM_TEST_RECEIPT_DIR="$RUNNER_TEMP/receipts/wasm32-ref" \
-          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" \
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
-            cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-driver -p zil-cli --no-default-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          {
+            ZIL_REQUIRE_WASM_TESTS=1 \
+            ZIL_WASM_TEST_RECEIPT_DIR="$RUNNER_TEMP/receipts/wasm32-ref" \
+            ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+              cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-cli --no-default-features --no-fail-fast
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+              cargo test --locked -p zil-safety-cases --no-default-features --test wire --no-fail-fast
+            ZIL_REQUIRE_WASM_TESTS=1 \
+            ZIL_WASM_TEST_RECEIPT_DIR="$RUNNER_TEMP/receipts/wasm32-ref" \
+            ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+              cargo test --locked -p zil-driver --no-default-features --lib \
+                --test wasm32_target_native \
+                --test verified_program_frontend \
+                --test object_cache_and_multi_unit_dce_native \
+                --test semantic_cache_and_resident_incremental \
+                --test win64_pipeline_native \
+                --test win64_abi_and_runtime_native \
+                --test alpha_e2e_acceptance \
+                --test diagnostic_outcomes_and_cancel \
+                --test observed_dependencies \
+                --test incremental_fine_grained_invalidation_native \
+                --no-fail-fast
+          } 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
           python3 - "$RUNNER_TEMP/receipts/wasm32-ref" <<'PY'
           import json, pathlib, sys
           rdir = pathlib.Path(sys.argv[1])
