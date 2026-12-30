@@ -13,7 +13,7 @@ use zil_ir::body::{
     PlaceAccess, PlaceRelation, PlaceRoot, PlaceTypes, Projection, Rvalue, Sigs, Terminator,
     TyKind, TyTable, check_instruction, check_terminator, type_place,
 };
-use zil_ir::body::{Callee, IntrinsicOp, OpaqueTy, ScopeIdentity, TyId};
+use zil_ir::body::{Callee, IntrinsicOp, Mutability, OpaqueTy, ScopeIdentity, TyId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViolationKind {
@@ -291,6 +291,7 @@ impl<'a> Kernel<'a> {
         }
         let mut scope_owners = MustFacts::default();
         let mut ptr_scopes = MustFacts::default();
+        let mut field_ptr_scopes = MustFacts::default();
         let mut live_scopes = MustFacts::default();
         for p in self.body.params() {
             if let Some(decl) = self.body.locals.get(p.index()) {
@@ -337,6 +338,46 @@ impl<'a> Kernel<'a> {
                     }
                     _ => {}
                 }
+                for (steps, leaf_ty) in crate::collect_pool_key_leaves(self.tys, ty) {
+                    if !steps.is_empty()
+                        && let Some(TyKind::Opaque(zil_ir::body::OpaqueTy::PoolKey {
+                            region: zil_ir::body::Region::Param(r),
+                        })) = self.tys.get(leaf_ty)
+                        && let Some(lp) =
+                            crate::place_with_leaf_steps(self.tys, &Place::local(p), ty, &steps)
+                    {
+                        field_ptr_scopes.insert(lp, zil_ir::body::ScopeIdentity::Param(*r));
+                    }
+                }
+                let (base_place, struct_ty) =
+                    if let Some(TyKind::Ref { pointee, .. } | TyKind::ScopePtr { pointee, .. }) =
+                        self.tys.get(ty)
+                    {
+                        (Place::local(p).project(Projection::Deref), *pointee)
+                    } else {
+                        (Place::local(p), ty)
+                    };
+                let mut pool_places = Vec::new();
+                let mut self_pool_bindings = Vec::new();
+                self.collect_struct_pool_fields(
+                    &base_place,
+                    struct_ty,
+                    0,
+                    &mut pool_places,
+                    &mut self_pool_bindings,
+                );
+                for (pi, pool_place) in pool_places.into_iter().enumerate() {
+                    let pool_id = zil_ir::body::ScopeIdentity::Param(
+                        40_000 + p.0.saturating_mul(64) + pi as u32,
+                    );
+                    live_scopes.insert(pool_id, ());
+                    scope_owners.insert(pool_place, pool_id);
+                }
+                for (key_place, pool_place, _) in self_pool_bindings {
+                    if let Some(&pool_id) = scope_owners.get(&pool_place) {
+                        field_ptr_scopes.insert(key_place, pool_id);
+                    }
+                }
             }
         }
         for (ci, &cap_ty) in self.body.captures.iter().enumerate() {
@@ -360,6 +401,38 @@ impl<'a> Kernel<'a> {
             if self.ty_carries_scope_ptr_deep(cap_ty, true) {
                 live_scopes.insert(zil_ir::body::ScopeIdentity::Param(20_000 + ci as u32), ());
             }
+            let (cap_base, cap_struct_ty) =
+                if let Some(TyKind::Ref { pointee, .. } | TyKind::ScopePtr { pointee, .. }) =
+                    self.tys.get(cap_ty)
+                {
+                    (
+                        Place::capture(ci as u32).project(Projection::Deref),
+                        *pointee,
+                    )
+                } else {
+                    (Place::capture(ci as u32), cap_ty)
+                };
+            let mut cap_pools = Vec::new();
+            let mut cap_bindings = Vec::new();
+            self.collect_struct_pool_fields(
+                &cap_base,
+                cap_struct_ty,
+                0,
+                &mut cap_pools,
+                &mut cap_bindings,
+            );
+            for (pi, pool_place) in cap_pools.into_iter().enumerate() {
+                let pool_id = zil_ir::body::ScopeIdentity::Param(
+                    50_000 + (ci as u32).saturating_mul(64) + pi as u32,
+                );
+                live_scopes.insert(pool_id, ());
+                scope_owners.insert(pool_place, pool_id);
+            }
+            for (key_place, pool_place, _) in cap_bindings {
+                if let Some(&pool_id) = scope_owners.get(&pool_place) {
+                    field_ptr_scopes.insert(key_place, pool_id);
+                }
+            }
         }
         let mut state = State {
             init,
@@ -371,6 +444,8 @@ impl<'a> Kernel<'a> {
             arith: None,
             scope_owners,
             ptr_scopes,
+            field_ptr_scopes,
+            empty_containers: MustFacts::default(),
             live_scopes,
             merge_parents: MustFacts::default(),
             carries,
@@ -643,7 +718,10 @@ impl<'a> Kernel<'a> {
         } else {
             None
         };
-        let pool_result = if let InstructionKind::Assign {
+        let (pool_result, pool_closure_leaf_scopes): (
+            Option<zil_ir::body::ScopeIdentity>,
+            Vec<(Vec<zil_ir::body::PoolLeafStep>, zil_ir::body::ScopeIdentity)>,
+        ) = if let InstructionKind::Assign {
             value:
                 Rvalue::Aggregate {
                     kind: AggregateKind::Closure { def, .. },
@@ -652,7 +730,11 @@ impl<'a> Kernel<'a> {
             ..
         } = kind
             && let Some(env) = self.tys.closure(*def)
-            && (self.is_pool_key(env.result) || env.captures.iter().any(|&ty| self.is_pool_key(ty)))
+            && (crate::ty_has_pool_key(self.tys, env.result)
+                || env
+                    .captures
+                    .iter()
+                    .any(|&ty| crate::ty_has_pool_key(self.tys, ty)))
             && let Some(summary) = self.closure_summary(*def)
         {
             let source = |ci: u32| {
@@ -666,7 +748,8 @@ impl<'a> Kernel<'a> {
                 } else if self.is_pool_ref(ty) {
                     self.resolve_scope_owner(state, place)
                 } else {
-                    None
+                    self.resolve_scope_owner(state, place)
+                        .or_else(|| self.resolve_ptr_scope(state, place))
                 }
             };
             for &(pool, key) in &summary.pool_capture_pairs {
@@ -674,14 +757,25 @@ impl<'a> Kernel<'a> {
                     return Err(fail(Self::pool_mismatch()));
                 }
             }
-            if self.is_pool_key(env.result) {
-                self.pool_result_capture(summary, &env.captures)
-                    .and_then(source)
-            } else {
-                None
+            let mut leaf_scopes = Vec::new();
+            let mut bare_scope = None;
+            for (steps, cap_idx) in &summary.pool_ret_origins {
+                if let Some(id) = source(*cap_idx) {
+                    if steps.is_empty() {
+                        bare_scope = Some(id);
+                    } else {
+                        leaf_scopes.push((steps.clone(), id));
+                    }
+                }
             }
+            if bare_scope.is_none() && self.is_pool_key(env.result) {
+                bare_scope = self
+                    .pool_result_capture(summary, &env.captures)
+                    .and_then(source);
+            }
+            (bare_scope, leaf_scopes)
         } else {
-            None
+            (None, Vec::new())
         };
         // Capture scope identity facts before accesses/invalidation run.
         let pre_scope_action =
@@ -810,7 +904,9 @@ impl<'a> Kernel<'a> {
                         operand: Operand::Copy(src) | Operand::Move(src),
                         ..
                     } => self.resolve_ptr_scope(state, src),
-                    Rvalue::Ref { place, .. } | Rvalue::SliceRef { place, .. } => {
+                    Rvalue::Ref { place, .. }
+                    | Rvalue::Reserve { place, .. }
+                    | Rvalue::SliceRef { place, .. } => {
                         let cx = self.body.cx(self.tys);
                         if let Some(slot) = crate::loans::extract_scope_slot(place, &cx, self.tys) {
                             slot.ptr_local
@@ -818,6 +914,8 @@ impl<'a> Kernel<'a> {
                                 .or_else(|| {
                                     slot.static_region.map(zil_ir::body::ScopeIdentity::Param)
                                 })
+                        } else if let Some(id) = self.resolve_ptr_scope(state, place) {
+                            Some(id)
                         } else if let PlaceRoot::Local(rl) = place.root {
                             state.ptr_scopes.get(&rl).copied()
                         } else {
@@ -863,7 +961,6 @@ impl<'a> Kernel<'a> {
                         value: Operand::Const(_) | Operand::Pooled(_),
                         ..
                     }
-                    | Rvalue::Reserve { .. }
                     | Rvalue::AddrOf { .. }
                     | Rvalue::PtrCast { .. }
                     | Rvalue::PtrAdd { .. }
@@ -880,9 +977,194 @@ impl<'a> Kernel<'a> {
             } else {
                 None
             };
+        let mut pre_assign_field_ptr_scopes: Vec<(Place, zil_ir::body::ScopeIdentity)> = Vec::new();
+        if let InstructionKind::Assign { dest, value } = kind {
+            let copy_sub_scopes =
+                |src: &Place,
+                 dst_prefix: &Place,
+                 out: &mut Vec<(Place, zil_ir::body::ScopeIdentity)>| {
+                    for (k, &id) in state.field_ptr_scopes.iter() {
+                        if src.is_prefix_of(k) {
+                            let mut np = dst_prefix.clone();
+                            np.projections
+                                .extend_from_slice(&k.projections[src.projections.len()..]);
+                            out.push((np, id));
+                        }
+                    }
+                };
+            match value {
+                Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                    copy_sub_scopes(src, dest, &mut pre_assign_field_ptr_scopes);
+                }
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Closure { def, .. },
+                    ..
+                } if !pool_closure_leaf_scopes.is_empty() => {
+                    if let Some(env) = self.tys.closure(*def) {
+                        for (steps, id) in &pool_closure_leaf_scopes {
+                            if let Some(child) =
+                                crate::place_with_leaf_steps(self.tys, dest, env.result, steps)
+                            {
+                                pre_assign_field_ptr_scopes.push((child, *id));
+                            }
+                        }
+                    }
+                }
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Adt { adt, variant, args },
+                    operands,
+                } => {
+                    let cx = self.body.cx(self.tys);
+                    let field_args = type_place(dest, &cx)
+                        .ok()
+                        .and_then(|pt| match self.tys.get(pt.ty()) {
+                            Some(TyKind::Adt {
+                                adt: da,
+                                args: dargs,
+                            }) if da == adt => Some(*dargs),
+                            _ => None,
+                        })
+                        .unwrap_or(*args);
+                    for (i, op) in operands.iter().enumerate() {
+                        if let Operand::Copy(src) | Operand::Move(src) = op {
+                            let mut child = dest.clone();
+                            child
+                                .projections
+                                .push(Projection::Field(zil_ir::body::FieldRef {
+                                    adt: *adt,
+                                    variant: *variant,
+                                    field: zil_ir::body::FieldIdx(i as u32),
+                                    args: field_args,
+                                }));
+                            if let Some(id) = self.resolve_ptr_scope(state, src) {
+                                pre_assign_field_ptr_scopes.push((child.clone(), id));
+                            }
+                            copy_sub_scopes(src, &child, &mut pre_assign_field_ptr_scopes);
+                        }
+                    }
+                }
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    operands,
+                } => {
+                    for (i, op) in operands.iter().enumerate() {
+                        if let Operand::Copy(src) | Operand::Move(src) = op {
+                            let mut child = dest.clone();
+                            child.projections.push(Projection::TupleField(i as u32));
+                            if let Some(id) = self.resolve_ptr_scope(state, src) {
+                                pre_assign_field_ptr_scopes.push((child.clone(), id));
+                            }
+                            copy_sub_scopes(src, &child, &mut pre_assign_field_ptr_scopes);
+                        }
+                    }
+                }
+                Rvalue::ErrorUnion {
+                    ok,
+                    value: Operand::Copy(src) | Operand::Move(src),
+                    ..
+                } => {
+                    let mut child = dest.clone();
+                    child.projections.push(Projection::ErrorArm(*ok));
+                    if let Some(id) = self.resolve_ptr_scope(state, src) {
+                        pre_assign_field_ptr_scopes.push((child.clone(), id));
+                    }
+                    copy_sub_scopes(src, &child, &mut pre_assign_field_ptr_scopes);
+                }
+                Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                | Rvalue::ErrorUnion {
+                    value: Operand::Const(_) | Operand::Pooled(_),
+                    ..
+                }
+                | Rvalue::Aggregate {
+                    kind: AggregateKind::Array { .. } | AggregateKind::Closure { .. },
+                    ..
+                }
+                | Rvalue::UnsizeDyn { .. }
+                | Rvalue::Ref { .. }
+                | Rvalue::Reserve { .. }
+                | Rvalue::SliceRef { .. }
+                | Rvalue::AddrOf { .. }
+                | Rvalue::PtrCast { .. }
+                | Rvalue::PtrAdd { .. }
+                | Rvalue::Unary { .. }
+                | Rvalue::Binary { .. }
+                | Rvalue::Convert { .. }
+                | Rvalue::Discriminant(_)
+                | Rvalue::ErrorArm(_)
+                | Rvalue::Len(_)
+                | Rvalue::FnRef(_)
+                | Rvalue::ForeignFnRef(_)
+                | Rvalue::StaticUtf(_) => {}
+            }
+        }
+        let pre_replace_deref_targets: Vec<Place> =
+            if let InstructionKind::Replace { place, .. } = kind
+                && place.first_deref().is_some()
+            {
+                self.deref_loan_target_places(state, place)
+            } else {
+                Vec::new()
+            };
+        let (
+            pre_replace_old_scope,
+            pre_replace_old_field_scopes,
+            pre_replace_new_scope,
+            pre_replace_new_empty,
+        ) = if let InstructionKind::Replace { place, value, old } = kind {
+            let old_scope = self.resolve_ptr_scope(state, place);
+            let old_place = Place::local(*old);
+            let mut old_fields: Vec<(Place, zil_ir::body::ScopeIdentity)> = Vec::new();
+            for (k, &id) in state.field_ptr_scopes.iter() {
+                if place.is_prefix_of(k) && k.projections.len() > place.projections.len() {
+                    let mut np = old_place.clone();
+                    np.projections
+                        .extend_from_slice(&k.projections[place.projections.len()..]);
+                    old_fields.push((np, id));
+                }
+            }
+            let new_scope = match value {
+                Operand::Move(vp) | Operand::Copy(vp) => self.resolve_ptr_scope(state, vp),
+                Operand::Const(_) | Operand::Pooled(_) => None,
+            };
+            let new_empty = matches!(
+                value,
+                Operand::Move(vp) | Operand::Copy(vp)
+                    if vp
+                        .as_local()
+                        .is_some_and(|l| state.empty_containers.get(&l).is_some())
+            );
+            (old_scope, old_fields, new_scope, new_empty)
+        } else {
+            (None, Vec::new(), None, false)
+        };
+        let pre_assign_empty_container = matches!(
+            kind,
+            InstructionKind::Assign {
+                value: Rvalue::Use(Operand::Move(src)),
+                ..
+            } if src
+                .as_local()
+                .is_some_and(|sl| state.empty_containers.get(&sl).is_some())
+        );
+        let pre_swap_deref_targets: Vec<Place> = if let InstructionKind::Swap { left, right } = kind
+        {
+            let mut targets = Vec::new();
+            if left.first_deref().is_some() {
+                targets.extend(self.deref_loan_target_places(state, left));
+            }
+            if right.first_deref().is_some() {
+                targets.extend(self.deref_loan_target_places(state, right));
+            }
+            targets
+        } else {
+            Vec::new()
+        };
         let pre_assign_ref_owner: Option<zil_ir::body::ScopeIdentity> =
             if let InstructionKind::Assign {
-                value: Rvalue::Ref { place, .. } | Rvalue::Use(Operand::Copy(place)),
+                value:
+                    Rvalue::Ref { place, .. }
+                    | Rvalue::Reserve { place, .. }
+                    | Rvalue::Use(Operand::Copy(place)),
                 ..
             } = kind
             {
@@ -959,6 +1241,76 @@ impl<'a> Kernel<'a> {
                             reason: "cannot initialize scope struct field with pointer from a different scope",
                         })));
                     }
+                }
+            }
+            if let Rvalue::Aggregate {
+                kind: AggregateKind::Adt { adt, variant, args },
+                operands,
+            } = value
+                && let Some(def) = self.tys.get_adt(*adt)
+                && let Some(vdef) = def.variants.get(variant.0 as usize)
+            {
+                for (fdef, op) in vdef.fields.iter().zip(operands.iter()) {
+                    let Some(pool_fi) = fdef.self_pool_field else {
+                        continue;
+                    };
+                    let fty = self.tys.subst_lookup(fdef.ty, *args).unwrap_or(fdef.ty);
+                    let is_container = matches!(
+                        self.tys.get(fty),
+                        Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                    );
+                    let pool_id = operands.get(pool_fi.index()).and_then(|pop| match pop {
+                        Operand::Move(pp) | Operand::Copy(pp) => {
+                            self.resolve_scope_owner(state, pp)
+                        }
+                        Operand::Const(_) | Operand::Pooled(_) => None,
+                    });
+                    if let Operand::Move(vp) | Operand::Copy(vp) = op {
+                        let is_empty = is_container
+                            && vp
+                                .as_local()
+                                .is_some_and(|l| state.empty_containers.get(&l).is_some());
+                        if !is_empty {
+                            let val_scope = self.resolve_ptr_scope(state, vp);
+                            if val_scope.is_none() || val_scope != pool_id {
+                                return Err(fail(Self::pool_mismatch()));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Rvalue::Use(Operand::Move(vp) | Operand::Copy(vp)) = value
+                && let Some((pool_place, is_container)) = self.resolve_field_self_pool_target(dest)
+            {
+                let is_empty = is_container
+                    && vp
+                        .as_local()
+                        .is_some_and(|l| state.empty_containers.get(&l).is_some());
+                if !is_empty {
+                    let pool_id = self.resolve_scope_owner(state, &pool_place);
+                    let val_scope = self.resolve_ptr_scope(state, vp);
+                    if val_scope.is_none() || val_scope != pool_id {
+                        return Err(fail(Self::pool_mismatch()));
+                    }
+                }
+            }
+        }
+        if let InstructionKind::Replace {
+            place,
+            value: Operand::Move(vp) | Operand::Copy(vp),
+            ..
+        } = kind
+            && let Some((pool_place, is_container)) = self.resolve_field_self_pool_target(place)
+        {
+            let is_empty = is_container
+                && vp
+                    .as_local()
+                    .is_some_and(|l| state.empty_containers.get(&l).is_some());
+            if !is_empty {
+                let pool_id = self.resolve_scope_owner(state, &pool_place);
+                let val_scope = self.resolve_ptr_scope(state, vp);
+                if val_scope.is_none() || val_scope != pool_id {
+                    return Err(fail(Self::pool_mismatch()));
                 }
             }
         }
@@ -1067,10 +1419,116 @@ impl<'a> Kernel<'a> {
             if let Operand::Move(vp) = value {
                 self.transfer_scope_owners(state, vp, place);
             }
+            if let Some(id) = pre_replace_old_scope {
+                state.empty_containers.remove(old);
+                state.ptr_scopes.insert(*old, id);
+            }
+            for (fp, id) in pre_replace_old_field_scopes {
+                state.field_ptr_scopes.insert(fp, id);
+            }
+            if let Some(id) = pre_replace_new_scope {
+                if let Some(pl) = place.as_local() {
+                    state.empty_containers.remove(&pl);
+                    state.ptr_scopes.insert(pl, id);
+                } else {
+                    state.field_ptr_scopes.insert(place.clone(), id);
+                }
+            } else if pre_replace_new_empty {
+                if let Some(pl) = place.as_local() {
+                    state.ptr_scopes.remove(&pl);
+                    state.empty_containers.insert(pl, ());
+                } else {
+                    state.field_ptr_scopes.remove(place);
+                }
+            }
+            if !pre_replace_deref_targets.is_empty() {
+                let live_after = self.live.after(at);
+                let fresh_id = zil_ir::body::ScopeIdentity::Instance(at);
+                let mut refreshed = false;
+                for tp in &pre_replace_deref_targets {
+                    if let Some(old_id) = state.scope_owners.get(tp).copied() {
+                        self.check_scope_close(state, old_id, live_after, None)
+                            .map_err(fail)?;
+                        state.live_scopes.remove(&old_id);
+                        state.scope_owners.insert(tp.clone(), fresh_id);
+                        refreshed = true;
+                    }
+                }
+                if refreshed {
+                    state.live_scopes.insert(fresh_id, ());
+                }
+            }
+        }
+        if let InstructionKind::Swap { left, right } = kind {
+            self.swap_scope_owners(state, left, right);
+            if !pre_swap_deref_targets.is_empty() {
+                let live_after = self.live.after(at);
+                let fresh_id = zil_ir::body::ScopeIdentity::Instance(at);
+                let mut refreshed = false;
+                for tp in &pre_swap_deref_targets {
+                    if let Some(old_id) = state.scope_owners.get(tp).copied() {
+                        self.check_scope_close(state, old_id, live_after, None)
+                            .map_err(fail)?;
+                        state.live_scopes.remove(&old_id);
+                        state.scope_owners.insert(tp.clone(), fresh_id);
+                        refreshed = true;
+                    }
+                }
+                if refreshed {
+                    state.live_scopes.insert(fresh_id, ());
+                }
+            }
         }
         if let InstructionKind::Assign { dest, value } = kind {
             if let Rvalue::Use(Operand::Move(src)) = value {
                 self.transfer_scope_owners(state, src, dest);
+            } else if let Rvalue::Use(Operand::Copy(src)) = value {
+                let copied_owners: Vec<(Place, zil_ir::body::ScopeIdentity)> = state
+                    .scope_owners
+                    .iter()
+                    .filter(|(p, _)| src.is_prefix_of(p))
+                    .map(|(p, &id)| {
+                        let mut new_projs = dest.projections.clone();
+                        new_projs.extend_from_slice(&p.projections[src.projections.len()..]);
+                        (
+                            Place {
+                                root: dest.root,
+                                projections: new_projs,
+                            },
+                            id,
+                        )
+                    })
+                    .collect();
+                let copied_fields: Vec<(Place, zil_ir::body::ScopeIdentity)> = state
+                    .field_ptr_scopes
+                    .iter()
+                    .filter(|(p, _)| {
+                        src.is_prefix_of(p) && p.projections.len() > src.projections.len()
+                    })
+                    .map(|(p, &id)| {
+                        let mut new_projs = dest.projections.clone();
+                        new_projs.extend_from_slice(&p.projections[src.projections.len()..]);
+                        (
+                            Place {
+                                root: dest.root,
+                                projections: new_projs,
+                            },
+                            id,
+                        )
+                    })
+                    .collect();
+                if copied_owners.is_empty() {
+                    if let Some(id) = pre_assign_ref_owner {
+                        state.scope_owners.insert(dest.clone(), id);
+                    }
+                } else {
+                    for (p, id) in copied_owners {
+                        state.scope_owners.insert(p, id);
+                    }
+                }
+                for (p, id) in copied_fields {
+                    state.field_ptr_scopes.insert(p, id);
+                }
             } else if let Some(id) = pre_agg_scope_owner {
                 // Constructing `struct @S { ..., __scope_arena }`: transfer arena ownership to `dest`.
                 if let Rvalue::Aggregate { operands, .. } = value {
@@ -1081,6 +1539,26 @@ impl<'a> Kernel<'a> {
                     }
                 }
                 state.scope_owners.insert(dest.clone(), id);
+            } else if let Rvalue::Aggregate {
+                kind: AggregateKind::Adt { adt, variant, args },
+                operands,
+            } = value
+                && self.tys.adt(*adt).kind != AdtKind::Enum
+            {
+                // Constructing a struct: transfer each moved field's owned scope/Pool
+                // onto its exact `dest.<field>` projection so multi-pool structs keep
+                // distinct identities per Pool field.
+                for (fi, op) in operands.iter().enumerate() {
+                    if let Operand::Move(p) = op {
+                        let dest_field = dest.clone().project(Projection::Field(FieldRef {
+                            adt: *adt,
+                            variant: *variant,
+                            field: FieldIdx(fi as u32),
+                            args: *args,
+                        }));
+                        self.transfer_scope_owners(state, p, &dest_field);
+                    }
+                }
             } else if let Rvalue::Aggregate { operands, .. } = value {
                 // Moving a scope owner into a wrapper/enum/tuple (e.g. `Option.Some(g)`)
                 // transfers ownership of its scope identity into `dest` (`§5, §12 L537`).
@@ -1109,17 +1587,32 @@ impl<'a> Kernel<'a> {
             }
             if let Some(id) = pre_assign_scope_ptr {
                 if let Some(dl) = dest.as_local() {
+                    state.empty_containers.remove(&dl);
                     state.ptr_scopes.insert(dl, id);
                 } else if let Some((targets, external)) = &pre_deref_scope_targets {
                     if !external && targets.len() == 1 {
+                        state.empty_containers.remove(&targets[0]);
                         state.ptr_scopes.insert(targets[0], id);
                     }
-                } else if dest.first_deref().is_none()
-                    && let PlaceRoot::Local(dl) = dest.root
-                    && state.merge_parents.get(&id).is_some()
-                {
-                    state.ptr_scopes.insert(dl, id);
+                } else if dest.first_deref().is_none() {
+                    state.field_ptr_scopes.insert(dest.clone(), id);
+                    if let PlaceRoot::Local(dl) = dest.root
+                        && state.merge_parents.get(&id).is_some()
+                    {
+                        state.empty_containers.remove(&dl);
+                        state.ptr_scopes.insert(dl, id);
+                    }
                 }
+            } else if pre_assign_empty_container {
+                if let Some(dl) = dest.as_local() {
+                    state.ptr_scopes.remove(&dl);
+                    state.empty_containers.insert(dl, ());
+                } else {
+                    state.field_ptr_scopes.remove(dest);
+                }
+            }
+            for (fp, id) in pre_assign_field_ptr_scopes {
+                state.field_ptr_scopes.insert(fp, id);
             }
             match value {
                 Rvalue::Aggregate {
@@ -1321,8 +1814,22 @@ impl<'a> Kernel<'a> {
             };
         let mut place_final_lexical_owner: Option<(Local, crate::state::BitSet)> = None;
         let mut call_mut_container_scopes: Vec<(Local, zil_ir::body::ScopeIdentity)> = Vec::new();
+        let mut call_mut_container_clears_empty: Vec<Local> = Vec::new();
+        let mut call_direct_field_scopes: Vec<(Place, zil_ir::body::ScopeIdentity)> = Vec::new();
         if let Terminator::Call { callee, args, .. } = term {
             let cx = self.body.cx(self.tys);
+            let preserves_empty = matches!(
+                callee,
+                zil_ir::body::Callee::Intrinsic(
+                    zil_ir::body::IntrinsicOp::VecLen
+                        | zil_ir::body::IntrinsicOp::VecCapacity
+                        | zil_ir::body::IntrinsicOp::VecReserve
+                        | zil_ir::body::IntrinsicOp::VecTruncate
+                        | zil_ir::body::IntrinsicOp::VecPop
+                        | zil_ir::body::IntrinsicOp::VecBorrow { .. }
+                        | zil_ir::body::IntrinsicOp::VecSlice { .. }
+                )
+            );
             for (j, arg_j) in args.iter().enumerate() {
                 let (Operand::Copy(pj) | Operand::Move(pj)) = arg_j else {
                     continue;
@@ -1345,10 +1852,15 @@ impl<'a> Kernel<'a> {
                     zil_ir::body::Callee::Intrinsic(
                         zil_ir::body::IntrinsicOp::VecPush | zil_ir::body::IntrinsicOp::VecTryPush,
                     ) if j == 0 => {
-                        if let Some(Operand::Copy(p1) | Operand::Move(p1)) = args.get(1)
-                            && let Some(sid) = self.resolve_ptr_scope(&state, p1)
-                        {
-                            elem_scopes.push(sid);
+                        if let Some(Operand::Copy(p1) | Operand::Move(p1)) = args.get(1) {
+                            if let Some(sid) = self.resolve_ptr_scope(&state, p1) {
+                                elem_scopes.push(sid);
+                            }
+                            for (k, &sid) in state.field_ptr_scopes.iter() {
+                                if p1.is_prefix_of(k) && !elem_scopes.contains(&sid) {
+                                    elem_scopes.push(sid);
+                                }
+                            }
                         }
                     }
                     zil_ir::body::Callee::Direct(fn_id) => {
@@ -1381,11 +1893,40 @@ impl<'a> Kernel<'a> {
                     | zil_ir::body::Callee::Indirect(_)
                     | zil_ir::body::Callee::Foreign(_) => {}
                 }
+                if matches!(
+                    callee,
+                    zil_ir::body::Callee::Intrinsic(
+                        zil_ir::body::IntrinsicOp::VecPush | zil_ir::body::IntrinsicOp::VecTryPush
+                    )
+                ) && j == 0
+                {
+                    let mut matched_self_pool_field = false;
+                    for tp in self.loan_target_places(&state, pj) {
+                        if let Some((pool_place, _)) = self.resolve_field_self_pool_target(&tp) {
+                            matched_self_pool_field = true;
+                            let pool_id = self.resolve_scope_owner(&state, &pool_place);
+                            if elem_scopes.is_empty()
+                                || elem_scopes.iter().any(|&sid| Some(sid) != pool_id)
+                            {
+                                return Err(fail(Self::pool_mismatch()));
+                            }
+                            if let Some(pid) = pool_id {
+                                call_direct_field_scopes.push((tp, pid));
+                            }
+                        }
+                    }
+                    if matched_self_pool_field {
+                        continue;
+                    }
+                }
                 let arg_j_scope = self
                     .resolve_ptr_scope(&state, pj)
                     .or_else(|| self.resolve_scope_owner(&state, pj));
                 let (targets, _ext) = self.storage_targets(&state, pj.root, true);
                 for tl in targets {
+                    if !preserves_empty {
+                        call_mut_container_clears_empty.push(tl);
+                    }
                     let mut cur = state.ptr_scopes.get(&tl).copied().or(arg_j_scope);
                     for &new_id in &elem_scopes {
                         if let Some(prev_id) = cur
@@ -1405,29 +1946,121 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
+        let mut call_replace_pool_targets: Vec<Place> = Vec::new();
         let call_direct_ret_scope: Option<zil_ir::body::ScopeIdentity> = if let Terminator::Call {
             callee: zil_ir::body::Callee::Direct(fn_id),
             args,
+            dest,
             ..
         } = term
         {
-            self.sigs.functions.get(fn_id.index()).and_then(|sig| {
-                let ret_regions = self.tys.regions_in(sig.result);
-                let ret_r = ret_regions.first().copied();
-                if let Some(r) = ret_r {
-                    for (idx, &pty) in sig.params.iter().enumerate() {
-                        if self.tys.regions_in(pty).contains(&r)
-                            && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(idx)
+            let dest_ty = type_place(dest, &self.body.cx(self.tys))
+                .ok()
+                .map(|t| t.ty());
+            let summary = self
+                .sigs
+                .return_summaries
+                .and_then(|rs| rs.get(fn_id.index()));
+            if let Some(sum) = summary {
+                if sum.pool_replace_params != 0 {
+                    for (ai, arg) in args.iter().enumerate() {
+                        if ai < 64
+                            && (sum.pool_replace_params & (1u64 << ai)) != 0
+                            && let Operand::Copy(p) | Operand::Move(p) = arg
+                        {
+                            if state.scope_owners.get(p).is_some() {
+                                call_replace_pool_targets.push(p.clone());
+                            }
+                            call_replace_pool_targets.extend(self.loan_target_places(&state, p));
+                        }
+                    }
+                }
+                if !sum.pool_ret_origins.is_empty()
+                    && let Some(dt) = dest_ty
+                {
+                    let mut bare_id = None;
+                    for (steps, param_idx) in &sum.pool_ret_origins {
+                        if let Some(Operand::Copy(p) | Operand::Move(p)) =
+                            args.get(*param_idx as usize)
                             && let Some(id) = self
                                 .resolve_scope_owner(&state, p)
                                 .or_else(|| self.resolve_ptr_scope(&state, p))
                         {
-                            return Some(id);
+                            if steps.is_empty() {
+                                bare_id = Some(id);
+                            } else if let Some(child) =
+                                crate::place_with_leaf_steps(self.tys, dest, dt, steps)
+                            {
+                                call_direct_field_scopes.push((child, id));
+                            }
                         }
                     }
+                    if bare_id.is_some() {
+                        bare_id
+                    } else if dest_ty.is_some_and(|dt| crate::ty_has_pool_key(self.tys, dt)) {
+                        None
+                    } else {
+                        call_arg0_scope
+                    }
+                } else if dest_ty.is_some_and(|dt| crate::ty_has_pool_key(self.tys, dt)) {
+                    // Fail closed when a direct call returns PoolKey(s) without unique summary origin.
+                    self.sigs.functions.get(fn_id.index()).and_then(|sig| {
+                        let ret_regions = self.tys.regions_in(sig.result);
+                        let ret_r = ret_regions.first().copied()?;
+                        for (idx, &pty) in sig.params.iter().enumerate() {
+                            if self.tys.regions_in(pty).contains(&ret_r)
+                                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(idx)
+                                && let Some(id) = self
+                                    .resolve_scope_owner(&state, p)
+                                    .or_else(|| self.resolve_ptr_scope(&state, p))
+                            {
+                                return Some(id);
+                            }
+                        }
+                        None
+                    })
+                } else {
+                    self.sigs.functions.get(fn_id.index()).and_then(|sig| {
+                        let ret_regions = self.tys.regions_in(sig.result);
+                        let ret_r = ret_regions.first().copied();
+                        if let Some(r) = ret_r {
+                            for (idx, &pty) in sig.params.iter().enumerate() {
+                                if self.tys.regions_in(pty).contains(&r)
+                                    && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(idx)
+                                    && let Some(id) = self
+                                        .resolve_scope_owner(&state, p)
+                                        .or_else(|| self.resolve_ptr_scope(&state, p))
+                                {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                        call_arg0_scope
+                    })
                 }
-                call_arg0_scope
-            })
+            } else {
+                self.sigs.functions.get(fn_id.index()).and_then(|sig| {
+                    let ret_regions = self.tys.regions_in(sig.result);
+                    let ret_r = ret_regions.first().copied();
+                    if let Some(r) = ret_r {
+                        for (idx, &pty) in sig.params.iter().enumerate() {
+                            if self.tys.regions_in(pty).contains(&r)
+                                && let Some(Operand::Copy(p) | Operand::Move(p)) = args.get(idx)
+                                && let Some(id) = self
+                                    .resolve_scope_owner(&state, p)
+                                    .or_else(|| self.resolve_ptr_scope(&state, p))
+                            {
+                                return Some(id);
+                            }
+                        }
+                    }
+                    if dest_ty.is_some_and(|dt| crate::ty_has_pool_key(self.tys, dt)) {
+                        None
+                    } else {
+                        call_arg0_scope
+                    }
+                })
+            }
         } else {
             call_arg0_scope
         };
@@ -1531,19 +2164,14 @@ impl<'a> Kernel<'a> {
                         })));
                     }
                 } else if matches!(op, I::PoolGet { .. } | I::PoolRemove)
-                    && match (call_arg0_scope, call_arg1_scope) {
+                    && !match (call_arg0_scope, call_arg1_scope) {
                         (Some(pid), Some(kid)) => {
-                            pid != kid && !self.checked_pool_captures(pid, kid)
+                            pid == kid || self.checked_pool_captures(pid, kid)
                         }
-                        _ => call_arg1_local.is_some_and(|k| {
-                            state
-                                .carries
-                                .of(k)
-                                .iter()
-                                .any(|id| self.loans.task_key_origin(id).is_some())
-                        }),
+                        _ => false,
                     }
                 {
+                    let _ = call_arg1_local;
                     return Err(fail(Self::pool_mismatch()));
                 } else if matches!(op, I::TaskReserveStart)
                     && let (Some(sid), Some(rid)) = (call_arg0_scope, call_arg1_scope)
@@ -1563,6 +2191,7 @@ impl<'a> Kernel<'a> {
         let mut flows = self.terminator_flows(&state, term, at);
         let mut key_result = None;
         let mut task_pool = None;
+        let mut task_field_scopes: Vec<(Place, zil_ir::body::ScopeIdentity)> = Vec::new();
         if let Terminator::Call {
             callee: Callee::Intrinsic(op),
             args,
@@ -1580,17 +2209,37 @@ impl<'a> Kernel<'a> {
             if matches!(op, IntrinsicOp::GoSpawn | IntrinsicOp::TaskReserveStart)
                 && let Some(TyKind::Opaque(OpaqueTy::AsyncTask { result, .. })) =
                     dest_ty.and_then(|t| self.tys.get(t))
-                && self.is_pool_key(*result)
+                && crate::ty_has_pool_key(self.tys, *result)
                 && let Some(Operand::Move(closure) | Operand::Copy(closure)) = args.last()
-                && let Some(local) = closure.as_local()
             {
-                task_pool = state.ptr_scopes.get(&local).copied();
+                if let Some(local) = closure.as_local() {
+                    task_pool = state.ptr_scopes.get(&local).copied();
+                }
+                for (k, &id) in state.field_ptr_scopes.iter() {
+                    if closure.is_prefix_of(k) {
+                        let mut np = dest.clone();
+                        np.projections
+                            .extend_from_slice(&k.projections[closure.projections.len()..]);
+                        task_field_scopes.push((np, id));
+                    }
+                }
             }
             if matches!(op, IntrinsicOp::TaskWait)
-                && dest_ty.is_some_and(|t| self.is_pool_key(t))
+                && dest_ty.is_some_and(|t| {
+                    crate::ty_has_pool_key(self.tys, t)
+                        && crate::ty_only_pool_key_addrs(self.tys, t)
+                })
                 && let Some(Operand::Move(task) | Operand::Copy(task)) = args.first()
             {
                 key_result = state.scope_owners.get(task).copied();
+                for (k, &id) in state.field_ptr_scopes.iter() {
+                    if task.is_prefix_of(k) {
+                        let mut np = dest.clone();
+                        np.projections
+                            .extend_from_slice(&k.projections[task.projections.len()..]);
+                        task_field_scopes.push((np, id));
+                    }
+                }
                 // A join may erase the pool identity, but it must retain the key's origin.
                 let id = self
                     .loans
@@ -1598,6 +2247,49 @@ impl<'a> Kernel<'a> {
                     .ok_or_else(|| fail(Self::pool_mismatch()))?;
                 flows.ret_loans = crate::state::BitSet::new(self.loans.len());
                 flows.ret_loans.insert(id);
+            }
+        }
+        // Collect `&mut S` arguments with `@self.<pool>` fields and enforce the struct
+        // self-pool invariant before any call crosses a function boundary.
+        let mut call_mut_self_pool_targets: Vec<(Place, zil_ir::body::TyId)> = Vec::new();
+        if let Terminator::Call { callee, args, .. } = term
+            && !matches!(callee, zil_ir::body::Callee::Intrinsic(_))
+        {
+            let cx = self.body.cx(self.tys);
+            for arg in args {
+                let (Operand::Copy(p) | Operand::Move(p)) = arg else {
+                    continue;
+                };
+                let Ok(pt) = type_place(p, &cx) else {
+                    continue;
+                };
+                if let Some(TyKind::Ref {
+                    mutability,
+                    pointee,
+                    ..
+                }) = self.tys.get(pt.ty())
+                {
+                    let targets = self.loan_target_places(&state, p);
+                    if targets.is_empty() {
+                        let deref_p = p.clone().project(Projection::Deref);
+                        self.check_struct_self_pool_invariant(&state, &deref_p, *pointee)
+                            .map_err(fail)?;
+                        if *mutability == Mutability::Exclusive {
+                            call_mut_self_pool_targets.push((deref_p, *pointee));
+                        }
+                    } else {
+                        for target in targets {
+                            self.check_struct_self_pool_invariant(&state, &target, *pointee)
+                                .map_err(fail)?;
+                            if *mutability == Mutability::Exclusive {
+                                call_mut_self_pool_targets.push((target, *pointee));
+                            }
+                        }
+                    }
+                } else if matches!(self.tys.get(pt.ty()), Some(TyKind::Adt { .. })) {
+                    self.check_struct_self_pool_invariant(&state, p, pt.ty())
+                        .map_err(fail)?;
+                }
             }
         }
         self.check_store_mutation_conflict(&state, term, at)
@@ -1618,18 +2310,75 @@ impl<'a> Kernel<'a> {
             state.tags.retain(|_, p| p.first_deref().is_none());
         }
         if let Terminator::Return { value } = term {
-            if self.is_pool_key(self.body.result)
-                && let Some(def) = self.body.closure
-                && let Some(summary) = self.closure_summary(def)
-                && let Some(src) = self.pool_result_capture(summary, &self.body.captures)
+            // Every `&mut S` parameter with `@self.<pool>` fields must satisfy its
+            // struct self-pool invariant on return (prevents replacing `.pool` inside a
+            // method while leaving stale keys in sibling fields).
+            for p in self.body.params() {
+                if let Some(decl) = self.body.locals.get(p.index())
+                    && let Some(TyKind::Ref {
+                        mutability: Mutability::Exclusive,
+                        pointee,
+                        ..
+                    }) = self.tys.get(decl.ty)
+                {
+                    let deref_p = Place::local(p).project(Projection::Deref);
+                    self.check_struct_self_pool_invariant(&state, &deref_p, *pointee)
+                        .map_err(fail)?;
+                }
+            }
+            if let Operand::Copy(ret) | Operand::Move(ret) = value {
+                self.check_struct_self_pool_invariant(&state, ret, self.body.result)
+                    .map_err(fail)?;
+            }
+            let ret_leaves = crate::collect_pool_key_leaves(self.tys, self.body.result);
+            if !ret_leaves.is_empty()
                 && let Operand::Copy(ret) | Operand::Move(ret) = value
             {
-                let expected = Place::capture(src);
-                let sid = self
-                    .resolve_scope_owner(&state, &expected)
-                    .or_else(|| self.resolve_ptr_scope(&state, &expected));
-                if sid.is_none() || self.resolve_ptr_scope(&state, ret) != sid {
-                    return Err(fail(Self::pool_mismatch()));
+                let closure_summary = self.body.closure.and_then(|def| self.closure_summary(def));
+                for (steps, leaf_ty) in &ret_leaves {
+                    let Some(leaf_place) =
+                        crate::place_with_leaf_steps(self.tys, ret, self.body.result, steps)
+                    else {
+                        return Err(fail(Self::pool_mismatch()));
+                    };
+                    if State::place_variant_inactive(&state.variants, &leaf_place) {
+                        continue;
+                    }
+                    let actual = self.resolve_ptr_scope(&state, &leaf_place);
+                    let Some(actual_id) = actual else {
+                        return Err(fail(Self::pool_mismatch()));
+                    };
+                    if let Some(TyKind::Opaque(OpaqueTy::PoolKey {
+                        region: zil_ir::body::Region::Param(r),
+                    })) = self.tys.get(*leaf_ty)
+                        && actual_id != zil_ir::body::ScopeIdentity::Param(*r)
+                    {
+                        return Err(fail(Self::pool_mismatch()));
+                    }
+                    if let Some(summary) = closure_summary {
+                        let expected_cap = summary
+                            .pool_ret_origins
+                            .iter()
+                            .find(|(s, _)| s == steps)
+                            .map(|(_, ci)| *ci)
+                            .or_else(|| {
+                                if steps.is_empty() {
+                                    self.pool_result_capture(summary, &self.body.captures)
+                                } else {
+                                    None
+                                }
+                            });
+                        let Some(src) = expected_cap else {
+                            return Err(fail(Self::pool_mismatch()));
+                        };
+                        let expected = Place::capture(src);
+                        let sid = self
+                            .resolve_scope_owner(&state, &expected)
+                            .or_else(|| self.resolve_ptr_scope(&state, &expected));
+                        if sid != Some(actual_id) {
+                            return Err(fail(Self::pool_mismatch()));
+                        }
+                    }
                 }
             }
             self.exit_obligations(&state).map_err(fail)?;
@@ -1744,6 +2493,11 @@ impl<'a> Kernel<'a> {
                             | zil_ir::body::IntrinsicOp::GoSpawn
                             | zil_ir::body::IntrinsicOp::TaskTryReserve
                             | zil_ir::body::IntrinsicOp::TaskReserveStart
+                            | zil_ir::body::IntrinsicOp::VecBorrow { .. }
+                            | zil_ir::body::IntrinsicOp::VecPop
+                            | zil_ir::body::IntrinsicOp::VecSlice { .. }
+                            | zil_ir::body::IntrinsicOp::VecIntoIter
+                            | zil_ir::body::IntrinsicOp::VecIntoIterNext
                     )
                 ) {
                     if matches!(
@@ -1758,7 +2512,58 @@ impl<'a> Kernel<'a> {
                         return Err(fail(ViolationKind::ReturnsLocalBorrow { loan }));
                     }
                     if let (Some(dl), Some(id)) = (dest.as_local(), call_arg0_scope) {
+                        s.empty_containers.remove(&dl);
                         s.ptr_scopes.insert(dl, id);
+                    }
+                    if matches!(
+                        callee,
+                        zil_ir::body::Callee::Intrinsic(
+                            zil_ir::body::IntrinsicOp::ScopePlace { .. }
+                                | zil_ir::body::IntrinsicOp::ScopeTryPlace { .. }
+                        )
+                    ) && let Some(dt) = dest_ty
+                        && let Some(TyKind::ScopePtr { pointee, .. }) = self.tys.get(dt)
+                    {
+                        let deref_dest = dest.clone().project(Projection::Deref);
+                        let mut dest_pools = Vec::new();
+                        let mut dest_bindings = Vec::new();
+                        self.collect_struct_pool_fields(
+                            &deref_dest,
+                            *pointee,
+                            0,
+                            &mut dest_pools,
+                            &mut dest_bindings,
+                        );
+                        for (pi, pp) in dest_pools.into_iter().enumerate() {
+                            if s.scope_owners.get(&pp).is_none() {
+                                let loc = if pi == 0 {
+                                    at
+                                } else {
+                                    OpLocation {
+                                        block: at.block,
+                                        instruction: Some(0x8000_0000u32.saturating_add(pi as u32)),
+                                    }
+                                };
+                                let id = zil_ir::body::ScopeIdentity::Instance(loc);
+                                s.live_scopes.insert(id, ());
+                                s.scope_owners.insert(pp, id);
+                            }
+                        }
+                        for (kp, pp, _) in dest_bindings {
+                            if let Some(&pid) = s.scope_owners.get(&pp) {
+                                s.field_ptr_scopes.insert(kp, pid);
+                            }
+                        }
+                    }
+                } else if matches!(
+                    callee,
+                    zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::VecNew)
+                ) {
+                    if let (Some(dl), Some(dt)) = (dest.as_local(), dest_ty)
+                        && self.ty_carries_scope_ptr_deep(dt, false)
+                    {
+                        s.ptr_scopes.remove(&dl);
+                        s.empty_containers.insert(dl, ());
                     }
                 } else if let Some(dt) = dest_ty {
                     if self.ty_owns_scope(dt) {
@@ -1768,7 +2573,39 @@ impl<'a> Kernel<'a> {
                     } else if self.ty_carries_scope_ptr(dt)
                         && let (Some(dl), Some(id)) = (dest.as_local(), call_direct_ret_scope)
                     {
+                        s.empty_containers.remove(&dl);
                         s.ptr_scopes.insert(dl, id);
+                    }
+                    let mut dest_pools = Vec::new();
+                    let mut dest_bindings = Vec::new();
+                    self.collect_struct_pool_fields(
+                        dest,
+                        dt,
+                        0,
+                        &mut dest_pools,
+                        &mut dest_bindings,
+                    );
+                    if !dest_pools.is_empty() {
+                        for (pi, pp) in dest_pools.into_iter().enumerate() {
+                            if s.scope_owners.get(&pp).is_none() {
+                                let loc = if pi == 0 {
+                                    at
+                                } else {
+                                    OpLocation {
+                                        block: at.block,
+                                        instruction: Some(0x8000_0000u32.saturating_add(pi as u32)),
+                                    }
+                                };
+                                let id = zil_ir::body::ScopeIdentity::Instance(loc);
+                                s.live_scopes.insert(id, ());
+                                s.scope_owners.insert(pp, id);
+                            }
+                        }
+                        for (kp, pp, _) in dest_bindings {
+                            if let Some(&pid) = s.scope_owners.get(&pp) {
+                                s.field_ptr_scopes.insert(kp, pid);
+                            }
+                        }
                     }
                 }
                 // A task's own scope stays in ptr_scopes; its key result retains only the pool identity.
@@ -1776,9 +2613,79 @@ impl<'a> Kernel<'a> {
                     s.scope_owners.insert(dest.clone(), id);
                 }
                 if let (Some(dl), Some(id)) = (dest.as_local(), key_result) {
+                    s.empty_containers.remove(&dl);
                     s.ptr_scopes.insert(dl, id);
                 }
+                for (fp, id) in &call_direct_field_scopes {
+                    s.field_ptr_scopes.insert(fp.clone(), *id);
+                }
+                for (fp, id) in &task_field_scopes {
+                    s.field_ptr_scopes.insert(fp.clone(), *id);
+                }
+                if !call_replace_pool_targets.is_empty() {
+                    let live_target = self.live.entry(target);
+                    let mut next_pool_idx = 0u32;
+                    // For a `&mut Struct` callee that replaced an owned Pool field, the callee's
+                    // own Return check already proved its internal `@self.<pool>` sibling fields
+                    // were cleared/rebound; clear those sibling entries before checking external
+                    // caller keys against `check_scope_close`.
+                    for (tplace, pty) in &call_mut_self_pool_targets {
+                        if call_replace_pool_targets.iter().any(|tp| tp == tplace) {
+                            let mut pools = Vec::new();
+                            let mut bindings = Vec::new();
+                            self.collect_struct_pool_fields(
+                                tplace,
+                                *pty,
+                                0,
+                                &mut pools,
+                                &mut bindings,
+                            );
+                            for (kp, _, _) in bindings {
+                                s.field_ptr_scopes.remove(&kp);
+                            }
+                        }
+                    }
+                    for tp in &call_replace_pool_targets {
+                        let owned: Vec<(Place, zil_ir::body::ScopeIdentity)> = s
+                            .scope_owners
+                            .iter()
+                            .filter(|(p, _)| tp.is_prefix_of(p))
+                            .map(|(p, &id)| (p.clone(), id))
+                            .collect();
+                        for (owner_place, old_id) in owned {
+                            self.check_scope_close(&s, old_id, live_target, None)
+                                .map_err(fail)?;
+                            s.live_scopes.remove(&old_id);
+                            let loc = if next_pool_idx == 0 {
+                                at
+                            } else {
+                                OpLocation {
+                                    block: at.block,
+                                    instruction: Some(0x8000_0000u32.saturating_add(next_pool_idx)),
+                                }
+                            };
+                            next_pool_idx = next_pool_idx.saturating_add(1);
+                            let fresh_id = zil_ir::body::ScopeIdentity::Instance(loc);
+                            s.live_scopes.insert(fresh_id, ());
+                            s.scope_owners.insert(owner_place, fresh_id);
+                        }
+                    }
+                }
+                for (tplace, pty) in &call_mut_self_pool_targets {
+                    let mut pools = Vec::new();
+                    let mut bindings = Vec::new();
+                    self.collect_struct_pool_fields(tplace, *pty, 0, &mut pools, &mut bindings);
+                    for (kp, pp, _) in bindings {
+                        if let Some(pid) = self.resolve_scope_owner(&s, &pp) {
+                            s.field_ptr_scopes.insert(kp, pid);
+                        }
+                    }
+                }
+                for &tl in &call_mut_container_clears_empty {
+                    s.empty_containers.remove(&tl);
+                }
                 for &(tl, id) in &call_mut_container_scopes {
+                    s.empty_containers.remove(&tl);
                     s.ptr_scopes.insert(tl, id);
                 }
                 for (ts_l, loans) in &call_abandoned_tasks {
@@ -2675,6 +3582,31 @@ impl<'a> Kernel<'a> {
             .filter(|(l, p)| stale(p) || key_written(l))
             .map(|(l, _)| *l)
             .collect();
+        let cx = self.body.cx(self.tys);
+        let drop_field_scopes: Vec<Place> = state
+            .field_ptr_scopes
+            .iter()
+            .filter(|(p, _)| {
+                if deref_write
+                    && written.root == p.root
+                    && written.relation(p) == PlaceRelation::Disjoint
+                {
+                    return false;
+                }
+                if preserve_vec_scopes
+                    && type_place(p, &cx).ok().is_some_and(|pt| {
+                        matches!(
+                            self.tys.get(pt.ty()),
+                            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                        )
+                    })
+                {
+                    return false;
+                }
+                stale(p)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
         state.variants.retain(|p, _| !drop_variants.contains(p));
         state.tags.retain(|l, _| !drop_tags.contains(l));
         // Any change inside a flagged place changes its initialization,
@@ -2709,6 +3641,21 @@ impl<'a> Kernel<'a> {
                     )
                 })
         });
+        state.empty_containers.retain(|l, _| {
+            if !key_written(l) {
+                return true;
+            }
+            preserve_vec_scopes
+                && self.body.locals.get(l.index()).is_some_and(|d| {
+                    matches!(
+                        self.tys.get(d.ty),
+                        Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                    )
+                })
+        });
+        state
+            .field_ptr_scopes
+            .retain(|p, _| !drop_field_scopes.contains(p));
     }
 
     #[cold]
@@ -2999,6 +3946,122 @@ impl<'a> Kernel<'a> {
         }
     }
 
+    /// Recursively collects owned `Pool` field places and declared `@self.<pool>` sibling
+    /// field bindings `(key_place, pool_place, is_container)` inside single-variant structs.
+    fn collect_struct_pool_fields(
+        &self,
+        base_place: &Place,
+        ty: zil_ir::body::TyId,
+        depth: usize,
+        out_pools: &mut Vec<Place>,
+        out_bindings: &mut Vec<(Place, Place, bool)>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let Some(TyKind::Adt { adt, args }) = self.tys.get(ty) else {
+            return;
+        };
+        let Some(def) = self.tys.get_adt(*adt) else {
+            return;
+        };
+        if def.variants.len() != 1 {
+            return;
+        }
+        let variant = &def.variants[0];
+        for (fi, f) in variant.fields.iter().enumerate() {
+            let fty = self.tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+            let field_place =
+                base_place
+                    .clone()
+                    .project(Projection::Field(zil_ir::body::FieldRef {
+                        adt: *adt,
+                        variant: zil_ir::body::VariantIdx(0),
+                        field: zil_ir::body::FieldIdx(fi as u32),
+                        args: *args,
+                    }));
+            if matches!(
+                self.tys.get(fty),
+                Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Pool { .. }))
+            ) {
+                out_pools.push(field_place);
+            } else if let Some(pool_fi) = f.self_pool_field {
+                let pool_place =
+                    base_place
+                        .clone()
+                        .project(Projection::Field(zil_ir::body::FieldRef {
+                            adt: *adt,
+                            variant: zil_ir::body::VariantIdx(0),
+                            field: pool_fi,
+                            args: *args,
+                        }));
+                let is_container = matches!(
+                    self.tys.get(fty),
+                    Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+                );
+                out_bindings.push((field_place, pool_place, is_container));
+            } else if matches!(self.tys.get(fty), Some(TyKind::Adt { .. })) {
+                self.collect_struct_pool_fields(
+                    &field_place,
+                    fty,
+                    depth + 1,
+                    out_pools,
+                    out_bindings,
+                );
+            }
+        }
+    }
+
+    /// Checks that every `@self.<pool>` sibling field inside `base_place: ty` either
+    /// matches its owning `Pool` field's current `ScopeIdentity` or is an empty container.
+    fn check_struct_self_pool_invariant(
+        &self,
+        state: &State,
+        base_place: &Place,
+        ty: zil_ir::body::TyId,
+    ) -> Result<(), ViolationKind> {
+        let mut pools = Vec::new();
+        let mut bindings = Vec::new();
+        self.collect_struct_pool_fields(base_place, ty, 0, &mut pools, &mut bindings);
+        for (key_place, pool_place, is_container) in bindings {
+            let pool_id = self.resolve_scope_owner(state, &pool_place);
+            let key_scope = self.resolve_ptr_scope(state, &key_place);
+            if let Some(ks) = key_scope {
+                if pool_id != Some(ks) {
+                    return Err(Self::pool_mismatch());
+                }
+            } else if !is_container {
+                return Err(Self::pool_mismatch());
+            }
+        }
+        Ok(())
+    }
+
+    /// If `place` ends in a struct field annotated with `@self.<pool>`, returns
+    /// `(sibling_pool_place, is_container)`.
+    fn resolve_field_self_pool_target(&self, place: &Place) -> Option<(Place, bool)> {
+        let Some(Projection::Field(fr)) = place.projections.last() else {
+            return None;
+        };
+        let fdef = self.tys.get_adt(fr.adt)?.field(fr.variant, fr.field)?;
+        let pool_fi = fdef.self_pool_field?;
+        let fty = self.tys.subst_lookup(fdef.ty, fr.args).unwrap_or(fdef.ty);
+        let is_container = matches!(
+            self.tys.get(fty),
+            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. }))
+        );
+        let mut pool_place = place.clone();
+        if let Some(last) = pool_place.projections.last_mut() {
+            *last = Projection::Field(zil_ir::body::FieldRef {
+                adt: fr.adt,
+                variant: fr.variant,
+                field: pool_fi,
+                args: fr.args,
+            });
+        }
+        Some((pool_place, is_container))
+    }
+
     /// Resolves the scope identity owned by `place` (or its enclosing owner prefix).
     fn resolve_scope_owner(
         &self,
@@ -3007,6 +4070,24 @@ impl<'a> Kernel<'a> {
     ) -> Option<zil_ir::body::ScopeIdentity> {
         if let Some(id) = state.scope_owners.get(place).copied() {
             return Some(id);
+        }
+        if !place.projections.is_empty() && !state.scope_owners.is_empty() {
+            for (k, &id) in state.scope_owners.iter() {
+                if k.root == place.root
+                    && k.projections.len() == place.projections.len()
+                    && k.projections
+                        .iter()
+                        .zip(place.projections.iter())
+                        .all(|(a, b)| match (a, b) {
+                            (Projection::Field(fa), Projection::Field(fb)) => {
+                                fa.adt == fb.adt && fa.variant == fb.variant && fa.field == fb.field
+                            }
+                            _ => a == b,
+                        })
+                {
+                    return Some(id);
+                }
+            }
         }
         for len in (0..place.projections.len()).rev() {
             let prefix = place.prefix(len);
@@ -3065,6 +4146,27 @@ impl<'a> Kernel<'a> {
         state: &State,
         place: &Place,
     ) -> Option<zil_ir::body::ScopeIdentity> {
+        if let Some(id) = state.field_ptr_scopes.get(place).copied() {
+            return Some(id);
+        }
+        if !place.projections.is_empty() && !state.field_ptr_scopes.is_empty() {
+            for (k, &id) in state.field_ptr_scopes.iter() {
+                if k.root == place.root
+                    && k.projections.len() == place.projections.len()
+                    && k.projections
+                        .iter()
+                        .zip(place.projections.iter())
+                        .all(|(a, b)| match (a, b) {
+                            (Projection::Field(fa), Projection::Field(fb)) => {
+                                fa.adt == fb.adt && fa.variant == fb.variant && fa.field == fb.field
+                            }
+                            _ => a == b,
+                        })
+                {
+                    return Some(id);
+                }
+            }
+        }
         if let Some(l) = place.as_local()
             && let Some(id) = state.ptr_scopes.get(&l).copied()
         {
@@ -3080,16 +4182,24 @@ impl<'a> Kernel<'a> {
         }
         if let PlaceRoot::Local(root_l) = place.root
             && let Some(id) = state.ptr_scopes.get(&root_l).copied()
+            && self.resolve_field_self_pool_target(place).is_none()
         {
-            let inherits = match place_ty {
-                Some(ty) if place.first_deref().is_some() => {
-                    self.ty_carries_scope_ptr_deep(ty, false)
+            let has_field_entries = !place.projections.is_empty()
+                && state
+                    .field_ptr_scopes
+                    .iter()
+                    .any(|(k, _)| k.root == PlaceRoot::Local(root_l));
+            if !has_field_entries {
+                let inherits = match place_ty {
+                    Some(ty) if place.first_deref().is_some() => {
+                        self.ty_carries_scope_ptr_deep(ty, false)
+                    }
+                    Some(ty) => self.ty_carries_scope_ptr_deep(ty, true),
+                    None => false,
+                };
+                if inherits {
+                    return Some(id);
                 }
-                Some(ty) => self.ty_carries_scope_ptr_deep(ty, true),
-                None => false,
-            };
-            if inherits {
-                return Some(id);
             }
         }
         if let PlaceRoot::Capture(ci) = place.root
@@ -3238,7 +4348,77 @@ impl<'a> Kernel<'a> {
                 });
             }
         }
+        for (place, &scope_id) in state.field_ptr_scopes.iter() {
+            if scope_id == id
+                && let PlaceRoot::Local(l) = place.root
+                && Some(l) != closing_local
+                && live_after.contains(l.index())
+                && !State::place_variant_inactive(&state.variants, place)
+            {
+                return Err(ViolationKind::EscapingLocalBorrow {
+                    loan: OpLocation {
+                        block: BlockId(0),
+                        instruction: None,
+                    },
+                });
+            }
+        }
         Ok(())
+    }
+
+    fn loan_target_places(&self, state: &State, ref_place: &Place) -> Vec<Place> {
+        let mut out = Vec::new();
+        let carried = self.reach_place(state, ref_place);
+        for lid in carried.iter() {
+            if let Some(loan) = self.loans.get(lid)
+                && !out.contains(&loan.place)
+            {
+                out.push(loan.place.clone());
+            }
+        }
+        out
+    }
+
+    fn deref_loan_target_places(&self, state: &State, place: &Place) -> Vec<Place> {
+        let Some(deref_idx) = place.first_deref() else {
+            return Vec::new();
+        };
+        let base_ref = Place {
+            root: place.root,
+            projections: place.projections[..deref_idx].to_vec(),
+        };
+        self.loan_target_places(state, &base_ref)
+    }
+
+    fn swap_scope_owners(&self, state: &mut State, left: &Place, right: &Place) {
+        let left_entries: Vec<(Vec<Projection>, zil_ir::body::ScopeIdentity)> = state
+            .scope_owners
+            .iter()
+            .filter(|(k, _)| left.is_prefix_of(k))
+            .map(|(k, &id)| (k.projections[left.projections.len()..].to_vec(), id))
+            .collect();
+        let right_entries: Vec<(Vec<Projection>, zil_ir::body::ScopeIdentity)> = state
+            .scope_owners
+            .iter()
+            .filter(|(k, _)| right.is_prefix_of(k))
+            .map(|(k, &id)| (k.projections[right.projections.len()..].to_vec(), id))
+            .collect();
+        if left_entries.is_empty() && right_entries.is_empty() {
+            return;
+        }
+        state
+            .scope_owners
+            .retain(|k, _| !left.is_prefix_of(k) && !right.is_prefix_of(k));
+        for (suffix, id) in left_entries {
+            let mut np = right.clone();
+            np.projections.extend(suffix);
+            state.scope_owners.insert(np, id);
+        }
+        for (suffix, id) in right_entries {
+            let mut np = left.clone();
+            np.projections.extend(suffix);
+            state.scope_owners.insert(np, id);
+        }
     }
 
     /// Checks all `ScopePtr` dereferences inside `place`:

@@ -951,31 +951,44 @@ impl Kernel<'_> {
                 args,
                 ..
             } => {
+                let is_pure_pool_key_ret = self.sigs.functions.get(f.index()).is_some_and(|sig| {
+                    crate::ty_has_pool_key(self.tys, sig.result)
+                        && crate::ty_only_pool_key_addrs(self.tys, sig.result)
+                });
                 let summary = self.sigs.return_summaries.and_then(|ms| ms.get(f.index()));
-                let rf = summary.and_then(|s| {
-                    if s.ret_field_param_masks.is_empty() {
-                        return None;
-                    }
-                    let mut out = Vec::with_capacity(s.ret_field_param_masks.len());
-                    for &fmask in &s.ret_field_param_masks {
-                        let mut fl = self.empty_loans();
-                        for (ai, arg) in args.iter().enumerate() {
-                            if ai >= 64 || (fmask & (1u64 << ai)) != 0 {
-                                match arg {
-                                    zil_ir::body::Operand::Copy(p)
-                                    | zil_ir::body::Operand::Move(p) => {
-                                        fl.union_with(&self.reach(state, p.root));
+                let rf = if is_pure_pool_key_ret {
+                    None
+                } else {
+                    summary.and_then(|s| {
+                        if s.ret_field_param_masks.is_empty() {
+                            return None;
+                        }
+                        let mut out = Vec::with_capacity(s.ret_field_param_masks.len());
+                        for &fmask in &s.ret_field_param_masks {
+                            let mut fl = self.empty_loans();
+                            for (ai, arg) in args.iter().enumerate() {
+                                if ai >= 64 || (fmask & (1u64 << ai)) != 0 {
+                                    match arg {
+                                        zil_ir::body::Operand::Copy(p)
+                                        | zil_ir::body::Operand::Move(p) => {
+                                            fl.union_with(&self.reach(state, p.root));
+                                        }
+                                        zil_ir::body::Operand::Const(_)
+                                        | zil_ir::body::Operand::Pooled(_) => {}
                                     }
-                                    zil_ir::body::Operand::Const(_)
-                                    | zil_ir::body::Operand::Pooled(_) => {}
                                 }
                             }
+                            out.push(fl);
                         }
-                        out.push(fl);
-                    }
-                    Some(out)
-                });
-                let rl = if let Some(sig) = self.sigs.functions.get(f.index())
+                        Some(out)
+                    })
+                };
+                let rl = if is_pure_pool_key_ret {
+                    // Pure `PoolKey` / composite-of-`PoolKey` return values carry generational
+                    // handles whose pool identity and lifetime are enforced by `scope_owners`
+                    // + `ptr_scopes` + `field_ptr_scopes`, not by keeping `&mut Pool` borrowed.
+                    self.empty_loans()
+                } else if let Some(sig) = self.sigs.functions.get(f.index())
                     && sig.region_params > 0
                 {
                     let ret_regions = self.tys.regions_in(sig.result);
@@ -2035,11 +2048,33 @@ impl Kernel<'_> {
 
     // ---- pruning -------------------------------------------------------------
 
+    /// Returns true if `l` is an `&mut` (`Exclusive` `Ref`) parameter of this body,
+    /// whose pointee fields remain observable to the caller on `Return`.
+    fn is_mut_ref_param(&self, l: Local) -> bool {
+        self.body.params().any(|p| p == l)
+            && self.body.locals.get(l.index()).is_some_and(|d| {
+                matches!(
+                    self.tys.get(d.ty),
+                    Some(TyKind::Ref {
+                        mutability: Mutability::Exclusive,
+                        ..
+                    })
+                )
+            })
+    }
+
     /// Drops carried loans of locals that are neither live nor borrowed by a
     /// kept local's loan.
     pub(crate) fn prune(&self, state: &mut State, live: &BitSet) {
         if !state.carries.has_fields() && state.carries.all_non_empty_in(live) {
             state.ptr_scopes.retain(|l, _| live.contains(l.index()));
+            state
+                .empty_containers
+                .retain(|l, _| live.contains(l.index()));
+            state.field_ptr_scopes.retain(|p, _| match p.root {
+                PlaceRoot::Local(l) => live.contains(l.index()) || self.is_mut_ref_param(l),
+                PlaceRoot::Capture(_) => true,
+            });
             Self::prune_dead_loan_idx_fresh(state);
             return;
         }
@@ -2085,6 +2120,13 @@ impl Kernel<'_> {
             state.carries.clear(Local::from_index(l));
         }
         state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
+        state
+            .empty_containers
+            .retain(|l, _| keep.contains(l.index()));
+        state.field_ptr_scopes.retain(|p, _| match p.root {
+            PlaceRoot::Local(l) => keep.contains(l.index()) || self.is_mut_ref_param(l),
+            PlaceRoot::Capture(_) => true,
+        });
         Self::prune_dead_loan_idx_fresh(state);
     }
 

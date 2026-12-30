@@ -250,6 +250,7 @@ pub struct FieldDecl {
     pub default: Option<ast::Expr>,
     pub public: bool,
     pub span: Option<Span>,
+    pub self_pool_field: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -2983,6 +2984,7 @@ pub fn collect_program<'a>(
                     default: None,
                     public: true,
                     span: None,
+                    self_pool_field: None,
                 }],
             },
         ],
@@ -3125,6 +3127,7 @@ pub fn collect_program<'a>(
                 default: None,
                 public: true,
                 span: None,
+                self_pool_field: None,
             }],
         }],
         module: ModIdx(0),

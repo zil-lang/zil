@@ -509,6 +509,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
             fields: vec![FieldDef {
                 name: "pointer".into(),
                 ty: ref_mut_r0_i32,
+                self_pool_field: None,
             }],
         }],
         user_drop: false,
@@ -886,6 +887,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             fields: vec![FieldDef {
                 name: "pointer".into(),
                 ty: mut_ref_a_i32,
+                self_pool_field: None,
             }],
         }],
     });
@@ -904,6 +906,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             fields: vec![FieldDef {
                 name: "leaf".into(),
                 ty: shared_ref_a_i32,
+                self_pool_field: None,
             }],
         }],
     });
@@ -1405,6 +1408,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
                 fields: vec![FieldDef {
                     name: "local".into(),
                     ty: i32_ty,
+                    self_pool_field: None,
                 }],
             }],
         });
@@ -1423,6 +1427,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
                 fields: vec![FieldDef {
                     name: "leaf".into(),
                     ty: ref_a_i32,
+                    self_pool_field: None,
                 }],
             }],
         });

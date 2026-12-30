@@ -3282,6 +3282,7 @@ mod tests {
                 fields: vec![FieldDef {
                     name: "items".to_owned(),
                     ty: ty_i64,
+                    self_pool_field: None,
                 }],
             }],
             user_drop: false,

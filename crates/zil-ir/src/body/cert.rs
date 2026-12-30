@@ -177,6 +177,8 @@ pub struct BlockInvariant {
     pub loan_idx_fresh: Vec<LoanIdxFreshClaim>,
     pub scope_owners: Vec<ScopeOwnerClaim>,
     pub ptr_scopes: Vec<PtrScopeClaim>,
+    pub field_ptr_scopes: Vec<ScopeOwnerClaim>,
+    pub empty_containers: Vec<Local>,
     pub live_scopes: Vec<ScopeIdentity>,
     pub merge_parents: Vec<MergeParentClaim>,
 }

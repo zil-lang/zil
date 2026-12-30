@@ -53,13 +53,17 @@ cargo build --locked --no-default-features -p zil-cli
 | **泛型、Trait、闭包与动态派发** | 类型/常量/域参数泛型，表达式显式类型应用统一 `.<T>`（含 `dyn` 专门化槽 `fn pick.<i32>;`，退场 `::<T>`）；trait/supertrait、关联投影（`T.Item`）、`-> _`/`F.Output`、受限跨包 Implied Bounds；前置 `#Trait` 与一般不透明返回；统一闭包协议 `Fn^`/`Fn~`/`Fn`、闭包借用转发、局部 `var` 形参；三层方法级 `dyn` 兼容、借入 `dyn Trait^`/`dyn Trait~`、一等域动态指针 `dyn Trait@p`、`Box<dyn Trait>`（`box_new.<dyn Trait>`）与可挂起 `dyn` 派发；完整规范见 [`spec/traits.md`](../../spec/traits.md) | **Post-0.10**：`dyn` 常量泛型实参、可挂起裸函数指针 `fn(...)` |
 | **容器与标准库** | `Vec<T>` / `Vec<u8>`（含 `.get()`/`.get_mut()`/`.at()`/`.at_mut()`/`.as_slice()`/`.as_mut_slice()`）、`Pool<T>` / `Key<@p>`、`Cell<T>`、`std.cmp`（`Eq`/`Ord`/`Hash`）、`std.string`、`std.utf8`、`std.int`/`std.float`、`std.iter`（`Map`/`Filter`/`LendingIterator`）、POD/owning `HashMap`/`HashSet`、`std.graph`、`std.io`/`std.buffered_io`/`std.fs`/`std.path`/`std.env`/`std.time`/`std.net` | **Post-0.10**：完整 Unicode 排版/locale、TLS |
 | **并发、异步与 FFI** | 无色无栈异步、`serial @w { ... }` 词法串行执行器、`go`/`go@s`、`select`、`sync { ... }` / `with sync`、`SyncOnly`、协作取消、`for` 自动 `close`、`std.task` 原语、仿射 `Mutex<T>`/`MutexGuard`、硬件原子原语与 C FFI（普通 `extern` 要求 `trust`，完整合同允许 `trust extern`） | — |
-| **编译期计算、扩展与形式化接口** | `#(expr)` / `#{ ... }` 纯编译期求值、常量泛型 `#N: Type`、`#name { ... }` 语法扩展；`[pub] #spec [assume]` / `#proof` 形式化接口锚点（私有 `#proof` 不改运行期 ABI/跨包指纹，`trust` 不自动成公理，缺失/未知/超时/后端不可用严格报未核验） | **0.10 显式未支持**：声明级与语句级 `#if` 选支物化；**Post-0.10**：`#emit`/`#splice`/`#for` 宏展开、`#[cfg]` 条件编译、完整 Lean 证明后端 |
-| **工程工具与原生交付** | `Zil.toml`、`zil check`/`build`/`run`/`test`/`fix`（默认模式不变义，支持 `--from-09` 显式迁移 `::<T>`/`unsafe`/旧写法）、[`zil-lsp`](editors.md)（多文件未保存增量诊断、跳转、悬停、补全、语义引用、安全重命名、验证后快速修复与 `.zilp` 伴随文件编辑，零 `zil-prove` 依赖）、具名 AST 往返打印与独立核验器 `zil-check`、细粒度增量失效与域擦除泛型代码共享、Linux x86_64 与 Windows x64 原生 O0/O2 代码生成；Linux x86_64 宿主上的实验性 `wasm32-unknown-unknown` 双后端（Clang / LLVM API × O0/O2，零导入无宿主子集，`scalar-v1` / `bytes-v1`） | **Post-0.10**：独立代码格式化器、集中式包注册表、WASI、macOS / ARM64 发布 |
+| **编译期计算、扩展与形式化验证** | `#(expr)` / `#{ ... }` 纯编译期求值、常量泛型 `#N: Type`、`#name { ... }` 语法扩展；`[pub] #spec [assume]` / `#proof` / `#model` / `#law` 一等形式化规范与可选程序证明（`zil prove`：运行期/有界检查、Z3/cvc5 SMT + 严格 Alethe 证明复检与 Lean 4 核验后端；`trust` 不自动成公理，缺失/未知/超时/后端不可用严格报未核验；与编译器常驻的 Layer-1 独立内存安全核验 `zil-check` 以及针对一等域核心模型的 [`validation/lean/`](../../validation/lean) 机械化证明分层区分，不声称整个编译器已获形式证明） | **0.10 显式未支持**：声明级与语句级 `#if` 选支物化；**Post-0.10**：`#emit`/`#splice`/`#for` 宏展开、`#[cfg]` 条件编译 |
+| **工程工具与原生交付** | `Zil.toml`、`zil check`/`build`/`run`/`test`/`prove`/`fix`/`lock`（`fix` 默认模式不变义，支持 `--from-09` 显式迁移 `::<T>`/`unsafe`/旧写法）、[`zil-lsp`](editors.md)（多文件未保存增量诊断、跳转、悬停、补全、语义引用、安全重命名、验证后快速修复与 `.zilp` 伴随文件编辑，零 `zil-prove` 依赖）、具名 AST 往返打印与独立安全核验器 `zil-check`、细粒度增量失效与域擦除泛型代码共享；Linux x86_64 与 Windows x64 原生 O0/O2 双后端；**`main` 分支新增实验性目标**：Linux x86_64 宿主上的 `wasm32-unknown-unknown` 双后端（Clang / LLVM API × O0/O2，零导入无宿主子集，`scalar-v1` / `bytes-v1`，尚未包含于已发布的 `v0.10.0` 二进制归档中） | **Post-0.10**：独立代码格式化器、集中式包注册表、WASI、Wasm32 Tier 2 评定、macOS / ARM64 发布 |
 
 ---
 
-## 三、真实可运行示例与产品门说明
+## 三、真实可运行示例、版本切面与产品门说明
 
 - **8 类完整多模块日常应用**（[`examples/everyday-apps/`](../../examples/everyday-apps)）：文本统计与文件搜索、CSV 处理、JSON 解析与序列化、CLI Todo、HTTP/1.1 服务与客户端、文件批处理、图依赖分析、异步任务调度器。
 - **独立安全核验与失败分类**：CLI 严格区分 `Success`、`SafeReject`（安全拒绝，不得生成产物）、`Unsupported`（未实现能力显式拒绝）、`ResourceLimit`（超配额）与 `InfraError`。
-- **产品验收声明**：`v0.10.0` 已通过 Linux x86_64 与 Windows x64 双平台全量验证、Alpha Acceptance（Fixed Projects 21/21、Roam 42+24、8 类日常应用与 12 项基础能力双后端对照）及隔离洁净环境安装核验；[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。
+- **三类验证分层**：
+  1. **常驻编译期安全核验（Layer-1 `zil-check`）**：每次 `check`/`build`/`run`/`test` 无条件运行，独立复核所有权、借用、域、`Pool<T>` 键来源、清理顺序与并发安全。
+  2. **可选程序级形式化证明（Layer-2 `zil prove`）**：对标注 `#spec`/`#proof`/`#model`/`#law` 的函数按需运行 SMT（Z3/cvc5 + Alethe）或 Lean 4 核验，与普通 CLI/LSP 路径隔离。
+  3. **核心语义模型机械化证明（[`validation/lean/`](../../validation/lean)）**：针对一等域核心内存安全模型的 Lean 4.37.1 机械化证明（零 `sorry`），不代表整个编译器实现已被形式化证明。
+- **`main` 与已发布 `v0.10.0` 归档的区分**：已发布的 `v0.10.0` 双平台归档（`fd29a73`）通过了 Linux x86_64 与 Windows x64 全量验证与 Alpha Acceptance（Fixed Projects 21/21、Roam 42+24、8 类日常应用）；当前 `main` 在其之上已合入 `zil prove` v3、数值正确性加固、`zil-lsp`、实验性 `wasm32-unknown-unknown` 与本轮一致性/复合池键加固。[`validation/product-gates.json`](../../validation/product-gates.json) 规定的正式稳定版产品门持续独立跟踪，正式稳定版将升至 `1.0.0`。

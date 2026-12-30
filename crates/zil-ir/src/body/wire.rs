@@ -34,7 +34,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 9;
+pub const WIRE_VERSION: u32 = 10;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -748,6 +748,7 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
         w.vec(&v.fields, |w, f| {
             w.str(&f.name);
             w.u32(f.ty.0);
+            w.opt(f.self_pool_field.as_ref(), |w, fi| w.u32(fi.0));
         });
     });
     w.bool(d.user_drop);
@@ -772,6 +773,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
             Ok(FieldDef {
                 name: r.string()?,
                 ty: TyId(r.u32()?),
+                self_pool_field: r.opt(|r| Ok(FieldIdx(r.u32()?)))?,
             })
         })?;
         Ok(VariantDef { name, fields })
@@ -2175,6 +2177,11 @@ fn encode_fn_cert(w: &mut Writer, c: &FunctionCertificate) {
             w.u32(p.holder.0);
             encode_scope_identity(w, &p.identity);
         });
+        w.vec(&inv.field_ptr_scopes, |w, o| {
+            encode_place(w, &o.place);
+            encode_scope_identity(w, &o.identity);
+        });
+        w.vec(&inv.empty_containers, |w, l| w.u32(l.0));
         w.vec(&inv.live_scopes, encode_scope_identity);
         w.vec(&inv.merge_parents, |w, m| {
             encode_scope_identity(w, &m.lane);
@@ -2295,6 +2302,13 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
                 identity: decode_scope_identity(r)?,
             })
         })?;
+        let field_ptr_scopes = r.vec(|r| {
+            Ok(ScopeOwnerClaim {
+                place: decode_place(r)?,
+                identity: decode_scope_identity(r)?,
+            })
+        })?;
+        let empty_containers = r.vec(|r| Ok(Local(r.u32()?)))?;
         let live_scopes = r.vec(decode_scope_identity)?;
         let merge_parents = r.vec(|r| {
             Ok(MergeParentClaim {
@@ -2314,6 +2328,8 @@ fn decode_fn_cert(r: &mut Reader<'_>) -> Result<FunctionCertificate, WireError> 
             loan_idx_fresh,
             scope_owners,
             ptr_scopes,
+            field_ptr_scopes,
+            empty_containers,
             live_scopes,
             merge_parents,
         })

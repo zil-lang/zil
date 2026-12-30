@@ -944,6 +944,17 @@ pub struct ForeignDecl {
     pub thread_async_driver_transfer: bool,
 }
 
+/// One structural projection step from a return value or composite to a nested `PoolKey` leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PoolLeafStep {
+    /// Declared field `(variant_idx, field_idx)` of an ADT (for records `variant_idx == 0`).
+    AdtField(u32, u32),
+    /// Structural tuple slot.
+    TupleField(u32),
+    /// ErrorUnion success (`true`) or error (`false`) payload.
+    ErrorArm(bool),
+}
+
 /// Per-function sound over-approximation of parameter and closure-capture flows
 /// into the return value, independently derived from the module's bodies by
 /// both solver and checker.
@@ -959,6 +970,14 @@ pub struct ReturnSummary {
     pub capture_mask: u64,
     /// Pairs of (pool, key) captures whose instance equality is required at construction.
     pub pool_capture_pairs: Vec<(u32, u32)>,
+    /// Per-leaf-path pool origin mapping for return values containing `PoolKey`:
+    /// each entry `(path, source_idx)` records that the `PoolKey` leaf at `path`
+    /// derives uniquely from parameter `source_idx` (for normal functions) or
+    /// capture `source_idx` (for closures). Empty `path` denotes a bare `PoolKey`.
+    pub pool_ret_origins: Vec<(Vec<PoolLeafStep>, u32)>,
+    /// Parameter indices (`0..64`) taking `&mut Pool<T>` whose underlying pool
+    /// owner may be replaced or swapped by this function (invalidating old keys).
+    pub pool_replace_params: u64,
     /// When the return value is a closure whose capture fields have known
     /// parameter origins, per-field parameter masks (`field_idx -> param_mask`).
     pub ret_field_param_masks: Vec<u64>,

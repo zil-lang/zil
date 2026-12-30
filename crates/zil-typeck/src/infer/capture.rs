@@ -52,12 +52,13 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
             TyData::Closure { kind, .. } | TyData::ImplCallable { kind, .. } => {
                 kind != ClosureKind::Fn
             }
+            TyData::Ref { mutable: true, .. } => true,
             TyData::Unit
             | TyData::Bool
             | TyData::Never
             | TyData::Int(_)
             | TyData::Float(_)
-            | TyData::Ref { .. }
+            | TyData::Ref { mutable: false, .. }
             | TyData::RawPtr { .. }
             | TyData::ScopePtr { .. }
             | TyData::FnPtr { .. }
@@ -1111,6 +1112,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
     pub(super) fn root_place_name(expr: &ast::Expr) -> Option<(&str, bool)> {
         match &expr.kind {
             ast::ExprKind::Name(n) => Some((n.as_str(), false)),
+            ast::ExprKind::ReceiverMember(_) => Some(("self", true)),
             ast::ExprKind::Group(inner) | ast::ExprKind::Ascribed { value: inner, .. } => {
                 root_place_name(inner)
             }
@@ -1120,7 +1122,6 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                 root_place_name(object).map(|(n, _)| (n, true))
             }
             ast::ExprKind::Literal(_)
-            | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Tuple(_)
             | ast::ExprKind::Array(_)
             | ast::ExprKind::ArrayRepeat { .. }
@@ -1164,33 +1165,116 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
         }
     }
 
+    pub(super) fn root_place_first_field(expr: &ast::Expr) -> Option<(&str, String)> {
+        let mut cur = expr;
+        let mut first_field: Option<String> = None;
+        loop {
+            match &cur.kind {
+                ast::ExprKind::Name(n) => return first_field.map(|f| (n.as_str(), f)),
+                ast::ExprKind::ReceiverMember(f) => return Some(("self", f.clone())),
+                ast::ExprKind::Group(inner) | ast::ExprKind::Ascribed { value: inner, .. } => {
+                    cur = inner;
+                }
+                ast::ExprKind::Member { object, member } => {
+                    first_field = Some(match member {
+                        ast::MemberName::Name(f) | ast::MemberName::Constrained { name: f, .. } => {
+                            f.clone()
+                        }
+                        ast::MemberName::TupleIndex(i) => i.to_string(),
+                    });
+                    cur = object;
+                }
+                ast::ExprKind::Index { object, .. } | ast::ExprKind::Slice { object, .. } => {
+                    first_field = None;
+                    cur = object;
+                }
+                ast::ExprKind::Literal(_)
+                | ast::ExprKind::Tuple(_)
+                | ast::ExprKind::Array(_)
+                | ast::ExprKind::Not { .. }
+                | ast::ExprKind::Neg { .. }
+                | ast::ExprKind::Borrow { .. }
+                | ast::ExprKind::Deref { .. }
+                | ast::ExprKind::Place { .. }
+                | ast::ExprKind::AddrOf { .. }
+                | ast::ExprKind::Propagate { .. }
+                | ast::ExprKind::OptionalChain { .. }
+                | ast::ExprKind::Coalesce { .. }
+                | ast::ExprKind::Xor { .. }
+                | ast::ExprKind::Binary { .. }
+                | ast::ExprKind::Pipeline { .. }
+                | ast::ExprKind::Match { .. }
+                | ast::ExprKind::TypeApply { .. }
+                | ast::ExprKind::NumericCast { .. }
+                | ast::ExprKind::Call { .. }
+                | ast::ExprKind::ArrayRepeat { .. }
+                | ast::ExprKind::Record { .. }
+                | ast::ExprKind::Closure { .. }
+                | ast::ExprKind::If { .. }
+                | ast::ExprKind::While { .. }
+                | ast::ExprKind::For { .. }
+                | ast::ExprKind::Loop { .. }
+                | ast::ExprKind::Unsafe(_)
+                | ast::ExprKind::Merge { .. }
+                | ast::ExprKind::Go { .. }
+                | ast::ExprKind::Select { .. }
+                | ast::ExprKind::SyncBlock { .. }
+                | ast::ExprKind::SerialBlock { .. }
+                | ast::ExprKind::Block { .. }
+                | ast::ExprKind::Return(_)
+                | ast::ExprKind::Break { .. }
+                | ast::ExprKind::Continue(_)
+                | ast::ExprKind::MetaEval(_)
+                | ast::ExprKind::MetaSplice(_)
+                | ast::ExprKind::Quote { .. }
+                | ast::ExprKind::MetaBlock { .. }
+                | ast::ExprKind::SyntaxExt { .. } => return None,
+            }
+        }
+    }
+
     pub(super) fn scan_place(
         expr: &ast::Expr,
         force_move: bool,
         bound: &mut Vec<Vec<String>>,
         out: &mut ClosureUsage,
     ) {
+        scan_place_inner(expr, false, force_move, bound, out);
+    }
+
+    pub(super) fn scan_place_inner(
+        expr: &ast::Expr,
+        from_member: bool,
+        force_move: bool,
+        bound: &mut Vec<Vec<String>>,
+        out: &mut ClosureUsage,
+    ) {
         match &expr.kind {
             ast::ExprKind::Name(n) => {
-                if force_move && !is_bound(bound, n) {
-                    out.moved.insert(n.clone());
-                    out.given.insert(n.clone());
+                if !is_bound(bound, n) {
+                    if !from_member {
+                        out.whole_used.insert(n.clone());
+                    }
+                    if force_move {
+                        out.moved.insert(n.clone());
+                        out.given.insert(n.clone());
+                    }
                 }
             }
             ast::ExprKind::Group(inner) | ast::ExprKind::Ascribed { value: inner, .. } => {
-                scan_place(inner, force_move, bound, out);
+                scan_place_inner(inner, from_member, force_move, bound, out);
             }
             ast::ExprKind::Member { object, .. } => {
-                scan_place(object, force_move, bound, out);
+                scan_place_inner(object, true, force_move, bound, out);
             }
             ast::ExprKind::Index { object, index } => {
-                scan_place(object, force_move, bound, out);
+                scan_place_inner(object, false, force_move, bound, out);
                 scan_expr(index, true, force_move, bound, out);
             }
             ast::ExprKind::Slice {
                 object, start, end, ..
             } => {
-                scan_place(object, force_move, bound, out);
+                scan_place_inner(object, false, force_move, bound, out);
                 if let Some(s) = start {
                     scan_expr(s, true, force_move, bound, out);
                 }
@@ -1436,6 +1520,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
         match &expr.kind {
             ast::ExprKind::Name(n) => {
                 if !is_bound(bound, n) {
+                    out.whole_used.insert(n.clone());
                     if in_value_pos || force_move {
                         out.moved.insert(n.clone());
                     }
@@ -1459,6 +1544,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                     && !is_bound(bound, n)
                 {
                     out.mutated.insert(n.to_string());
+                    if let Some((_, f)) = root_place_first_field(operand) {
+                        out.mutated_fields.insert((n.to_string(), f));
+                    }
                 }
                 scan_place(operand, force_move, bound, out);
             }
@@ -1471,6 +1559,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                     && !is_bound(bound, n)
                 {
                     out.mutated.insert(n.to_string());
+                    if let Some((_, f)) = root_place_first_field(operand) {
+                        out.mutated_fields.insert((n.to_string(), f));
+                    }
                 }
                 scan_place(operand, force_move, bound, out);
             }
@@ -1613,7 +1704,7 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                     }
                 }
                 let _ = member;
-                scan_place(object, force_move, bound, out);
+                scan_place_inner(object, true, force_move, bound, out);
             }
             ast::ExprKind::Index { object, index } => {
                 scan_place(object, force_move, bound, out);
@@ -1811,6 +1902,9 @@ pub(super) fn scan_closure_usage(params: &[ast::ClosureParam], body: &ast::Expr)
                         out.moved.insert(n.to_string());
                     } else {
                         out.mutated.insert(n.to_string());
+                        if let Some((_, f)) = root_place_first_field(target) {
+                            out.mutated_fields.insert((n.to_string(), f));
+                        }
                     }
                 }
                 scan_place(target, force_move, bound, out);

@@ -11,6 +11,7 @@ pub const TYPE_ARGUMENT: &str = "E-TYPE-ARGUMENT";
 pub const GENERIC_BOUND: &str = "E-GENERIC-ARGUMENT";
 pub const CALL_ARITY: &str = "E-CALL-ARITY";
 pub const PIPE_NOT_UNARY: &str = "E-PIPE-NOT-UNARY";
+pub const SPREAD_NOT_TUPLE: &str = "E-SPREAD-NOT-TUPLE";
 pub const LITERAL_RANGE: &str = "E-LITERAL-RANGE";
 pub const FLOAT_LITERAL: &str = "E-FLOAT-LITERAL";
 pub const NUMERIC_CONVERSION: &str = "E-NUMERIC-CONVERSION";

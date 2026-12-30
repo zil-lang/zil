@@ -3,12 +3,12 @@
   "manifest": "spec/authority-manifest.json",
   "algorithm": "sha256 of sorted path + NUL + sha256 + LF entries",
   "tier_hashes": {
-    "language_spec": "63505a320a72dcd906cc350fe1dd23a201ab00067972057bd9f71a0368f1c922",
+    "language_spec": "b59623d4447f7b6eb2aa107b7fa9ed50d5ec97ec999ca4d0b0d5f721bea3d7c6",
     "compiler_contracts": "832125c3e0d80c514ba98e1c701c0e0752d2d8eea25ec565165e9639aa8439ed",
     "validation_contracts": "854f3e77804d0dc997ab166dc6e904d55e9ba1a79320a93267c3492955e713d2"
   },
   "files": {
-    "_zil_design.md": "8c96dd27958c2be1a9428a182ac5977273fd4c0ccafc682156186d4dbb4a150e",
+    "_zil_design.md": "c21b7456c24740d6559c7496e084d469295b1c3e6644016c52886be58bc2d92b",
     "docs/architecture/compiler.md": "d8577b571bcbd0cc6b1dc34459e379d59187f90614e0929286b3c1cbad5b70c6",
     "policy/dependencies.json": "19698b8d0425a8f38858d4ed4baf8646df2fe89b80bc0f7844c16a37365aaa62",
     "spec/README.md": "695426d079d757c2fca86ca9290a78ecee5f3a189a87e29b56894fc0d1ec9b55",
@@ -25,5 +25,5 @@
     "spec/traits.md": "6f7f90b13995f6934bc7ba3bf14e29aed095a23050c36f48caaf2e0c747d8a17",
     "validation/product-gates.json": "e9829d6efca138bfdb17152b252047929b72c64fa2e26186217dea1f00d33311"
   },
-  "normative_hash": "8621bb933c8a04822c6d02aa65a9aecf8f76aa55ba62e6c2b9a15642cae44a89"
+  "normative_hash": "2000bbe78ea0a0ff17dfcb22d650aa4c97aecdbc3a37402c8a00f446202b8d5f"
 }

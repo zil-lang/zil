@@ -4,18 +4,24 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - 'README.md'
       - 'AGENTS.md'
       - 'docs/**'
+      - '!docs/guide/quickstart.md'
+      - '!docs/guide/cheatsheet.md'
       - '!docs/guide/language-tour.md'
+      - '!docs/guide/scope-ownership-guide.md'
+      - '!docs/guide/async-guide.md'
       - 'validation/README.md'
   pull_request:
     branches: [main]
     paths-ignore:
-      - 'README.md'
       - 'AGENTS.md'
       - 'docs/**'
+      - '!docs/guide/quickstart.md'
+      - '!docs/guide/cheatsheet.md'
       - '!docs/guide/language-tour.md'
+      - '!docs/guide/scope-ownership-guide.md'
+      - '!docs/guide/async-guide.md'
       - 'validation/README.md'
 permissions:
   contents: read
@@ -260,7 +266,7 @@ jobs:
             --repo . \
             --lsp-bin "$CARGO_TARGET_DIR/debug/zil-lsp" \
             --out "$RUNNER_TEMP/receipts/lsp-product-gate.json" 2>&1 | tee "$RUNNER_TEMP/receipts/lsp-product-gate.log"
-      - name: Language tour runnable examples
+      - name: Documentation runnable examples
         id: doc_examples
         if: ${{ !cancelled() }}
         shell: bash
@@ -294,6 +300,7 @@ jobs:
           OUTCOME_WORKSPACE: ${{ steps.workspace_tests.outcome }}
           OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
           OUTCOME_LSP: ${{ steps.lsp.outcome }}
+          OUTCOME_DOC_EXAMPLES: ${{ steps.doc_examples.outcome }}
           OUTCOME_TEXT: ${{ steps.text.outcome }}
           OUTCOME_CI_TEST: ${{ steps.ci_test.outcome }}
         run: |

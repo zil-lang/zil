@@ -20,7 +20,7 @@
 
 普通已核Package达到4096字节时，后端使用私有完整值快照及既有`.lc1`生成函数约定：大参数先复制到callee自己的局部载体，大结果写入caller的独立结果槽。构造与字段读写直接消费目标布局内存，所有快照槽在入口分配；整值移动和字段take/refill仍按已核IR更新原有清理责任，字节复制不授予语言Copy。拥有快照不参加Copy槽复用。具名Closure环境、特殊helper及外部ABI仍须各自完整适配；此路径不授予新的语言组合资格，也不提高默认限额。
 
-普通具体Closure的已核按值参数或结果若达到该阈值且物理布局完整，调用复用同一快照约定：真实环境参数在前，其后为大结果的隐藏out指针，再按源参数位置映射实参；callee仍先将大参数复制到自己的局部载体。Fn、FnMut、FnOnce保留原环境访问、消费与清理规则，小签名保留原调用约定。此路径不扩展环境布局、捕获权限或opaque工厂、泛型helper的签名准入；登记、外部回调、线程和同步单元的特殊桥接继续按各自完整ABI边界检查。
+普通具体Closure的已核按值参数或结果若达到该阈值且物理布局完整，调用复用同一快照约定：真实环境参数在前，其后为大结果的隐藏out指针，再按源参数位置映射实参；callee仍先将大参数复制到自己的局部载体。`Fn^`、`Fn~`、`Fn`保留原环境访问、消费与清理规则，小签名保留原调用约定。此路径不扩展环境布局、捕获权限或opaque工厂、泛型helper的签名准入；登记、外部回调、线程和同步单元的特殊桥接继续按各自完整ABI边界检查。
 
 LLVM verifier只负责LLVM约束，不能替代每次请求的独立ZIL Verify。语言安全、预算、溢出、清理顺序及ABI规则未改，不新增默认noalias或dereferenceable。目标和布局必须明确，不使用宿主布局冒充交叉目标。
 
@@ -111,15 +111,15 @@ python3 tools/research/native-api-validation/validate.py --repo . --cli target/r
   --clang "$ZIL_CLANG" --out out/api-consumer-new --source-commit <交付提交>
 ```
 
-lint 与格式范围：新管线 crate（`zil-semantics`、`zil-solve`、`zil-check`、`zil-typeck`、`zil-interp`、`zil-safety-cases` 及 `zil-ir::body`）执行工作区 lint 与 `cargo fmt` 全量检查。待删除的冻结 crate（`zil-types`、`zil-expand`、`zil-analyze`、`zil-verify`、`zil-ct`）和待移植的 `zil-driver`、`zil-backend-llvm` 在各自 `Cargo.toml` 中显式放行 Rust 1.100 新增 lint，只保留 `unsafe_code = "forbid"`；这些 crate 的格式不做整体重排，`fmt --check` 只对新管线 crate 执行：`cargo fmt -p zil-semantics -p zil-solve -p zil-check -p zil-typeck -p zil-interp -p zil-safety-cases -- --check` 加 `rustfmt --edition 2024 --check crates/zil-ir/src/body/*.rs`。移植完成后恢复 `[lints] workspace = true`。
+lint 与格式范围：工作区全部活跃 crate 均已统一启用 `[lints] workspace = true`（含 `unsafe_code = "forbid"`，仅经登记的底层 FFI 边界除外），并全量执行 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 与 `cargo fmt --all -- --check`。
 
 `--out`必须不存在；无Git源码快照用交付清单提供的提交身份，该身份不冒充现场Git查询。消费者探针包装的是API生成的对象，不把旁置`.ll`重新用Clang编译。
 
 `tools/research/compiler-differential/differential.py` 对登记的编译入口做 O0/O2、单/多 CGU 原生差分；`no-parser.c` 是旧文本解析路径的失败正控制。测完整构建时冻结二进制和工作负载，分别保留首次失败和修正后结果。
 
-## WebAssembly 目标（实验性 `wasm32-unknown-unknown`）
+## WebAssembly 目标（实验性 `wasm32-unknown-unknown`，仅 `main`）
 
-Linux x86_64 宿主支持将受限无宿主子集编译为零导入、可直接被 JS/Wasm 运行时加载的 `wasm32-unknown-unknown` 模块，覆盖 `--backend clang` 与 `--backend llvm-api` 双后端及 `O0`/`O2`：
+Linux x86_64 宿主上的当前 `main` 分支支持将受限无宿主子集编译为零导入、可直接被 JS/Wasm 运行时加载的 `wasm32-unknown-unknown` 模块（尚未包含于已发布的 `v0.10.0` 二进制安装包），覆盖 `--backend clang` 与 `--backend llvm-api` 双后端及 `O0`/`O2`：
 
 ```sh
 ./target/release/zil build validate.zil \
@@ -130,7 +130,7 @@ Linux x86_64 宿主支持将受限无宿主子集编译为零导入、可直接�
 - **入口与 ABI**：仅接受根模块顶层、非泛型、同步的 `pub fn`。省略 `--entry` 时仅接受 `pub fn main() -> i32`。首版固定两套导出合同：
   - `scalar-v1`（0..=4 个 `i32` 参数返回 `i32`）：导出 `memory`、`zil_entry`。
   - `bytes-v1`（单个 `[u8]^` 参数返回 `bool`）：导出 `memory`、`zil_entry(i32) -> i32`、`zil_input_ptr() -> i32`、`zil_input_cap() -> i32`；提供 65,536 字节、16 字节对齐的独占输入窗口，非法长度返回 `-1`，合法结果返回 `0`/`1`。
-- **特性与链接**：固定 `cpu=mvp`、`+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory`、`RelocationModel::Static`；固定 128 KiB 栈前置线性内存、禁止动态增长、零宿主导入。发布前始终经锁定的 `wasmparser` 独立核验（含参考构建 `--no-default-features`），核验通过后在取消复查后以单点原子重命名发布 `.wasm`，失败或取消保留原有文件。
+- **特性与链接**：固定 `cpu=mvp`、`+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory`、`RelocationModel::Static`；默认 128 KiB 栈大小（`-z stack-size=131072`）的栈前置线性内存、禁止动态增长（无 `memory.grow`，实测 `scalar-v1` 为 128 KiB / 2 页、`bytes-v1` 为 192 KiB / 3 页）、零宿主导入。发布前始终经锁定的 `wasmparser` 独立核验（含参考构建 `--no-default-features`），核验通过后在取消复查后以单点原子重命名发布 `.wasm`，失败或取消保留原有文件。
 - **能力边界**：`wasm32-unknown-unknown` 仅允许标量、直接调用、分支、循环与只读字节窗口所需子集；堆、递归、动态栈分配、未知动态派发、线程、异步、FFI、WASI 及跨目标 `run`/`test`/`prove` 均显式返回 `Unsupported`。未选中函数仍须通过 Layer-1 安全核验。
 - **工具链**：`tools/llvm/install.py` 在 Linux x86_64 默认将 `X86` 与 `WebAssembly` 组件联编入 `libLLVM-23.so` 并安装 `wasm-ld`（可通过 `--wasm-ld` 或 `ZIL_WASM_LD` 覆盖）。仅含 X86 的旧版 `libLLVM-23.so` 可正常装载并编译原生程序，显式请求 Wasm32 LLVM API 时返回 `Unsupported`，不静默回退。
 
@@ -141,7 +141,7 @@ Linux x86_64 宿主支持将受限无宿主子集编译为零导入、可直接�
 - 取消是阶段间协作检查，不能立即打断LLVM pass或链接器。失败不会返回旧成功产物作为本次结果；崩溃时暂存目录可能残留。
 - LLVM前后结构核验、对象生成和链接均可失败，任何失败都停止发布。
 - 显式可信本地对象缓存；稳定符号/匿名项身份、按项查询、ThinLTO仍属于后续专项。
-- 新性能结果仅适用于冻结场景、工具链和资源；没有完成产品级性能门、非作者独立审核或远端CI。
+- 基准性能数据仅适用于对应冻结场景、工具链与硬件环境；功能与安全门禁已在远端 CI 常态运行，但产品级跨平台性能门禁仍按独立基线持续跟踪，不推出跨场景普遍性能结论。
 
 ## 有界编译工作配置
 

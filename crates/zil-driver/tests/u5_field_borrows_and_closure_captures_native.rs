@@ -465,10 +465,12 @@ fn build_raw_pair_field_overwrite_module(mutate_y: bool) -> Module {
                 FieldDef {
                     name: "a".into(),
                     ty: ref_i64,
+                    self_pool_field: None,
                 },
                 FieldDef {
                     name: "b".into(),
                     ty: ref_i64,
+                    self_pool_field: None,
                 },
             ],
         }],
@@ -1049,6 +1051,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
             fields: vec![FieldDef {
                 name: "v".into(),
                 ty: vec_i64,
+                self_pool_field: None,
             }],
         }],
     });
@@ -1071,6 +1074,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
             fields: vec![FieldDef {
                 name: "item".into(),
                 ty: tok_ty,
+                self_pool_field: None,
             }],
         }],
     });

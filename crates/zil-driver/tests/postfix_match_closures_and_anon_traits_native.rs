@@ -1015,13 +1015,20 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
         );
     }
 
-    // Tuple spread cases (`PP07`/`PP08`) are explicitly tracked as `Unsupported` ("spread arguments")
-    // until spread arguments are scheduled, accounting for all 14/14 cases in `conformance/pipe.json`.
-    for file in ["PP07.zil", "PP08.zil"] {
-        let src_path = pipe_dir.join(file);
+    // Tuple spread (`PP07`) now executes end-to-end returning 5, while array spread (`PP08`)
+    // safely rejects with `E-SPREAD-NOT-TUPLE` (`conformance/pipe.json`).
+    {
+        let pp07 = pipe_dir.join("PP07.zil");
+        let case_dir = dir.join("PP07");
+        std::fs::create_dir_all(&case_dir).expect("create PP07 dir");
+        let exit = build_and_run_dual(&case_dir, &pp07);
+        assert_eq!(exit, 5, "conformance pipe case PP07.zil");
+    }
+    {
+        let pp08 = pipe_dir.join("PP08.zil");
         let mut session = CompilationSession::new();
         let report = session.compile_path(
-            &src_path,
+            &pp08,
             &CompileOptions {
                 stop_after: Stage::Verify,
                 ..CompileOptions::default()
@@ -1029,9 +1036,17 @@ fn conformance_pipe_corpus_executes_and_rejects_per_spec() {
         );
         assert_eq!(
             report.status,
-            ResultCategory::Unsupported,
-            "expected {file} to report Unsupported (spread arguments), got {:?}: {:?}",
+            ResultCategory::SafeReject,
+            "expected PP08.zil to SafeReject (non-tuple spread), got {:?}: {:?}",
             report.status,
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E-SPREAD-NOT-TUPLE"),
+            "expected PP08.zil diagnostic E-SPREAD-NOT-TUPLE, got {:?}",
             report.diagnostics
         );
     }

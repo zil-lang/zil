@@ -99,7 +99,7 @@ test('two closed entries share an unsaved local despite different import order',
 test('a failed navigation refresh preserves diagnostics through recovery', {
   skip: process.platform !== 'linux' || process.getuid() === 0
 }, async () => {
-  await withServer(exe, {...files, [main]: files[main].replace('i32', 'bool')}, async s => {
+  await withServer(exe, {...files, [main]: files[main].replace('model.read()', 'let _bad: bool = model.read(); 0')}, async s => {
     s.open(model, lines.join('\r\n'), 7)
     await verify(s, 1, main, 'SafeReject')
     const visible = s.published.findLast(p => p.file === main)

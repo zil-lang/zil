@@ -72,7 +72,7 @@ for (const [name, decl, use, prefix, label, kind, type, hidden, overlay, marker]
     const files = {[main]: original}
     if (overlay) files[model] = 'pub fn obsolete() -> i32 { 0 }'
     await withServer(exe, files, async s => {
-      const line = 'fn main() -> ' + type + ' { /*雪😀*/ ' + use + ' }'
+      const line = 'fn probe() -> ' + type + ' { /*雪😀*/ ' + use + ' }'
       const source = decl + '\r\n' + line.replace('|', '')
       const position = point(decl.split('\r\n').length, line.indexOf('|'))
       if (overlay) s.open(model, overlay)

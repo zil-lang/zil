@@ -84,6 +84,8 @@ fn guarded(arr: [i32; 4]~, i: usize, j: usize, flag: bool) -> i32 {
                 }],
                 scope_owners: Vec::new(),
                 ptr_scopes: Vec::new(),
+                field_ptr_scopes: Vec::new(),
+                empty_containers: Vec::new(),
                 live_scopes: Vec::new(),
                 merge_parents: Vec::new(),
                 lin_facts: Vec::new(),
@@ -667,6 +669,8 @@ fn bad_after_join(flag: bool) -> i32 {
                     holder: Local(1),
                     identity: forged_scope,
                 }],
+                field_ptr_scopes: Vec::new(),
+                empty_containers: Vec::new(),
                 live_scopes: vec![forged_scope],
                 merge_parents: Vec::new(),
                 lin_facts: Vec::new(),
@@ -715,6 +719,7 @@ fn forged_linear_drop_is_rejected_by_checker() {
             fields: vec![FieldDef {
                 name: "id".into(),
                 ty: i32_ty,
+                self_pool_field: None,
             }],
         }],
     });
@@ -875,6 +880,7 @@ fn forged_linear_abandon_on_normal_return_is_rejected_by_checker() {
             fields: vec![FieldDef {
                 name: "id".into(),
                 ty: i32_ty,
+                self_pool_field: None,
             }],
         }],
     });
@@ -1934,4 +1940,286 @@ fn main() -> i32 {
         format!("{err_wire:?}").contains("Rvalue::Reserve"),
         "unexpected wire error: {err_wire:?}"
     );
+}
+
+#[test]
+fn forged_composite_pool_key_field_ptr_scope_rejected_raw_and_wire() {
+    // Start from a valid, independently verified positive control program so every
+    // `init`/`variants`/`loans`/`scope_owners` fact in the baseline certificate is
+    // genuine. Then surgically mutate `p.ka` -> `p.kb` in the IR and forge
+    // `field_ptr_scopes` on the join block to claim `p.kb` belongs to `pa`.
+    // Independent `zil-check` must reject specifically on invariant/scope soundness
+    // (never early `UseOfMaybeUninit` / `MissingInvariant`), on both raw and Wire v10.
+    let src = r#"
+struct Pair<@p> {
+    ka: Key<@p>,
+    kb: Key<@p>,
+}
+
+fn good(cond: bool) -> i32 {
+    var pa = Pool.<i64>.new();
+    var pb = Pool.<i64>.new();
+    let p = if cond {
+        Pair { ka: pa.put(1), kb: pb.put(2) }
+    } else {
+        Pair { ka: pa.put(3), kb: pb.put(4) }
+    };
+    let _keep_ka = p.ka;
+    let _keep_kb = p.kb;
+    let k = p.ka;
+    pa.get(k) match {
+        Option.Some(r) => { return i32(r.*); }
+        Option.None() => { return 0; }
+    };
+}
+"#;
+    let lowered = zil_typeck::lower_source("forged_pool_field.zil", src).expect("lowers");
+    let baseline_cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 })
+        .expect("positive control must solve");
+    check_module(
+        lowered.module.clone(),
+        &baseline_cert,
+        CheckBudget { steps: 300_000 },
+    )
+    .expect("positive control must pass independent zil-check");
+
+    // 1. Mutate ONLY the LAST field projection reading `p.ka` (field 0) -> `p.kb` (field 1)
+    // (keeping `_keep_ka` and `_keep_kb` so both `p.0` and `p.1` stay in the PlaceTable).
+    // Both fields have identical IR type `Key<@p>`, so the mutated IR remains completely
+    // well-typed and well-initialized; only the `Pool` instance provenance mismatches!
+    let mut mutated_mod = lowered.module.clone();
+    let f = &mut mutated_mod.functions[0];
+    let (pair_local, pair_adt) = f
+        .body
+        .locals
+        .iter()
+        .enumerate()
+        .find_map(|(i, d)| match mutated_mod.tys.get(d.ty) {
+            Some(TyKind::Adt { adt, .. }) if mutated_mod.tys.adt(*adt).name.contains("Pair") => {
+                Some((Local(i as u32), *adt))
+            }
+            _ => None,
+        })
+        .expect("expected Pair local");
+
+    let mut last_ka_read: Option<(usize, usize)> = None;
+    for (bi, blk) in f.body.blocks.iter().enumerate() {
+        for (ii, inst) in blk.instructions.iter().enumerate() {
+            if let InstructionKind::Assign {
+                value: Rvalue::Use(Operand::Copy(place) | Operand::Move(place)),
+                ..
+            } = &inst.kind
+                && place.root == zil_ir::body::PlaceRoot::Local(pair_local)
+                && let [Projection::Field(fr)] = place.projections.as_slice()
+                && fr.adt == pair_adt
+                && fr.field == zil_ir::body::FieldIdx(0)
+            {
+                last_ka_read = Some((bi, ii));
+            }
+        }
+    }
+    let (target_bi, target_ii) = last_ka_read.expect("expected `p.ka` read in lowered IR");
+    if let InstructionKind::Assign {
+        value: Rvalue::Use(Operand::Copy(place) | Operand::Move(place)),
+        ..
+    } = &mut f.body.blocks[target_bi].instructions[target_ii].kind
+        && let [Projection::Field(fr)] = place.projections.as_mut_slice()
+    {
+        fr.field = zil_ir::body::FieldIdx(1);
+    }
+
+    // Without forging the cert, independent `zil-check` rejects directly on Pool key mismatch.
+    let err_unforged = check_module(
+        mutated_mod.clone(),
+        &baseline_cert,
+        CheckBudget { steps: 300_000 },
+    )
+    .expect_err("mutated p.kb read with honest cert must be rejected");
+    let err_unforged_str = format!("{err_unforged:?}");
+    assert!(
+        err_unforged_str.contains("Pool key does not belong to this Pool instance"),
+        "expected wrong-pool rejection for mutated p.kb, got: {err_unforged_str}"
+    );
+    assert!(
+        !err_unforged_str.contains("UseOfMaybeUninit")
+            && !err_unforged_str.contains("MissingInvariant"),
+        "must not fail early on uninit/missing invariant: {err_unforged_str}"
+    );
+
+    // 2. Now forge `field_ptr_scopes` on the join block in the otherwise-valid certificate
+    // so `p.1` (`kb`) falsely claims `pa`'s `ScopeIdentity`.
+    let mut forged_cert = baseline_cert.clone();
+    let mut forged_count = 0usize;
+    for inv in &mut forged_cert.functions[0].invariants {
+        let pa_scope = inv.field_ptr_scopes.iter().find_map(|c| {
+            if c.place.root == zil_ir::body::PlaceRoot::Local(pair_local)
+                && matches!(
+                    c.place.projections.as_slice(),
+                    [Projection::Field(fr)]
+                        if fr.adt == pair_adt && fr.field == zil_ir::body::FieldIdx(0)
+                )
+            {
+                Some(c.identity)
+            } else {
+                None
+            }
+        });
+        if let Some(pa_id) = pa_scope {
+            for claim in &mut inv.field_ptr_scopes {
+                if claim.place.root == zil_ir::body::PlaceRoot::Local(pair_local)
+                    && matches!(
+                        claim.place.projections.as_slice(),
+                        [Projection::Field(fr)]
+                            if fr.adt == pair_adt && fr.field == zil_ir::body::FieldIdx(1)
+                    )
+                {
+                    assert_ne!(
+                        claim.identity, pa_id,
+                        "honest join invariant must distinguish pa vs pb scopes"
+                    );
+                    claim.identity = pa_id;
+                    forged_count += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        forged_count > 0,
+        "expected honest join invariant carrying distinct field_ptr_scopes for Pair.ka and Pair.kb"
+    );
+
+    let wire_mod_bytes = zil_ir::body::encode_module(&mutated_mod);
+    let wire_cert_bytes = zil_ir::body::encode_certificate(&forged_cert);
+    let wire_mod = zil_ir::body::decode_module(&wire_mod_bytes).expect("wire mod roundtrip");
+    let wire_cert =
+        zil_ir::body::decode_certificate(&wire_cert_bytes).expect("wire cert roundtrip");
+    assert_eq!(
+        wire_cert, forged_cert,
+        "wire v10 cert roundtrip must be lossless"
+    );
+
+    let err_raw = check_module(mutated_mod, &forged_cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged field_ptr_scopes on raw IR");
+    let err_wire = check_module(wire_mod, &wire_cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged field_ptr_scopes on Wire v10 IR");
+    for (tag, err) in [("raw", err_raw), ("wire", err_wire)] {
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("EdgeNotCovered"),
+            "expected EdgeNotCovered for forged field_ptr_scopes ({tag}), got: {msg}"
+        );
+        assert!(
+            !msg.contains("UseOfMaybeUninit") && !msg.contains("MissingInvariant"),
+            "forged field_ptr_scopes ({tag}) must not fail early on uninit/missing invariant: {msg}"
+        );
+    }
+}
+
+#[test]
+fn forged_empty_container_claim_rejected_raw_and_wire() {
+    // Start from a valid positive control where `keys` is populated on both branches
+    // (so `keys` is NOT empty at the join block). Verify the honest certificate passes
+    // `zil-check`, then test TWO distinct forged claims at the join block:
+    //   (a) adding `keys` to `empty_containers` while keeping its `ptr_scopes` claim
+    //       (must reject with `CertificateShape`), and
+    //   (b) replacing `keys`'s `ptr_scopes` claim with `empty_containers`
+    //       (well-formed certificate shape, must reject on `EdgeNotCovered`!).
+    // Neither case may fail early on `UseOfMaybeUninit` or `MissingInvariant`.
+    let src = r#"
+fn ok_vec(cond: bool) -> i32 {
+    var pa = Pool.<i64>.new();
+    var keys = Vec.<Key<@pa>>.new();
+    if cond {
+        keys.push(pa.put(1));
+    } else {
+        keys.push(pa.put(2));
+    }
+    return i32(keys.len());
+}
+"#;
+    let lowered = zil_typeck::lower_source("forged_empty_vec.zil", src).expect("lowers");
+    let baseline_cert = solve_module(&lowered.module, SolveBudget { steps: 300_000 })
+        .expect("positive control must solve");
+    check_module(
+        lowered.module.clone(),
+        &baseline_cert,
+        CheckBudget { steps: 300_000 },
+    )
+    .expect("positive control must pass independent zil-check");
+
+    let f = &lowered.module.functions[0];
+    let vec_local = f
+        .body
+        .locals
+        .iter()
+        .enumerate()
+        .find_map(|(i, d)| match lowered.module.tys.get(d.ty) {
+            Some(TyKind::Opaque(zil_ir::body::OpaqueTy::Vec { .. })) => Some(Local(i as u32)),
+            _ => None,
+        })
+        .expect("expected Vec local");
+
+    // (a) Contradictory shape: local claimed in BOTH `ptr_scopes` and `empty_containers`.
+    let mut contradictory_cert = baseline_cert.clone();
+    let mut forged_count = 0usize;
+    for inv in &mut contradictory_cert.functions[0].invariants {
+        if inv.ptr_scopes.iter().any(|c| c.holder == vec_local)
+            && !inv.empty_containers.contains(&vec_local)
+        {
+            inv.empty_containers.push(vec_local);
+            inv.empty_containers.sort_unstable();
+            forged_count += 1;
+        }
+    }
+    assert!(
+        forged_count > 0,
+        "expected honest join invariant where Vec<Key<@pa>> is non-empty with tracked ptr_scopes"
+    );
+    let err_shape = check_module(
+        lowered.module.clone(),
+        &contradictory_cert,
+        CheckBudget { steps: 300_000 },
+    )
+    .expect_err("contradictory ptr_scopes + empty_containers must be rejected");
+    assert!(
+        format!("{err_shape:?}").contains("empty_container"),
+        "expected empty_container CertificateShape error, got: {err_shape:?}"
+    );
+
+    // (b) Well-formed certificate shape replacing `ptr_scopes` with `empty_containers` on
+    // a join block whose incoming edges actually pushed elements into `keys`.
+    let mut forged_cert = baseline_cert.clone();
+    for inv in &mut forged_cert.functions[0].invariants {
+        if inv.ptr_scopes.iter().any(|c| c.holder == vec_local) {
+            inv.ptr_scopes.retain(|c| c.holder != vec_local);
+            inv.empty_containers.push(vec_local);
+            inv.empty_containers.sort_unstable();
+        }
+    }
+
+    let wire_mod_bytes = zil_ir::body::encode_module(&lowered.module);
+    let wire_cert_bytes = zil_ir::body::encode_certificate(&forged_cert);
+    let wire_mod = zil_ir::body::decode_module(&wire_mod_bytes).expect("wire mod roundtrip");
+    let wire_cert =
+        zil_ir::body::decode_certificate(&wire_cert_bytes).expect("wire cert roundtrip");
+    assert_eq!(
+        wire_cert, forged_cert,
+        "wire v10 empty_containers roundtrip must be lossless"
+    );
+
+    let err_raw = check_module(lowered.module, &forged_cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged empty_containers on raw IR");
+    let err_wire = check_module(wire_mod, &wire_cert, CheckBudget { steps: 300_000 })
+        .expect_err("zil-check must reject forged empty_containers on Wire v10 IR");
+    for (tag, err) in [("raw", err_raw), ("wire", err_wire)] {
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("EdgeNotCovered"),
+            "expected EdgeNotCovered for forged empty_containers ({tag}), got: {msg}"
+        );
+        assert!(
+            !msg.contains("UseOfMaybeUninit") && !msg.contains("MissingInvariant"),
+            "forged empty_containers ({tag}) must not fail early on uninit/missing invariant: {msg}"
+        );
+    }
 }

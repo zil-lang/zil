@@ -79,6 +79,7 @@ impl ModuleBuilder {
                         .map(|(i, t)| FieldDef {
                             name: format!("f{i}"),
                             ty: *t,
+                            self_pool_field: None,
                         })
                         .collect(),
                 })

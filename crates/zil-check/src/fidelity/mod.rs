@@ -3131,10 +3131,12 @@ mod tests {
                     FieldDef {
                         name: f0.into(),
                         ty: i32_ty,
+                        self_pool_field: None,
                     },
                     FieldDef {
                         name: f1.into(),
                         ty: i32_ty,
+                        self_pool_field: None,
                     },
                 ],
             }],

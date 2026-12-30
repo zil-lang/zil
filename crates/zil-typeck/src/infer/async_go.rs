@@ -1963,6 +1963,44 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     ty: cap.orig_ty,
                     span,
                 },
+                CaptureSource::LocalField(l, proj) => {
+                    let base_ty = self.locals[l.0 as usize].ty;
+                    let base = Expr {
+                        kind: ExprKind::Local(l),
+                        ty: base_ty,
+                        span,
+                    };
+                    match proj {
+                        CaptureFieldProj::RecordField(adt, field) => {
+                            let args = if let TyData::Adt { args, .. } =
+                                self.types.data(self.types.shallow(base_ty))
+                            {
+                                args.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            Expr {
+                                kind: ExprKind::Field {
+                                    base: Box::new(base),
+                                    adt,
+                                    args,
+                                    variant: 0,
+                                    field,
+                                },
+                                ty: cap.orig_ty,
+                                span,
+                            }
+                        }
+                        CaptureFieldProj::TupleField(index) => Expr {
+                            kind: ExprKind::TupleField {
+                                base: Box::new(base),
+                                index,
+                            },
+                            ty: cap.orig_ty,
+                            span,
+                        },
+                    }
+                }
                 CaptureSource::OuterCapture(ci) => {
                     let is_non_copy = ty_is_non_copy(self.items, self.types, cap.orig_ty);
                     let outer_env = self

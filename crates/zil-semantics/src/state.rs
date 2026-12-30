@@ -624,6 +624,11 @@ pub struct State {
     pub scope_owners: MustFacts<Place, zil_ir::body::ScopeIdentity>,
     /// Flow-sensitive scope pointer / derived-borrow provenance: `local` depends on `rho` (`zil_scope.md §3.4, §4.2`).
     pub ptr_scopes: MustFacts<Local, zil_ir::body::ScopeIdentity>,
+    /// Per-sub-place flow-sensitive scope/pool provenance for composite fields and enum/error payloads.
+    pub field_ptr_scopes: MustFacts<Place, zil_ir::body::ScopeIdentity>,
+    /// Owned `Vec` locals currently provably empty (`len == 0`) whose elements
+    /// carry scope pointers or `PoolKey`s (`Empty ⊔ Scope(s) = Scope(s)`, `Empty ⊑ Scope(s)`).
+    pub empty_containers: MustFacts<Local, ()>,
     /// Scope identities proven alive on every path reaching this point (`zil_scope.md §3.4, §4.2`).
     pub live_scopes: MustFacts<zil_ir::body::ScopeIdentity, ()>,
     /// Active merge-block parent links (`lane_id -> direct_parent_id`; `zil_scope.md §8.2`).
@@ -646,6 +651,8 @@ impl State {
             arith: None,
             scope_owners: MustFacts::default(),
             ptr_scopes: MustFacts::default(),
+            field_ptr_scopes: MustFacts::default(),
+            empty_containers: MustFacts::default(),
             live_scopes: MustFacts::default(),
             merge_parents: MustFacts::default(),
             carries: Carries::empty(locals, loans),
@@ -755,6 +762,31 @@ impl State {
     pub fn join_with(&mut self, other: &State) {
         self.join_with_changed(other);
     }
+    pub fn place_variant_inactive(variants: &MustFacts<Place, u32>, place: &Place) -> bool {
+        use zil_ir::body::Projection;
+        for (idx, proj) in place.projections.iter().enumerate() {
+            let needed = match proj {
+                Projection::Field(f) => f.variant.0,
+                Projection::ErrorArm(ok) => u32::from(*ok),
+                Projection::Deref
+                | Projection::CompactDeref(_)
+                | Projection::TupleField(_)
+                | Projection::Index(_)
+                | Projection::ConstIndex(_) => continue,
+            };
+            let prefix = Place {
+                root: place.root,
+                projections: place.projections[..idx].to_vec(),
+            };
+            if let Some(&actual) = variants.get(&prefix)
+                && actual != needed
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// In-place join returning `true` iff `self` changed.
     pub fn join_with_changed(&mut self, other: &State) -> bool {
         let mut changed = false;
@@ -766,6 +798,12 @@ impl State {
             .init
             .maybe_uninit
             .union_with_changed(&other.init.maybe_uninit);
+        let prev_self_variants =
+            if !self.field_ptr_scopes.is_empty() || !other.field_ptr_scopes.is_empty() {
+                Some(self.variants.clone())
+            } else {
+                None
+            };
         changed |= self.variants.meet_with_changed(&other.variants);
         changed |= self.tags.meet_with_changed(&other.tags);
         changed |= self.flags.meet_with_changed(&other.flags);
@@ -775,7 +813,51 @@ impl State {
             changed |= self.join_arith_cold(other);
         }
         changed |= self.scope_owners.meet_with_changed(&other.scope_owners);
-        changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
+        let prev_self_empty =
+            if !self.empty_containers.is_empty() || !other.empty_containers.is_empty() {
+                Some(self.empty_containers.clone())
+            } else {
+                None
+            };
+        changed |= self
+            .empty_containers
+            .meet_with_changed(&other.empty_containers);
+        if let Some(self_empty) = prev_self_empty {
+            let before = self.ptr_scopes.len();
+            self.ptr_scopes.retain(|local, id| {
+                other.ptr_scopes.get(local) == Some(id)
+                    || other.empty_containers.get(local).is_some()
+            });
+            if self.ptr_scopes.len() != before {
+                changed = true;
+            }
+            for (local, &id) in other.ptr_scopes.iter() {
+                if self.ptr_scopes.get(local).is_none() && self_empty.get(local).is_some() {
+                    self.ptr_scopes.insert(*local, id);
+                    changed = true;
+                }
+            }
+        } else {
+            changed |= self.ptr_scopes.meet_with_changed(&other.ptr_scopes);
+        }
+        if let Some(self_vars) = prev_self_variants {
+            let before = self.field_ptr_scopes.len();
+            self.field_ptr_scopes.retain(|place, id| {
+                other.field_ptr_scopes.get(place) == Some(id)
+                    || Self::place_variant_inactive(&other.variants, place)
+            });
+            if self.field_ptr_scopes.len() != before {
+                changed = true;
+            }
+            for (place, &id) in other.field_ptr_scopes.iter() {
+                if self.field_ptr_scopes.get(place).is_none()
+                    && Self::place_variant_inactive(&self_vars, place)
+                {
+                    self.field_ptr_scopes.insert(place.clone(), id);
+                    changed = true;
+                }
+            }
+        }
         changed |= self.live_scopes.meet_with_changed(&other.live_scopes);
         changed |= self.merge_parents.meet_with_changed(&other.merge_parents);
         changed |= self.carries.join_with_changed(&other.carries);
@@ -794,7 +876,14 @@ impl State {
                 Some(b) => self.leq_arith_cold(b),
             }
             && self.scope_owners.covers(&other.scope_owners)
-            && self.ptr_scopes.covers(&other.ptr_scopes)
+            && self.empty_containers.covers(&other.empty_containers)
+            && other.ptr_scopes.iter().all(|(local, id)| {
+                self.ptr_scopes.get(local) == Some(id) || self.empty_containers.get(local).is_some()
+            })
+            && other.field_ptr_scopes.iter().all(|(place, id)| {
+                self.field_ptr_scopes.get(place) == Some(id)
+                    || Self::place_variant_inactive(&self.variants, place)
+            })
             && self.live_scopes.covers(&other.live_scopes)
             && self.merge_parents.covers(&other.merge_parents)
             && self.carries.leq(&other.carries)

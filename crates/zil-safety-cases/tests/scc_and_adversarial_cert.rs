@@ -90,6 +90,8 @@ fn main() -> i32 {
                             neq: Vec::new(),
                             scope_owners: Vec::new(),
                             ptr_scopes: Vec::new(),
+                            field_ptr_scopes: Vec::new(),
+                            empty_containers: Vec::new(),
                             live_scopes: Vec::new(),
                             merge_parents: Vec::new(),
                             lin_facts: Vec::new(),

@@ -1021,10 +1021,10 @@ fn diamond_fresh_only(v: Vec<i64>~, flag: bool, i: i64, k: i64, j: i64) -> i64 {
     // 4. Stale wire version 8 MUST be rejected by `decode_certificate`.
     {
         let mut stale_wire = encode_certificate(&cert);
-        assert_eq!(WIRE_VERSION, 9);
+        assert_eq!(WIRE_VERSION, 10);
         // Header is 4-byte magic (`ZILC`) + 4-byte little-endian version.
-        assert_eq!(u32::from_le_bytes(stale_wire[4..8].try_into().unwrap()), 9);
-        stale_wire[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(stale_wire[4..8].try_into().unwrap()), 10);
+        stale_wire[4..8].copy_from_slice(&9u32.to_le_bytes());
         assert!(
             decode_certificate(&stale_wire).is_err(),
             "stale wire version 8 certificate must be rejected"

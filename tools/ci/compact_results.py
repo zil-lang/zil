@@ -50,6 +50,8 @@ def summary(root, commit):
         'lsp-clippy',
         'lsp-tests',
         'lsp-product-gate',
+        'doc-examples-o0',
+        'doc-examples-o2',
         'text-reference',
         'migration-runner',
     ):
@@ -73,7 +75,7 @@ def summary(root, commit):
             'totals': dict(zip(('passed', 'failed', 'ignored', 'measured', 'filtered'), totals)),
         }
     return {'commit': commit, 'steps': {name: os.environ.get(f'OUTCOME_{name.upper()}', '')
-            for name in ('fmt', 'workspace', 'reference', 'consumer', 'clippy', 'lsp', 'text', 'ci_test')},
+            for name in ('fmt', 'workspace', 'reference', 'consumer', 'clippy', 'lsp', 'doc_examples', 'text', 'ci_test')},
             'logs': entries}
 
 

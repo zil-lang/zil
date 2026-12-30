@@ -5,7 +5,7 @@ fn twice<F: Fn^() -> ()>(callback: F) {
     callback();
     callback();
 }
-fn check(node: Ref<Node>) -> i64 {
+fn check<@p>(node: Node@p) -> i64 with @p~ {
     let update = () => {
         node.value += 1;
     };
