@@ -577,7 +577,12 @@ fn main() -> i32 {
     return rows.at(0).*.1.* + rows.at(1).*.1.*;
 }
 "#;
-    expect_safe_reject(&dir, "neg_mutate_ext_rows", src, Some("loan"));
+    expect_safe_reject(
+        &dir,
+        "neg_mutate_ext_rows",
+        src,
+        Some("conflicting access to `x`"),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -666,7 +671,12 @@ fn main() -> i32 {
     return batch.0.at(0).*.id + i32(batch.1[0]);
 }
 "#;
-    expect_safe_reject(&dir, "neg_owner_move_drop_order", src, None);
+    expect_safe_reject(
+        &dir,
+        "neg_owner_move_drop_order",
+        src,
+        Some("EscapingLocalBorrow"),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -723,6 +733,22 @@ fn main() -> i32 {
     return v.at(0).*.id + v.at(1).*.id;
 }
 "#;
+    // Keep the dereference case. Mixed provenance can also make compact
+    // dereference lowering fail before the push is checked.
     expect_safe_reject(&dir, "neg_mix_compact_scopes", src, None);
+    let same = src.replace(")@u2;", ")@u1;");
+    assert_ne!(same, src);
+    run_dual_native(&dir, "same_compact_scope", &same, 3);
+
+    // Isolate the second push from the compact dereference. A generic
+    // lowering failure cannot satisfy this assertion.
+    let pushes_only = src.replace("v.at(0).*.id + v.at(1).*.id", "i32(v.len())");
+    assert_ne!(pushes_only, src);
+    expect_safe_reject(
+        &dir,
+        "neg_mix_compact_push",
+        &pushes_only,
+        Some("cannot mix scope pointers from different scopes"),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

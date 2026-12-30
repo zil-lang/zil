@@ -2357,7 +2357,7 @@ fn main() -> i32 {
     );
 
     // 3. Cross-version on-disk semantic cache isolation: verify on-disk `.zbase` records
-    //    `SEMANTIC_CACHE_ABI_VERSION == 26` and `WIRE_VERSION == 10`, and tampering a cached
+    //    `SEMANTIC_CACHE_ABI_VERSION == 27` and `WIRE_VERSION == 10`, and tampering a cached
     //    `.zsem` payload's wire version back to v9 forces a clean miss+rebuild.
     let sem_cache = dir.join("sem-cache");
     let opts = CompileOptions {
@@ -2373,7 +2373,7 @@ fn main() -> i32 {
     assert_eq!(warm.status, ResultCategory::Success);
     assert!(warm.cache_hit);
 
-    // Verify `.zbase` header encodes ABI 26 + WIRE_VERSION 10, and rewrite every `.zsem` header
+    // Verify `.zbase` header encodes ABI 27 + WIRE_VERSION 10, and rewrite every `.zsem` header
     // wire version (bytes 4..8) to stale v9; next build MUST miss cache and rebuild cleanly.
     let mut rewrote = 0usize;
     let mut checked_zbase = 0usize;
@@ -2395,7 +2395,7 @@ fn main() -> i32 {
                 let raw = std::fs::read(&p).expect("read zbase");
                 assert!(raw.len() >= 12);
                 assert_eq!(&raw[0..4], b"ZBAS");
-                assert_eq!(&raw[4..8], &26u32.to_le_bytes());
+                assert_eq!(&raw[4..8], &27u32.to_le_bytes());
                 assert_eq!(&raw[8..12], &10u32.to_le_bytes());
                 checked_zbase += 1;
             }
@@ -2411,6 +2411,6 @@ fn main() -> i32 {
     assert_eq!(after_stale.status, ResultCategory::Success);
     assert!(
         !after_stale.cache_hit,
-        "stale v9 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=10 / ABI=26"
+        "stale v9 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=10 / ABI=27"
     );
 }
