@@ -1139,6 +1139,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 });
             }
         }
+        for f in &self.scope_frames {
+            if let Some(lbl) = &f.label {
+                out.push(LocalScopeBinding {
+                    name: lbl.clone(),
+                    region: f.region,
+                    addr: f.addr,
+                });
+            }
+        }
         for scope in &self.scopes {
             for (name, lid) in scope {
                 let ty = self.types.shallow(self.locals[lid.0 as usize].ty);
@@ -1488,8 +1497,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 addr,
             });
         }
-        if let ExprKind::Try(inner) | ExprKind::Deref(inner) = &e.kind {
+        if let ExprKind::Try(inner)
+        | ExprKind::Deref(inner)
+        | ExprKind::Borrow { place: inner, .. }
+        | ExprKind::TupleField { base: inner, .. }
+        | ExprKind::Index { base: inner, .. } = &e.kind
+        {
             return self.infer_expr_scope(inner);
+        }
+        if let ExprKind::Intrinsic {
+            op:
+                zil_ir::body::IntrinsicOp::VecBorrow { .. }
+                | zil_ir::body::IntrinsicOp::VecPop
+                | zil_ir::body::IntrinsicOp::VecSlice { .. }
+                | zil_ir::body::IntrinsicOp::VecIntoIter
+                | zil_ir::body::IntrinsicOp::VecIntoIterNext,
+            args,
+        } = &e.kind
+        {
+            return args.first().and_then(|a| self.infer_expr_scope(a));
         }
         if let ExprKind::Adt {
             adt: AdtRef(0),

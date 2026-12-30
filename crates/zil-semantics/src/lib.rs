@@ -152,6 +152,62 @@ pub(crate) fn ty_holds_reference(tys: &zil_ir::body::TyTable, ty: zil_ir::body::
     walk(tys, ty, &mut Vec::new())
 }
 
+/// Strictly conservative predicate: returns `true` only when a value of `ty`
+/// consists purely of scalars and/or non-parameterized `ScopePtr`/`PoolKey`
+/// handles (with zero host `Ref`, `Closure`, `Dyn`, `BoxDyn`, `Param`, or
+/// `Region::Param`). Copying such a value out of a dereferenced container
+/// cannot retain a host borrow of that container; its region/pool lifetime is
+/// tracked separately by `ptr_scopes` / `live_scopes`.
+pub(crate) fn ty_is_pure_scope_handle_or_scalar(
+    tys: &zil_ir::body::TyTable,
+    ty: zil_ir::body::TyId,
+) -> bool {
+    fn walk(
+        tys: &zil_ir::body::TyTable,
+        ty: zil_ir::body::TyId,
+        seen: &mut Vec<zil_ir::body::TyId>,
+    ) -> bool {
+        use zil_ir::body::{OpaqueTy, Region, TyKind};
+        if seen.contains(&ty) {
+            return true;
+        }
+        seen.push(ty);
+        let Some(kind) = tys.get(ty) else {
+            return false;
+        };
+        match kind {
+            TyKind::Unit
+            | TyKind::Never
+            | TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::RawPtr { .. }
+            | TyKind::FnPtr { .. } => true,
+            TyKind::ScopePtr { region, .. } => !matches!(region, Region::Param(_)),
+            TyKind::Opaque(OpaqueTy::PoolKey { region }) => !matches!(region, Region::Param(_)),
+            TyKind::Tuple(elems) => elems.iter().all(|e| walk(tys, *e, seen)),
+            TyKind::Array { element, .. } => walk(tys, *element, seen),
+            TyKind::ErrorUnion { ok, err } => walk(tys, *ok, seen) && walk(tys, *err, seen),
+            TyKind::Adt { adt, args } => tys.get_adt(*adt).is_some_and(|def| {
+                def.variants.iter().all(|v| {
+                    v.fields.iter().all(|f| {
+                        tys.subst_lookup(f.ty, *args)
+                            .is_some_and(|t| walk(tys, t, seen))
+                    })
+                })
+            }),
+            TyKind::Ref { .. }
+            | TyKind::Slice(_)
+            | TyKind::Closure { .. }
+            | TyKind::Dyn { .. }
+            | TyKind::BoxDyn { .. }
+            | TyKind::Param(_)
+            | TyKind::Opaque(_) => false,
+        }
+    }
+    walk(tys, ty, &mut Vec::new())
+}
+
 pub(crate) fn ty_holds_mut_container_ref(
     tys: &zil_ir::body::TyTable,
     ty: zil_ir::body::TyId,

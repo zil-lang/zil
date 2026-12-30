@@ -467,14 +467,52 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
     }
 
     fn ty_may_carry_scope(&self, ty: Ty) -> bool {
-        let fty = self.types.shallow(ty);
-        matches!(
-            self.types.data(fty),
-            TyData::ScopePtr { .. } | TyData::Adt { .. } | TyData::Ref { .. } | TyData::Tuple(_)
-        ) && !matches!(
-            self.types.data(fty),
-            TyData::Adt { regions, args, .. } if regions.is_empty() && args.is_empty()
-        )
+        fn walk(types: &Types, ty: Ty, seen: &mut Vec<Ty>) -> bool {
+            let fty = types.shallow(ty);
+            if seen.contains(&fty) {
+                return false;
+            }
+            seen.push(fty);
+            match types.data(fty) {
+                TyData::ScopePtr { .. } => true,
+                TyData::Ref { pointee, .. }
+                | TyData::Slice(pointee)
+                | TyData::Array {
+                    element: pointee, ..
+                }
+                | TyData::Opaque(OpaqueKind::Vec(pointee) | OpaqueKind::VecIntoIter(pointee)) => {
+                    walk(types, *pointee, seen)
+                }
+                TyData::Tuple(elems) => elems.iter().any(|&e| walk(types, e, seen)),
+                TyData::Adt { regions, args, .. } => !(regions.is_empty() && args.is_empty()),
+                TyData::ErrorUnion { ok, err } => walk(types, *ok, seen) || walk(types, *err, seen),
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Union { .. }
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::FnPtr { .. }
+                | TyData::Closure { .. }
+                | TyData::ImplCallable { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::Dyn { .. }
+                | TyData::DynCallable { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => false,
+            }
+        }
+        walk(self.types, ty, &mut Vec::new())
     }
 
     fn root_direct_local(e: &Expr) -> Option<LocalId> {
@@ -737,7 +775,24 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 dst
             }
 
-            ExprKind::Adt { fields, .. } | ExprKind::Tuple(fields) | ExprKind::Array(fields) => {
+            ExprKind::Tuple(fields) => {
+                let dst = self.const_slot(ScopeProv::Unassigned);
+                let mut any_scope = false;
+                for f in fields {
+                    let fs = self.lower_expr(f);
+                    if self.ty_may_carry_scope(f.ty) {
+                        self.emit(CfgOp::Join { dst, src: fs });
+                        any_scope = true;
+                    }
+                }
+                if any_scope {
+                    dst
+                } else {
+                    self.default_slot_for_ty(e.ty)
+                }
+            }
+
+            ExprKind::Adt { fields, .. } | ExprKind::Array(fields) => {
                 for f in fields {
                     let _ = self.lower_expr(f);
                 }
@@ -1098,11 +1153,17 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
             }
 
             ExprKind::Borrow { mutable, place, .. } => {
-                let _ = self.lower_expr(place);
-                if *mutable && let Some(lid) = Self::root_direct_local(place) {
-                    self.emit(CfgOp::PoisonLocal { lid });
+                let slot = self.lower_expr(place);
+                if *mutable {
+                    if let Some(lid) = Self::root_direct_local(place) {
+                        self.emit(CfgOp::PoisonLocal { lid });
+                    }
+                    self.default_slot_for_ty(e.ty)
+                } else if self.ty_may_carry_scope(place.ty) {
+                    slot
+                } else {
+                    self.default_slot_for_ty(e.ty)
                 }
-                self.default_slot_for_ty(e.ty)
             }
 
             ExprKind::AddrOf { write, place } => {
@@ -1182,8 +1243,16 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
             | ExprKind::ForeignRef(_)
             | ExprKind::ClosureFnRef(_) => self.default_slot_for_ty(e.ty),
 
-            ExprKind::TupleField { base: x, .. }
-            | ExprKind::PoolLen { pool: x }
+            ExprKind::TupleField { base: x, .. } => {
+                let slot = self.lower_expr(x);
+                if self.ty_may_carry_scope(e.ty) {
+                    slot
+                } else {
+                    self.default_slot_for_ty(e.ty)
+                }
+            }
+
+            ExprKind::PoolLen { pool: x }
             | ExprKind::CellNew { value: x }
             | ExprKind::CellGet { cell: x }
             | ExprKind::PtrCast { operand: x }
@@ -1221,11 +1290,151 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 self.default_slot_for_ty(e.ty)
             }
 
+            ExprKind::Intrinsic { op, args } => {
+                use zil_ir::body::IntrinsicOp as I;
+                match op {
+                    I::VecNew => self.const_slot(ScopeProv::Unassigned),
+                    I::VecPush | I::VecTryPush => {
+                        let vec_target = match args.first() {
+                            Some(Expr {
+                                kind: ExprKind::Borrow { place, .. },
+                                ..
+                            }) => {
+                                let _ = self.lower_expr(place);
+                                Some(place.as_ref())
+                            }
+                            Some(other) => {
+                                let _ = self.lower_expr(other);
+                                None
+                            }
+                            None => None,
+                        };
+                        let val_slot = args.get(1).map(|a| self.lower_expr(a));
+                        for extra in args.iter().skip(2) {
+                            let _ = self.lower_expr(extra);
+                        }
+                        if let (Some(vp), Some(vs)) = (vec_target, val_slot) {
+                            if let ExprKind::Local(lid) = &vp.kind {
+                                self.emit(CfgOp::Join {
+                                    dst: SlotId(lid.0 as usize),
+                                    src: vs,
+                                });
+                            } else if let Some(lid) = Self::root_direct_local(vp) {
+                                self.emit(CfgOp::PoisonLocal { lid });
+                            }
+                        }
+                        self.default_slot_for_ty(e.ty)
+                    }
+                    I::VecReserve | I::VecTruncate | I::VecLen | I::VecCapacity => {
+                        if let Some(a0) = args.first() {
+                            if let ExprKind::Borrow { place, .. } = &a0.kind {
+                                let _ = self.lower_expr(place);
+                            } else {
+                                let _ = self.lower_expr(a0);
+                            }
+                        }
+                        for extra in args.iter().skip(1) {
+                            let _ = self.lower_expr(extra);
+                        }
+                        self.default_slot_for_ty(e.ty)
+                    }
+                    I::VecBorrow { .. }
+                    | I::VecPop
+                    | I::VecSlice { .. }
+                    | I::VecIntoIter
+                    | I::VecIntoIterNext => {
+                        let vec_slot = args.first().map(|a0| {
+                            if let ExprKind::Borrow { place, .. } = &a0.kind {
+                                self.lower_expr(place)
+                            } else {
+                                self.lower_expr(a0)
+                            }
+                        });
+                        for extra in args.iter().skip(1) {
+                            let _ = self.lower_expr(extra);
+                        }
+                        if let Some(vs) = vec_slot
+                            && self.ty_may_carry_scope(e.ty)
+                        {
+                            vs
+                        } else {
+                            self.default_slot_for_ty(e.ty)
+                        }
+                    }
+                    I::MutexCreate
+                    | I::MutexLock
+                    | I::MutexValue
+                    | I::MutexUnlock
+                    | I::SyncLoad
+                    | I::SyncStore
+                    | I::SyncFetchAdd
+                    | I::SyncCompareExchange
+                    | I::BoxDynCreate
+                    | I::SyncInit
+                    | I::ScopedCallback
+                    | I::SyncLoadOrdered(_)
+                    | I::SyncStoreOrdered(_)
+                    | I::SyncFetchAddOrdered(_)
+                    | I::SyncExchangeOrdered(_)
+                    | I::SyncCompareExchangeOrdered { .. }
+                    | I::CNull
+                    | I::CCallback
+                    | I::ScopeArenaNew { .. }
+                    | I::ScopeArenaReset
+                    | I::ScopePlace { .. }
+                    | I::ScopeTryPlace { .. }
+                    | I::PoolNew
+                    | I::PoolPut
+                    | I::PoolGet { .. }
+                    | I::PoolRemove
+                    | I::PoolLen
+                    | I::ScopeMergeBegin { .. }
+                    | I::ScopeMergeCommit { .. }
+                    | I::ScopeMergeRollback { .. }
+                    | I::CellNew
+                    | I::CellGet
+                    | I::CellSet
+                    | I::CellReplace
+                    | I::YieldNow
+                    | I::VecIntoIterLen
+                    | I::TaskScopeNew
+                    | I::TaskScopeWait
+                    | I::TaskScopeCancelWait
+                    | I::GoSpawn
+                    | I::TaskWait
+                    | I::TaskCancel
+                    | I::SelectRace
+                    | I::AsyncIsCancelled
+                    | I::TaskIsReady
+                    | I::AsyncBlocking
+                    | I::TaskGroupNew
+                    | I::TaskGroupCapacity
+                    | I::TaskGroupAvailable
+                    | I::TaskTryReserve
+                    | I::TaskReserveStart
+                    | I::AsyncSleepUntil
+                    | I::AsyncWaitI32
+                    | I::AsyncWakeI32
+                    | I::AsyncWaitI64
+                    | I::AsyncWakeI64
+                    | I::AsyncTaskScopeEpoch
+                    | I::AsyncWaitTaskScope
+                    | I::AsyncIoWait
+                    | I::AsyncIoClose
+                    | I::TryJoin
+                    | I::SerialExecNew => {
+                        for x in args {
+                            let _ = self.lower_expr(x);
+                        }
+                        self.default_slot_for_ty(e.ty)
+                    }
+                }
+            }
+
             ExprKind::Closure { captures, .. }
             | ExprKind::Go { captures, .. }
             | ExprKind::TraitCall { args: captures, .. }
-            | ExprKind::ForeignCall { args: captures, .. }
-            | ExprKind::Intrinsic { args: captures, .. } => {
+            | ExprKind::ForeignCall { args: captures, .. } => {
                 for x in captures {
                     let _ = self.lower_expr(x);
                 }
