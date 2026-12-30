@@ -719,6 +719,7 @@ fn forged_linear_drop_is_rejected_by_checker() {
             fields: vec![FieldDef {
                 name: "id".into(),
                 ty: i32_ty,
+                self_pool_field: None,
             }],
         }],
     });
@@ -879,6 +880,7 @@ fn forged_linear_abandon_on_normal_return_is_rejected_by_checker() {
             fields: vec![FieldDef {
                 name: "id".into(),
                 ty: i32_ty,
+                self_pool_field: None,
             }],
         }],
     });

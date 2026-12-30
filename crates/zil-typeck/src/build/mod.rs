@@ -2078,6 +2078,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 fields.push(FieldDef {
                     name: f.name.clone(),
                     ty: self.lower_ty(fty, span)?,
+                    self_pool_field: f.self_pool_field.map(FieldIdx),
                 });
             }
             variants.push(VariantDef {
@@ -2171,6 +2172,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 fields: vec![FieldDef {
                     name: "0".to_string(),
                     ty,
+                    self_pool_field: None,
                 }],
             })
             .collect();
@@ -2204,6 +2206,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 fields: vec![FieldDef {
                     name: "0".to_string(),
                     ty,
+                    self_pool_field: None,
                 }],
             })
             .collect();

@@ -263,6 +263,8 @@ pub struct FieldDef {
     pub name: String,
     /// Declared type; may mention the declaration's `Param`s.
     pub ty: TyId,
+    /// When this struct field mentions `@self.<pool_field>`, records the sibling `Pool` field index.
+    pub self_pool_field: Option<FieldIdx>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

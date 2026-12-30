@@ -3105,6 +3105,7 @@ mod tests {
                     fields: vec![FieldDef {
                         name: "x".into(),
                         ty: i64_ty,
+                        self_pool_field: None,
                     }],
                 },
                 VariantDef {
@@ -3112,6 +3113,7 @@ mod tests {
                     fields: vec![FieldDef {
                         name: "a".into(),
                         ty: arr4_ty,
+                        self_pool_field: None,
                     }],
                 },
             ],

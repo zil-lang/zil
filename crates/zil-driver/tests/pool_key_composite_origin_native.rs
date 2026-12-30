@@ -262,6 +262,32 @@ impl Holder {
             Option.None() => -3,
         };
     }
+
+    fn clear_and_reset(self~) {
+        .slots = Vec.new();
+        .pool = Pool.<i64>.new();
+    }
+}
+
+struct TwoPools {
+    p1: Pool<i64>,
+    p2: Pool<i64>,
+    slots: Vec<Slot<@self.p1>>,
+}
+
+impl TwoPools {
+    fn push_p1(self~, id: i64, value: i64) {
+        let k = .p1.put(value);
+        .slots.push(Slot { id: id, key: k });
+    }
+
+    fn read_from_p1(self^, idx: i64) -> i64 {
+        let s = .slots.at(idx).*;
+        return .p1.get(s.key) match {
+            Option.Some(r) => r.*,
+            Option.None() => -1,
+        };
+    }
 }
 
 pub fn main() -> i32 {
@@ -272,6 +298,20 @@ pub fn main() -> i32 {
     let popped = h.remove_last();
     if popped != 99 {
         return 1;
+    }
+    // Safe reset clearing sibling `@self.pool` slots before replacing `.pool`.
+    h.clear_and_reset();
+    h.push_item(3, 17);
+    if h.read_slot(0) != 17 {
+        return 2;
+    }
+
+    // Struct owning TWO pools accessing the declared `@self.p1` pool succeeds cleanly.
+    var tp = TwoPools { p1: Pool.<i64>.new(), p2: Pool.<i64>.new(), slots: Vec.new() };
+    let _other = tp.p2.put(777);
+    tp.push_p1(10, 42);
+    if tp.read_from_p1(0) != 42 {
+        return 3;
     }
     return i32(first);
 }
@@ -568,11 +608,10 @@ pub fn main() -> i32 { return mix(true); }
         WRONG_POOL,
     );
 
-    // 10. Struct owning TWO pools cannot implicitly bind elided sibling Vec<Slot<@self.p1>> keys
-    // to either pool (must fail closed on wrong-pool read).
+    // 10. Struct owning TWO pools reading `@self.p1` slots against `.p2` must reject.
     expect_safe_reject(
         &dir,
-        "two_pools_struct_fails_closed",
+        "two_pools_struct_wrong_pool",
         r#"
 struct Slot<@p> {
     key: Key<@p>,
@@ -597,6 +636,180 @@ pub fn main() -> i32 {
     t.slots.push(Slot { key: k });
     return t.read_from_p2();
 }
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 11. Replacing struct-owned Pool after populating sibling slots via method,
+    // then reading old key via method MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "replace_struct_pool_then_method_read",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+impl Holder {
+    fn push_item(self~, v: i64) {
+        let k = .pool.put(v);
+        .slots.push(Slot { key: k });
+    }
+    fn read_first(self^) -> i32 {
+        let s = .slots.at(0).*;
+        return .pool.get(s.key) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+pub fn main() -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    h.push_item(42);
+    h.pool = Pool.<i64>.new();
+    let _ = h.pool.put(99);
+    return h.read_first();
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+
+    // 12. Swapping struct-owned Pool with another Pool, then reading old key via method
+    // MUST be rejected at call boundary (even without dropping old pool).
+    expect_safe_reject(
+        &dir,
+        "swap_struct_pool_then_method_read",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+impl Holder {
+    fn push_item(self~, v: i64) {
+        let k = .pool.put(v);
+        .slots.push(Slot { key: k });
+    }
+    fn read_first(self^) -> i32 {
+        let s = .slots.at(0).*;
+        return .pool.get(s.key) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+pub fn main() -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    var other = Pool.<i64>.new();
+    h.push_item(42);
+    let _ = other.put(99);
+    swap(h.pool, other);
+    return h.read_first();
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 13. Method replacing `.pool` without clearing sibling `@self.pool` slots MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "method_bad_reset_pool_without_clearing_slots",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+impl Holder {
+    fn bad_reset(self~) {
+        .pool = Pool.<i64>.new();
+    }
+}
+pub fn main() -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    h.bad_reset();
+    return 0;
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 14. Caller holding external key into `h.pool` while calling `h.clear_and_reset()` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "external_key_invalidated_by_struct_reset_method",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+impl Holder {
+    fn clear_and_reset(self~) {
+        .slots = Vec.new();
+        .pool = Pool.<i64>.new();
+    }
+}
+pub fn main() -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    let k = h.pool.put(42);
+    h.clear_and_reset();
+    return h.pool.get(k) match {
+        Option.Some(r) => i32(r.*),
+        Option.None() => 0,
+    };
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+
+    // 15. Pushing a foreign-pool key into a struct's `@self.pool` Vec field (even inside a branch)
+    // MUST be rejected immediately.
+    expect_safe_reject(
+        &dir,
+        "foreign_pool_push_into_struct_self_pool_vec",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+impl Holder {
+    fn read_first(self^) -> i32 {
+        let s = .slots.at(0).*;
+        return .pool.get(s.key) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+fn run(cond: bool) -> i32 {
+    var h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+    var other = Pool.<i64>.new();
+    if cond {
+        h.slots.push(Slot { key: h.pool.put(1) });
+    } else {
+        h.slots.push(Slot { key: other.put(2) });
+    }
+    return h.read_first();
+}
+pub fn main() -> i32 { return run(false); }
 "#,
         "E-SAFETY-SOLVE",
         WRONG_POOL,

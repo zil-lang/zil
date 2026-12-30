@@ -1602,6 +1602,49 @@ pub(crate) fn place_with_leaf_steps(
     Some(place)
 }
 
+fn ty_contains_pool(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> bool {
+    fn go(
+        tys: &zil_ir::body::TyTable,
+        ty: zil_ir::body::TyId,
+        seen: &mut Vec<zil_ir::body::TyId>,
+    ) -> bool {
+        if seen.contains(&ty) {
+            return false;
+        }
+        seen.push(ty);
+        let res = if let Some(kind) = tys.get(ty) {
+            if matches!(
+                kind,
+                zil_ir::body::TyKind::Opaque(zil_ir::body::OpaqueTy::Pool { .. })
+            ) {
+                true
+            } else if let zil_ir::body::TyKind::Tuple(elems) = kind {
+                elems.iter().any(|&e| go(tys, e, seen))
+            } else if let zil_ir::body::TyKind::Array { element, .. } = kind {
+                go(tys, *element, seen)
+            } else if let zil_ir::body::TyKind::ErrorUnion { ok, err } = kind {
+                go(tys, *ok, seen) || go(tys, *err, seen)
+            } else if let zil_ir::body::TyKind::Adt { adt, args } = kind {
+                tys.get_adt(*adt).is_some_and(|def| {
+                    def.variants.iter().any(|v| {
+                        v.fields.iter().any(|f| {
+                            let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                            go(tys, fty, seen)
+                        })
+                    })
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        seen.pop();
+        res
+    }
+    go(tys, ty, &mut Vec::new())
+}
+
 fn compute_pool_replace_params(
     module: &zil_ir::body::Module,
     body: &zil_ir::body::Body,
@@ -1609,8 +1652,7 @@ fn compute_pool_replace_params(
     summaries: &[zil_ir::body::ReturnSummary],
 ) -> u64 {
     use zil_ir::body::{
-        Callee, InstructionKind, Mutability, OpaqueTy, Operand, PlaceRoot, Projection, Terminator,
-        TyKind,
+        Callee, InstructionKind, Mutability, Operand, PlaceRoot, Projection, Terminator, TyKind,
     };
     let mut mut_pool_param_mask = 0u64;
     for p in body.params() {
@@ -1621,10 +1663,7 @@ fn compute_pool_replace_params(
                 pointee,
                 ..
             }) = module.tys.get(decl.ty)
-            && matches!(
-                module.tys.get(*pointee),
-                Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
-            )
+            && ty_contains_pool(&module.tys, *pointee)
         {
             mut_pool_param_mask |= 1u64 << p.index();
         }
@@ -1632,6 +1671,13 @@ fn compute_pool_replace_params(
     if mut_pool_param_mask == 0 {
         return 0;
     }
+    let cx = body.cx(&module.tys);
+    let place_replaces_pool = |place: &zil_ir::body::Place| -> bool {
+        place.projections.contains(&Projection::Deref)
+            && zil_ir::body::type_place(place, &cx)
+                .ok()
+                .is_some_and(|pt| ty_contains_pool(&module.tys, pt.ty()))
+    };
     let place_root_deps = |place: &zil_ir::body::Place| -> u64 {
         match place.root {
             PlaceRoot::Local(l) if l.index() < deps.len() => deps[l.index()] & mut_pool_param_mask,
@@ -1642,14 +1688,14 @@ fn compute_pool_replace_params(
     for block in &body.blocks {
         for inst in &block.instructions {
             if let InstructionKind::Replace { place, .. } = &inst.kind {
-                if place.projections.contains(&Projection::Deref) {
+                if place_replaces_pool(place) {
                     replaced |= place_root_deps(place);
                 }
             } else if let InstructionKind::Swap { left, right } = &inst.kind {
-                if left.projections.contains(&Projection::Deref) {
+                if place_replaces_pool(left) {
                     replaced |= place_root_deps(left);
                 }
-                if right.projections.contains(&Projection::Deref) {
+                if place_replaces_pool(right) {
                     replaced |= place_root_deps(right);
                 }
             }

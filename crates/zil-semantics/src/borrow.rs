@@ -2048,6 +2048,21 @@ impl Kernel<'_> {
 
     // ---- pruning -------------------------------------------------------------
 
+    /// Returns true if `l` is an `&mut` (`Exclusive` `Ref`) parameter of this body,
+    /// whose pointee fields remain observable to the caller on `Return`.
+    fn is_mut_ref_param(&self, l: Local) -> bool {
+        self.body.params().any(|p| p == l)
+            && self.body.locals.get(l.index()).is_some_and(|d| {
+                matches!(
+                    self.tys.get(d.ty),
+                    Some(TyKind::Ref {
+                        mutability: Mutability::Exclusive,
+                        ..
+                    })
+                )
+            })
+    }
+
     /// Drops carried loans of locals that are neither live nor borrowed by a
     /// kept local's loan.
     pub(crate) fn prune(&self, state: &mut State, live: &BitSet) {
@@ -2057,7 +2072,7 @@ impl Kernel<'_> {
                 .empty_containers
                 .retain(|l, _| live.contains(l.index()));
             state.field_ptr_scopes.retain(|p, _| match p.root {
-                PlaceRoot::Local(l) => live.contains(l.index()),
+                PlaceRoot::Local(l) => live.contains(l.index()) || self.is_mut_ref_param(l),
                 PlaceRoot::Capture(_) => true,
             });
             Self::prune_dead_loan_idx_fresh(state);
@@ -2109,7 +2124,7 @@ impl Kernel<'_> {
             .empty_containers
             .retain(|l, _| keep.contains(l.index()));
         state.field_ptr_scopes.retain(|p, _| match p.root {
-            PlaceRoot::Local(l) => keep.contains(l.index()),
+            PlaceRoot::Local(l) => keep.contains(l.index()) || self.is_mut_ref_param(l),
             PlaceRoot::Capture(_) => true,
         });
         Self::prune_dead_loan_idx_fresh(state);

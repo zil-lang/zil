@@ -39,10 +39,12 @@ fn fixture() -> Fixture {
                 FieldDef {
                     name: "a".into(),
                     ty: i32,
+                    self_pool_field: None,
                 },
                 FieldDef {
                     name: "b".into(),
                     ty: i32,
+                    self_pool_field: None,
                 },
             ],
         }],
@@ -66,6 +68,7 @@ fn fixture() -> Fixture {
             fields: vec![FieldDef {
                 name: "fd".into(),
                 ty: i32,
+                self_pool_field: None,
             }],
         }],
         user_drop: true,
@@ -94,10 +97,12 @@ fn fixture() -> Fixture {
                 FieldDef {
                     name: "file".into(),
                     ty: file_ty,
+                    self_pool_field: None,
                 },
                 FieldDef {
                     name: "count".into(),
                     ty: i32,
+                    self_pool_field: None,
                 },
             ],
         }],
@@ -382,6 +387,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
             fields: vec![FieldDef {
                 name: "v".into(),
                 ty: p0,
+                self_pool_field: None,
             }],
         }],
         user_drop: false,
@@ -408,6 +414,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
             fields: vec![FieldDef {
                 name: "c".into(),
                 ty: cell_p,
+                self_pool_field: None,
             }],
         }],
         user_drop: false,

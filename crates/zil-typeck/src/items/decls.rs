@@ -169,6 +169,72 @@ pub(super) fn collect_adt(
          types: &mut Types,
          resolve: &mut dyn FnMut(&ast::TypeRef, &mut Vec<Diagnostic>, &mut Types) -> Ty|
          -> Vec<FieldDecl> {
+            fn record_sr(sr: &ast::ScopeRef, out: &mut Vec<String>) {
+                if sr.path.len() == 2 && sr.path[0] == "self" {
+                    let target = &sr.path[1];
+                    if !out.iter().any(|s| s == target) {
+                        out.push(target.clone());
+                    }
+                }
+            }
+            fn collect_self_scope_fields(t: &ast::TypeRef, out: &mut Vec<String>) {
+                match &t.kind {
+                    ast::TypeKind::Named { args, .. } | ast::TypeKind::Dyn { args, .. } => {
+                        for a in args {
+                            match a {
+                                ast::GenericArg::Scope(sr) => record_sr(sr, out),
+                                ast::GenericArg::Type(sub) => collect_self_scope_fields(sub, out),
+                                ast::GenericArg::AssociatedBinding(ab) => match &ab.kind {
+                                    ast::DynBindingKind::Type { value, .. } => {
+                                        collect_self_scope_fields(value, out);
+                                    }
+                                    ast::DynBindingKind::Constant { ty, .. } => {
+                                        collect_self_scope_fields(ty, out);
+                                    }
+                                    ast::DynBindingKind::Method { .. } => {}
+                                },
+                                ast::GenericArg::Const(_) => {}
+                            }
+                        }
+                    }
+                    ast::TypeKind::ScopePtr { ty, scope } => {
+                        if let Some(sr) = scope {
+                            record_sr(sr, out);
+                        }
+                        collect_self_scope_fields(ty, out);
+                    }
+                    ast::TypeKind::Ref { ty, .. }
+                    | ast::TypeKind::RawPtr { ty, .. }
+                    | ast::TypeKind::Group(ty)
+                    | ast::TypeKind::Optional { ty }
+                    | ast::TypeKind::ForScope { ty, .. }
+                    | ast::TypeKind::Relaxed(ty) => collect_self_scope_fields(ty, out),
+                    ast::TypeKind::Array { element, .. } => collect_self_scope_fields(element, out),
+                    ast::TypeKind::Tuple(elems)
+                    | ast::TypeKind::Union(elems)
+                    | ast::TypeKind::AnonymousBound(elems) => {
+                        for e in elems {
+                            collect_self_scope_fields(e, out);
+                        }
+                    }
+                    ast::TypeKind::ErrorUnion { ok, err } => {
+                        collect_self_scope_fields(ok, out);
+                        collect_self_scope_fields(err, out);
+                    }
+                    ast::TypeKind::Function { params, result, .. }
+                    | ast::TypeKind::ForeignFunction { params, result, .. }
+                    | ast::TypeKind::Callable { params, result, .. } => {
+                        for p in params {
+                            collect_self_scope_fields(p, out);
+                        }
+                        collect_self_scope_fields(result, out);
+                    }
+                    ast::TypeKind::Wildcard
+                    | ast::TypeKind::MetaEval(_)
+                    | ast::TypeKind::MetaSplice(_)
+                    | ast::TypeKind::MetaBlock(_) => {}
+                }
+            }
             let mut out: Vec<FieldDecl> = Vec::new();
             for f in fields {
                 if out.iter().any(|o| o.name == f.name) {
@@ -185,7 +251,30 @@ pub(super) fn collect_adt(
                     default: f.default.clone(),
                     public: owner_kind == AdtKind::Enum || f.public,
                     span: Some(f.span),
+                    self_pool_field: None,
                 });
+            }
+            if owner_kind == AdtKind::Record {
+                let pool_fields: Vec<(usize, String)> = out
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, decl)| {
+                        let norm = types.shallow(decl.ty);
+                        matches!(types.data(norm), TyData::Opaque(OpaqueKind::Pool(_)))
+                            .then(|| (idx, decl.name.clone()))
+                    })
+                    .collect();
+                for (i, f) in fields.iter().enumerate() {
+                    let mut refs = Vec::new();
+                    collect_self_scope_fields(&f.ty, &mut refs);
+                    if let [target_name] = refs.as_slice()
+                        && let Some((pool_idx, _)) = pool_fields
+                            .iter()
+                            .find(|(pi, n)| *pi != i && n == target_name)
+                    {
+                        out[i].self_pool_field = Some(*pool_idx as u32);
+                    }
+                }
             }
             out
         };
@@ -202,6 +291,7 @@ pub(super) fn collect_adt(
                     default: None,
                     public: false,
                     span: None,
+                    self_pool_field: None,
                 });
             }
             vec![VariantDecl {
@@ -232,6 +322,7 @@ pub(super) fn collect_adt(
                                 default: None,
                                 public: true,
                                 span: Some(f.span),
+                                self_pool_field: None,
                             });
                         }
                         (VariantShape::Tuple, fs)

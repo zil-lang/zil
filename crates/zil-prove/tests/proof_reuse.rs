@@ -250,6 +250,7 @@ fn mk_domain_verified(include_host_writer: bool) -> VerifiedModule {
             fields: vec![FieldDef {
                 name: "items".to_owned(),
                 ty: ty_i64,
+                self_pool_field: None,
             }],
         }],
         user_drop: false,
@@ -482,6 +483,7 @@ fn mk_dyn_verified(include_second_impl: bool) -> VerifiedModule {
             fields: vec![FieldDef {
                 name: "v".to_owned(),
                 ty: ty_i64,
+                self_pool_field: None,
             }],
         }],
         user_drop: false,
@@ -623,6 +625,7 @@ fn mk_dyn_verified(include_second_impl: bool) -> VerifiedModule {
                 fields: vec![FieldDef {
                     name: "w".to_owned(),
                     ty: ty_i64,
+                    self_pool_field: None,
                 }],
             }],
             user_drop: false,
@@ -2921,10 +2924,12 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
                     FieldDef {
                         name: "a".to_owned(),
                         ty: ty_i64,
+                        self_pool_field: None,
                     },
                     FieldDef {
                         name: "b".to_owned(),
                         ty: ty_i64,
+                        self_pool_field: None,
                     },
                 ],
             }],

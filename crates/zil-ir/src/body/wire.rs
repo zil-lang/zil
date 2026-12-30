@@ -748,6 +748,7 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
         w.vec(&v.fields, |w, f| {
             w.str(&f.name);
             w.u32(f.ty.0);
+            w.opt(f.self_pool_field.as_ref(), |w, fi| w.u32(fi.0));
         });
     });
     w.bool(d.user_drop);
@@ -772,6 +773,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
             Ok(FieldDef {
                 name: r.string()?,
                 ty: TyId(r.u32()?),
+                self_pool_field: r.opt(|r| Ok(FieldIdx(r.u32()?)))?,
             })
         })?;
         Ok(VariantDef { name, fields })
