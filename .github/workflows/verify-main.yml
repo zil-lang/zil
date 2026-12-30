@@ -141,7 +141,9 @@ jobs:
             ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
               cargo test --locked "${NON_DRIVER_FLAGS[@]}" --no-fail-fast
             ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
-              cargo test --locked -p zil-driver --lib --doc --no-fail-fast
+              cargo test --locked -p zil-driver --lib --no-fail-fast
+            ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+              cargo test --locked -p zil-driver --doc --no-fail-fast
           } 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
       - name: Cache Wasm32 runtime matrix (Node 22, Node 24, Bun 1.2.14)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
