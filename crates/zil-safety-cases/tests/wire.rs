@@ -99,9 +99,18 @@ fn wire_adversarial_inputs_safe_reject() {
         WireError::TrailingBytes(3)
     );
 
-    // Adversarial huge sequence length must fail with SequenceTooLong, never OOM.
-    let mut huge_len = b"ZIRB".to_vec();
-    huge_len.extend_from_slice(&mod_bytes[4..8]);
+    // Adversarial invalid target ID in Wire v9 target header (bytes 8..12) must be rejected.
+    let mut bad_target = b"ZIRB".to_vec();
+    bad_target.extend_from_slice(&mod_bytes[4..8]);
+    bad_target.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        decode_module(&bad_target).unwrap_err(),
+        WireError::InvalidTarget
+    );
+
+    // Adversarial huge sequence length after Wire v9 header (magic + version + 12-byte target
+    // header = 20 bytes) must fail with SequenceTooLong, never OOM.
+    let mut huge_len = mod_bytes[..20].to_vec();
     huge_len.extend_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         decode_module(&huge_len),
