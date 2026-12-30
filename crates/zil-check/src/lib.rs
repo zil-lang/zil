@@ -36,9 +36,11 @@ pub use zil_semantics::{
 };
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zil_base::{
     AsyncCapacityReport, AsyncDeploymentPolicy, CancellationToken, ResolvedTarget, WasmAbiKind,
+    WasmLinkConfig,
 };
 use zil_ir::body::{
     Certificate, ConstValue, FnId, InstructionKind, Module, ModuleTargetHeader, Operand, Rvalue,
@@ -48,12 +50,31 @@ use zil_ir::body::{
 use crate::contracts::check_contracts;
 use crate::structural::{check_drop_bindings, check_dyn_impls};
 
+static NEXT_VERIFIED_MODULE_SEAL: AtomicU64 = AtomicU64::new(1);
+
+/// Unforgeable, process-unique identity token binding one [`VerifiedModule`]
+/// snapshot to its independently derived [`VerifiedEntryTable`],
+/// [`VerifiedWasmEntry`], and [`VerifiedWasmDeployment`].
+///
+/// The inner counter is private to `zil-check` and strictly monotonic, so no
+/// external crate can forge a seal or transplant verified entries/deployments
+/// across distinct verified modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedModuleSeal(u64);
+
+impl VerifiedModuleSeal {
+    fn next() -> Self {
+        Self(NEXT_VERIFIED_MODULE_SEAL.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// A module whose every function passed the checker. The only constructors
 /// are [`check_module`], [`check_module_shared`], [`check_module_shared_with_cancel`],
 /// and their `*_for_target` variants; the fields are private so no other crate can forge one.
 #[derive(Debug)]
 pub struct VerifiedModule {
     module: Arc<Module>,
+    seal: VerifiedModuleSeal,
 }
 
 impl VerifiedModule {
@@ -64,6 +85,62 @@ impl VerifiedModule {
     /// Returns a read-only shared handle to the verified Body IR module.
     pub fn shared_module(&self) -> Arc<Module> {
         Arc::clone(&self.module)
+    }
+
+    /// Returns the immutable snapshot seal uniquely identifying this verified module instance.
+    pub fn seal(&self) -> VerifiedModuleSeal {
+        self.seal
+    }
+}
+
+/// Sealed, target-deployment-verified Wasm32 entry and link specification bound
+/// to one exact [`VerifiedModule`] snapshot.
+///
+/// Only constructible via [`check_wasm32_deployment`], which validates that the
+/// [`VerifiedWasmEntry`] belongs to the same [`VerifiedModule`] and passes
+/// independent Wasm32 capability and subset verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWasmDeployment {
+    module_seal: VerifiedModuleSeal,
+    entry: VerifiedWasmEntry,
+    link_config: WasmLinkConfig,
+    report: Wasm32DeploymentReport,
+}
+
+impl VerifiedWasmDeployment {
+    pub fn module_seal(&self) -> VerifiedModuleSeal {
+        self.module_seal
+    }
+
+    pub fn belongs_to(&self, verified: &VerifiedModule) -> bool {
+        self.module_seal == verified.seal()
+            && self.entry.belongs_to(verified)
+            && self.entry.target() == verified.module().target.target
+            && self.entry.fn_id().index() < verified.module().functions.len()
+    }
+
+    pub fn entry(&self) -> &VerifiedWasmEntry {
+        &self.entry
+    }
+
+    pub fn fn_id(&self) -> FnId {
+        self.entry.fn_id()
+    }
+
+    pub fn entry_name(&self) -> &str {
+        self.entry.name()
+    }
+
+    pub fn abi(&self) -> WasmAbiKind {
+        self.entry.abi()
+    }
+
+    pub fn link_config(&self) -> WasmLinkConfig {
+        self.link_config
+    }
+
+    pub fn report(&self) -> &Wasm32DeploymentReport {
+        &self.report
     }
 }
 
@@ -87,14 +164,34 @@ pub fn check_async_deployment_for_entry(
 }
 
 /// Independently verifies `wasm32-unknown-unknown` capability and language subset
-/// obligations for the resolved `entry` and `abi`.
+/// obligations for a source-verified [`VerifiedWasmEntry`] bound to `verified`,
+/// returning a sealed [`VerifiedWasmDeployment`] locked to the same snapshot.
 pub fn check_wasm32_deployment(
     verified: &VerifiedModule,
-    entry: FnId,
-    abi: WasmAbiKind,
+    entry: &VerifiedWasmEntry,
     policy: &AsyncDeploymentPolicy,
-) -> Result<Wasm32DeploymentReport, TargetDeploymentViolation> {
-    zil_semantics::verify_wasm32_deployment(verified.module(), entry, abi, policy)
+) -> Result<VerifiedWasmDeployment, TargetDeploymentViolation> {
+    if !entry.belongs_to(verified) || entry.target() != verified.module().target.target {
+        return Err(TargetDeploymentViolation {
+            code: "E-ENTRY-MODULE-MISMATCH",
+            message: "verified wasm32 entry does not belong to the supplied verified module"
+                .to_owned(),
+            capability: "module-binding",
+            call_chain: vec![entry.name().to_owned()],
+        });
+    }
+    let report = zil_semantics::verify_wasm32_deployment(
+        verified.module(),
+        entry.fn_id(),
+        entry.abi(),
+        policy,
+    )?;
+    Ok(VerifiedWasmDeployment {
+        module_seal: verified.seal(),
+        entry: entry.clone(),
+        link_config: WasmLinkConfig::default(),
+        report,
+    })
 }
 
 fn check_operand_const_widths(
@@ -377,7 +474,10 @@ pub fn check_module_shared_for_target_with_cancel(
         let cert = &certificate.functions[id.index()];
         check_function_with_cancel(&function.body, &module.tys, sigs, id, cert, b, cancel)
     })?;
-    Ok(VerifiedModule { module })
+    Ok(VerifiedModule {
+        module,
+        seal: VerifiedModuleSeal::next(),
+    })
 }
 
 fn run_parallel_module_check<F>(

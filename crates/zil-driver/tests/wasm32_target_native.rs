@@ -41,21 +41,51 @@ fn wasm32_target() -> TargetProfile {
     ResolvedTarget::Wasm32Unknown.to_profile()
 }
 
-fn has_tool(name: &str) -> bool {
-    Command::new(name)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+fn tool_version(name: &str) -> Option<String> {
+    let out = Command::new(name).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    Some(if line.is_empty() {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("unknown")
+            .trim()
+            .to_owned()
+    } else {
+        line.to_owned()
+    })
 }
 
-fn has_wasm_toolchain() -> bool {
+fn strict_wasm_tests_required() -> bool {
+    std::env::var_os("ZIL_REQUIRE_WASM_TESTS").is_some() || std::env::var_os("CI").is_some()
+}
+
+fn require_wasm_toolchain_or_skip(test_name: &str) -> bool {
+    if std::env::var_os("ZIL_REQUIRE_WASM_LLVM_API").is_some() {
+        #[cfg(not(feature = "llvm-api"))]
+        panic!(
+            "{test_name}: ZIL_REQUIRE_WASM_LLVM_API is set but zil-driver was built without `--features llvm-api`"
+        );
+    }
     let clang = std::env::var("ZIL_CLANG").unwrap_or_else(|_| "clang".to_string());
-    let has_clang = Command::new(&clang)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_clang = tool_version(&clang).is_some();
     let has_wasm_ld = zil_backend_llvm::resolve_wasm_ld_path(None, Path::new(&clang)).is_some();
-    has_clang && has_wasm_ld && has_tool("node")
+    let has_node = tool_version("node").is_some();
+    if !(has_clang && has_wasm_ld && has_node) {
+        let msg = format!(
+            "{test_name}: missing wasm32 toolchain component (clang={has_clang}, wasm-ld={has_wasm_ld}, node={has_node})"
+        );
+        if strict_wasm_tests_required() {
+            panic!("{msg} (refusing to skip under CI / ZIL_REQUIRE_WASM_TESTS)");
+        }
+        eprintln!("skipping {msg}");
+        return false;
+    }
+    true
 }
 
 fn active_backends() -> Vec<NativeBackend> {
@@ -64,6 +94,108 @@ fn active_backends() -> Vec<NativeBackend> {
         backends.push(NativeBackend::LlvmApi);
     }
     backends
+}
+
+fn active_runtimes() -> Vec<(String, String)> {
+    if let Ok(explicit) = std::env::var("ZIL_WASM_RUNTIMES") {
+        let mut runtimes = Vec::new();
+        for raw in explicit.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let ver = tool_version(raw).unwrap_or_else(|| {
+                panic!("ZIL_WASM_RUNTIMES requested unavailable runtime '{raw}'")
+            });
+            runtimes.push((raw.to_owned(), ver));
+        }
+        assert!(
+            !runtimes.is_empty(),
+            "ZIL_WASM_RUNTIMES must contain at least one runtime"
+        );
+        return runtimes;
+    }
+    let mut runtimes = Vec::new();
+    if let Some(ver) = tool_version("node") {
+        runtimes.push(("node".to_owned(), ver));
+    }
+    let bun_candidates = ["bun", "/usr/local/bun/bin/bun"];
+    let mut found_bun = false;
+    for cand in bun_candidates {
+        if let Some(ver) = tool_version(cand) {
+            runtimes.push((cand.to_owned(), ver));
+            found_bun = true;
+            break;
+        }
+    }
+    if std::env::var_os("ZIL_REQUIRE_WASM_BUN").is_some() {
+        assert!(
+            found_bun,
+            "ZIL_REQUIRE_WASM_BUN is set but `bun` runtime was not found"
+        );
+    }
+    runtimes
+}
+
+fn assert_llvm_api_builder_report(object_reports: &[String]) {
+    assert!(
+        !object_reports.is_empty(),
+        "llvm-api must emit at least one structured object report"
+    );
+    let required_tokens = [
+        "\"backend\":\"llvm-api\"",
+        "\"triple\":\"wasm32-unknown-unknown\"",
+        "\"cpu\":\"mvp\"",
+        "\"features\":\"+mutable-globals,+sign-ext,+nontrapping-fptoint,+bulk-memory\"",
+        "\"relocation\":\"Static\"",
+        "\"input_kind\":\"builder\"",
+        "\"parse_ns\":0",
+    ];
+    assert!(
+        object_reports
+            .iter()
+            .any(|r| required_tokens.iter().all(|tok| r.contains(tok))),
+        "llvm-api must record structured JSON builder receipt with parse_ns=0 and exact wasm32 target metadata: {:?}",
+        object_reports
+    );
+}
+
+fn record_wasm_test_receipt(
+    test_name: &str,
+    backends: &[NativeBackend],
+    modules_built: usize,
+    runtimes: &[(String, String)],
+    executions: usize,
+) {
+    let Ok(dir) = std::env::var("ZIL_WASM_TEST_RECEIPT_DIR") else {
+        return;
+    };
+    if dir.is_empty() {
+        return;
+    }
+    let dir_path = PathBuf::from(dir);
+    fs::create_dir_all(&dir_path).expect("create ZIL_WASM_TEST_RECEIPT_DIR");
+    let backends_json: Vec<String> = backends
+        .iter()
+        .map(|b| zil_base::json_string(b.name()))
+        .collect();
+    let runtimes_json: Vec<String> = runtimes
+        .iter()
+        .map(|(exe, ver)| {
+            format!(
+                "{{\"exe\":{},\"version\":{}}}",
+                zil_base::json_string(exe),
+                zil_base::json_string(ver)
+            )
+        })
+        .collect();
+    let payload = format!(
+        "{{\"test\":{},\"llvm_api_feature\":{},\"backends\":[{}],\"modules_built\":{},\"executions\":{},\"runtimes\":[{}]}}\n",
+        zil_base::json_string(test_name),
+        cfg!(feature = "llvm-api"),
+        backends_json.join(","),
+        modules_built,
+        executions,
+        runtimes_json.join(","),
+    );
+    fs::write(dir_path.join(format!("{test_name}.json")), payload)
+        .expect("write wasm32 test coverage receipt");
 }
 
 fn run_js_harness(runtime: &str, script: &str, wasm_path: &Path) {
@@ -84,8 +216,9 @@ fn run_js_harness(runtime: &str, script: &str, wasm_path: &Path) {
 
 #[test]
 fn wasm32_bytes_v1_utf8_validate_dual_backend_o0_o2_node_and_bun() {
-    if !has_wasm_toolchain() {
-        eprintln!("skipping wasm32 execution test: clang/wasm-ld/node not available");
+    if !require_wasm_toolchain_or_skip(
+        "wasm32_bytes_v1_utf8_validate_dual_backend_o0_o2_node_and_bun",
+    ) {
         return;
     }
 
@@ -187,13 +320,12 @@ const bytes = fs.readFileSync(wasmPath);
 })().catch(e => { console.error(e); process.exit(1); });
 "#;
 
-    let runtimes: Vec<&str> = if has_tool("bun") {
-        vec!["node", "bun"]
-    } else {
-        vec!["node"]
-    };
+    let backends = active_backends();
+    let runtimes = active_runtimes();
+    let mut modules_built = 0usize;
+    let mut executions = 0usize;
 
-    for backend in active_backends() {
+    for &backend in &backends {
         for opt in [Optimization::O0, Optimization::O2] {
             let tag = format!("{}-{:?}", backend.name(), opt);
             let out_wasm = dir.join(format!("validate-{tag}.wasm"));
@@ -236,29 +368,32 @@ const bytes = fs.readFileSync(wasmPath);
                     .native_codegen
                     .as_ref()
                     .expect("native_codegen summary required");
-                assert!(
-                    codegen
-                        .object_reports
-                        .iter()
-                        .any(|r| r.contains("input_kind=builder") && r.contains("parse_ns=0")),
-                    "llvm-api must record structured builder path with parse_ns=0: {:?}",
-                    codegen.object_reports
-                );
+                assert_llvm_api_builder_report(&codegen.object_reports);
             }
 
-            for rt in &runtimes {
+            modules_built += 1;
+            for (rt, _) in &runtimes {
                 run_js_harness(rt, js_verify, &out_wasm);
+                executions += 1;
             }
         }
     }
 
+    record_wasm_test_receipt(
+        "wasm32_bytes_v1_utf8_validate",
+        &backends,
+        modules_built,
+        &runtimes,
+        executions,
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn wasm32_scalar_v1_arithmetic_traps_and_default_main_dual_backend() {
-    if !has_wasm_toolchain() {
-        eprintln!("skipping wasm32 scalar execution test: clang/wasm-ld/node not available");
+    if !require_wasm_toolchain_or_skip(
+        "wasm32_scalar_v1_arithmetic_traps_and_default_main_dual_backend",
+    ) {
         return;
     }
 
@@ -336,13 +471,12 @@ const assert = require('assert');
 })().catch(e => { console.error(e); process.exit(1); });
 "#;
 
-    let runtimes: Vec<&str> = if has_tool("bun") {
-        vec!["node", "bun"]
-    } else {
-        vec!["node"]
-    };
+    let backends = active_backends();
+    let runtimes = active_runtimes();
+    let mut modules_built = 0usize;
+    let mut executions = 0usize;
 
-    for backend in active_backends() {
+    for &backend in &backends {
         for opt in [Optimization::O0, Optimization::O2] {
             let tag = format!("{}-{:?}", backend.name(), opt);
             let cases: &[(&str, Option<&str>, &str)] = &[
@@ -370,13 +504,29 @@ const assert = require('assert');
                     report.diagnostics
                 );
                 assert_eq!(report.wasm_receipt.as_ref().unwrap().abi, "scalar-v1");
-                for rt in &runtimes {
+                if backend == NativeBackend::LlvmApi {
+                    let codegen = report
+                        .native_codegen
+                        .as_ref()
+                        .expect("native_codegen summary required");
+                    assert_llvm_api_builder_report(&codegen.object_reports);
+                }
+                modules_built += 1;
+                for (rt, _) in &runtimes {
                     run_js_harness(rt, script, &out_wasm);
+                    executions += 1;
                 }
             }
         }
     }
 
+    record_wasm_test_receipt(
+        "wasm32_scalar_v1",
+        &backends,
+        modules_built,
+        &runtimes,
+        executions,
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -451,7 +601,7 @@ pub fn main() -> i32 {
     );
     assert_eq!(x64_ct.status, ResultCategory::Success);
 
-    if has_wasm_toolchain() {
+    if require_wasm_toolchain_or_skip("wasm32_vs_x64_pointer_width_semantics_and_ct_evaluation") {
         let dir = temp_dir("pw-ct");
         let wasm_out = dir.join("pw_ct.wasm");
         let wasm_ct = compile_source(
@@ -534,7 +684,7 @@ pub fn work() -> i32 {
     }
 
     // Case B: Reuse ONE `VerifiedProgram` across 3 `build_verified` calls (`main -> work -> main`).
-    if has_wasm_toolchain() {
+    if require_wasm_toolchain_or_skip("wasm32_entry_switching_and_verified_program_reuse") {
         let base_opts = CompileOptions {
             stop_after: Stage::Verify,
             target: wasm32_target(),
@@ -847,7 +997,9 @@ fn wasm32_cache_isolation_check_without_linker_and_atomic_publish_preservation()
 
     // When emit_dir IS set on a successful build, IR goes to immutable versioned path,
     // NEVER clobbering pre-existing `existing.ll`!
-    if has_wasm_toolchain() {
+    if require_wasm_toolchain_or_skip(
+        "wasm32_cache_isolation_check_without_linker_and_atomic_publish_preservation",
+    ) {
         let ok_rep = compile_path(
             &src_path,
             &CompileOptions {
@@ -880,7 +1032,7 @@ fn wasm32_cache_isolation_check_without_linker_and_atomic_publish_preservation()
         for ent in fs::read_dir(&dir).unwrap().flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
             assert!(
-                !name.starts_with(".zil-wasm-stage-"),
+                !name.starts_with(".zil-wasm-stage-") && !name.starts_with(".zil-wasm-tmp-"),
                 "leaked staging directory: {name}"
             );
         }
@@ -934,4 +1086,484 @@ fn unsupported_targets_and_cross_target_prove_fail_closed() {
         );
         assert_eq!(prep.status, ResultCategory::Unsupported);
     }
+}
+
+#[test]
+fn wasm32_ir_publish_isolation_and_rename_failure_preservation() {
+    if !require_wasm_toolchain_or_skip(
+        "wasm32_ir_publish_isolation_and_rename_failure_preservation",
+    ) {
+        return;
+    }
+
+    let dir = temp_dir("ir-publish-isolation");
+    let src1_path = dir.join("const11.zil");
+    let src2_path = dir.join("add5_6.zil");
+    fs::write(&src1_path, "pub fn main() -> i32 { return 11; }\n").unwrap();
+    fs::write(&src2_path, "pub fn main() -> i32 { return 5 + 6; }\n").unwrap();
+
+    for backend in active_backends() {
+        let sub = dir.join(backend.name());
+        fs::create_dir_all(&sub).unwrap();
+        let out_wasm = sub.join("out.wasm");
+
+        let r1 = compile_path(
+            &src1_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                target: wasm32_target(),
+                backend,
+                optimization: Optimization::O2,
+                output: Some(out_wasm.clone()),
+                emit_dir: Some(sub.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            r1.status,
+            ResultCategory::Success,
+            "build 1 ({}) failed: {:?}",
+            backend.name(),
+            r1.diagnostics
+        );
+        let rec1 = r1.wasm_receipt.as_ref().expect("receipt 1");
+        let ir1_path = rec1.ir_path.as_ref().expect("ir_path 1").clone();
+        let ir1_sha = rec1.ir_sha256.as_ref().expect("ir_sha256 1").clone();
+        let ir1_bytes = fs::read(&ir1_path).expect("read ir1");
+        assert_eq!(
+            zil_base::Fingerprint::of(&ir1_bytes).to_hex(),
+            ir1_sha,
+            "receipt 1 IR SHA-256 must match disk bytes"
+        );
+
+        // Second source optimizes to identical O2 wasm bytes, but has distinct pre-opt LLVM IR.
+        let r2 = compile_path(
+            &src2_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                target: wasm32_target(),
+                backend,
+                optimization: Optimization::O2,
+                output: Some(out_wasm.clone()),
+                emit_dir: Some(sub.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            r2.status,
+            ResultCategory::Success,
+            "build 2 ({}) failed: {:?}",
+            backend.name(),
+            r2.diagnostics
+        );
+        let rec2 = r2.wasm_receipt.as_ref().expect("receipt 2");
+        let ir2_path = rec2.ir_path.as_ref().expect("ir_path 2").clone();
+        let ir2_sha = rec2.ir_sha256.as_ref().expect("ir_sha256 2").clone();
+        let ir2_bytes = fs::read(&ir2_path).expect("read ir2");
+
+        assert_eq!(
+            rec1.wasm_sha256, rec2.wasm_sha256,
+            "expected identical O2 wasm bytes for constant-folded 11 vs 5+6"
+        );
+        assert_ne!(
+            ir1_sha, ir2_sha,
+            "expected distinct pre-opt LLVM IR for return 11 vs return 5 + 6"
+        );
+        assert_ne!(
+            ir1_path, ir2_path,
+            "distinct LLVM IR publications must never share the same path"
+        );
+        assert_eq!(
+            zil_base::Fingerprint::of(&ir2_bytes).to_hex(),
+            ir2_sha,
+            "receipt 2 IR SHA-256 must match actual file on disk"
+        );
+        assert_eq!(
+            fs::read(&ir1_path).expect("ir1 must remain intact"),
+            ir1_bytes,
+            "build 2 must never overwrite or delete build 1's published IR"
+        );
+
+        // Fault injection: force the final atomic `fs::rename(temp_wasm, fail_target)` to fail
+        // by pointing `output` at a pre-existing non-empty directory in the same parent dir.
+        let fail_target = sub.join("blocked_output.wasm");
+        fs::create_dir_all(&fail_target).unwrap();
+        fs::write(fail_target.join("sentinel"), b"keep").unwrap();
+
+        let ir_dirs_before: std::collections::BTreeSet<String> = fs::read_dir(&sub)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".zil-ir-"))
+            .collect();
+
+        let r_fail = compile_path(
+            &src2_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                target: wasm32_target(),
+                backend,
+                optimization: Optimization::O2,
+                output: Some(fail_target.clone()),
+                emit_dir: Some(sub.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            r_fail.status,
+            ResultCategory::InfraError,
+            "rename failure must return InfraError: {:?}",
+            r_fail
+        );
+        assert_eq!(r_fail.diagnostics[0].code, "E-CODEGEN-INFRA");
+
+        // Both previously published `.ll` files MUST survive untouched, and failed build's
+        // exclusive IR dir and temp staging dir MUST be cleaned up.
+        assert_eq!(
+            fs::read(&ir1_path).expect("ir1 must survive subsequent rename failure"),
+            ir1_bytes
+        );
+        assert_eq!(
+            fs::read(&ir2_path).expect("ir2 must survive subsequent rename failure"),
+            ir2_bytes
+        );
+        let ir_dirs_after: std::collections::BTreeSet<String> = fs::read_dir(&sub)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".zil-ir-"))
+            .collect();
+        assert_eq!(
+            ir_dirs_before, ir_dirs_after,
+            "rename failure must remove only its own exclusive IR dir and preserve prior IR dirs"
+        );
+        for ent in fs::read_dir(&sub).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".zil-wasm-tmp-"),
+                "leaked staging directory after rename failure: {name}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm32_verified_entry_and_deployment_cross_program_isolation() {
+    let dir = temp_dir("cross-program-isolation");
+    let prog_a_src = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "prog_a.zil",
+        "pub fn pick() -> i32 { return 33; }\n",
+    );
+    let prog_b_src = SourceUnit::new(
+        FileId(0),
+        ModuleId(0),
+        "prog_b.zil",
+        "fn pick() -> i32 { return 44; }\npub fn main() -> i32 { return pick(); }\n",
+    );
+
+    let mut session = CompilationSession::new();
+    let opts_a = CompileOptions {
+        stop_after: Stage::Verify,
+        target: wasm32_target(),
+        entry: Some("pick".into()),
+        ..CompileOptions::default()
+    };
+    let FrontendResult::Ready {
+        program: prog_a, ..
+    } = session.prepare_verified_source_with_observer(&prog_a_src, &opts_a, false, &mut |_| {})
+    else {
+        panic!("Program A (`pub fn pick`) must verify cleanly");
+    };
+
+    let opts_b = CompileOptions {
+        stop_after: Stage::Verify,
+        target: wasm32_target(),
+        ..CompileOptions::default()
+    };
+    let FrontendResult::Ready {
+        program: prog_b, ..
+    } = session.prepare_verified_source_with_observer(&prog_b_src, &opts_b, false, &mut |_| {})
+    else {
+        panic!("Program B (`fn pick` + `pub fn main`) must verify cleanly");
+    };
+
+    // 1. Program B's own entry table rejects private `pick`.
+    let err_b_own = prog_b
+        .entries()
+        .resolve_wasm_entry(Some("pick"), prog_b.verified_module())
+        .expect_err("Program B must reject private pick");
+    assert_eq!(err_b_own.code, "E-WASM32-ENTRY-NOT-PUBLIC");
+
+    // 2. Program A's entry table paired with Program B's VerifiedModule MUST fail closed.
+    let err_cross_table = prog_a
+        .entries()
+        .resolve_wasm_entry(Some("pick"), prog_b.verified_module())
+        .expect_err("Program A's VerifiedEntryTable must not resolve against Program B");
+    assert_eq!(err_cross_table.code, "E-ENTRY-MODULE-MISMATCH");
+
+    // 3. Program A's VerifiedWasmEntry paired with Program B's VerifiedModule in
+    //    `check_wasm32_deployment` MUST fail closed.
+    let entry_a = prog_a
+        .entries()
+        .resolve_wasm_entry(Some("pick"), prog_a.verified_module())
+        .expect("Program A resolves its own pub fn pick");
+    let err_cross_deploy = zil_check::check_wasm32_deployment(
+        prog_b.verified_module(),
+        &entry_a,
+        &zil_base::AsyncDeploymentPolicy::default(),
+    )
+    .expect_err("Program A's VerifiedWasmEntry must not pass deployment check against Program B");
+    assert_eq!(err_cross_deploy.code, "E-ENTRY-MODULE-MISMATCH");
+
+    // 4. Program A's sealed `WasmEntryBuildSpec` passed to public backend APIs with Program B's
+    //    `VerifiedModule` MUST be rejected at both IR preparation and full build boundaries.
+    let spec_a = prog_a
+        .deployment()
+        .wasm_entry()
+        .expect("Program A must have sealed WasmEntryBuildSpec")
+        .clone();
+    assert!(spec_a.belongs_to(prog_a.verified_module()));
+    assert!(!spec_a.belongs_to(prog_b.verified_module()));
+
+    let emit_err = zil_backend_llvm::prepare_verified_body_units_for_wasm32(
+        prog_b.verified_module(),
+        spec_a.deployment(),
+    )
+    .err()
+    .expect("prepare_verified_body_units_for_wasm32 must reject cross-module deployment");
+    assert!(
+        emit_err.message.contains("does not belong"),
+        "unexpected emit error: {}",
+        emit_err.message
+    );
+
+    let out_forged = dir.join("forged_b.wasm");
+    let build_err = zil_backend_llvm::build_verified_body(
+        prog_b.verified_module(),
+        &zil_backend_llvm::BodyBuildOptions {
+            output: out_forged.clone(),
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            target: wasm32_target(),
+            windows: None,
+            clang: None,
+            wasm_ld: None,
+            wasm_entry: Some(spec_a),
+            cancel: None,
+            extra_c_sources: Vec::new(),
+            emit_c_main: true,
+            entry: Some("pick".into()),
+            codegen_units: 1,
+            codegen_jobs: 1,
+            object_cache: None,
+            object_cache_max_bytes: None,
+            emit_ir_file: false,
+            no_heap_async_storage: None,
+        },
+    )
+    .expect_err("build_verified_body must reject cross-module WasmEntryBuildSpec");
+    assert_eq!(
+        build_err.kind,
+        zil_backend_llvm::BodyBuildErrorKind::SafeReject
+    );
+    assert!(
+        !out_forged.exists(),
+        "rejected cross-module build must never produce a .wasm artifact"
+    );
+
+    // 5. Native emitter helper must also reject wasm32 modules so callers cannot bypass deployment.
+    let bypass_err = zil_backend_llvm::emit_verified_body_for_target(
+        prog_b.verified_module(),
+        true,
+        ResolvedTarget::Wasm32Unknown.triple(),
+    )
+    .expect_err("native emit_verified_body_for_target must refuse wasm32 modules");
+    assert!(bypass_err.message.contains("VerifiedWasmDeployment"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm32_compile_report_reuse_isolation_across_entries() {
+    if !require_wasm_toolchain_or_skip("wasm32_compile_report_reuse_isolation_across_entries") {
+        return;
+    }
+
+    let dir = temp_dir("report-reuse-isolation");
+    let src = r#"
+fn pick() -> i32 { return 44; }
+pub fn main() -> i32 { return pick(); }
+"#;
+    let su = SourceUnit::new(FileId(0), ModuleId(0), "reuse_report.zil", src);
+    let mut session = CompilationSession::new();
+    let verify_opts = CompileOptions {
+        stop_after: Stage::Verify,
+        target: wasm32_target(),
+        ..CompileOptions::default()
+    };
+    let FrontendResult::Ready {
+        program,
+        mut report,
+    } = session.prepare_verified_source_with_observer(&su, &verify_opts, false, &mut |_| {})
+    else {
+        panic!("expected Ready VerifiedProgram");
+    };
+
+    // Reuse the EXACT SAME `report` without cloning or manually clearing any fields:
+    // Step 1: `main` -> Success.
+    let out1 = dir.join("step1_main.wasm");
+    build_verified(
+        &program,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            target: wasm32_target(),
+            backend: NativeBackend::Clang,
+            output: Some(out1.clone()),
+            ..CompileOptions::default()
+        },
+        &mut report,
+    );
+    assert_eq!(report.status, ResultCategory::Success);
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.deployment_checks, 1);
+    assert_eq!(report.artifacts.get("wasm"), Some(&out1));
+    assert!(report.wasm_receipt.is_some());
+    assert!(out1.is_file());
+
+    // Step 2: private `pick` -> Unsupported, MUST NOT retain Step 1's wasm artifact/receipt/codegen.
+    let out2 = dir.join("step2_pick.wasm");
+    build_verified(
+        &program,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            target: wasm32_target(),
+            backend: NativeBackend::Clang,
+            entry: Some("pick".into()),
+            output: Some(out2.clone()),
+            ..CompileOptions::default()
+        },
+        &mut report,
+    );
+    assert_eq!(report.status, ResultCategory::Unsupported);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].code, "E-WASM32-ENTRY-NOT-PUBLIC");
+    assert_eq!(report.deployment_checks, 1);
+    assert!(
+        !report.artifacts.contains_key("wasm"),
+        "failed build_verified must not retain stale wasm artifact: {:?}",
+        report.artifacts
+    );
+    assert!(
+        report.wasm_receipt.is_none(),
+        "failed build_verified must not retain stale wasm_receipt"
+    );
+    assert!(
+        report.native_codegen.is_none(),
+        "failed build_verified must not retain stale native_codegen"
+    );
+    assert!(
+        report.commands.is_empty(),
+        "failed build_verified must not retain stale commands"
+    );
+    assert!(!out2.exists());
+
+    // Step 3: `main` again -> MUST recover cleanly to `Success` with zero stale diagnostics!
+    let out3 = dir.join("step3_main.wasm");
+    build_verified(
+        &program,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            target: wasm32_target(),
+            backend: NativeBackend::Clang,
+            output: Some(out3.clone()),
+            ..CompileOptions::default()
+        },
+        &mut report,
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "subsequent valid build_verified must reset status to Success (diagnostics={:?})",
+        report.diagnostics
+    );
+    assert!(
+        report.diagnostics.is_empty(),
+        "subsequent valid build_verified must clear prior diagnostics"
+    );
+    assert_eq!(report.deployment_checks, 1);
+    assert_eq!(report.artifacts.get("wasm"), Some(&out3));
+    assert!(report.wasm_receipt.is_some());
+    assert!(out3.is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm32_linker_execution_failure_classifies_as_infra_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !require_wasm_toolchain_or_skip("wasm32_linker_execution_failure_classifies_as_infra_error")
+    {
+        return;
+    }
+
+    let dir = temp_dir("linker-infra-error");
+    let src_path = dir.join("main.zil");
+    fs::write(&src_path, "pub fn main() -> i32 { return 7; }\n").unwrap();
+
+    // Executable fake `wasm-ld` that is found on disk but exits with non-zero status.
+    let fake_ld = dir.join("fake-wasm-ld");
+    fs::write(
+        &fake_ld,
+        "#!/bin/sh\necho 'simulated wasm-ld tool failure' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_ld).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_ld, perms).unwrap();
+
+    let out_wasm = dir.join("preserve.wasm");
+    let sentinel = b"PREVIOUS_VALID_WASM_SENTINEL";
+    fs::write(&out_wasm, sentinel).unwrap();
+
+    for backend in active_backends() {
+        let rep = compile_path(
+            &src_path,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                target: wasm32_target(),
+                backend,
+                wasm_ld: Some(fake_ld.clone()),
+                output: Some(out_wasm.clone()),
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::InfraError,
+            "wasm-ld execution failure ({}) must return InfraError, got {:?}",
+            backend.name(),
+            rep
+        );
+        assert_eq!(rep.phase, Phase::Codegen);
+        assert_eq!(
+            rep.diagnostics[0].code,
+            "E-CODEGEN-INFRA",
+            "wasm-ld execution failure ({}) must use E-CODEGEN-INFRA, got {:?}",
+            backend.name(),
+            rep.diagnostics
+        );
+        assert_eq!(
+            fs::read(&out_wasm).unwrap(),
+            sentinel,
+            "failed wasm-ld execution must preserve previous output"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

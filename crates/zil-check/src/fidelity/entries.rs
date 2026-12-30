@@ -13,7 +13,7 @@ use zil_ir::body::{
 use zil_syntax::ast;
 
 use super::{FidelityError, check_fidelity_with_modules};
-use crate::VerifiedModule;
+use crate::{VerifiedModule, VerifiedModuleSeal};
 
 /// Independent entry resolution error (categorized as `Unsupported` or `SafeReject` by driver).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,11 +55,12 @@ pub struct VerifiedEntryCandidate {
     pub wasm_abi: Option<WasmAbiKind>,
 }
 
-/// Sealed, source-verified Wasm32 export entry.
+/// Sealed, source-verified Wasm32 export entry bound to one exact [`VerifiedModule`] snapshot.
 ///
 /// Only constructible via [`VerifiedEntryTable::resolve_wasm_entry`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedWasmEntry {
+    module_seal: VerifiedModuleSeal,
     fn_id: FnId,
     module_path: String,
     name: String,
@@ -70,6 +71,12 @@ pub struct VerifiedWasmEntry {
 }
 
 impl VerifiedWasmEntry {
+    pub fn module_seal(&self) -> VerifiedModuleSeal {
+        self.module_seal
+    }
+    pub fn belongs_to(&self, verified: &VerifiedModule) -> bool {
+        self.module_seal == verified.seal()
+    }
     pub fn fn_id(&self) -> FnId {
         self.fn_id
     }
@@ -93,9 +100,10 @@ impl VerifiedWasmEntry {
     }
 }
 
-/// Sealed table of source-reconciled entry candidates bound to one [`VerifiedModule`].
+/// Sealed table of source-reconciled entry candidates bound to one [`VerifiedModule`] snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedEntryTable {
+    module_seal: VerifiedModuleSeal,
     target: ResolvedTarget,
     fn_count: usize,
     root_module_path: String,
@@ -103,6 +111,16 @@ pub struct VerifiedEntryTable {
 }
 
 impl VerifiedEntryTable {
+    pub fn module_seal(&self) -> VerifiedModuleSeal {
+        self.module_seal
+    }
+
+    pub fn belongs_to(&self, verified: &VerifiedModule) -> bool {
+        self.module_seal == verified.seal()
+            && verified.module().functions.len() == self.fn_count
+            && verified.module().target.target == self.target
+    }
+
     pub fn target(&self) -> ResolvedTarget {
         self.target
     }
@@ -116,8 +134,15 @@ impl VerifiedEntryTable {
     }
 
     /// Resolves a verified entry function for native hosted targets (preserving
-    /// existing native `main` / `--entry` rules while avoiding string guessing when possible).
-    pub fn resolve_native_entry(&self, explicit_entry: Option<&str>) -> Option<FnId> {
+    /// existing native `main` / `--entry` rules while enforcing exact snapshot binding).
+    pub fn resolve_native_entry(
+        &self,
+        explicit_entry: Option<&str>,
+        verified: &VerifiedModule,
+    ) -> Option<FnId> {
+        if !self.belongs_to(verified) {
+            return None;
+        }
         let wanted = explicit_entry.unwrap_or("main");
         // Prefer exact root module top-level match first.
         if let Some(c) = self
@@ -134,6 +159,7 @@ impl VerifiedEntryTable {
     }
 
     /// Resolves a Wasm32 export entry under the strict v1 contract:
+    /// - Entry table MUST belong to the exact same [`VerifiedModule`] snapshot (`module_seal`);
     /// - Root module only (dependency functions never shadow or satisfy entry selection);
     /// - `pub`, non-generic, synchronous, top-level normal function;
     /// - Omitted `--entry` accepts only root `pub fn main() -> i32`;
@@ -141,12 +167,12 @@ impl VerifiedEntryTable {
     pub fn resolve_wasm_entry(
         &self,
         explicit_entry: Option<&str>,
-        module: &Module,
+        verified: &VerifiedModule,
     ) -> Result<VerifiedWasmEntry, EntryResolveError> {
-        if module.functions.len() != self.fn_count || module.target.target != self.target {
+        if !self.belongs_to(verified) {
             return Err(EntryResolveError::reject(
                 "E-ENTRY-MODULE-MISMATCH",
-                "verified entry table does not match target module",
+                "verified entry table does not belong to the supplied verified module",
             ));
         }
 
@@ -234,6 +260,7 @@ impl VerifiedEntryTable {
         let declaration_identity = Fingerprint::of(&id_buf);
 
         Ok(VerifiedWasmEntry {
+            module_seal: self.module_seal,
             fn_id: cand.fn_id,
             module_path: cand.module_path.clone(),
             name: cand.name.clone(),
@@ -466,6 +493,7 @@ pub fn verify_fidelity_and_entries(
     }
 
     Ok(VerifiedEntryTable {
+        module_seal: verified.seal(),
         target: module.target.target,
         fn_count: module.functions.len(),
         root_module_path: root_module_path.to_owned(),

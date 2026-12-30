@@ -16,8 +16,8 @@ pub use body_build::{
     WasmEntryBuildSpec, build_verified_body, default_clang_path, resolve_wasm_ld_path,
 };
 pub use body_emit::{
-    BodyEmitError, PreparedBodyUnits, WasmEntryEmitSpec, emit_verified_body,
-    emit_verified_body_for_target, emit_verified_body_units, emit_verified_body_units_for_target,
+    BodyEmitError, PreparedBodyUnits, emit_verified_body, emit_verified_body_for_target,
+    emit_verified_body_units, emit_verified_body_units_for_target,
     emit_verified_body_units_with_no_heap_for_target, prepare_verified_body_units,
     prepare_verified_body_units_for_wasm32, prepare_verified_body_units_with_no_heap,
 };

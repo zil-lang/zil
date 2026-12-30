@@ -131,7 +131,7 @@ use std::time::Instant;
 use zil_backend_llvm::{BodyBuildErrorKind, BodyBuildOptions, build_verified_body};
 use zil_base::{
     CompileResult, Diagnostic, FileId, Fingerprint, Limits, ModuleId, Phase, ResolvedTarget,
-    ResultCategory, SourceUnit, Span, TargetProfile, WasmLinkConfig, json_string,
+    ResultCategory, SourceUnit, Span, TargetProfile, json_string,
 };
 use zil_check::{
     CheckBudget, VerifiedEntryTable, VerifiedModule, check_async_deployment_for_entry,
@@ -610,8 +610,7 @@ fn apply_deployment_check(
 ) -> Result<DeploymentResult, ()> {
     if resolved_target.is_wasm32() {
         report.deployment_checks += 1;
-        let resolved = match entries.resolve_wasm_entry(options.entry.as_deref(), verified.module())
-        {
+        let resolved = match entries.resolve_wasm_entry(options.entry.as_deref(), verified) {
             Ok(entry) => entry,
             Err(err) => {
                 let category = if err.unsupported {
@@ -631,26 +630,18 @@ fn apply_deployment_check(
                 return Err(());
             }
         };
-        match check_wasm32_deployment(
-            verified,
-            resolved.fn_id(),
-            resolved.abi(),
-            &options.async_policy,
-        ) {
-            Ok(_) => {
+        match check_wasm32_deployment(verified, &resolved, &options.async_policy) {
+            Ok(deployment) => {
                 return Ok(DeploymentResult {
                     no_heap_async_storage: None,
                     capacity_report: None,
-                    wasm_entry: Some(WasmEntryBuildSpec {
-                        fn_id: resolved.fn_id(),
-                        entry_name: resolved.name().to_string(),
-                        abi: resolved.abi(),
-                        link_config: WasmLinkConfig::default(),
-                    }),
+                    wasm_entry: Some(WasmEntryBuildSpec::from_deployment(deployment)),
                 });
             }
             Err(violation) => {
-                let category = if violation.code == "E-TARGET-MISMATCH" {
+                let category = if violation.code == "E-TARGET-MISMATCH"
+                    || violation.code == "E-ENTRY-MODULE-MISMATCH"
+                {
                     ResultCategory::SafeReject
                 } else {
                     ResultCategory::Unsupported
@@ -673,7 +664,7 @@ fn apply_deployment_check(
         return Ok(DeploymentResult::default());
     }
     report.deployment_checks += 1;
-    let entry_fn = entries.resolve_native_entry(options.entry.as_deref());
+    let entry_fn = entries.resolve_native_entry(options.entry.as_deref(), verified);
     match check_async_deployment_for_entry(verified.module(), &options.async_policy, entry_fn) {
         Ok(cap_report) => {
             let no_heap_storage = cap_report.no_heap_storage;
@@ -4406,15 +4397,38 @@ impl CompilationSession {
     }
 }
 
-/// Emits native or Wasm32 code for an already-verified [`VerifiedProgram`] within the same
-/// request, re-running entry/target deployment verification against `options` (so reusing a
-/// `VerifiedProgram` across different `--entry` values never reuses a stale deployment result)
-/// and recording artifacts, commands, receipts, and diagnostics into `report`.
+/// Resets build- and deployment-phase output fields on `report` so reusing the
+/// same [`CompileReport`] across sequential [`build_verified`] calls never leaks
+/// stale status, diagnostics, artifacts, receipts, or codegen summaries.
+fn reset_report_for_build(report: &mut CompileReport) {
+    report.status = ResultCategory::Success;
+    report.phase = Phase::Verify;
+    report.diagnostics.clear();
+    report.commands.clear();
+    report.native_codegen = None;
+    report.wasm_receipt = None;
+    report.async_capacity_report = None;
+    report.disk_cache = DiskCacheStatus::Disabled;
+    report.deployment_checks = 0;
+    for key in ["wasm", "executable", "llvm", "async_capacity_report"] {
+        report.artifacts.remove(key);
+    }
+}
+
+/// Executes native/Wasm32 code generation and linking for an already-verified [`VerifiedProgram`]
+/// without repeating Layer-1 parsing, typechecking, or safety verification.
+///
+/// The caller passes the [`CompileReport`] produced by [`CompilationSession::prepare_verified`]
+/// (or a previously used report from the same [`VerifiedProgram`]). Every invocation resets
+/// build-phase fields (`status`, `diagnostics`, `artifacts`, `commands`, `native_codegen`,
+/// `wasm_receipt`, `async_capacity_report`, `deployment_checks`) so sequential builds with
+/// different `--entry` values or alternating failures/successes remain completely isolated.
 pub fn build_verified(
     program: &VerifiedProgram,
     options: &CompileOptions,
     report: &mut CompileReport,
 ) {
+    reset_report_for_build(report);
     if options.cancellation.is_cancelled() {
         report.phase = Phase::Codegen;
         report.status = ResultCategory::Cancelled;
@@ -4550,6 +4564,7 @@ fn build_verified_module(
     ) {
         Ok(built) => {
             report.phase = Phase::Codegen;
+            report.status = ResultCategory::Success;
             report.commands = built.commands;
             if is_wasm32 {
                 if let Some(receipt) = built.wasm_receipt {

@@ -34,10 +34,10 @@ use tbaa::*;
 
 /// Explicit Wasm32 freestanding entry-point wrapper specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WasmEntryEmitSpec {
-    pub fn_id: FnId,
-    pub abi: zil_base::WasmAbiKind,
-    pub input_window_cap: u32,
+pub(crate) struct WasmEntryEmitSpec {
+    pub(crate) fn_id: FnId,
+    pub(crate) abi: zil_base::WasmAbiKind,
+    pub(crate) input_window_cap: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

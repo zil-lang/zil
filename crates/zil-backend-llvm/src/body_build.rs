@@ -3,7 +3,7 @@
 #[cfg(feature = "llvm-api")]
 use crate::body_emit::prepare_verified_body_units_with_no_heap;
 use crate::body_emit::{
-    BodyEmitError, WasmEntryEmitSpec, emit_verified_body_units_with_no_heap_for_target,
+    BodyEmitError, emit_verified_body_units_with_no_heap_for_target,
     prepare_verified_body_units_for_wasm32,
 };
 use crate::wasm_validate::{
@@ -18,15 +18,46 @@ use zil_base::{
     CancellationToken, ResolvedTarget, TargetProfile, WasmAbiKind, WasmFeatureProfile,
     WasmLinkConfig,
 };
-use zil_check::VerifiedModule;
+use zil_check::{VerifiedModule, VerifiedWasmDeployment};
 
-/// Explicit Wasm32 build entry specification passed from the verified driver.
+/// Sealed Wasm32 build entry specification bound to one [`VerifiedModule`] snapshot.
+///
+/// Can only be constructed from a [`VerifiedWasmDeployment`] produced by
+/// [`zil_check::check_wasm32_deployment`]; external callers cannot forge raw
+/// entry IDs or swap specifications across modules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmEntryBuildSpec {
-    pub fn_id: zil_ir::body::FnId,
-    pub entry_name: String,
-    pub abi: WasmAbiKind,
-    pub link_config: WasmLinkConfig,
+    deployment: VerifiedWasmDeployment,
+}
+
+impl WasmEntryBuildSpec {
+    pub fn from_deployment(deployment: VerifiedWasmDeployment) -> Self {
+        Self { deployment }
+    }
+
+    pub fn deployment(&self) -> &VerifiedWasmDeployment {
+        &self.deployment
+    }
+
+    pub fn belongs_to(&self, verified: &VerifiedModule) -> bool {
+        self.deployment.belongs_to(verified)
+    }
+
+    pub fn fn_id(&self) -> zil_ir::body::FnId {
+        self.deployment.fn_id()
+    }
+
+    pub fn entry_name(&self) -> &str {
+        self.deployment.entry_name()
+    }
+
+    pub fn abi(&self) -> WasmAbiKind {
+        self.deployment.abi()
+    }
+
+    pub fn link_config(&self) -> WasmLinkConfig {
+        self.deployment.link_config()
+    }
 }
 
 /// Structured build receipt recorded for every published Wasm32 artifact.
@@ -770,6 +801,31 @@ fn run_checked_command(mut cmd: Command, label: &str, tool: &Path) -> Result<(),
     Ok(())
 }
 
+/// Runs an external toolchain executable (`clang`, `wasm-ld`) and classifies both
+/// spawn errors and non-zero exit statuses as `InfraError` (`E-CODEGEN-INFRA`),
+/// distinguishing toolchain/environment failures from user source rejections.
+fn run_checked_infra_command(
+    mut cmd: Command,
+    label: &str,
+    tool: &Path,
+) -> Result<(), BodyBuildError> {
+    let out = cmd.output().map_err(|e| {
+        BodyBuildError::infra(format!(
+            "failed to invoke {label} ({}): {e}",
+            tool.display()
+        ))
+    })?;
+    if !out.status.success() {
+        return Err(BodyBuildError::infra(format!(
+            "{label} failed ({}):\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
 fn link_windows_lld(
     clang: &Path,
     target_flag: &str,
@@ -872,9 +928,9 @@ fn compute_wasm_codegen_link_key(
     h.update(b"\0");
     h.update(ResolvedTarget::Wasm32Unknown.canonical_id().as_bytes());
     h.update(b"\0");
-    h.update(spec.entry_name.as_bytes());
+    h.update(spec.entry_name().as_bytes());
     h.update(b"\0");
-    h.update(spec.abi.name().as_bytes());
+    h.update(spec.abi().name().as_bytes());
     h.update(b"\0");
     h.update(options.backend.name().as_bytes());
     h.update(b"\0");
@@ -888,8 +944,8 @@ fn compute_wasm_codegen_link_key(
     });
     h.update(tool_version.as_bytes());
     h.update(b"\0");
-    h.update(&spec.link_config.stack_size.to_le_bytes());
-    h.update(&spec.link_config.input_window_cap.to_le_bytes());
+    h.update(&spec.link_config().stack_size.to_le_bytes());
+    h.update(&spec.link_config().input_window_cap.to_le_bytes());
     h.update(&WASM_VALIDATION_POLICY_VERSION.to_le_bytes());
     h.update(ir_sha256.as_bytes());
     h.digest().to_hex()
@@ -911,9 +967,15 @@ fn build_verified_body_wasm32(
             "Windows link options are unsupported for wasm32-unknown-unknown",
         ));
     }
-    let spec = options.wasm_entry.as_ref().ok_or_else(|| {
-        BodyBuildError::infra("wasm32 build missing verified entry specification")
-    })?;
+    let spec = options
+        .wasm_entry
+        .as_ref()
+        .ok_or_else(|| BodyBuildError::new("wasm32 build missing verified entry specification"))?;
+    if !spec.belongs_to(verified) {
+        return Err(BodyBuildError::new(
+            "wasm32 deployment specification does not belong to the supplied VerifiedModule",
+        ));
+    }
 
     let cancel = options.cancel.as_ref();
     check_cancelled(cancel, "before wasm32 codegen")?;
@@ -955,14 +1017,7 @@ fn build_verified_body_wasm32(
     };
 
     let emit_started = std::time::Instant::now();
-    let plan = prepare_verified_body_units_for_wasm32(
-        verified,
-        WasmEntryEmitSpec {
-            fn_id: spec.fn_id,
-            abi: spec.abi,
-            input_window_cap: spec.link_config.input_window_cap,
-        },
-    )?;
+    let plan = prepare_verified_body_units_for_wasm32(verified, spec.deployment())?;
     let ir = plan.emit_unit_ir(0)?;
     let emit_ns = emit_started.elapsed().as_nanos() as u64;
     let ir_sha256 = sha256_hex(ir.as_bytes());
@@ -1026,7 +1081,7 @@ fn build_verified_body_wasm32(
                 "-o".into(),
                 temp_obj.display().to_string(),
             ]);
-            run_checked_command(cmd, "clang", &clang)?;
+            run_checked_infra_command(cmd, "clang", &clang)?;
             commands.push(argv);
             let obj_bytes = fs::read(&temp_obj).map_err(|e| {
                 BodyBuildError::infra(format!("failed to read temp wasm object: {e}"))
@@ -1088,7 +1143,7 @@ fn build_verified_body_wasm32(
     check_cancelled(cancel, "after wasm32 object compile")?;
 
     let link_started = std::time::Instant::now();
-    let stack_arg = format!("stack-size={}", spec.link_config.stack_size);
+    let stack_arg = format!("stack-size={}", spec.link_config().stack_size);
     let mut link_cmd = Command::new(&wasm_ld);
     let mut link_argv = vec![
         wasm_ld.display().to_string(),
@@ -1112,7 +1167,7 @@ fn build_verified_body_wasm32(
         .arg("--error-unresolved-symbols")
         .arg("--export-memory")
         .arg(opt_flag);
-    for export_name in spec.abi.exported_functions() {
+    for export_name in spec.abi().exported_functions() {
         let flag = format!("--export={export_name}");
         link_cmd.arg(&flag);
         link_argv.push(flag);
@@ -1121,7 +1176,7 @@ fn build_verified_body_wasm32(
     link_argv.push(temp_obj.display().to_string());
     link_argv.push("-o".into());
     link_argv.push(temp_wasm.display().to_string());
-    run_checked_command(link_cmd, "wasm-ld", &wasm_ld)?;
+    run_checked_infra_command(link_cmd, "wasm-ld", &wasm_ld)?;
     commands.push(link_argv);
     let link_ns = link_started.elapsed().as_nanos() as u64;
 
@@ -1130,48 +1185,68 @@ fn build_verified_body_wasm32(
     // Pre-publish validation of the temporary `.wasm` using locked `wasmparser 0.240.0`.
     let wasm_bytes = fs::read(&temp_wasm)
         .map_err(|e| BodyBuildError::infra(format!("failed to read temp wasm output: {e}")))?;
-    let validation = validate_wasm32_module(&wasm_bytes, spec.abi, WasmValidationBudget::default())
-        .map_err(|e| match e {
-            WasmValidationError::ResourceLimit(msg) => BodyBuildError::resource_limit(msg),
-            WasmValidationError::InvalidModule(msg) => BodyBuildError::infra(msg),
-        })?;
+    let validation =
+        validate_wasm32_module(&wasm_bytes, spec.abi(), WasmValidationBudget::default()).map_err(
+            |e| match e {
+                WasmValidationError::ResourceLimit(msg) => BodyBuildError::resource_limit(msg),
+                WasmValidationError::InvalidModule(msg) => BodyBuildError::infra(msg),
+            },
+        )?;
     let wasm_sha256 = sha256_hex(&wasm_bytes);
     let codegen_link_key = compute_wasm_codegen_link_key(options, spec, &ir_sha256, &tool_version);
 
-    // If IR output was explicitly requested, write to an immutable versioned path BEFORE
-    // the single atomic `.wasm` commit rename so no existing `.ll` file is ever clobbered.
+    // If IR output was explicitly requested, write to an exclusive per-build immutable
+    // version directory BEFORE the single atomic `.wasm` commit rename so:
+    // 1. Distinct IRs that optimize to identical `.wasm` bytes never collide or mismatch
+    //    their receipt `(ir_path, ir_sha256)`.
+    // 2. Failure/cancellation cleanup can ONLY remove the directory exclusively created
+    //    by this build attempt, never deleting any previously published `.ll` artifact.
     let mut published_ir_path: Option<PathBuf> = None;
-    let mut created_ir_dir: Option<PathBuf> = None;
+    let mut owned_ir_dir: Option<PathBuf> = None;
     if options.emit_ir_file {
         let stem = options
             .output
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("module");
-        let ver_dir = out_parent.join(format!(".zil-ir-{}", &wasm_sha256[..16]));
-        fs::create_dir_all(&ver_dir).map_err(|e| {
-            BodyBuildError::infra(format!("failed to create immutable IR directory: {e}"))
-        })?;
-        let ver_ir = ver_dir.join(format!("{stem}.ll"));
-        if !ver_ir.exists() {
-            let tmp_ver_ir = ver_dir.join(format!(".{stem}.ll.tmp.{pid}.{seq}"));
-            fs::write(&tmp_ver_ir, &ir).map_err(|e| {
-                BodyBuildError::infra(format!("failed to stage versioned LLVM IR: {e}"))
-            })?;
-            if let Err(e) = fs::rename(&tmp_ver_ir, &ver_ir) {
-                let _ = fs::remove_file(&tmp_ver_ir);
-                return Err(BodyBuildError::infra(format!(
-                    "failed to finalize versioned LLVM IR: {e}"
-                )));
+        let ver_dir = loop {
+            let ir_seq = CACHE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = out_parent.join(format!(
+                ".zil-ir-{}-{}-{pid}-{ir_seq}",
+                &wasm_sha256[..16],
+                &ir_sha256[..16]
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(BodyBuildError::infra(format!(
+                        "failed to create exclusive immutable IR directory: {e}"
+                    )));
+                }
             }
-            created_ir_dir = Some(ver_dir);
+        };
+        owned_ir_dir = Some(ver_dir.clone());
+        let ver_ir = ver_dir.join(format!("{stem}.ll"));
+        let tmp_ver_ir = ver_dir.join(format!(".{stem}.ll.tmp.{pid}.{seq}"));
+        if let Err(e) = fs::write(&tmp_ver_ir, &ir) {
+            let _ = fs::remove_dir_all(&ver_dir);
+            return Err(BodyBuildError::infra(format!(
+                "failed to stage versioned LLVM IR: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp_ver_ir, &ver_ir) {
+            let _ = fs::remove_dir_all(&ver_dir);
+            return Err(BodyBuildError::infra(format!(
+                "failed to finalize versioned LLVM IR: {e}"
+            )));
         }
         published_ir_path = Some(ver_ir);
     }
 
     // FINAL cancellation check strictly BEFORE the single atomic commit point.
     if let Err(err) = check_cancelled(cancel, "before atomic wasm publish") {
-        if let Some(dir) = created_ir_dir {
+        if let Some(dir) = owned_ir_dir {
             let _ = fs::remove_dir_all(dir);
         }
         return Err(err);
@@ -1180,7 +1255,7 @@ fn build_verified_body_wasm32(
     // SINGLE ATOMIC COMMIT POINT: replace final `.wasm` on the same filesystem.
     // Once this rename succeeds, the build is committed and cancellation is no longer reported.
     if let Err(e) = fs::rename(&temp_wasm, &options.output) {
-        if let Some(dir) = created_ir_dir {
+        if let Some(dir) = owned_ir_dir {
             let _ = fs::remove_dir_all(dir);
         }
         return Err(BodyBuildError::infra(format!(
@@ -1191,8 +1266,8 @@ fn build_verified_body_wasm32(
 
     let receipt = WasmBuildReceipt {
         target: ResolvedTarget::Wasm32Unknown.canonical_id().to_owned(),
-        entry: spec.entry_name.clone(),
-        abi: spec.abi.name().to_owned(),
+        entry: spec.entry_name().to_owned(),
+        abi: spec.abi().name().to_owned(),
         backend: options.backend.name().to_owned(),
         cpu: WasmFeatureProfile::CPU.to_owned(),
         features: WasmFeatureProfile::LLVM_FEATURES.to_owned(),
@@ -1202,9 +1277,9 @@ fn build_verified_body_wasm32(
             .to_owned(),
         optimization: opt_name.to_owned(),
         tool_version,
-        stack_size: spec.link_config.stack_size,
-        input_window_cap: matches!(spec.abi, WasmAbiKind::BytesV1)
-            .then_some(spec.link_config.input_window_cap),
+        stack_size: spec.link_config().stack_size,
+        input_window_cap: matches!(spec.abi(), WasmAbiKind::BytesV1)
+            .then_some(spec.link_config().input_window_cap),
         wasm_sha256,
         ir_path: published_ir_path.clone(),
         ir_sha256: published_ir_path.as_ref().map(|_| ir_sha256),

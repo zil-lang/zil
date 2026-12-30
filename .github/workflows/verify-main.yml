@@ -129,7 +129,98 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+          ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+      - name: Cache Wasm32 runtime matrix (Node 22, Node 24, Bun 1.2.14)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zil-wasm-runtimes
+          key: zil-wasm-runtimes-v1-node22-node24-bun1.2.14
+      - name: Wasm32 dual-backend (Clang + LLVM API) and multi-runtime matrix
+        id: wasm32_verify
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RT_CACHE="$HOME/.cache/zil-wasm-runtimes"
+          mkdir -p "$RT_CACHE" "$RUNNER_TEMP/receipts/wasm32"
+          install_node_major() {
+            local major="$1"
+            local dst="$RT_CACHE/node-v${major}"
+            if [ -x "$dst/bin/node" ] && "$dst/bin/node" --version | grep -q "^v${major}\."; then
+              echo "$dst/bin/node"
+              return
+            fi
+            if command -v node >/dev/null 2>&1 && node --version | grep -q "^v${major}\."; then
+              command -v node
+              return
+            fi
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "https://nodejs.org/dist/latest-v${major}.x/SHASUMS256.txt" -o "$tmpdir/SHASUMS256.txt"
+            local tarball
+            tarball="$(awk '/linux-x64\.tar\.xz$/ { print $2; exit }' "$tmpdir/SHASUMS256.txt")"
+            test -n "$tarball"
+            curl -fsSL "https://nodejs.org/dist/latest-v${major}.x/${tarball}" -o "$tmpdir/${tarball}"
+            (cd "$tmpdir" && grep " ${tarball}$" SHASUMS256.txt | sha256sum -c -)
+            rm -rf "$dst"
+            mkdir -p "$dst"
+            tar -xJf "$tmpdir/${tarball}" -C "$dst" --strip-components=1
+            rm -rf "$tmpdir"
+            echo "$dst/bin/node"
+          }
+          install_bun_pinned() {
+            local ver="1.2.14"
+            local dst="$RT_CACHE/bun-${ver}"
+            if [ -x "$dst/bun" ] && [ "$("$dst/bun" --version)" = "$ver" ]; then
+              echo "$dst/bun"
+              return
+            fi
+            if command -v bun >/dev/null 2>&1 && [ "$(bun --version)" = "$ver" ]; then
+              command -v bun
+              return
+            fi
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${ver}/bun-linux-x64.zip" -o "$tmpdir/bun.zip"
+            rm -rf "$dst"
+            mkdir -p "$dst"
+            unzip -q "$tmpdir/bun.zip" -d "$tmpdir/unpack"
+            mv "$tmpdir/unpack/bun-linux-x64/bun" "$dst/bun"
+            chmod +x "$dst/bun"
+            rm -rf "$tmpdir"
+            echo "$dst/bun"
+          }
+          NODE22_BIN="$(install_node_major 22)"
+          NODE24_BIN="$(install_node_major 24)"
+          BUN_BIN="$(install_bun_pinned)"
+          WASM_RUNTIMES="${NODE22_BIN},${NODE24_BIN},${BUN_BIN}"
+          ZIL_REQUIRE_WASM_TESTS=1 \
+          ZIL_REQUIRE_WASM_LLVM_API=1 \
+          ZIL_WASM_RUNTIMES="$WASM_RUNTIMES" \
+          ZIL_WASM_TEST_RECEIPT_DIR="$RUNNER_TEMP/receipts/wasm32" \
+            cargo test --locked -p zil-driver --features llvm-api --test wasm32_target_native -- --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/receipts/wasm32-dual.log"
+          python3 - "$RUNNER_TEMP/receipts/wasm32" <<'PY'
+          import json, pathlib, sys
+          rdir = pathlib.Path(sys.argv[1])
+          expected = {
+              "wasm32_bytes_v1_utf8_validate.json": 4,
+              "wasm32_scalar_v1.json": 16,
+          }
+          for fname, min_modules in expected.items():
+              p = rdir / fname
+              assert p.is_file(), f"missing wasm32 coverage receipt: {p}"
+              data = json.loads(p.read_text())
+              assert data["llvm_api_feature"] is True, data
+              assert set(data["backends"]) == {"clang", "llvm-api"}, data
+              assert data["modules_built"] == min_modules, data
+              versions = [r["version"] for r in data["runtimes"]]
+              assert any(v.startswith("v22.") for v in versions), f"missing Node 22 in {versions}"
+              assert any(v.startswith("v24.") for v in versions), f"missing Node 24 in {versions}"
+              assert any(v == "1.2.14" for v in versions), f"missing Bun 1.2.14 in {versions}"
+              assert data["executions"] == min_modules * len(versions), data
+          print("Wasm32 dual-backend + multi-runtime receipt verification passed (20 modules x 3 runtimes = 60 executions).")
+          PY
       - name: Explicit LSP clippy, tests, and real-process product gate
         id: lsp
         if: ${{ !cancelled() }}
@@ -192,6 +283,7 @@ jobs:
           path: |
             ${{ runner.temp }}/receipts/compact-results.json
             ${{ runner.temp }}/receipts/lsp-product-gate.json
+            ${{ runner.temp }}/receipts/wasm32/*.json
             ${{ runner.temp }}/receipts/commit.txt
             ${{ runner.temp }}/receipts/source-tree.txt
             ${{ runner.temp }}/receipts/toolchain.txt
@@ -277,7 +369,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-driver -p zil-cli --no-default-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          mkdir -p "$RUNNER_TEMP/receipts/wasm32-ref"
+          ZIL_REQUIRE_WASM_TESTS=1 \
+          ZIL_WASM_TEST_RECEIPT_DIR="$RUNNER_TEMP/receipts/wasm32-ref" \
+          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" \
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+            cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-driver -p zil-cli --no-default-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          python3 - "$RUNNER_TEMP/receipts/wasm32-ref" <<'PY'
+          import json, pathlib, sys
+          rdir = pathlib.Path(sys.argv[1])
+          for fname, min_modules in [("wasm32_bytes_v1_utf8_validate.json", 2), ("wasm32_scalar_v1.json", 8)]:
+              p = rdir / fname
+              assert p.is_file(), f"missing reference wasm32 receipt: {p}"
+              data = json.loads(p.read_text())
+              assert data["llvm_api_feature"] is False, data
+              assert data["backends"] == ["clang"], data
+              assert data["modules_built"] == min_modules, data
+              assert data["executions"] >= min_modules, data
+          print("Clang-only reference wasm32 receipt verification passed (10 modules executed).")
+          PY
       - name: Native API State and allocation-failure controls
         id: consumer
         if: ${{ !cancelled() }}

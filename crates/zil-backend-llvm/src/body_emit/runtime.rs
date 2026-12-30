@@ -20,11 +20,19 @@ pub fn prepare_verified_body_units<'a>(
 }
 
 /// Prepares a single-CGU freestanding Wasm32 LLVM IR plan pruned strictly from
-/// `entry.fn_id` with zero host runtime/libc/pthread/Win32 declarations.
+/// `deployment.fn_id()` with zero host runtime/libc/pthread/Win32 declarations.
+///
+/// Rejects any [`zil_check::VerifiedWasmDeployment`] whose module seal does not
+/// match `verified`.
 pub fn prepare_verified_body_units_for_wasm32<'a>(
     verified: &'a VerifiedModule,
-    entry: WasmEntryEmitSpec,
+    deployment: &zil_check::VerifiedWasmDeployment,
 ) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
+    if !deployment.belongs_to(verified) {
+        return Err(BodyEmitError::new(
+            "wasm32 deployment specification does not belong to the supplied VerifiedModule",
+        ));
+    }
     let module = verified.module();
     if module.target.target != zil_base::ResolvedTarget::Wasm32Unknown {
         return Err(BodyEmitError::new(format!(
@@ -32,6 +40,11 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
             module.target.target.canonical_id()
         )));
     }
+    let entry = WasmEntryEmitSpec {
+        fn_id: deployment.fn_id(),
+        abi: deployment.abi(),
+        input_window_cap: deployment.link_config().input_window_cap,
+    };
     if entry.fn_id.index() >= module.functions.len() {
         return Err(BodyEmitError::new(format!(
             "wasm32 entry FnId({}) out of bounds",
@@ -121,6 +134,11 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
             zil_base::ResolvedTarget::LinuxX64
         }
     });
+    if module.target.target.is_wasm32() || target.is_wasm32() {
+        return Err(BodyEmitError::new(
+            "wasm32 modules must be emitted via prepare_verified_body_units_for_wasm32 with a sealed VerifiedWasmDeployment",
+        ));
+    }
     let is_windows = target == zil_base::ResolvedTarget::WindowsX64;
     let fn_count = module.functions.len();
     let actual_units = if no_heap.is_some() {

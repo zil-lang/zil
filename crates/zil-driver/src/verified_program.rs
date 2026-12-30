@@ -111,7 +111,14 @@ impl ContextKey {
 pub struct DeploymentResult {
     pub no_heap_async_storage: Option<NoHeapAsyncStoragePlan>,
     pub capacity_report: Option<AsyncCapacityReport>,
-    pub wasm_entry: Option<zil_backend_llvm::WasmEntryBuildSpec>,
+    pub(crate) wasm_entry: Option<zil_backend_llvm::WasmEntryBuildSpec>,
+}
+
+impl DeploymentResult {
+    /// Sealed Wasm32 entry deployment specification bound to the owning [`VerifiedProgram`].
+    pub fn wasm_entry(&self) -> Option<&zil_backend_llvm::WasmEntryBuildSpec> {
+        self.wasm_entry.as_ref()
+    }
 }
 
 /// Private-constructed, read-only verified program ready for downstream
@@ -138,6 +145,16 @@ impl VerifiedProgram {
         deployment: DeploymentResult,
         snapshot_key: Fingerprint,
     ) -> Self {
+        assert!(
+            entries.belongs_to(&checked),
+            "VerifiedEntryTable must share the exact VerifiedModule snapshot seal"
+        );
+        if let Some(ref wasm_entry) = deployment.wasm_entry {
+            assert!(
+                wasm_entry.belongs_to(&checked),
+                "DeploymentResult wasm_entry must share the exact VerifiedModule snapshot seal"
+            );
+        }
         Self {
             checked,
             entries,
