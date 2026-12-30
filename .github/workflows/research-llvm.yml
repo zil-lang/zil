@@ -24,11 +24,12 @@ concurrency:
   group: zil-research-llvm-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  workspace:
+  research-llvm:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_STRIP: 'symbols'
@@ -60,6 +61,7 @@ jobs:
           python3 tools/llvm/install.py --prefix "$RUNNER_TEMP/llvm-23.1.4" --archive "$RUNNER_TEMP/llvm-sdk-cache/LLVM-23.1.4-Linux-X64.tar.zst" 2>&1 | tee "$RUNNER_TEMP/receipts/research-official-install.log"
           python3 tools/research/incremental-compilation/toolchain_combination/rebuild.py --repo "$PWD" --llvm-prefix "$RUNNER_TEMP/llvm-23.1.4" --headers-prefix "$RUNNER_TEMP/llvm-headers" --out "$RUNNER_TEMP/llvm-research" --jobs 2 2>&1 | tee "$RUNNER_TEMP/receipts/research-rebuild.log"
           echo "ZIL_CLANG=$RUNNER_TEMP/llvm-23.1.4/bin/clang" >> "$GITHUB_ENV"
+          echo "ZIL_WASM_LD=$RUNNER_TEMP/llvm-23.1.4/bin/wasm-ld" >> "$GITHUB_ENV"
           echo "ZIL_LLVM_LIB_DIR=$RUNNER_TEMP/llvm-research/candidate/lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/llvm-research/candidate/lib" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/llvm-23.1.4/bin" >> "$GITHUB_PATH"
@@ -71,10 +73,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ${{ runner.temp }}/target
-          key: zil-cargo-research-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: zil-cargo-research-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            zil-cargo-research-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            zil-cargo-research-v1-
+            zil-cargo-research-v2-opt1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-research-v2-opt1-
       - name: Record exact checkout and toolchain
         id: research_toolchain_identity
         shell: bash
@@ -89,6 +91,7 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
           rustc -vV > "$RUNNER_TEMP/receipts/toolchain.txt"
           "$ZIL_CLANG" --version >> "$RUNNER_TEMP/receipts/toolchain.txt"
+          "$ZIL_WASM_LD" --version >> "$RUNNER_TEMP/receipts/toolchain.txt"
           python3 tools/llvm/check_toolchain.py > "$RUNNER_TEMP/receipts/llvm-api-toolchain.json"
           cp "$RUNNER_TEMP/llvm-23.1.4/install-receipt.json" "$RUNNER_TEMP/receipts/llvm-install.json"
           python3 tools/ci/research_llvm_manifest.py verify --repo "$PWD" --runner-temp "$RUNNER_TEMP"
@@ -105,13 +108,31 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked --workspace --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/receipts/clippy.log"
-      - name: Complete workspace tests
+      - name: Research LLVM workspace tests (focused on PR, complete on push/nightly/dispatch)
         id: workspace_tests
         if: ${{ !cancelled() && steps.research_toolchain_identity.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            {
+              ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+                cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-safety-cases -p zil-cli --no-fail-fast
+              ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+                cargo test --locked -p zil-driver --features llvm-api --lib \
+                  --test wasm32_target_native \
+                  --test verified_program_frontend \
+                  --test object_cache_and_multi_unit_dce_native \
+                  --test win64_pipeline_native \
+                  --test win64_abi_and_runtime_native \
+                  --test numeric_correctness_native \
+                  --test everyday_apps_core_native \
+                  --no-fail-fast
+            } 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+          else
+            ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/workspace" \
+              cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/workspace.log"
+          fi
       - name: Explicit LLVM text-reference boundary
         id: text
         if: ${{ !cancelled() && steps.research_toolchain_identity.outcome == 'success' }}
@@ -130,7 +151,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" cargo test --locked --workspace --no-default-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            {
+              ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+                cargo test --locked -p zil-llvm-api -p zil-backend-llvm -p zil-cli --no-default-features --no-fail-fast
+              ZIL_REQUIRE_WASM_TESTS=1 ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+                cargo test --locked -p zil-driver --no-default-features --lib \
+                  --test wasm32_target_native \
+                  --test verified_program_frontend \
+                  --test object_cache_and_multi_unit_dce_native \
+                  --no-fail-fast
+            } 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          else
+            ZIL_TEST_REPORT_DIR="$RUNNER_TEMP/native-evidence/reference" CARGO_TARGET_DIR="$RUNNER_TEMP/target-reference" \
+              cargo test --locked --workspace --no-default-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/receipts/reference.log"
+          fi
       - name: Release completed reference outputs
         if: ${{ !cancelled() && (steps.reference_tests.outcome == 'success' || steps.reference_tests.outcome == 'failure') }}
         shell: bash
