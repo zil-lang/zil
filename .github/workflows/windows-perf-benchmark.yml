@@ -1,0 +1,114 @@
+name: Windows x64 paired performance verification
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Comma-separated label=sha pairs to benchmark on one Windows host'
+        required: false
+        default: 'v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=444e0f6,track_a=b0ed7e311327ef14154d2bce0c7b57aa4d9cef7a'
+      resident_samples:
+        description: 'Samples per resident scenario'
+        required: false
+        default: '15'
+      cli_pairs:
+        description: 'Interleaved pairs per cold/warm CLI scenario'
+        required: false
+        default: '7'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/ci/run_windows_paired_perf.py'
+      - 'tools/ci/win_perf_probe.rs'
+      - '.github/workflows/windows-perf-benchmark.yml'
+permissions:
+  contents: read
+concurrency:
+  group: zil-winperf-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-paired-perf:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: 'always'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Cache pinned LLVM 23.1.4 Windows SDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/zil-llvm/23.1.4
+          key: zil-llvm-win64-v1-${{ hashFiles('tools/llvm/version.txt', 'tools/llvm/release-windows-x86_64.json', 'tools/llvm/install_windows.py') }}
+      - name: Install pinned LLVM 23.1.4 (LLVM-C.dll, LLVM-C.lib, clang.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $llvmPrefix = Join-Path $env:USERPROFILE ".cache\zil-llvm\23.1.4"
+          if (-not (Test-Path (Join-Path $llvmPrefix "install-receipt.json"))) {
+            if (Test-Path $llvmPrefix) {
+              Remove-Item -Recurse -Force $llvmPrefix
+            }
+            python tools/llvm/install_windows.py --prefix $llvmPrefix
+          }
+          $llvmBin = Join-Path $llvmPrefix "bin"
+          $llvmLib = Join-Path $llvmPrefix "lib"
+          $clangExe = Join-Path $llvmBin "clang.exe"
+          if (-not (Test-Path (Join-Path $llvmBin "LLVM-C.dll"))) { throw "LLVM-C.dll missing" }
+          if (-not (Test-Path (Join-Path $llvmLib "LLVM-C.lib"))) { throw "LLVM-C.lib missing" }
+          if (-not (Test-Path $clangExe)) { throw "clang.exe missing" }
+          "ZIL_LLVM_LIB_DIR=$llvmLib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIL_CLANG=$clangExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Cache Cargo registry and Windows release target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/target-winperf
+          key: zil-cargo-winperf-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            zil-cargo-winperf-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            zil-cargo-winperf-v1-
+      - name: Setup Rust 1.100.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\target-winperf" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc -vV
+          & $env:ZIL_CLANG --version
+      - name: Run interleaved paired Windows x64 benchmark matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $outDir = Join-Path $env:RUNNER_TEMP "winperf-artifacts"
+          $targets = if ($env:INPUT_TARGETS) { $env:INPUT_TARGETS } else { "v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=444e0f6,track_a=b0ed7e311327ef14154d2bce0c7b57aa4d9cef7a" }
+          $resSamples = if ($env:INPUT_RES_SAMPLES) { $env:INPUT_RES_SAMPLES } else { "15" }
+          $cliPairs = if ($env:INPUT_CLI_PAIRS) { $env:INPUT_CLI_PAIRS } else { "7" }
+          python tools/ci/run_windows_paired_perf.py `
+            --out-dir $outDir `
+            --targets $targets `
+            --resident-samples $resSamples `
+            --cli-pairs $cliPairs
+          Get-Content (Join-Path $outDir "summary.md") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content (Join-Path $outDir "summary.md")
+        env:
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_RES_SAMPLES: ${{ inputs.resident_samples }}
+          INPUT_CLI_PAIRS: ${{ inputs.cli_pairs }}
+      - name: Upload Windows paired benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g10-11-windows-paired-perf-${{ github.sha }}
+          path: ${{ runner.temp }}/winperf-artifacts/
+          retention-days: 30
