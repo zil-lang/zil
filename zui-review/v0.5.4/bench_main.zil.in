@@ -1,0 +1,213 @@
+// Benchmark driver spliced onto zui_k2_reactive_proto.zil kernel by bench.py
+// Uses Linux x86_64 clock_gettime(CLOCK_MONOTONIC=1) and putchar for zero-dependency timing.
+
+extern "C" fn clock_gettime(clk_id: i32, tp: i64~&) -> i32;
+extern "C" fn putchar(c: i32) -> i32;
+
+fn bench_now_ns() -> i64 {
+    var ts: [i64; 2] = [0, 0];
+    trust {
+        _ = clock_gettime(1, ts[0].~&);
+    };
+    return ts[0] * 1000000000 + ts[1];
+}
+
+fn emit_u64(var n: i64) {
+    if n < 0 {
+        trust { _ = putchar(45); };
+        n = -n;
+    }
+    if n == 0 {
+        trust { _ = putchar(48); };
+        return;
+    }
+    var buf: [i32; 24] = [0; 24];
+    var len: i64 = 0;
+    while n > 0 {
+        buf[len] = i32(48 + (n % 10));
+        n = n / 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        trust { _ = putchar(buf[len]); };
+    }
+}
+
+fn emit_pair(tag: i32, k: i64, v: i64) {
+    trust {
+        _ = putchar(tag);
+        _ = putchar(32);
+    };
+    emit_u64(k);
+    trust { _ = putchar(32); };
+    emit_u64(v);
+    trust { _ = putchar(10); };
+}
+
+fn main() -> i32 {
+    outer: {
+        let m = Metrics {
+            live_guards: 0, total_drops: 0, cb_fires: 0,
+            branch_builds: 0, row_builds: 0, row_updates: 0,
+            calc_runs: 0, attr_publishes: 0, keysel_notifies: 0,
+            rollbacks: 0, late_async_dropped: 0, cross_root_async_dropped: 0,
+            dup_async_dropped: 0, async_applied: 0, commit_publishes: 0,
+        }@outer;
+
+        let data = AppData {
+            committed_ver: 1,
+            scalar_x: 10,
+            prefix_val: 1,
+            selected_key: 100,
+            scroll_top: 0,
+            win_size: 5,
+            branch_mode: 0,
+            async_value: 0,
+            inject_fail_branch_b: false,
+            inject_fail_row_key: -1,
+            items: Vec.new(),
+            undo: UndoSnap { valid: false, idx: 0, item: ItemRec { biz_key: -1, text_code: 0, cursor_pos: 0, content_rev: 0 }, prev_selected: -1 },
+            tent: TentDraft { active: false, base_ver: 0, scalar_x: 0, selected_key: -1, scroll_top: 0, items: Vec.new() },
+        }@outer;
+
+        // 10,000-row dataset
+        var init_i: i64 = 0;
+        while init_i < 10000 {
+            if !data.*.push_item(ItemRec {
+                biz_key: 100 + init_i,
+                text_code: 1000 + init_i,
+                cursor_pos: 2,
+                content_rev: 1,
+            }) { return 1; }
+            init_i += 1;
+        }
+
+        let inbox1 = CmdInbox { queue: Vec.new() }@outer;
+        let core1: UiCore<@outer>@outer = make_core(1, m, data, inbox1)@outer;
+        let h1: UiHost<@outer>@outer = UiHost {
+            core: core1,
+            actions: Store.new(),
+            free_action_slots: Vec.new(),
+            branches: Store.new(),
+            row_builders: Store.new(),
+        }@outer;
+
+        if !h1.pre_reserve_host_budget(512) { return 2; }
+        core1.*.sig_prefix = core1.alloc_sig(1, false);
+
+        // 1. COLD MOUNT (5 rows + panel)
+        let t_cold0 = bench_now_ns();
+        let panel = mount_inspector(h1, true);
+        if panel.root.slot < 0 || !h1.commit() { return 10; }
+        let t_cold1 = bench_now_ns();
+        emit_pair(83, 1, t_cold1 - t_cold0); // 'S' 1 <ns>
+        emit_pair(77, 101, m.*.row_builds);
+        emit_pair(77, 102, m.*.total_drops);
+        emit_pair(77, 103, core1.*.live_nodes);
+        emit_pair(77, 104, i64(h1.*.actions.pool.len()));
+
+        // 2. WARM SINGLE-ROW SCROLL (warmup=200, samples=1000; 1 build + 4 reused + 1 drop each)
+        var w: i64 = 1;
+        while w <= 200 {
+            data.*.scroll_top = w;
+            if !h1.commit() { return 20; }
+            w += 1;
+        }
+        let s_rb0 = m.*.row_builds;
+        let s_td0 = m.*.total_drops;
+        var si: i64 = 1;
+        while si <= 1000 {
+            data.*.scroll_top = 200 + si;
+            let t0 = bench_now_ns();
+            if !h1.commit() { return 21; }
+            let t1 = bench_now_ns();
+            emit_pair(83, 2, t1 - t0);
+            si += 1;
+        }
+        emit_pair(77, 201, m.*.row_builds - s_rb0);
+        emit_pair(77, 202, m.*.total_drops - s_td0);
+        emit_pair(77, 203, 1000 * 5); // visited visible rows
+
+        // 3. SINGLE-ROW REACTIVE UPDATE (Sig -> Calc -> Attr + KeySel; warmup=200, samples=1000)
+        let row0_key = core1.*.rows[0].biz_key;
+        let row1_key = core1.*.rows[1].biz_key;
+        let row0_sig = core1.*.rows[0].text_sig;
+        core1.set_keysel(row0_key);
+        var uw: i64 = 0;
+        while uw < 200 {
+            core1.write_sig(row0_sig, 5000 + uw);
+            core1.set_keysel(if uw % 2 == 0 { row1_key } else { row0_key });
+            uw += 1;
+        }
+        let u_cr0 = m.*.calc_runs;
+        let u_ap0 = m.*.attr_publishes;
+        let u_ks0 = m.*.keysel_notifies;
+        var ui: i64 = 0;
+        while ui < 1000 {
+            let next_k = if ui % 2 == 0 { row1_key } else { row0_key };
+            let t0 = bench_now_ns();
+            core1.write_sig(row0_sig, 6000 + ui);
+            core1.set_keysel(next_k);
+            let t1 = bench_now_ns();
+            emit_pair(83, 3, t1 - t0);
+            ui += 1;
+        }
+        emit_pair(77, 301, m.*.calc_runs - u_cr0);
+        emit_pair(77, 302, m.*.attr_publishes - u_ap0);
+        emit_pair(77, 303, m.*.keysel_notifies - u_ks0);
+
+        // 4. CANDIDATE FAILURE & ROLLBACK RECOVERY (reuse 2 + build 2 + fail 5th; warmup=100, samples=500)
+        let base_top = data.*.scroll_top;
+        let fail_top = base_top + 3; // reuses 2 rows, builds 2 fresh rows, fails on 5th row!
+        let fail_key = data.*.items[fail_top + 4].biz_key;
+        data.*.inject_fail_row_key = fail_key;
+        var rw: i64 = 0;
+        while rw < 100 {
+            data.*.scroll_top = fail_top;
+            if h1.commit() { return 40; }
+            rw += 1;
+        }
+        let f_rb0 = m.*.row_builds;
+        let f_td0 = m.*.total_drops;
+        let f_rl0 = m.*.rollbacks;
+        var ri: i64 = 0;
+        while ri < 500 {
+            data.*.scroll_top = fail_top;
+            let t0 = bench_now_ns();
+            if h1.commit() { return 41; }
+            let t1 = bench_now_ns();
+            emit_pair(83, 4, t1 - t0);
+            ri += 1;
+        }
+        data.*.inject_fail_row_key = -1;
+        data.*.scroll_top = base_top;
+        emit_pair(77, 401, m.*.rollbacks - f_rl0);
+        emit_pair(77, 402, m.*.row_builds - f_rb0);
+        emit_pair(77, 403, m.*.total_drops - f_td0);
+
+        // 5. PEAK-TO-SMALL MEMORY SPIKE (5 -> 64 -> 5)
+        data.*.scroll_top = 0;
+        data.*.win_size = 64;
+        if !h1.commit() { return 50; }
+        emit_pair(77, 501, core1.*.live_nodes);
+        emit_pair(77, 502, i64(h1.*.actions.pool.len()));
+        emit_pair(77, 503, core1.*.live_dep_edges);
+        emit_pair(77, 504, core1.*.nodes.len());        // retained node slot high-water
+        emit_pair(77, 505, h1.*.actions.slots.len());   // retained action slot high-water
+        emit_pair(77, 506, core1.*.dep_edges.len());    // retained dep slot high-water
+
+        data.*.win_size = 5;
+        if !h1.commit() { return 51; }
+        emit_pair(77, 511, core1.*.live_nodes);
+        emit_pair(77, 512, i64(h1.*.actions.pool.len()));
+        emit_pair(77, 513, core1.*.live_dep_edges);
+        emit_pair(77, 514, core1.*.nodes.len());        // retained after shrink (honest!)
+        emit_pair(77, 515, h1.*.actions.slots.len());
+        emit_pair(77, 516, core1.*.dep_edges.len());
+
+        h1.shutdown();
+        if core1.*.live_nodes != 0 || i64(h1.*.actions.pool.len()) != 0 || m.*.live_guards != 0 { return 60; }
+    }
+    return 0;
+}
