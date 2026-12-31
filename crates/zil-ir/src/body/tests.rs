@@ -440,3 +440,56 @@ fn generic_field_types_substitute_through_nested_arguments() {
     );
     assert_eq!(*tys.kind(produced), TyKind::Adt { adt: boxed, args });
 }
+
+#[test]
+fn abstract_regions_roundtrips_with_subst_lookup() {
+    let mut tys = TyTable::new();
+    let i64_ty = tys.intern(TyKind::Int(IntTy::I64));
+    let sp_param = tys.intern(TyKind::ScopePtr {
+        region: Region::Param(2),
+        addr: ScopeAddr::Native,
+        pointee: i64_ty,
+    });
+    let sp_static = tys.intern(TyKind::ScopePtr {
+        region: Region::Static,
+        addr: ScopeAddr::Native,
+        pointee: i64_ty,
+    });
+    let ref_param = tys.intern(TyKind::Ref {
+        region: Region::Param(0),
+        mutability: Mutability::Shared,
+        pointee: i64_ty,
+    });
+    let ref_static = tys.intern(TyKind::Ref {
+        region: Region::Static,
+        mutability: Mutability::Shared,
+        pointee: i64_ty,
+    });
+    let pair_param = tys.intern(TyKind::Tuple(vec![sp_param, ref_param]));
+    let pair_static = tys.intern(TyKind::Tuple(vec![sp_static, ref_static]));
+
+    let mut regs_param = Vec::new();
+    let tmpl_param = tys.abstract_regions(pair_param, &mut regs_param);
+    let mut regs_static = Vec::new();
+    let tmpl_static = tys.abstract_regions(pair_static, &mut regs_static);
+
+    assert_eq!(tmpl_param, tmpl_static);
+    assert_eq!(regs_param, vec![Region::Param(2), Region::Param(0)]);
+    assert_eq!(regs_static, vec![Region::Static, Region::Static]);
+
+    let args_param = tys.intern_args(GenericArgs {
+        tys: Vec::new(),
+        regions: regs_param,
+    });
+    let args_static = tys.intern_args(GenericArgs {
+        tys: Vec::new(),
+        regions: regs_static,
+    });
+    assert_eq!(tys.subst(tmpl_param, args_param), pair_param);
+    assert_eq!(tys.subst(tmpl_static, args_static), pair_static);
+    assert_eq!(tys.subst_lookup(tmpl_param, args_param), Some(pair_param));
+    assert_eq!(
+        tys.subst_lookup(tmpl_static, args_static),
+        Some(pair_static)
+    );
+}

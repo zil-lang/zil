@@ -2135,6 +2135,85 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
+    fn union_member_matches_path(
+        &self,
+        ty: Ty,
+        target_adt: Option<AdtRef>,
+        single: Option<&str>,
+    ) -> bool {
+        let core = self.types.shallow(ty);
+        match self.types.data(core) {
+            TyData::Unit => false,
+            TyData::Bool => single == Some("bool"),
+            TyData::Int(i) => {
+                let name = match i {
+                    IntTy::I8 => "i8",
+                    IntTy::I16 => "i16",
+                    IntTy::I32 => "i32",
+                    IntTy::I64 => "i64",
+                    IntTy::Isize => "isize",
+                    IntTy::U8 => "u8",
+                    IntTy::U16 => "u16",
+                    IntTy::U32 => "u32",
+                    IntTy::U64 => "u64",
+                    IntTy::Usize => "usize",
+                };
+                single == Some(name)
+            }
+            TyData::Float(f) => {
+                let name = match f {
+                    zil_ir::body::FloatTy::F32 => "f32",
+                    zil_ir::body::FloatTy::F64 => "f64",
+                };
+                single == Some(name)
+            }
+            TyData::Opaque(o) => match o {
+                OpaqueKind::Mutex(_) => single == Some("Mutex"),
+                OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
+                OpaqueKind::AsyncTask { .. } => single == Some("Task"),
+                OpaqueKind::AsyncTaskGroup => single == Some("TaskGroup"),
+                OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
+                OpaqueKind::Pool(_) => single == Some("Pool"),
+                OpaqueKind::Vec(_) => single == Some("Vec"),
+                OpaqueKind::VecIntoIter(_) => single == Some("VecIntoIter"),
+                OpaqueKind::PoolKey(_) => single == Some("Key"),
+                OpaqueKind::Cell(_) => single == Some("Cell"),
+                OpaqueKind::ScopeArena(_)
+                | OpaqueKind::AsyncTaskScope(_)
+                | OpaqueKind::AsyncTaskReservation { .. }
+                | OpaqueKind::CVoid
+                | OpaqueKind::ForeignCallback { .. }
+                | OpaqueKind::SyncCell(_) => false,
+            },
+            TyData::Adt { adt, .. } => target_adt == Some(*adt),
+            TyData::Never
+            | TyData::Tuple(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::RawPtr { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::ErrorUnion { .. }
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => false,
+        }
+    }
+
     pub(super) fn match_union_member_path(&self, path: &[String], members: &[Ty]) -> Vec<Ty> {
         let target_adt = match self.items.lookup_item(self.current_module, path) {
             Some(ItemRef::Adt(adt)) => Some(adt),
@@ -2147,78 +2226,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         };
         let mut matched = Vec::new();
         for &m in members {
+            if self.union_member_matches_path(m, target_adt, single) {
+                matched.push(m);
+            }
+        }
+        if !matched.is_empty() {
+            return matched;
+        }
+        for &m in members {
             let core = self.types.shallow(m);
-            let is_match = match self.types.data(core) {
-                TyData::Unit => false,
-                TyData::Bool => single == Some("bool"),
-                TyData::Int(i) => {
-                    let name = match i {
-                        IntTy::I8 => "i8",
-                        IntTy::I16 => "i16",
-                        IntTy::I32 => "i32",
-                        IntTy::I64 => "i64",
-                        IntTy::Isize => "isize",
-                        IntTy::U8 => "u8",
-                        IntTy::U16 => "u16",
-                        IntTy::U32 => "u32",
-                        IntTy::U64 => "u64",
-                        IntTy::Usize => "usize",
-                    };
-                    single == Some(name)
-                }
-                TyData::Float(f) => {
-                    let name = match f {
-                        zil_ir::body::FloatTy::F32 => "f32",
-                        zil_ir::body::FloatTy::F64 => "f64",
-                    };
-                    single == Some(name)
-                }
-                TyData::Opaque(o) => match o {
-                    OpaqueKind::Mutex(_) => single == Some("Mutex"),
-                    OpaqueKind::MutexGuard(_) => single == Some("MutexGuard"),
-                    OpaqueKind::AsyncTask { .. } => single == Some("Task"),
-                    OpaqueKind::AsyncTaskGroup => single == Some("TaskGroup"),
-                    OpaqueKind::ForeignHandle => single == Some("ForeignHandle"),
-                    OpaqueKind::Pool(_) => single == Some("Pool"),
-                    OpaqueKind::Vec(_) => single == Some("Vec"),
-                    OpaqueKind::VecIntoIter(_) => single == Some("VecIntoIter"),
-                    OpaqueKind::PoolKey(_) => single == Some("Key"),
-                    OpaqueKind::Cell(_) => single == Some("Cell"),
-                    OpaqueKind::ScopeArena(_)
-                    | OpaqueKind::AsyncTaskScope(_)
-                    | OpaqueKind::AsyncTaskReservation { .. }
-                    | OpaqueKind::CVoid
-                    | OpaqueKind::ForeignCallback { .. }
-                    | OpaqueKind::SyncCell(_) => false,
-                },
-                TyData::Adt { adt, .. } => target_adt == Some(*adt),
-                TyData::Never
-                | TyData::Tuple(_)
-                | TyData::Union { .. }
-                | TyData::Array { .. }
-                | TyData::Slice(_)
-                | TyData::Ref { .. }
-                | TyData::RawPtr { .. }
-                | TyData::ScopePtr { .. }
-                | TyData::ErrorUnion { .. }
-                | TyData::FnPtr { .. }
-                | TyData::Closure { .. }
-                | TyData::ImplCallable { .. }
-                | TyData::OpaqueReturn { .. }
-                | TyData::Dyn { .. }
-                | TyData::DynCallable { .. }
-                | TyData::BoxDyn { .. }
-                | TyData::Param(_)
-                | TyData::SelfParam
-                | TyData::Assoc { .. }
-                | TyData::ArrayConst { .. }
-                | TyData::ConstParam(_)
-                | TyData::ConstU32(_)
-                | TyData::Type
-                | TyData::Var(_)
-                | TyData::Error => false,
-            };
-            if is_match {
+            if let TyData::ScopePtr { pointee, .. } | TyData::Ref { pointee, .. } =
+                self.types.data(core)
+                && self.union_member_matches_path(*pointee, target_adt, single)
+            {
                 matched.push(m);
             }
         }

@@ -2198,6 +2198,99 @@ impl<'a> Kernel<'a> {
                     })));
                 }
             }
+            Terminator::Call {
+                callee: zil_ir::body::Callee::Direct(fn_id),
+                args,
+                ..
+            } => {
+                if let Some(sig) = self.sigs.functions.get(fn_id.index())
+                    && sig.region_params > 0
+                {
+                    let cx = self.body.cx(self.tys);
+                    for r in 0..sig.region_params {
+                        let has_key_param = sig.params.iter().any(|&pty| {
+                            crate::collect_pool_key_leaves(self.tys, pty)
+                                .into_iter()
+                                .any(|(_, leaf_ty)| {
+                                    matches!(
+                                        self.tys.get(leaf_ty),
+                                        Some(TyKind::Opaque(OpaqueTy::PoolKey {
+                                            region: zil_ir::body::Region::Param(kr),
+                                        })) if *kr == r
+                                    )
+                                })
+                        });
+                        if !has_key_param {
+                            continue;
+                        }
+                        let mut bound_pool: Option<zil_ir::body::ScopeIdentity> = None;
+                        let mut check_scope = |sid: Option<zil_ir::body::ScopeIdentity>| -> Result<(), ViolationKind> {
+                            let Some(id) = sid else {
+                                return Err(Self::pool_mismatch());
+                            };
+                            if let Some(prev) = bound_pool {
+                                if prev != id
+                                    && !self.checked_pool_captures(prev, id)
+                                    && !self.checked_pool_captures(id, prev)
+                                {
+                                    return Err(Self::pool_mismatch());
+                                }
+                            } else {
+                                bound_pool = Some(id);
+                            }
+                            Ok(())
+                        };
+                        for (idx, &param_ty) in sig.params.iter().enumerate() {
+                            let Some(Operand::Copy(arg_p) | Operand::Move(arg_p)) = args.get(idx)
+                            else {
+                                continue;
+                            };
+                            if let Some(TyKind::Ref {
+                                region: zil_ir::body::Region::Param(pr),
+                                pointee,
+                                ..
+                            }) = self.tys.get(param_ty)
+                                && *pr == r
+                                && matches!(
+                                    self.tys.get(*pointee),
+                                    Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+                                )
+                            {
+                                let pool_id = self.resolve_scope_owner(&state, arg_p);
+                                check_scope(pool_id).map_err(fail)?;
+                            }
+                            let leaves = crate::collect_pool_key_leaves(self.tys, param_ty);
+                            if leaves.is_empty() {
+                                continue;
+                            }
+                            let Ok(arg_pt) = type_place(arg_p, &cx) else {
+                                continue;
+                            };
+                            let arg_ty = arg_pt.ty();
+                            for (steps, leaf_ty) in leaves {
+                                if !matches!(
+                                    self.tys.get(leaf_ty),
+                                    Some(TyKind::Opaque(OpaqueTy::PoolKey {
+                                        region: zil_ir::body::Region::Param(kr),
+                                    })) if *kr == r
+                                ) {
+                                    continue;
+                                }
+                                let Some(leaf_place) =
+                                    crate::place_with_leaf_steps(self.tys, arg_p, arg_ty, &steps)
+                                else {
+                                    return Err(fail(Self::pool_mismatch()));
+                                };
+                                if State::place_variant_inactive(&state.variants, &leaf_place) {
+                                    continue;
+                                }
+                                let key_id = self.resolve_ptr_scope(&state, &leaf_place);
+                                check_scope(key_id).map_err(fail)?;
+                            }
+                        }
+                    }
+                }
+            }
             Terminator::Goto { .. }
             | Terminator::Switch { .. }
             | Terminator::Return { .. }

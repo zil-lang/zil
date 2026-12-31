@@ -38,7 +38,11 @@ pub(crate) use naming::{format_canonical_ty_label, format_mono_args_tag};
 
 pub(super) enum UnionLowered {
     Single(TyId),
-    Adt(AdtId, Vec<TyId>),
+    Adt {
+        adt: AdtId,
+        args: ArgsId,
+        member_tys: Vec<TyId>,
+    },
 }
 
 pub(crate) fn canonicalize_scope_addrs(addrs: &[ScopeAddr]) -> Vec<ScopeAddr> {
@@ -2123,13 +2127,18 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
     ) -> Option<UnionLowered> {
         let mut flat = Vec::with_capacity(members.len());
         self.flatten_closed_union_members(members, &mut flat);
-        let mut lowered = Vec::with_capacity(flat.len());
+        let mut keyed = Vec::with_capacity(flat.len());
         for m in flat {
-            lowered.push(self.lower_ty(m, span)?);
+            let concrete = self.lower_ty(m, span)?;
+            let canon = self.module.tys.abstract_regions(concrete, &mut Vec::new());
+            keyed.push((canon, concrete));
         }
-        lowered.sort_unstable();
+        // Sort by region-erased canonical member type first so variant order is
+        // identical across generic callee signatures (`Region::Param`) and
+        // concrete call sites (`Region::Static`/`Region::Var`).
+        keyed.sort_unstable();
         if !dedup {
-            if lowered.windows(2).any(|w| w[0] == w[1]) {
+            if keyed.windows(2).any(|w| w[0].1 == w[1].1) {
                 self.diags.push(diag::error(
                     diag::TYPE_MISMATCH,
                     span,
@@ -2137,7 +2146,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 ));
                 return None;
             }
-            if lowered.len() < 2 {
+            if keyed.len() < 2 {
                 self.diags.push(diag::error(
                     diag::TYPE_MISMATCH,
                     span,
@@ -2146,8 +2155,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 return None;
             }
         } else {
-            lowered.dedup();
-            if lowered.is_empty() {
+            keyed.dedup_by_key(|p| p.1);
+            if keyed.is_empty() {
                 self.diags.push(diag::error(
                     diag::TYPE_MISMATCH,
                     span,
@@ -2155,16 +2164,37 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 ));
                 return None;
             }
-            if lowered.len() == 1 {
-                return Some(UnionLowered::Single(lowered[0]));
+            if keyed.len() == 1 {
+                return Some(UnionLowered::Single(keyed[0].1));
             }
         }
-        if let Some(&id) = self.unions.get(&lowered) {
-            return Some(UnionLowered::Adt(id, lowered));
+        let member_tys: Vec<TyId> = keyed.into_iter().map(|(_, concrete)| concrete).collect();
+        let mut regions = Vec::new();
+        let mut template_members = Vec::with_capacity(member_tys.len());
+        for &m in &member_tys {
+            template_members.push(self.module.tys.abstract_regions(m, &mut regions));
         }
-        let suffix: Vec<String> = lowered.iter().map(|t| t.0.to_string()).collect();
+        let region_params = regions.len() as u32;
+        let args = self.module.tys.intern_args(GenericArgs {
+            tys: Vec::new(),
+            regions,
+        });
+        // Pre-intern every substituted variant type and nested ArgsId so
+        // downstream `subst_lookup`/`field_ty` calls never return `None`.
+        for (&tmpl, &concrete) in template_members.iter().zip(&member_tys) {
+            let inst = self.module.tys.subst(tmpl, args);
+            debug_assert_eq!(inst, concrete);
+        }
+        if let Some(&id) = self.unions.get(&template_members) {
+            return Some(UnionLowered::Adt {
+                adt: id,
+                args,
+                member_tys,
+            });
+        }
+        let suffix: Vec<String> = template_members.iter().map(|t| t.0.to_string()).collect();
         let name = format!("__zil_union_{}", suffix.join("_"));
-        let variants = lowered
+        let variants = template_members
             .iter()
             .enumerate()
             .map(|(i, &ty)| VariantDef {
@@ -2180,7 +2210,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             name,
             kind: AdtKind::Enum,
             type_params: 0,
-            region_params: 0,
+            region_params,
             variants,
             user_drop: false,
             is_linear: false,
@@ -2188,8 +2218,12 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             not_share: false,
             scope_addr: None,
         });
-        self.unions.insert(lowered.clone(), id);
-        Some(UnionLowered::Adt(id, lowered))
+        self.unions.insert(template_members, id);
+        Some(UnionLowered::Adt {
+            adt: id,
+            args,
+            member_tys,
+        })
     }
 
     /// Synthesizes or reuses an internal N-variant enum `SelectOutcome` for `SelectRace`.
@@ -2998,10 +3032,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             }
             TyData::Union { members, dedup } => match self.lower_union(&members, dedup, span)? {
                 UnionLowered::Single(single) => return Some(single),
-                UnionLowered::Adt(adt, _) => {
-                    let args = self.args_id(&[], span)?;
-                    TyKind::Adt { adt, args }
-                }
+                UnionLowered::Adt { adt, args, .. } => TyKind::Adt { adt, args },
             },
             TyData::ErrorUnion { ok, err } => TyKind::ErrorUnion {
                 ok: self.lower_ty(ok, span)?,
