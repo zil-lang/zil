@@ -10,29 +10,68 @@ use crate::arith::{self, ArithError, ConvTarget};
 use crate::{EvalBudget, EvalError, Resource, Value};
 use zil_ir::body::{
     AdtKind, AggregateKind, BlockId, Body, Callee, ConstValue, DerefBase, FnId, InstructionKind,
-    IntTy, IntrinsicOp, Module, Operand, Place, PlaceRoot, Projection, Rvalue, Terminator,
-    TrapKind, TyId, TyKind, type_place,
+    IntTy, IntrinsicOp, Module, Mutability, Operand, Place, PlaceRoot, Projection, Rvalue,
+    StaticId, Terminator, TrapKind, TyId, TyKind, type_place,
 };
 
 /// One storage step below an allocation root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     /// Field of a record/package/tuple/closure environment.
     Field(u32),
     /// Field of the given enum variant; the variant must be active.
     VariantField { variant: u32, field: u32 },
     /// Arm of an error union; it must be the active arm.
     ErrorArm(bool),
-    /// Array element.
-    Elem(u32),
+    /// Sequence element.
+    Elem(usize),
+}
+
+/// Root handle to a mutable frame/closure allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocSlot {
+    alloc: usize,
+    generation: u64,
+}
+
+impl AllocSlot {
+    fn into_ptr(self) -> Ptr {
+        Ptr::Alloc {
+            alloc: self.alloc,
+            generation: self.generation,
+            path: Vec::new(),
+            slice: None,
+        }
+    }
 }
 
 /// An interpreter place reached through a reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Ptr {
-    alloc: usize,
-    generation: u64,
-    path: Vec<Step>,
+pub(crate) enum Ptr {
+    /// A place inside an interpreter allocation (`Machine::allocs`).
+    /// When `slice` is `Some((start, len))`, this points to an unsized `[T]`
+    /// slice covering elements `start..start + len` of the sequence at
+    /// `(alloc, path)`.
+    Alloc {
+        alloc: usize,
+        generation: u64,
+        path: Vec<Step>,
+        slice: Option<(usize, usize)>,
+    },
+    /// A read-only static UTF-8 byte slice `module.statics[id][start..start + len]`.
+    StaticSlice {
+        id: StaticId,
+        start: usize,
+        len: usize,
+    },
+    /// A single read-only static UTF-8 byte `module.statics[id][index]`.
+    StaticByte { id: StaticId, index: usize },
+}
+
+impl Ptr {
+    fn is_static(&self) -> bool {
+        matches!(self, Ptr::StaticSlice { .. } | Ptr::StaticByte { .. })
+    }
 }
 
 /// Interpreter storage. `Uninit` marks a hole left by a move, a drop or a
@@ -124,7 +163,8 @@ impl Cell {
 
     fn child(&self, step: Step) -> Option<&Cell> {
         match (step, self) {
-            (Step::Field(i) | Step::Elem(i), Cell::Agg { fields, .. }) => fields.get(i as usize),
+            (Step::Field(i), Cell::Agg { fields, .. }) => fields.get(i as usize),
+            (Step::Elem(i), Cell::Agg { fields, .. }) => fields.get(i),
             (
                 Step::VariantField { variant, field },
                 Cell::Agg {
@@ -155,7 +195,8 @@ impl Cell {
                 fields,
                 ..
             } => match step {
-                Step::Field(i) | Step::Elem(i) => fields.get_mut(i as usize),
+                Step::Field(i) => fields.get_mut(i as usize),
+                Step::Elem(i) => fields.get_mut(i),
                 Step::VariantField { variant, field } if *active == Some(variant) => {
                     fields.get_mut(field as usize)
                 }
@@ -193,7 +234,7 @@ struct Frame<'m> {
     body: &'m Body,
     block: BlockId,
     ip: usize,
-    locals: Vec<Ptr>,
+    locals: Vec<AllocSlot>,
     /// The closure environment of a closure body.
     env: Option<Ptr>,
     /// Allocations owned by the frame beyond its locals (a consumed `Once`
@@ -354,7 +395,7 @@ impl<'m> Machine<'m> {
 
     // ---- storage ------------------------------------------------------------
 
-    fn alloc(&mut self, cell: Cell) -> Ptr {
+    fn alloc(&mut self, cell: Cell) -> AllocSlot {
         let alloc = match self.free.pop() {
             Some(i) => {
                 let a = &mut self.allocs[i];
@@ -371,10 +412,9 @@ impl<'m> Machine<'m> {
                 self.allocs.len() - 1
             }
         };
-        Ptr {
+        AllocSlot {
             alloc,
             generation: self.allocs[alloc].generation,
-            path: Vec::new(),
         }
     }
 
@@ -387,14 +427,14 @@ impl<'m> Machine<'m> {
         }
     }
 
-    fn get(&self, ptr: &Ptr) -> Result<&Cell, EvalError> {
+    fn get_alloc(&self, alloc: usize, generation: u64, path: &[Step]) -> Result<&Cell, EvalError> {
         let a = self
             .allocs
-            .get(ptr.alloc)
-            .filter(|a| a.live && a.generation == ptr.generation)
+            .get(alloc)
+            .filter(|a| a.live && a.generation == generation)
             .ok_or_else(|| self.internal("access through a dangling reference"))?;
         let mut cell = &a.cell;
-        for step in &ptr.path {
+        for step in path {
             cell = cell
                 .child(*step)
                 .ok_or_else(|| self.internal("access to uninitialized or inactive storage"))?;
@@ -402,17 +442,114 @@ impl<'m> Machine<'m> {
         Ok(cell)
     }
 
-    /// The storage reached by `r`.
+    fn get(&self, ptr: &Ptr) -> Result<&Cell, EvalError> {
+        match ptr {
+            Ptr::Alloc {
+                alloc,
+                generation,
+                path,
+                slice: None,
+            } => self.get_alloc(*alloc, *generation, path),
+            Ptr::Alloc { slice: Some(_), .. }
+            | Ptr::StaticSlice { .. }
+            | Ptr::StaticByte { .. } => {
+                Err(self.internal("direct cell access on slice or static storage"))
+            }
+        }
+    }
+
+    /// Returns `(base_start, base_len)` of a sequence place (array or slice)
+    /// and validates that its underlying backing storage is live and in range.
+    fn sequence_window(&self, ptr: &Ptr, ty: TyId) -> Result<(usize, usize), EvalError> {
+        match ptr {
+            Ptr::StaticSlice { id, start, len } => {
+                let bytes = self
+                    .module
+                    .statics
+                    .get(id.index())
+                    .ok_or_else(|| self.internal("unknown static byte literal"))?;
+                if start.checked_add(*len).is_none_or(|end| end > bytes.len()) {
+                    return Err(self.internal("static slice out of range"));
+                }
+                Ok((*start, *len))
+            }
+            Ptr::Alloc {
+                alloc,
+                generation,
+                path,
+                slice: Some((start, len)),
+            } => {
+                let cell = self.get_alloc(*alloc, *generation, path)?;
+                match cell {
+                    Cell::Agg { fields, .. }
+                        if start
+                            .checked_add(*len)
+                            .is_some_and(|end| end <= fields.len()) =>
+                    {
+                        Ok((*start, *len))
+                    }
+                    Cell::Uninit
+                    | Cell::Scalar(_)
+                    | Cell::Agg { .. }
+                    | Cell::ErrorUnion { .. }
+                    | Cell::FnRef(_)
+                    | Cell::Ref(_) => {
+                        Err(self.internal("slice base is not an initialized sequence"))
+                    }
+                }
+            }
+            Ptr::Alloc {
+                alloc,
+                generation,
+                path,
+                slice: None,
+            } => {
+                let cell = self.get_alloc(*alloc, *generation, path)?;
+                if let Some(TyKind::Array { length, .. }) = self.module.tys.get(ty) {
+                    Ok((0, *length as usize))
+                } else {
+                    match cell {
+                        Cell::Agg { fields, .. } => Ok((0, fields.len())),
+                        Cell::Uninit
+                        | Cell::Scalar(_)
+                        | Cell::ErrorUnion { .. }
+                        | Cell::FnRef(_)
+                        | Cell::Ref(_) => Err(self.internal("length of a non-sequence")),
+                    }
+                }
+            }
+            Ptr::StaticByte { .. } => {
+                Err(self.internal("sequence operation on scalar static byte"))
+            }
+        }
+    }
+
+    /// The mutable storage reached by `r`. Static UTF-8 storage is strictly
+    /// read-only and cannot be mutated, moved out of, replaced, or swapped.
     fn slot(&mut self, r: &Resolved) -> Result<&mut Cell, EvalError> {
         let function = self.current();
         let internal = |what| EvalError::Internal { what, function };
+        let (alloc, generation, path) = match &r.ptr {
+            Ptr::Alloc {
+                alloc,
+                generation,
+                path,
+                slice: None,
+            } => (*alloc, *generation, path),
+            Ptr::Alloc { slice: Some(_), .. } => {
+                return Err(internal("write to unsized slice storage"));
+            }
+            Ptr::StaticSlice { .. } | Ptr::StaticByte { .. } => {
+                return Err(self.unsupported("write to read-only static UTF-8 data"));
+            }
+        };
         let a = self
             .allocs
-            .get_mut(r.ptr.alloc)
-            .filter(|a| a.live && a.generation == r.ptr.generation)
+            .get_mut(alloc)
+            .filter(|a| a.live && a.generation == generation)
             .ok_or(internal("access through a dangling reference"))?;
         let mut cell = &mut a.cell;
-        for step in &r.ptr.path {
+        for step in path {
             cell = cell
                 .child_mut(*step)
                 .ok_or(internal("access to uninitialized or inactive storage"))?;
@@ -434,11 +571,31 @@ impl<'m> Machine<'m> {
     }
 
     fn read(&self, r: &Resolved) -> Result<Cell, EvalError> {
-        let cell = self.get(&r.ptr)?;
-        if !cell.fully_initialized() {
-            return Err(self.internal("read of uninitialized storage"));
+        match &r.ptr {
+            Ptr::StaticByte { id, index } => {
+                let byte = self
+                    .module
+                    .statics
+                    .get(id.index())
+                    .and_then(|bytes| bytes.get(*index))
+                    .copied()
+                    .ok_or_else(|| self.internal("static byte index out of range"))?;
+                Ok(Cell::Scalar(ConstValue::Int {
+                    ty: IntTy::U8,
+                    bits: u128::from(byte),
+                }))
+            }
+            Ptr::StaticSlice { .. } | Ptr::Alloc { slice: Some(_), .. } => {
+                Err(self.internal("read of unsized slice storage"))
+            }
+            Ptr::Alloc { slice: None, .. } => {
+                let cell = self.get(&r.ptr)?;
+                if !cell.fully_initialized() {
+                    return Err(self.internal("read of uninitialized storage"));
+                }
+                Ok(cell.clone())
+            }
         }
-        Ok(cell.clone())
     }
 
     // ---- places -------------------------------------------------------------
@@ -458,16 +615,30 @@ impl<'m> Machine<'m> {
             PlaceRoot::Local(l) => frame
                 .locals
                 .get(l.index())
-                .cloned()
+                .map(|s| s.into_ptr())
                 .ok_or_else(|| self.internal("unknown local"))?,
-            PlaceRoot::Capture(i) => {
-                let mut env = frame
-                    .env
-                    .clone()
-                    .ok_or_else(|| self.internal("capture outside a closure body"))?;
-                env.path.push(Step::Field(i));
-                env
-            }
+            PlaceRoot::Capture(i) => match frame.env.clone() {
+                Some(Ptr::Alloc {
+                    alloc,
+                    generation,
+                    mut path,
+                    slice: None,
+                }) => {
+                    path.push(Step::Field(i));
+                    Ptr::Alloc {
+                        alloc,
+                        generation,
+                        path,
+                        slice: None,
+                    }
+                }
+                Some(
+                    Ptr::Alloc { slice: Some(_), .. }
+                    | Ptr::StaticSlice { .. }
+                    | Ptr::StaticByte { .. },
+                ) => return Err(self.internal("invalid closure environment")),
+                None => return Err(self.internal("capture outside a closure body")),
+            },
         };
         let mut derefs = typing.derefs.iter();
         for (k, projection) in place.projections.iter().enumerate() {
@@ -487,9 +658,63 @@ impl<'m> Machine<'m> {
                 }
                 Projection::TupleField(i) => Step::Field(*i),
                 Projection::ErrorArm(ok) => Step::ErrorArm(*ok),
-                Projection::ConstIndex(i) => Step::Elem(*i),
+                Projection::ConstIndex(i) => {
+                    let idx = *i as usize;
+                    match ptr {
+                        Ptr::StaticSlice { id, start, len } => {
+                            let (base_start, base_len) =
+                                self.sequence_window(&Ptr::StaticSlice { id, start, len }, base)?;
+                            if idx >= base_len {
+                                return Err(self.trap(TrapKind::Bounds));
+                            }
+                            let abs_idx = base_start
+                                .checked_add(idx)
+                                .ok_or_else(|| self.trap(TrapKind::Bounds))?;
+                            ptr = Ptr::StaticByte { id, index: abs_idx };
+                            continue;
+                        }
+                        Ptr::Alloc {
+                            alloc,
+                            generation,
+                            mut path,
+                            slice: Some((start, len)),
+                        } => {
+                            let (base_start, base_len) = self.sequence_window(
+                                &Ptr::Alloc {
+                                    alloc,
+                                    generation,
+                                    path: path.clone(),
+                                    slice: Some((start, len)),
+                                },
+                                base,
+                            )?;
+                            if idx >= base_len {
+                                return Err(self.trap(TrapKind::Bounds));
+                            }
+                            let abs_idx = base_start
+                                .checked_add(idx)
+                                .ok_or_else(|| self.trap(TrapKind::Bounds))?;
+                            path.push(Step::Elem(abs_idx));
+                            ptr = Ptr::Alloc {
+                                alloc,
+                                generation,
+                                path,
+                                slice: None,
+                            };
+                            continue;
+                        }
+                        Ptr::Alloc { slice: None, .. } => Step::Elem(idx),
+                        Ptr::StaticByte { .. } => {
+                            return Err(self.internal("index into a scalar static byte"));
+                        }
+                    }
+                }
                 Projection::Index(l) => {
-                    let index = match frame.locals.get(l.index()).map(|p| self.get(p)) {
+                    let index = match frame
+                        .locals
+                        .get(l.index())
+                        .map(|s| self.get_alloc(s.alloc, s.generation, &[]))
+                    {
                         Some(Ok(Cell::Scalar(ConstValue::Int {
                             ty: IntTy::Usize,
                             bits,
@@ -505,24 +730,34 @@ impl<'m> Machine<'m> {
                         ))
                         | None => return Err(self.internal("index local is not a usize")),
                     };
-                    let length = if let Some(TyKind::Array { length, .. }) = tys.get(base) {
-                        u128::from(*length)
-                    } else {
-                        match self.get(&ptr)? {
-                            Cell::Agg { fields, .. } => fields.len() as u128,
-                            Cell::Uninit
-                            | Cell::Scalar(_)
-                            | Cell::ErrorUnion { .. }
-                            | Cell::FnRef(_)
-                            | Cell::Ref(_) => {
-                                return Err(self.internal("index into a non-sequence"));
-                            }
-                        }
-                    };
-                    if index >= length {
+                    let (base_start, base_len) = self.sequence_window(&ptr, base)?;
+                    if index >= base_len as u128 {
                         return Err(self.trap(TrapKind::Bounds));
                     }
-                    Step::Elem(index as u32)
+                    let abs_idx = base_start
+                        .checked_add(index as usize)
+                        .ok_or_else(|| self.trap(TrapKind::Bounds))?;
+                    ptr = match ptr {
+                        Ptr::StaticSlice { id, .. } => Ptr::StaticByte { id, index: abs_idx },
+                        Ptr::Alloc {
+                            alloc,
+                            generation,
+                            mut path,
+                            ..
+                        } => {
+                            path.push(Step::Elem(abs_idx));
+                            Ptr::Alloc {
+                                alloc,
+                                generation,
+                                path,
+                                slice: None,
+                            }
+                        }
+                        Ptr::StaticByte { .. } => {
+                            return Err(self.internal("index into a scalar static byte"));
+                        }
+                    };
+                    continue;
                 }
                 Projection::Deref => {
                     match derefs.next() {
@@ -556,7 +791,16 @@ impl<'m> Machine<'m> {
                     return Err(self.unsupported("dereference of a compact scope pointer"));
                 }
             };
-            ptr.path.push(step);
+            match &mut ptr {
+                Ptr::Alloc {
+                    path, slice: None, ..
+                } => path.push(step),
+                Ptr::Alloc { slice: Some(_), .. }
+                | Ptr::StaticSlice { .. }
+                | Ptr::StaticByte { .. } => {
+                    return Err(self.internal("field projection on slice or static byte"));
+                }
+            }
         }
         Ok(Resolved {
             ptr,
@@ -598,14 +842,48 @@ impl<'m> Machine<'m> {
         }
     }
 
+    fn decode_slice_bound(&mut self, operand: &Operand) -> Result<u128, EvalError> {
+        let pw = self.module.target.pointer_width.bits();
+        match self.scalar(operand)? {
+            ConstValue::Int { ty, bits } => {
+                let v = arith::math(ty, bits, pw);
+                if v < 0 {
+                    return Err(self.trap(TrapKind::Bounds));
+                }
+                Ok(v as u128)
+            }
+            ConstValue::Unit | ConstValue::Bool(_) | ConstValue::Float { .. } => {
+                Err(self.internal("slice bound is not an integer"))
+            }
+        }
+    }
+
     fn rvalue(&mut self, rvalue: &Rvalue, dest_ty: TyId) -> Result<Cell, EvalError> {
         let module = self.module;
         let tys = &module.tys;
         Ok(match rvalue {
             Rvalue::Use(o) => self.operand(o)?,
-            Rvalue::Ref { place, .. }
-            | Rvalue::Reserve { place, .. }
-            | Rvalue::AddrOf { place, .. } => Cell::Ref(self.resolve(place)?.ptr),
+            Rvalue::Ref {
+                place, mutability, ..
+            } => {
+                let r = self.resolve(place)?;
+                if *mutability == Mutability::Exclusive && r.ptr.is_static() {
+                    return Err(
+                        self.unsupported("mutable reference to read-only static UTF-8 data")
+                    );
+                }
+                Cell::Ref(r.ptr)
+            }
+            Rvalue::Reserve { place, .. } => Cell::Ref(self.resolve(place)?.ptr),
+            Rvalue::AddrOf { write, place } => {
+                let r = self.resolve(place)?;
+                if *write && r.ptr.is_static() {
+                    return Err(
+                        self.unsupported("mutable raw pointer to read-only static UTF-8 data")
+                    );
+                }
+                Cell::Ref(r.ptr)
+            }
             Rvalue::PtrCast { operand, to } => match tys.get(*to) {
                 Some(TyKind::RawPtr { .. }) => self.operand(operand)?,
                 _ => return Err(self.unsupported("raw pointer address conversion in interpreter")),
@@ -616,7 +894,56 @@ impl<'m> Machine<'m> {
             Rvalue::UnsizeDyn { .. } => {
                 return Err(self.unsupported("dyn unsizing in interpreter"));
             }
-            Rvalue::SliceRef { .. } => return Err(self.unsupported("slice reference")),
+            Rvalue::SliceRef {
+                mutability,
+                place,
+                start,
+                end,
+                ..
+            } => {
+                let r = self.resolve(place)?;
+                if *mutability == Mutability::Exclusive && r.ptr.is_static() {
+                    return Err(self.unsupported("mutable slice of read-only static UTF-8 data"));
+                }
+                let (base_start, base_len) = self.sequence_window(&r.ptr, r.ty)?;
+                let start_v = match start {
+                    Some(op) => self.decode_slice_bound(op)?,
+                    None => 0,
+                };
+                let end_v = match end {
+                    Some(op) => self.decode_slice_bound(op)?,
+                    None => base_len as u128,
+                };
+                if start_v > end_v || end_v > base_len as u128 {
+                    return Err(self.trap(TrapKind::Bounds));
+                }
+                let new_start = base_start
+                    .checked_add(start_v as usize)
+                    .ok_or_else(|| self.trap(TrapKind::Bounds))?;
+                let new_len = (end_v - start_v) as usize;
+                let ptr = match r.ptr {
+                    Ptr::StaticSlice { id, .. } => Ptr::StaticSlice {
+                        id,
+                        start: new_start,
+                        len: new_len,
+                    },
+                    Ptr::Alloc {
+                        alloc,
+                        generation,
+                        path,
+                        ..
+                    } => Ptr::Alloc {
+                        alloc,
+                        generation,
+                        path,
+                        slice: Some((new_start, new_len)),
+                    },
+                    Ptr::StaticByte { .. } => {
+                        return Err(self.internal("slice of scalar static byte"));
+                    }
+                };
+                Cell::Ref(ptr)
+            }
             Rvalue::Aggregate { kind, operands } => {
                 let variant = match kind {
                     AggregateKind::Tuple
@@ -719,29 +1046,32 @@ impl<'m> Machine<'m> {
             }
             Rvalue::Len(p) => {
                 let r = self.resolve(p)?;
-                let length = if let Some(TyKind::Array { length, .. }) = tys.get(r.ty) {
-                    u128::from(*length)
-                } else {
-                    match self.get(&r.ptr)? {
-                        Cell::Agg { fields, .. } => fields.len() as u128,
-                        Cell::Uninit
-                        | Cell::Scalar(_)
-                        | Cell::ErrorUnion { .. }
-                        | Cell::FnRef(_)
-                        | Cell::Ref(_) => return Err(self.internal("length of a non-sequence")),
-                    }
-                };
+                let (_, length) = self.sequence_window(&r.ptr, r.ty)?;
+                let pw = self.module.target.pointer_width.bits();
+                let bits = arith::from_math(IntTy::Usize, length as i128, pw)
+                    .ok_or_else(|| self.trap(TrapKind::Conversion))?;
                 Cell::Scalar(ConstValue::Int {
                     ty: IntTy::Usize,
-                    bits: length,
+                    bits,
                 })
             }
             Rvalue::FnRef(f) => Cell::FnRef(*f),
             Rvalue::ForeignFnRef(_) => return Err(self.unsupported("foreign function value")),
-            Rvalue::StaticUtf(_) => {
-                return Err(
-                    self.unsupported("static UTF-8 data (the module carries no static table)")
-                );
+            Rvalue::StaticUtf(id) => {
+                let bytes = self
+                    .module
+                    .statics
+                    .get(id.index())
+                    .ok_or_else(|| self.internal("unknown static byte literal"))?;
+                let pw = self.module.target.pointer_width.bits();
+                if arith::from_math(IntTy::Usize, bytes.len() as i128, pw).is_none() {
+                    return Err(self.trap(TrapKind::Conversion));
+                }
+                Cell::Ref(Ptr::StaticSlice {
+                    id: *id,
+                    start: 0,
+                    len: bytes.len(),
+                })
             }
         })
     }
@@ -764,13 +1094,13 @@ impl<'m> Machine<'m> {
     // ---- instructions -------------------------------------------------------
 
     fn set_local(&mut self, local: zil_ir::body::Local, cell: Cell) -> Result<(), EvalError> {
-        let ptr = self
+        let slot = self
             .top()?
             .locals
             .get(local.index())
-            .cloned()
+            .copied()
             .ok_or_else(|| self.internal("unknown local"))?;
-        let a = &mut self.allocs[ptr.alloc];
+        let a = &mut self.allocs[slot.alloc];
         a.cell = cell;
         Ok(())
     }
@@ -803,6 +1133,9 @@ impl<'m> Machine<'m> {
             InstructionKind::Swap { left, right } => {
                 let rl = self.resolve(left)?;
                 let rr = self.resolve(right)?;
+                if rl.ptr.is_static() || rr.ptr.is_static() {
+                    return Err(self.unsupported("write to read-only static UTF-8 data"));
+                }
                 if rl != rr {
                     let vl = self.take(&rl)?;
                     let vr = self.take(&rr)?;
@@ -936,9 +1269,9 @@ impl<'m> Machine<'m> {
                     }
                     zil_ir::body::ClosureCallMode::Once => {
                         let env = self.take(&r)?;
-                        let ptr = self.alloc(env);
-                        let owned = vec![ptr.alloc];
-                        Target::Closure(function, ptr, owned)
+                        let slot = self.alloc(env);
+                        let owned = vec![slot.alloc];
+                        Target::Closure(function, slot.into_ptr(), owned)
                     }
                 }
             }
@@ -1062,13 +1395,30 @@ mod tests {
         let leak = Cell::Agg {
             ty: TyId(0),
             variant: None,
-            fields: vec![Cell::Ref(Ptr {
+            fields: vec![Cell::Ref(Ptr::Alloc {
                 alloc: 0,
                 generation: 0,
                 path: vec![],
+                slice: None,
             })],
         };
         assert_eq!(leak.into_value(FnId(0)), Err(EvalError::EscapingRef));
+
+        let static_slice = Cell::Ref(Ptr::StaticSlice {
+            id: StaticId(0),
+            start: 0,
+            len: 3,
+        });
+        assert_eq!(
+            static_slice.into_value(FnId(0)),
+            Err(EvalError::EscapingRef)
+        );
+
+        let static_byte = Cell::Ref(Ptr::StaticByte {
+            id: StaticId(0),
+            index: 0,
+        });
+        assert_eq!(static_byte.into_value(FnId(0)), Err(EvalError::EscapingRef));
     }
 
     #[test]

@@ -3270,7 +3270,7 @@ impl CompilationSession {
             {
                 triple
             } else {
-                let mut ct = body_pipeline::InterpCtEvaluator;
+                let mut ct = body_pipeline::InterpCtEvaluator::from_limits(&options.limits);
                 let mod_inputs: Vec<ModuleInput<'_>> = loaded
                     .iter()
                     .map(|m| ModuleInput {

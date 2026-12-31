@@ -21,7 +21,20 @@ pub struct BodyCompileError {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-pub(crate) struct InterpCtEvaluator;
+pub(crate) struct InterpCtEvaluator {
+    budget: EvalBudget,
+}
+
+impl InterpCtEvaluator {
+    pub(crate) fn from_limits(limits: &zil_base::Limits) -> Self {
+        Self {
+            budget: EvalBudget {
+                steps: limits.max_ct_steps,
+                call_depth: limits.max_call_depth.min(u32::MAX as usize) as u32,
+            },
+        }
+    }
+}
 
 impl ConstEvaluator for InterpCtEvaluator {
     fn eval(&mut self, module: Module, entry: FnId, span: Span) -> Result<CtValue, Diagnostic> {
@@ -78,16 +91,7 @@ impl ConstEvaluator for InterpCtEvaluator {
                         format!("CT checker rejected: {e:?}"),
                     ),
                 })?;
-        let val = evaluate(
-            &verified,
-            entry,
-            Vec::new(),
-            EvalBudget {
-                steps: 100_000,
-                call_depth: 64,
-            },
-        )
-        .map_err(|e| match e {
+        let val = evaluate(&verified, entry, Vec::new(), self.budget).map_err(|e| match e {
             zil_interp::EvalError::ResourceLimit { resource } => Diagnostic::limit(
                 Phase::Ct,
                 format!("CT evaluation exhausted {resource:?} budget"),
@@ -321,7 +325,7 @@ pub(crate) fn verify_body_program_for_target_counted(
         diagnostics: diags,
     })?;
 
-    let mut ct = InterpCtEvaluator;
+    let mut ct = InterpCtEvaluator::from_limits(&ct_limits);
     let lowered = lower_program(
         &inputs,
         TypeckLimits {
