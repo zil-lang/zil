@@ -1017,7 +1017,7 @@ impl<'a> Kernel<'a> {
                  dst_prefix: &Place,
                  out: &mut Vec<(Place, zil_ir::body::ScopeIdentity)>| {
                     for (k, &id) in state.field_ptr_scopes.iter() {
-                        if src.is_prefix_of(k) {
+                        if src.is_prefix_of(k) && k.projections.len() > src.projections.len() {
                             let mut np = dst_prefix.clone();
                             np.projections
                                 .extend_from_slice(&k.projections[src.projections.len()..]);
@@ -2403,7 +2403,7 @@ impl<'a> Kernel<'a> {
                     task_pool = state.ptr_scopes.get(&local).copied();
                 }
                 for (k, &id) in state.field_ptr_scopes.iter() {
-                    if closure.is_prefix_of(k) {
+                    if closure.is_prefix_of(k) && k.projections.len() > closure.projections.len() {
                         let mut np = dest.clone();
                         np.projections
                             .extend_from_slice(&k.projections[closure.projections.len()..]);
@@ -2420,7 +2420,7 @@ impl<'a> Kernel<'a> {
             {
                 key_result = state.scope_owners.get(task).copied();
                 for (k, &id) in state.field_ptr_scopes.iter() {
-                    if task.is_prefix_of(k) {
+                    if task.is_prefix_of(k) && k.projections.len() > task.projections.len() {
                         let mut np = dest.clone();
                         np.projections
                             .extend_from_slice(&k.projections[task.projections.len()..]);
@@ -4649,6 +4649,26 @@ impl<'a> Kernel<'a> {
         }
         let cx = self.body.cx(self.tys);
         let place_ty = type_place(place, &cx).ok().map(|pt| pt.ty());
+        if place.projections.len() >= 2
+            && matches!(place.projections.last(), Some(Projection::Deref))
+            && !state.field_ptr_scopes.is_empty()
+            && place_ty.is_some_and(|ty| self.ty_carries_scope_ptr_deep(ty, true))
+        {
+            let mut cur_len = place.projections.len();
+            while cur_len > 1 && matches!(place.projections[cur_len - 1], Projection::Deref) {
+                cur_len -= 1;
+                let prefix = place.prefix(cur_len);
+                let Ok(pt) = type_place(&prefix, &cx) else {
+                    break;
+                };
+                if !matches!(self.tys.get(pt.ty()), Some(TyKind::Ref { .. })) {
+                    break;
+                }
+                if let Some(id) = self.resolve_exact_field_ptr_scope(state, &prefix) {
+                    return Some(id);
+                }
+            }
+        }
         if let Some(owner_id) = self.resolve_scope_owner(state, place)
             && let Some(ty) = place_ty
             && self.ty_carries_scope_ptr(ty)
