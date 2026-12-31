@@ -2126,16 +2126,81 @@ impl Kernel<'_> {
     /// Drops carried loans of locals that are neither live nor borrowed by a
     /// kept local's loan.
     pub(crate) fn prune(&self, state: &mut State, live: &BitSet) {
-        if !state.carries.has_fields() && state.carries.all_non_empty_in(live) {
-            state.ptr_scopes.retain(|l, _| live.contains(l.index()));
+        let prune_scope_facts = |state: &mut State, keep: &BitSet| {
+            if !state.scope_owners.is_empty() {
+                let mut orphaned: Vec<(zil_ir::body::ScopeIdentity, zil_ir::body::ScopeIdentity)> =
+                    Vec::new();
+                state.scope_owners.retain(|p, child_id| {
+                    let PlaceRoot::Local(l) = p.root else {
+                        return true;
+                    };
+                    if keep.contains(l.index()) || self.is_mut_ref_param(l) {
+                        return true;
+                    }
+                    let Some(decl) = self.body.locals.get(l.index()) else {
+                        return true;
+                    };
+                    match self.tys.get(decl.ty) {
+                        Some(zil_ir::body::TyKind::Ref { .. }) if p.projections.is_empty() => {
+                            if let Some(enclosing) = state.ptr_scopes.get(&l).copied()
+                                && *child_id != enclosing
+                                && !orphaned.iter().any(|(c, _)| *c == *child_id)
+                            {
+                                orphaned.push((*child_id, enclosing));
+                            }
+                            false
+                        }
+                        Some(zil_ir::body::TyKind::ScopePtr { .. })
+                            if p.first_deref().is_some() =>
+                        {
+                            if let Some(enclosing) = state.ptr_scopes.get(&l).copied()
+                                && *child_id != enclosing
+                                && !orphaned.iter().any(|(c, _)| *c == *child_id)
+                            {
+                                orphaned.push((*child_id, enclosing));
+                            }
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+                for (child_id, enclosing) in orphaned {
+                    if state.scope_owners.iter().any(|(_, id)| *id == child_id) {
+                        continue;
+                    }
+                    let locals: Vec<Local> = state
+                        .ptr_scopes
+                        .iter()
+                        .filter(|(_, id)| **id == child_id)
+                        .map(|(&l, _)| l)
+                        .collect();
+                    for l in locals {
+                        state.ptr_scopes.insert(l, enclosing);
+                    }
+                    let fields: Vec<Place> = state
+                        .field_ptr_scopes
+                        .iter()
+                        .filter(|(_, id)| **id == child_id)
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    for p in fields {
+                        state.field_ptr_scopes.insert(p, enclosing);
+                    }
+                    state.live_scopes.remove(&child_id);
+                }
+            }
+            state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
             state
                 .empty_containers
-                .retain(|l, _| live.contains(l.index()));
+                .retain(|l, _| keep.contains(l.index()));
             state.field_ptr_scopes.retain(|p, _| match p.root {
-                PlaceRoot::Local(l) => live.contains(l.index()) || self.is_mut_ref_param(l),
+                PlaceRoot::Local(l) => keep.contains(l.index()) || self.is_mut_ref_param(l),
                 PlaceRoot::Capture(_) => true,
             });
             Self::prune_dead_loan_idx_fresh(state);
+        };
+        if !state.carries.has_fields() && state.carries.all_non_empty_in(live) {
+            prune_scope_facts(state, live);
             return;
         }
         let n = state.carries.locals();
@@ -2179,15 +2244,7 @@ impl Kernel<'_> {
         for l in to_clear {
             state.carries.clear(Local::from_index(l));
         }
-        state.ptr_scopes.retain(|l, _| keep.contains(l.index()));
-        state
-            .empty_containers
-            .retain(|l, _| keep.contains(l.index()));
-        state.field_ptr_scopes.retain(|p, _| match p.root {
-            PlaceRoot::Local(l) => keep.contains(l.index()) || self.is_mut_ref_param(l),
-            PlaceRoot::Capture(_) => true,
-        });
-        Self::prune_dead_loan_idx_fresh(state);
+        prune_scope_facts(state, &keep);
     }
 
     #[inline]
