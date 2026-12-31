@@ -32,6 +32,7 @@ mod chain;
 mod combinators;
 mod expr;
 pub(crate) mod finalize;
+mod region_diag;
 mod scope_prov;
 mod stmt;
 
@@ -2538,8 +2539,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         value_kind: &ExprKind,
         origin: ExpectedOrigin,
     ) {
-        let got_str = crate::ty_fmt::format_ty(self.items, self.types, got, &self.decl.generics);
-        let exp_str = crate::ty_fmt::format_ty(self.items, self.types, exp, &self.decl.generics);
+        let got_plain = crate::ty_fmt::format_ty(self.items, self.types, got, &self.decl.generics);
+        let exp_plain = crate::ty_fmt::format_ty(self.items, self.types, exp, &self.decl.generics);
+        let region_info =
+            region_diag::analyze_region_mismatch(self, got, exp, &got_plain, &exp_plain);
+        let (got_str, exp_str) = match &region_info {
+            Some(info) => (info.got_str.clone(), info.exp_str.clone()),
+            None => (got_plain, exp_plain),
+        };
         let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
         let has_concrete_names =
             got_str != exp_str && !is_placeholder(&got_str) && !is_placeholder(&exp_str);
@@ -3076,6 +3083,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 .with_note(format!(
                     "ZIL does not implicitly convert between `{got_str}` and `{exp_str}`; use explicit `{exp_str}(...)` if conversion is intended"
                 ));
+        }
+
+        if let Some(info) = &region_info
+            && d.details
+                .as_deref()
+                .and_then(|det| det.reason.as_deref())
+                .is_none()
+        {
+            region_diag::attach_region_mismatch_details(self, &mut d, info, span, Some(&origin));
         }
 
         if d.details
@@ -4189,8 +4205,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     #[cold]
     #[inline(never)]
     fn report_unify_error(&mut self, a: Ty, b: Ty, span: Span) {
-        let ta = crate::ty_fmt::format_ty(self.items, self.types, a, &self.decl.generics);
-        let tb = crate::ty_fmt::format_ty(self.items, self.types, b, &self.decl.generics);
+        let ta_plain = crate::ty_fmt::format_ty(self.items, self.types, a, &self.decl.generics);
+        let tb_plain = crate::ty_fmt::format_ty(self.items, self.types, b, &self.decl.generics);
+        let region_info = region_diag::analyze_region_mismatch(self, a, b, &ta_plain, &tb_plain);
+        let (ta, tb) = match &region_info {
+            Some(info) => (info.got_str.clone(), info.exp_str.clone()),
+            None => (ta_plain, tb_plain),
+        };
         let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');
         let msg = if ta != tb && !is_placeholder(&ta) && !is_placeholder(&tb) {
             format!("mismatched types: found `{ta}`, expected `{tb}`")
@@ -4205,6 +4226,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 (!is_placeholder(&tb)).then_some(tb),
                 (!is_placeholder(&ta)).then_some(ta),
             );
+        }
+        if let Some(info) = &region_info {
+            region_diag::attach_region_mismatch_details(self, &mut d, info, span, None);
         }
         self.diags.push(d);
     }

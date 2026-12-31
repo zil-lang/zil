@@ -1103,3 +1103,84 @@ fn compact_json_old_report_with_newer_overlay_override_preserves_old_snapshot_an
         "external override should still supply display context when snapshot is absent"
     );
 }
+
+#[test]
+fn region_mismatch_compact_json_preserves_structured_contract() {
+    let dir = ScratchDir::new("region_mismatch_scopes");
+    let src = "\
+struct Ui { k: i32 }
+struct El<@r> { u: Ui@r }
+fn kid(u: Ui@) -> El<@_> { El { u: u } }
+fn col<@r, #N: usize>(kids: [El<@r>; N]) -> i32 { i32(N) }
+fn main() -> i32 { let u: Ui@ = Ui { k: 1 }@; col([kid(u), kid(u)]) }
+";
+    let main_path = dir.0.join("region_mismatch.zil");
+    fs::write(&main_path, src).unwrap();
+
+    let report = compile_path(&main_path, &CompileOptions::default());
+    assert_eq!(report.status, ResultCategory::SafeReject);
+
+    let compact_json = render_compact_json(&report, &CompactJsonOptions::default(), None);
+    let parsed = JsonParser::parse_all(&compact_json);
+    assert_eq!(parsed.field("schema_version").as_i64(), 1);
+    assert_eq!(parsed.field("status").as_str(), "safe-reject");
+    assert_eq!(parsed.field("phase").as_str(), "types");
+    assert_eq!(parsed.field("check_completeness").as_str(), "complete");
+    assert!(!parsed.field("ok").as_bool());
+
+    let d0 = &parsed.field("diagnostics").as_arr()[0];
+    assert_eq!(d0.field("code").as_str(), "E-TYPE-MISMATCH");
+    assert_eq!(d0.field("rule").as_str(), "type-mismatch");
+    assert_eq!(d0.field("reason").as_str(), "scope_mismatch");
+    assert_eq!(d0.field("expected_type").as_str(), "El<@_>");
+    assert_eq!(d0.field("found_type").as_str(), "El<@u>");
+    assert_eq!(d0.field("constraint_source").as_str(), "function_return");
+    assert!(
+        d0.field("message")
+            .as_str()
+            .contains("expected `El<@_>`, found `El<@u>`"),
+        "unexpected message: {}",
+        d0.field("message").as_str()
+    );
+
+    let related = d0.field("related").as_arr();
+    assert!(
+        related.iter().any(|r| {
+            r.field("role").as_str() == "expected" && r.field("message").as_str().contains("El<@_>")
+        }),
+        "expected return-type related entry: {related:?}"
+    );
+    assert!(
+        related.iter().any(|r| {
+            r.field("role").as_str() == "input"
+                && r.field("message").as_str().contains("parameter `u`")
+        }),
+        "expected parameter scope related entry: {related:?}"
+    );
+
+    let notes = d0.field("notes").as_arr();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().contains("@_") && n.as_str().contains("@u")),
+        "expected wildcard scope explanation note: {notes:?}"
+    );
+
+    let suggestions = d0.field("suggestions").as_arr();
+    assert_eq!(
+        suggestions.len(),
+        1,
+        "expected one suggestion: {suggestions:?}"
+    );
+    let sug = &suggestions[0];
+    assert_eq!(sug.field("id").as_str(), "bind-explicit-scope-param");
+    assert_eq!(sug.field("applicability").as_str(), "explain_only");
+    assert!(sug.field("edits").as_arr().is_empty());
+    assert!(
+        sug.field("message")
+            .as_str()
+            .contains("fn kid<@r>(u: Ui@r) -> El<@r>"),
+        "unexpected suggestion message: {}",
+        sug.field("message").as_str()
+    );
+}

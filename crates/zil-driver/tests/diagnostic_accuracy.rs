@@ -1209,3 +1209,108 @@ fn main() -> i32 {
     assert_eq!(det_rv.origin, Some(DiagnosticOrigin::RootCause));
     assert_eq!(det_rv.reason.as_deref(), Some("not_a_place"));
 }
+
+// =========================================================================
+// 11. Scope/region parameter mismatch diagnostics
+// =========================================================================
+
+#[test]
+fn region_mismatch_displays_conflicting_scopes_provenance_and_preserves_elision_semantics() {
+    // Wildcard return scope `El<@_>` with anonymous parameter scope `u: Ui@` MUST still
+    // be rejected with E-TYPE-MISMATCH, rendering `El<@_>` vs `El<@u>` with provenance
+    // labels and a confirmed explicit-scope signature suggestion.
+    let repro = "\
+struct Ui { k: i32 }
+struct El<@r> { u: Ui@r }
+fn kid(u: Ui@) -> El<@_> { El { u: u } }
+fn col<@r, #N: usize>(kids: [El<@r>; N]) -> i32 { i32(N) }
+fn main() -> i32 { let u: Ui@ = Ui { k: 1 }@; col([kid(u), kid(u)]) }
+";
+    let report = check_single(repro);
+    assert_eq!(report.status, ResultCategory::SafeReject);
+    let d = find_diag(&report.diagnostics, "E-TYPE-MISMATCH");
+    let det = d.details.as_deref().expect("details");
+    assert_eq!(det.reason.as_deref(), Some("scope_mismatch"));
+    assert_eq!(det.expected_type.as_deref(), Some("El<@_>"));
+    assert_eq!(det.found_type.as_deref(), Some("El<@u>"));
+    assert!(
+        d.related
+            .iter()
+            .any(|r| r.role == DiagnosticRole::Expected && r.span.is_some()),
+        "expected return-type span: {:?}",
+        d.related
+    );
+    assert!(
+        d.related
+            .iter()
+            .any(|r| r.role == DiagnosticRole::Input && r.span.is_some()),
+        "expected input parameter span: {:?}",
+        d.related
+    );
+    assert!(
+        det.suggestions
+            .iter()
+            .any(|s| s.message.contains("fn kid<@r>(u: Ui@r) -> El<@r>")),
+        "expected confirmed signature suggestion: {:?}",
+        det.suggestions
+    );
+
+    // The suggested explicit-scope signature must pass full verification.
+    let fixed = "\
+struct Ui { k: i32 }
+struct El<@r> { u: Ui@r }
+fn kid<@r>(u: Ui@r) -> El<@r> { El { u: u } }
+fn col<@r, #N: usize>(kids: [El<@r>; N]) -> i32 { i32(N) }
+fn main() -> i32 { let u: Ui@ = Ui { k: 1 }@; col([kid(u), kid(u)]) }
+";
+    let ok = check_single(fixed);
+    assert_eq!(
+        ok.status,
+        ResultCategory::Success,
+        "suggested signature must verify cleanly: {:?}",
+        ok.diagnostics
+    );
+
+    // Distinct named scopes in array elements, call arguments, and if/else unify path.
+    let call_and_array = "\
+struct Ui { k: i32 }
+struct El<@r> { u: Ui@r }
+fn take_pair<@r>(a: El<@r>, b: El<@r>) -> i32 { 0 }
+fn bad_call<@a, @b>(e1: El<@a>, e2: El<@b>) -> i32 { take_pair(e1, e2) }
+fn bad_branch<@a, @b>(cond: bool, e1: El<@a>, e2: El<@b>) -> El<@a> {
+    if cond { e1 } else { e2 }
+}
+fn main() -> i32 { 0 }
+";
+    let r2 = check_single(call_and_array);
+    assert_eq!(r2.status, ResultCategory::SafeReject);
+    let mismatches: Vec<&Diagnostic> = r2
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E-TYPE-MISMATCH")
+        .collect();
+    assert!(
+        !mismatches.is_empty(),
+        "expected E-TYPE-MISMATCH diagnostics"
+    );
+    for m in mismatches {
+        let mdet = m.details.as_deref().expect("details");
+        assert_eq!(mdet.reason.as_deref(), Some("scope_mismatch"), "{m:#?}");
+        assert_ne!(
+            mdet.expected_type, mdet.found_type,
+            "must never render identical expected/found types on scope mismatch: {m:#?}"
+        );
+        assert!(
+            m.related
+                .iter()
+                .any(|r| r.role == DiagnosticRole::DefinedHere && r.span.is_some()),
+            "expected scope parameter declaration provenance: {:?}",
+            m.related
+        );
+        assert!(
+            mdet.suggestions.is_empty(),
+            "named `@a` vs `@b` mismatch must not emit a speculative rewrite: {:?}",
+            mdet.suggestions
+        );
+    }
+}
