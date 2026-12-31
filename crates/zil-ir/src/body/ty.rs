@@ -579,6 +579,175 @@ impl TyTable {
         self.intern_args(GenericArgs { tys, regions })
     }
 
+    /// Replaces every `Region` occurrence inside `ty` with a fresh positional
+    /// `Region::Param(idx)` in deterministic traversal order, appending each
+    /// replaced concrete region to `regions`.
+    ///
+    /// Guarantees `self.subst(abstracted, GenericArgs { tys: [], regions }) == ty`.
+    pub fn abstract_regions(&mut self, ty: TyId, regions: &mut Vec<Region>) -> TyId {
+        let push_region = |r: Region, out: &mut Vec<Region>| -> Region {
+            let idx = out.len() as u32;
+            out.push(r);
+            Region::Param(idx)
+        };
+        let kind = self.kind(ty).clone();
+        let mapped = match kind {
+            TyKind::Unit
+            | TyKind::Bool
+            | TyKind::Never
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Param(_) => return ty,
+            TyKind::Adt { adt, args } => {
+                let args = self.abstract_args_regions(args, regions);
+                TyKind::Adt { adt, args }
+            }
+            TyKind::Closure { def, args } => {
+                let args = self.abstract_args_regions(args, regions);
+                TyKind::Closure { def, args }
+            }
+            TyKind::Tuple(items) => TyKind::Tuple(
+                items
+                    .into_iter()
+                    .map(|t| self.abstract_regions(t, regions))
+                    .collect(),
+            ),
+            TyKind::Array { element, length } => TyKind::Array {
+                element: self.abstract_regions(element, regions),
+                length,
+            },
+            TyKind::Slice(element) => TyKind::Slice(self.abstract_regions(element, regions)),
+            TyKind::Ref {
+                region,
+                mutability,
+                pointee,
+            } => {
+                let region = push_region(region, regions);
+                let pointee = self.abstract_regions(pointee, regions);
+                TyKind::Ref {
+                    region,
+                    mutability,
+                    pointee,
+                }
+            }
+            TyKind::ScopePtr {
+                region,
+                addr,
+                pointee,
+            } => {
+                let region = push_region(region, regions);
+                let pointee = self.abstract_regions(pointee, regions);
+                TyKind::ScopePtr {
+                    region,
+                    addr,
+                    pointee,
+                }
+            }
+            TyKind::RawPtr { write, pointee } => TyKind::RawPtr {
+                write,
+                pointee: self.abstract_regions(pointee, regions),
+            },
+            TyKind::ErrorUnion { ok, err } => TyKind::ErrorUnion {
+                ok: self.abstract_regions(ok, regions),
+                err: self.abstract_regions(err, regions),
+            },
+            TyKind::FnPtr { params, result } => TyKind::FnPtr {
+                params: params
+                    .into_iter()
+                    .map(|p| self.abstract_regions(p, regions))
+                    .collect(),
+                result: self.abstract_regions(result, regions),
+            },
+            TyKind::Dyn { def, regions: regs } => TyKind::Dyn {
+                def,
+                regions: regs.into_iter().map(|r| push_region(r, regions)).collect(),
+            },
+            TyKind::BoxDyn {
+                def,
+                regions: regs,
+                context,
+            } => {
+                let regs = regs.into_iter().map(|r| push_region(r, regions)).collect();
+                let context = context.map(|c| self.abstract_regions(c, regions));
+                TyKind::BoxDyn {
+                    def,
+                    regions: regs,
+                    context,
+                }
+            }
+            TyKind::Opaque(opaque) => TyKind::Opaque(match opaque {
+                OpaqueTy::ForeignHandle => OpaqueTy::ForeignHandle,
+                OpaqueTy::CWideString => OpaqueTy::CWideString,
+                OpaqueTy::CVoid => OpaqueTy::CVoid,
+                OpaqueTy::SyncCell(k) => OpaqueTy::SyncCell(k),
+                OpaqueTy::ScopeArena { addr } => OpaqueTy::ScopeArena { addr },
+                OpaqueTy::AsyncTaskGroup => OpaqueTy::AsyncTaskGroup,
+                OpaqueTy::SerialExec => OpaqueTy::SerialExec,
+                OpaqueTy::Pool { element } => OpaqueTy::Pool {
+                    element: self.abstract_regions(element, regions),
+                },
+                OpaqueTy::Vec { element } => OpaqueTy::Vec {
+                    element: self.abstract_regions(element, regions),
+                },
+                OpaqueTy::VecIntoIter { element } => OpaqueTy::VecIntoIter {
+                    element: self.abstract_regions(element, regions),
+                },
+                OpaqueTy::Cell { inner } => OpaqueTy::Cell {
+                    inner: self.abstract_regions(inner, regions),
+                },
+                OpaqueTy::Mutex { payload } => OpaqueTy::Mutex {
+                    payload: self.abstract_regions(payload, regions),
+                },
+                OpaqueTy::PoolKey { region } => OpaqueTy::PoolKey {
+                    region: push_region(region, regions),
+                },
+                OpaqueTy::AsyncTaskScope { region } => OpaqueTy::AsyncTaskScope {
+                    region: push_region(region, regions),
+                },
+                OpaqueTy::AsyncTask { region, result } => {
+                    let region = push_region(region, regions);
+                    let result = self.abstract_regions(result, regions);
+                    OpaqueTy::AsyncTask { region, result }
+                }
+                OpaqueTy::AsyncTaskReservation { region, result } => {
+                    let region = push_region(region, regions);
+                    let result = self.abstract_regions(result, regions);
+                    OpaqueTy::AsyncTaskReservation { region, result }
+                }
+                OpaqueTy::MutexGuard { payload, region } => {
+                    let payload = self.abstract_regions(payload, regions);
+                    let region = push_region(region, regions);
+                    OpaqueTy::MutexGuard { payload, region }
+                }
+                OpaqueTy::ForeignCallback { params, result } => OpaqueTy::ForeignCallback {
+                    params: params
+                        .into_iter()
+                        .map(|p| self.abstract_regions(p, regions))
+                        .collect(),
+                    result: self.abstract_regions(result, regions),
+                },
+            }),
+        };
+        self.intern(mapped)
+    }
+
+    fn abstract_args_regions(&mut self, args: ArgsId, out: &mut Vec<Region>) -> ArgsId {
+        let GenericArgs { tys, regions } = self.args(args).clone();
+        let tys = tys
+            .into_iter()
+            .map(|t| self.abstract_regions(t, out))
+            .collect();
+        let regions = regions
+            .into_iter()
+            .map(|r| {
+                let idx = out.len() as u32;
+                out.push(r);
+                Region::Param(idx)
+            })
+            .collect();
+        self.intern_args(GenericArgs { tys, regions })
+    }
+
     // ---- consumer interface -------------------------------------------------
 
     pub fn kind(&self, ty: TyId) -> &TyKind {

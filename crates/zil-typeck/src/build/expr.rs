@@ -1784,17 +1784,44 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     self.failed = true;
                     return;
                 };
+                let find_union_member = |tys: &zil_ir::body::TyTable,
+                                         members: &[TyId],
+                                         target: TyId|
+                 -> Option<usize> {
+                    if let Some(pos) = members.iter().position(|&m| m == target) {
+                        return Some(pos);
+                    }
+                    let mut matches = members
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &m)| tys.same_erased_region(m, target))
+                        .map(|(i, _)| i);
+                    let first = matches.next()?;
+                    if matches.next().is_some() {
+                        None
+                    } else {
+                        Some(first)
+                    }
+                };
                 match lowered {
-                    UnionLowered::Single(single_ty) if single_ty == val_ty => {
+                    UnionLowered::Single(single_ty)
+                        if single_ty == val_ty
+                            || self.mono.module.tys.same_erased_region(single_ty, val_ty) =>
+                    {
                         self.into(dest, value);
                     }
-                    UnionLowered::Adt(dst_adt, dst_member_ids) => {
+                    UnionLowered::Adt {
+                        adt: dst_adt,
+                        args: dst_args,
+                        member_tys: dst_member_ids,
+                    } => {
                         let union_ir_ty = self.ty(e.ty, span);
-                        if val_ty == union_ir_ty {
+                        if val_ty == union_ir_ty
+                            || self.mono.module.tys.same_erased_region(val_ty, union_ir_ty)
+                        {
                             self.into(dest, value);
                         } else if let Some(variant) =
-                            dst_member_ids.iter().position(|&m| m == val_ty)
-                            && let Some(args) = self.mono.args_id(&[], span)
+                            find_union_member(&self.mono.module.tys, &dst_member_ids, val_ty)
                         {
                             let op = self.operand(value);
                             self.assign(
@@ -1803,7 +1830,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                     kind: AggregateKind::Adt {
                                         adt: dst_adt,
                                         variant: VariantIdx(variant as u32),
-                                        args,
+                                        args: dst_args,
                                     },
                                     operands: vec![op],
                                 },
@@ -1813,9 +1840,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             members: src_members,
                             dedup: src_dedup,
                         } = self.mono.types.data(src_closed).clone()
-                            && let Some(UnionLowered::Adt(src_adt, src_member_ids)) =
-                                self.mono.lower_union(&src_members, src_dedup, value.span)
-                            && let Some(empty_args) = self.mono.args_id(&[], span)
+                            && let Some(UnionLowered::Adt {
+                                adt: src_adt,
+                                args: src_args,
+                                member_tys: src_member_ids,
+                            }) = self.mono.lower_union(&src_members, src_dedup, value.span)
                         {
                             // Widen a sub-union (e.g. `E = B | C` into `A | B | C`) by switching
                             // on the source discriminant and re-tagging each variant payload.
@@ -1832,9 +1861,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             let mut switch_arms = Vec::with_capacity(src_member_ids.len());
                             let mut arm_info = Vec::with_capacity(src_member_ids.len());
                             for (src_v, &src_member_ty) in src_member_ids.iter().enumerate() {
-                                let Some(dst_v) =
-                                    dst_member_ids.iter().position(|&m| m == src_member_ty)
-                                else {
+                                let Some(dst_v) = find_union_member(
+                                    &self.mono.module.tys,
+                                    &dst_member_ids,
+                                    src_member_ty,
+                                ) else {
                                     self.failed = true;
                                     return;
                                 };
@@ -1857,7 +1888,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                     adt: src_adt,
                                     variant: VariantIdx(src_v),
                                     field: FieldIdx(0),
-                                    args: empty_args,
+                                    args: src_args,
                                 }));
                                 let op = self.use_place(sub, src_member_ty);
                                 self.assign(
@@ -1866,7 +1897,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                         kind: AggregateKind::Adt {
                                             adt: dst_adt,
                                             variant: VariantIdx(dst_v),
-                                            args: empty_args,
+                                            args: dst_args,
                                         },
                                         operands: vec![op],
                                     },
@@ -4147,7 +4178,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                     self.terminate(Terminator::Unreachable, span);
                     return;
                 };
-                let (adt, member_ids) = match lowered {
+                let (adt, union_args, member_ids) = match lowered {
                     UnionLowered::Single(single_ty) => {
                         let mut sub_rows = Vec::new();
                         for row in &rows {
@@ -4156,11 +4187,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 None => sub_rows.push(row),
                                 Some(k) => {
                                     let (_, pat) = row.cols.remove(k);
-                                    if let PatKind::UnionArm { member_ty, inner } = &pat.kind
-                                        && self.ty(*member_ty, pat.span) == single_ty
-                                    {
-                                        row.cols.insert(k, (test_place.clone(), inner.as_ref()));
-                                        sub_rows.push(row);
+                                    if let PatKind::UnionArm { member_ty, inner } = &pat.kind {
+                                        let m_id = self.ty(*member_ty, pat.span);
+                                        if m_id == single_ty
+                                            || self
+                                                .mono
+                                                .module
+                                                .tys
+                                                .same_erased_region(m_id, single_ty)
+                                        {
+                                            row.cols
+                                                .insert(k, (test_place.clone(), inner.as_ref()));
+                                            sub_rows.push(row);
+                                        }
                                     }
                                 }
                             }
@@ -4175,12 +4214,11 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         );
                         return;
                     }
-                    UnionLowered::Adt(adt, member_ids) => (adt, member_ids),
-                };
-                let Some(empty_args) = self.mono.args_id(&[], span) else {
-                    self.failed = true;
-                    self.terminate(Terminator::Unreachable, span);
-                    return;
+                    UnionLowered::Adt {
+                        adt,
+                        args,
+                        member_tys,
+                    } => (adt, args, member_tys),
                 };
                 let count = member_ids.len() as u32;
                 let i32_ty = self.mono.module.tys.intern(TyKind::Int(IntTy::I32));
@@ -4195,7 +4233,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 for v in 0..count {
                     let expected_member_id = member_ids[v as usize];
                     let mut sub_rows = Vec::new();
-                    let mut pending_rebuilds: Vec<(AdtId, u32, Local)> = Vec::new();
+                    let mut pending_rebuilds: Vec<(AdtId, ArgsId, u32, Local)> = Vec::new();
                     let mut variant_covered = false;
                     for row in &rows {
                         if variant_covered {
@@ -4216,13 +4254,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                                 | PatKind::Binding(_)
                                                 | PatKind::RefBinding { .. }
                                         );
-                                    if m_id == expected_member_id {
+                                    let matches_expected = m_id == expected_member_id
+                                        || (!member_ids.contains(&m_id)
+                                            && self
+                                                .mono
+                                                .module
+                                                .tys
+                                                .same_erased_region(m_id, expected_member_id));
+                                    if matches_expected {
                                         let mut sub = test_place.clone();
                                         sub.projections.push(Projection::Field(FieldRef {
                                             adt,
                                             variant: VariantIdx(v),
                                             field: FieldIdx(0),
-                                            args: empty_args,
+                                            args: union_args,
                                         }));
                                         row.cols.insert(k, (sub, inner.as_ref()));
                                         sub_rows.push(row);
@@ -4235,26 +4280,42 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                             members: sub_members,
                                             dedup: sub_dedup,
                                         } = self.mono.types.data(closed_m).clone()
-                                            && let Some(UnionLowered::Adt(sub_adt, sub_member_ids)) =
-                                                self.mono.lower_union(
-                                                    &sub_members,
-                                                    sub_dedup,
-                                                    pat.span,
-                                                )
+                                            && let Some(UnionLowered::Adt {
+                                                adt: sub_adt,
+                                                args: sub_args,
+                                                member_tys: sub_member_ids,
+                                            }) = self.mono.lower_union(
+                                                &sub_members,
+                                                sub_dedup,
+                                                pat.span,
+                                            )
                                             && let Some(sub_v) = sub_member_ids
                                                 .iter()
                                                 .position(|&sm| sm == expected_member_id)
+                                                .or_else(|| {
+                                                    sub_member_ids.iter().position(|&sm| {
+                                                        self.mono.module.tys.same_erased_region(
+                                                            sm,
+                                                            expected_member_id,
+                                                        )
+                                                    })
+                                                })
                                         {
                                             if !matches!(inner.kind, PatKind::Wild) {
-                                                let sub_tmp = if let Some(&(_, _, existing)) =
-                                                    pending_rebuilds.iter().find(|&&(sa, sv, _)| {
-                                                        sa == sub_adt && sv == sub_v as u32
-                                                    }) {
+                                                let sub_tmp = if let Some(&(_, _, _, existing)) =
+                                                    pending_rebuilds.iter().find(
+                                                        |&&(sa, sargs, sv, _)| {
+                                                            sa == sub_adt
+                                                                && sargs == sub_args
+                                                                && sv == sub_v as u32
+                                                        },
+                                                    ) {
                                                     existing
                                                 } else {
                                                     let tmp = self.temp(m_id);
                                                     pending_rebuilds.push((
                                                         sub_adt,
+                                                        sub_args,
                                                         sub_v as u32,
                                                         tmp,
                                                     ));
@@ -4290,13 +4351,13 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 );
                 for (bb, v, expected_member_id, pending_rebuilds, sub_rows) in specialized {
                     self.cur = bb;
-                    for (sub_adt, sub_v, sub_tmp) in pending_rebuilds {
+                    for (sub_adt, sub_args, sub_v, sub_tmp) in pending_rebuilds {
                         let mut sub_field = test_place.clone();
                         sub_field.projections.push(Projection::Field(FieldRef {
                             adt,
                             variant: VariantIdx(v),
                             field: FieldIdx(0),
-                            args: empty_args,
+                            args: union_args,
                         }));
                         let fv = self.use_place(sub_field, expected_member_id);
                         self.assign(
@@ -4305,7 +4366,7 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                                 kind: AggregateKind::Adt {
                                     adt: sub_adt,
                                     variant: VariantIdx(sub_v),
-                                    args: empty_args,
+                                    args: sub_args,
                                 },
                                 operands: vec![fv],
                             },

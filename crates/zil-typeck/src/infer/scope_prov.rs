@@ -433,6 +433,19 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 addr,
             });
         }
+        if let TyData::Union { members, .. } = self.types.data(t).clone() {
+            let mut found: Option<ResolvedScope> = None;
+            for m in members {
+                if let Some(rs) = self.scope_from_static_ty(m) {
+                    match found {
+                        None => found = Some(rs),
+                        Some(prev) if prev == rs => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            return found;
+        }
         None
     }
 
@@ -463,6 +476,19 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
         {
             return Some(r);
         }
+        if let TyData::Union { members, .. } = self.types.data(t).clone() {
+            let mut found: Option<u32> = None;
+            for m in members {
+                if let Some(r) = self.param_scope_region(m) {
+                    match found {
+                        None => found = Some(r),
+                        Some(prev) if prev == r => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            return found;
+        }
         None
     }
 
@@ -483,7 +509,9 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 | TyData::Opaque(OpaqueKind::Vec(pointee) | OpaqueKind::VecIntoIter(pointee)) => {
                     walk(types, *pointee, seen)
                 }
-                TyData::Tuple(elems) => elems.iter().any(|&e| walk(types, e, seen)),
+                TyData::Tuple(elems) | TyData::Union { members: elems, .. } => {
+                    elems.iter().any(|&e| walk(types, e, seen))
+                }
                 TyData::Adt { regions, args, .. } => !(regions.is_empty() && args.is_empty()),
                 TyData::ErrorUnion { ok, err } => walk(types, *ok, seen) || walk(types, *err, seen),
                 TyData::Unit
@@ -491,7 +519,6 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 | TyData::Never
                 | TyData::Int(_)
                 | TyData::Float(_)
-                | TyData::Union { .. }
                 | TyData::RawPtr { .. }
                 | TyData::Opaque(_)
                 | TyData::FnPtr { .. }
@@ -1252,6 +1279,15 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                 }
             }
 
+            ExprKind::UnionInject { value: x } => {
+                let slot = self.lower_expr(x);
+                if self.ty_may_carry_scope(x.ty) {
+                    slot
+                } else {
+                    self.const_slot(ScopeProv::Unassigned)
+                }
+            }
+
             ExprKind::PoolLen { pool: x }
             | ExprKind::CellNew { value: x }
             | ExprKind::CellGet { cell: x }
@@ -1262,7 +1298,6 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
             | ExprKind::Unary { operand: x, .. }
             | ExprKind::Convert { operand: x }
             | ExprKind::ErrorInject { value: x, .. }
-            | ExprKind::UnionInject { value: x }
             | ExprKind::CtEval(x) => {
                 let _ = self.lower_expr(x);
                 self.default_slot_for_ty(e.ty)
@@ -1538,10 +1573,16 @@ impl<'c, 'a, 't> CfgBuilder<'c, 'a, 't> {
                     update_prov(&mut state[idx], incoming)
                 }
             }
-            PatKind::Deref(inner)
-            | PatKind::ErrorArm { ok: true, inner }
-            | PatKind::UnionArm { inner, .. } => {
+            PatKind::Deref(inner) | PatKind::ErrorArm { ok: true, inner } => {
                 self.bind_pat_in(state, inner, incoming, strong_update)
+            }
+            PatKind::UnionArm { member_ty, inner } => {
+                let arm_incoming = if let Some(rs) = self.scope_from_static_ty(*member_ty) {
+                    ScopeProv::Known(rs)
+                } else {
+                    incoming
+                };
+                self.bind_pat_in(state, inner, arm_incoming, strong_update)
             }
             PatKind::ErrorArm { ok: false, inner } => {
                 self.bind_pat_in(state, inner, ScopeProv::Unknown, strong_update)
