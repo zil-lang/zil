@@ -1427,3 +1427,61 @@ fn cli_zil_test_syntax_error_preserves_filename_line_col_and_snippet() {
         "zil test compact-json must preserve filename, line, and sha256:\n{c_out}"
     );
 }
+
+#[test]
+fn region_mismatch_renders_conflicting_scopes_provenance_and_help_in_human_and_short() {
+    let dir = Scratch::new();
+    let src = "\
+struct Ui { k: i32 }
+struct El<@r> { u: Ui@r }
+fn kid(u: Ui@) -> El<@_> { El { u: u } }
+fn col<@r, #N: usize>(kids: [El<@r>; N]) -> i32 { i32(N) }
+fn main() -> i32 { let u: Ui@ = Ui { k: 1 }@; col([kid(u), kid(u)]) }
+";
+    let path = dir.write("region_mismatch.zil", src);
+    let report = zil_driver::compile_path(&path, &zil_driver::CompileOptions::default());
+    assert_eq!(report.status, ResultCategory::SafeReject);
+
+    let human = render_report(
+        &report,
+        &RenderOptions {
+            format: DiagnosticFormat::Human,
+            color: false,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(
+        human.contains("expected `El<@_>`, found `El<@u>`"),
+        "human output must show conflicting scope parameters:\n{human}"
+    );
+    assert!(
+        !human.contains("expected `El`, found `El`"),
+        "human output must never regress to identical bare `El`:\n{human}"
+    );
+    assert!(
+        human.contains("scope `@u` originates from anonymous scope on parameter `u` here"),
+        "human output must show parameter scope provenance:\n{human}"
+    );
+    assert!(
+        human.contains("expected `El<@_>` because of return type"),
+        "human output must show return type provenance:\n{human}"
+    );
+    assert!(
+        human.contains("= help:") && human.contains("fn kid<@r>(u: Ui@r) -> El<@r>"),
+        "human output must include confirmed explicit-scope signature suggestion:\n{human}"
+    );
+
+    let short = render_report(
+        &report,
+        &RenderOptions {
+            format: DiagnosticFormat::Short,
+            color: false,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(
+        short.contains("region_mismatch.zil:3:28: error[E-TYPE-MISMATCH]:")
+            && short.contains("expected `El<@_>`, found `El<@u>`"),
+        "short output must preserve location and conflicting scope parameters:\n{short}"
+    );
+}
