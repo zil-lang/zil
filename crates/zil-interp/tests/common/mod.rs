@@ -17,6 +17,7 @@ pub const BUDGET: EvalBudget = EvalBudget {
 pub struct ModuleBuilder {
     pub tys: TyTable,
     pub functions: Vec<Function>,
+    pub statics: Vec<Vec<u8>>,
     pub empty: ArgsId,
 }
 
@@ -36,8 +37,14 @@ impl ModuleBuilder {
         ModuleBuilder {
             tys,
             functions: Vec::new(),
+            statics: Vec::new(),
             empty,
         }
+    }
+    pub fn static_utf8(&mut self, bytes: &[u8]) -> StaticId {
+        let id = StaticId(self.statics.len() as u32);
+        self.statics.push(bytes.to_vec());
+        id
     }
     pub fn ty(&mut self, kind: TyKind) -> TyId {
         self.tys.intern(kind)
@@ -98,17 +105,21 @@ impl ModuleBuilder {
     }
     /// Admits the module through solver and checker.
     pub fn verify(self) -> VerifiedModule {
+        self.verify_for_target(zil_base::ResolvedTarget::LinuxX64)
+    }
+    /// Admits the module for an explicit target through solver and checker.
+    pub fn verify_for_target(self, target: zil_base::ResolvedTarget) -> VerifiedModule {
         let module = Module {
-            target: Default::default(),
+            target: ModuleTargetHeader::for_target(target),
             tys: self.tys,
             functions: self.functions,
             foreigns: Vec::new(),
-            statics: Vec::new(),
+            statics: self.statics,
             dyn_impls: Vec::new(),
         };
         let cert = zil_solve::solve_module(&module, zil_solve::Budget { steps: 1_000_000 })
             .unwrap_or_else(|e| panic!("solver rejected the test program: {e:?}"));
-        zil_check::check_module(module, &cert, CheckBudget { steps: 1_000_000 })
+        zil_check::check_module_for_target(module, &cert, target, CheckBudget { steps: 1_000_000 })
             .unwrap_or_else(|e| panic!("checker rejected the test program: {e:?}"))
     }
 }
