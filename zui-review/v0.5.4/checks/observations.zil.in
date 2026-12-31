@@ -1,0 +1,107 @@
+        // 每个编号从独立的新窗口出发。返回 0 表示成功观察到给定的现象。
+        let first = core1.*.rows[0];
+        let second = core1.*.rows[1];
+        let ver = data.*.committed_ver;
+        if test == 1 {
+            // 草稿只修改标量，期间真实点击已提交。
+            if !data.*.begin_tent() { return 121; }
+            data.*.tent.scalar_x = 55;
+            _ = h1.dispatch_hit(second.hit);
+            if !h1.commit() || data.*.selected_key != 101 || !core1.*.nodes[second.row_el.slot].selected_style { return 122; }
+            if data.*.committed_ver != ver || !h1.commit_tent() { return 123; }
+            if data.*.selected_key != -1 || core1.*.nodes[second.row_el.slot].selected_style { return 124; }
+        }
+        if test == 2 {
+            // 草稿期间插入第 101 条记录，现有写入入口未推进版本。
+            if !data.*.begin_tent() { return 125; }
+            if !data.*.push_item(ItemRec { biz_key: 200, text_code: 1100, cursor_pos: 0, content_rev: 1 }) { return 126; }
+            if !h1.commit() || data.*.items.len() != 101 || data.*.committed_ver != ver { return 127; }
+            if !h1.commit_tent() || data.*.items.len() != 100 || data.*.find_item_idx(200) >= 0 { return 128; }
+        }
+        if test == 3 {
+            // 和原来冲突测试相同的原始草稿写法，但这次允许成功。
+            if !data.*.begin_tent() { return 129; }
+            data.*.tent.items[0].text_code = 8888;
+            if !h1.commit_tent() || data.*.items[0].text_code != 8888 { return 130; }
+            if core1.*.nodes[first.txt_slot].text_val != 1000 || core1.*.nodes[first.btn_slot].badge_val != 1100 { return 131; }
+        }
+        if test == 4 {
+            // 同轮普通提交。分支成功、列表失败，选择已写模型但没有发布到读者。
+            let pubs = m.*.commit_publishes;
+            _ = h1.dispatch_hit(panel.toggle_hit);
+            _ = h1.dispatch_hit(second.hit);
+            data.*.scroll_top = 1;
+            data.*.inject_fail_row_key = 105;
+            if h1.commit() || m.*.commit_publishes != pubs { return 132; }
+            if core1.*.when_mounted_mode != 1 || core1.*.rows[0].biz_key != 100 { return 133; }
+            if data.*.selected_key != 101 || core1.*.keysel_current != -1 || inbox1.*.queue.len() != 0 { return 134; }
+        }
+        if test == 5 {
+            // 仅改变第 0 行的短期信号，用两次滚动确认数值槽被另一业务行复用。
+            data.*.scroll_top = 1;
+            if !h1.commit() { return 135; }
+            data.*.scroll_top = 2;
+            if !h1.commit() { return 136; }
+            let target = core1.*.rows[4];
+            if target.biz_key != 106 || target.text_sig != first.text_sig { return 137; }
+            core1.write_sig(first.text_sig, 7777);
+            if core1.*.nodes[target.btn_slot].badge_val != 7877 || data.*.items[6].text_code != 1006 { return 138; }
+        }
+        if test == 6 {
+            // 普通闭包捕获宿主。内层派发被拒，但在回调内可进入空提交。
+            let pubs = m.*.commit_publishes;
+            let action = h1.attach_action(core1.btn(7, 1), move () => {
+                let depth = h1.*.core.*.dispatch_depth;
+                if depth == 1 {
+                    _ = h1.dispatch_hit(panel.toggle_hit);
+                    _ = h1.commit();
+                }
+            });
+            if core1.has_err() { return 139; }
+            h1.dispatch_hit(h1.snapshot_hit(action)) match { DispatchRes.Fired => {}, _ => { return 140; } };
+            if m.*.commit_publishes != pubs + 1 || m.*.cb_fires != 0 || core1.*.when_mounted_mode != 0 { return 141; }
+        }
+        if test == 7 {
+            // 与行不同，根在多次请求完成之后继续存活。
+            for i in 0..1000 {
+                let t = core1.start_async();
+                if !core1.deliver_async(t, i) || core1.deliver_async(t, i) { return 142; }
+            }
+            if core1.*.async_slots.len() != 1000 || core1.*.live_async_slots != 1000 { return 143; }
+            if core1.*.scopes[core1.*.root_scope_slot].async_slots.len() != 1000 { return 144; }
+        }
+        if test == 8 {
+            // 同一归属下仍可成环。只检查返回值，不递归遍历这两个节点。
+            let a = core1.col([]);
+            let b = core1.col([]);
+            if !core1.attach_child(a, b) || !core1.attach_child(b, a) { return 145; }
+        }
+        if test == 9 {
+            // 同键不同出现位，内容修订号相同。交换这两行。
+            data.*.items[1].biz_key = 100;
+            data.*.committed_ver += 1;
+            if !h1.commit() || !data.*.move_item(0, 1) || !h1.commit() { return 146; }
+            if data.*.items[0].text_code != 1001 || core1.*.nodes[core1.*.rows[0].txt_slot].text_val != 1000 { return 147; }
+        }
+        if test == 10 {
+            // 重复读取同一个源，记录该 Calc 的真实边数增量。
+            let saved = core1.*.cur_scope_slot;
+            core1.*.cur_scope_slot = first.scope_slot;
+            for i in 0..100 { _ = core1.read_sig(core1.*.sig_prefix, 0); }
+            core1.*.cur_scope_slot = saved;
+            if core1.*.live_dep_edges != 110 { return 148; }
+        }
+        h1.shutdown();
+        h2.shutdown();
+        if core1.*.live_nodes != 0 || core1.*.live_scopes != 0 || core1.*.live_dep_edges != 0 || core1.*.live_async_slots != 0 || m.*.live_guards != 0 { return 149; }
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    for i in 1..11 {
+        let result = scenario(i);
+        if result != 0 { return result; }
+    }
+    return 0;
+}

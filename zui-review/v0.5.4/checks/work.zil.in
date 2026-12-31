@@ -1,0 +1,33 @@
+        // 10,000 个业务项，先测 5 个，再扩到 64 和 256，最后回到 5。
+        for size in [5, 64, 256, 5] {
+            data.*.win_size = size;
+            data.*.scroll_top = 0;
+            if !h1.commit() { return 161; }
+            m.*.probes = 0;
+            let builds = m.*.row_builds;
+            let drops = m.*.total_drops;
+            data.*.scroll_top = 1;
+            if !h1.commit() { return 162; }
+            if m.*.row_builds != builds + 1 || m.*.total_drops != drops + 1 { return 163; }
+            // 0..N-1 -> 1..N。先后检查 2,3,...,N,N 个旧候选槽。
+            if m.*.probes != (size * (size + 1)) / 2 + size - 1 { return 164; }
+            let c0 = m.*.calc_runs;
+            let a0 = m.*.attr_publishes;
+            core1.set_keysel(101);
+            let k0 = m.*.keysel_notifies;
+            m.*.deps = 0;
+            m.*.calcs_seen = 0;
+            m.*.readers = 0;
+            core1.write_sig(core1.*.rows[0].text_sig, 5000 + c0);
+            core1.set_keysel(102);
+            if m.*.calc_runs != c0 + 1 || m.*.attr_publishes != a0 + 1 || m.*.keysel_notifies != k0 + 2 { return 165; }
+            emit_pair(77, 1, size);
+            emit_pair(77, 2, m.*.probes);
+            emit_pair(77, 3, m.*.deps);
+            emit_pair(77, 4, m.*.calcs_seen);
+            emit_pair(77, 5, m.*.readers);
+        }
+        h1.shutdown();
+    }
+    return 0;
+}

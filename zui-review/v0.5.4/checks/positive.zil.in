@@ -1,0 +1,82 @@
+        // 与 observations 的测试编号相同。新增 11 检查滚动位置的冲突。
+        let first = core1.*.rows[0];
+        let second = core1.*.rows[1];
+        let ver = data.*.committed_ver;
+        if test == 1 {
+            if !data.*.begin_tent() { return 171; }
+            data.*.tent.scalar_x = 55;
+            _ = h1.dispatch_hit(second.hit);
+            if !h1.commit() || data.*.committed_ver <= ver || h1.commit_tent() { return 172; }
+            if data.*.selected_key != 101 || !core1.*.nodes[second.row_el.slot].selected_style || data.*.scalar_x != 10 { return 173; }
+        }
+        if test == 2 {
+            if !data.*.begin_tent() { return 174; }
+            if !data.*.push_item(ItemRec { biz_key: 200, text_code: 1100, cursor_pos: 0, content_rev: 1 }) { return 175; }
+            if !h1.commit() || h1.commit_tent() || data.*.find_item_idx(200) != 100 { return 176; }
+        }
+        if test == 3 {
+            if !data.*.begin_tent() { return 177; }
+            data.*.tent.items[0].text_code = 8888;
+            if h1.commit_tent() || data.*.items[0].text_code != 1000 || data.*.committed_ver != ver { return 178; }
+            if !data.*.begin_tent() || !data.*.edit_draft(0, 8888, 3) || !h1.commit_tent() { return 179; }
+            if data.*.items[0].text_code != 8888 || core1.*.nodes[first.txt_slot].text_val != 8888 { return 180; }
+            if core1.*.nodes[first.btn_slot].badge_val != 8988 || core1.*.nodes[first.btn_slot].label_rev != 2 { return 181; }
+        }
+        if test == 4 {
+            let pubs = m.*.commit_publishes;
+            let focus = core1.*.focus;
+            _ = h1.dispatch_hit(panel.toggle_hit);
+            _ = h1.dispatch_hit(second.hit);
+            if !inbox1.*.push_cmd(QueuedCmd { kind: CmdKind.EditRow, arg0: 101, arg1: 4040 }) { return 182; }
+            data.*.scroll_top = 1;
+            data.*.inject_fail_row_key = 105;
+            if h1.commit() || m.*.commit_publishes != pubs || data.*.committed_ver != ver { return 183; }
+            if core1.*.when_mounted_mode != 0 || core1.*.rows[0].biz_key != 100 || inbox1.*.queue.len() != 3 { return 184; }
+            if data.*.selected_key != -1 || core1.*.keysel_current != -1 || core1.*.focus.node_gen != focus.node_gen { return 185; }
+            if data.*.items[1].text_code != 1001 || core1.*.live_nodes != 22 || core1.*.live_async_slots != 0 { return 186; }
+            data.*.inject_fail_row_key = -1;
+            if !h1.commit() || inbox1.*.queue.len() != 0 || m.*.commit_publishes != pubs + 1 { return 187; }
+            if core1.*.when_mounted_mode != 1 || core1.*.rows[0].biz_key != 101 || core1.*.keysel_current != 101 { return 188; }
+            if data.*.items[1].text_code != 4040 || core1.*.nodes[second.txt_slot].text_val != 4040 ||
+               core1.*.nodes[second.btn_slot].badge_val != 4140 || core1.*.live_nodes != 25 { return 189; }
+        }
+        if test == 6 {
+            let pubs = m.*.commit_publishes;
+            let action = h1.attach_action(core1.btn(7, 1), move () => {
+                if h1.*.core.*.dispatch_depth == 1 {
+                    _ = h1.dispatch_hit(panel.toggle_hit);
+                    _ = h1.commit();
+                    _ = h1.commit_tent();
+                }
+            });
+            if !data.*.begin_tent() { return 190; }
+            h1.dispatch_hit(h1.snapshot_hit(action)) match { DispatchRes.Fired => {}, _ => { return 191; } };
+            if m.*.commit_publishes != pubs || !data.*.tent.active || m.*.cb_fires != 0 { return 192; }
+            data.*.abort_tent();
+        }
+        if test == 8 {
+            let a = core1.col([]);
+            let b = core1.col([]);
+            if !core1.attach_child(a, b) || core1.attach_child(b, a) { return 193; }
+            if core1.*.nodes[a.slot].parent_slot != -1 { return 194; }
+        }
+        if test == 11 {
+            if !data.*.begin_tent() { return 195; }
+            data.*.scroll_top = 1;
+            if !h1.commit() || h1.commit_tent() || data.*.scroll_top != 1 || core1.*.rows[0].biz_key != 101 { return 196; }
+        }
+        h1.shutdown();
+        h2.shutdown();
+        if core1.*.live_nodes != 0 || core1.*.live_scopes != 0 || core1.*.live_dep_edges != 0 ||
+           core1.*.live_async_slots != 0 || h1.*.actions.pool.len() != 0 || m.*.live_guards != 0 { return 197; }
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    for i in [1, 2, 3, 4, 6, 8, 11] {
+        let result = scenario(i);
+        if result != 0 { return result; }
+    }
+    return 0;
+}

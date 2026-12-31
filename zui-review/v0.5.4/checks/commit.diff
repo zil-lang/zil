@@ -1,0 +1,350 @@
+--- a/k2.zil
++++ b/k2.zil
+@@ -127,4 +127,5 @@
+
+ struct TentDraft {
++    base_top: i64 = 0,
+     active: bool,
+     base_ver: i64,
+@@ -155,5 +156,8 @@
+         let n = self.items.len();
+         if !self.items.reserve(n + 1) { return false; }
+-        self.items.try_push(item) match { .ok(()) => true, .err(_) => false }
++        self.items.try_push(item) match {
++            .ok(()) => { self.committed_ver += 1; return true; }
++            .err(_) => { return false; }
++        }
+     }
+     fn find_item_idx(self^, biz_key: i64) -> i64 {
+@@ -249,4 +253,5 @@
+         self.tent.active = true;
+         self.tent.base_ver = self.committed_ver;
++        self.tent.base_top = self.scroll_top;
+         self.tent.scalar_x = self.scalar_x;
+         self.tent.selected_key = self.selected_key;
+@@ -254,4 +259,12 @@
+         return true;
+     }
++    fn edit_draft(self~, index: i64, text: i64, cursor: i64) -> bool {
++        if !self.tent.active || index < 0 || index >= self.tent.items.len() { return false; }
++        self.tent.items[index].text_code = text;
++        self.tent.items[index].cursor_pos = cursor;
++        self.tent.items[index].content_rev += 1;
++        return true;
++    }
++
+     fn abort_tent(self~) {
+         self.tent.active = false;
+@@ -447,4 +460,6 @@
+     batch_depth: i64,
+     dispatch_depth: i64,
++    committing: bool,
++    retired_rows: Vec<i64>,
+     build_err: AttachErr,
+     // Focus (always verified against live node slot+gen!)
+@@ -1020,4 +1035,8 @@
+         self.*.live_nodes += 1;
+         if !push_i64(self.*.scopes[sslot].node_slots~, slot) {
++            // 登记未成功，作用域撤销时找不到这个槽。立即撤回待登记对象。
++            self.*.nodes[slot].alive = false;
++            self.*.live_nodes -= 1;
++            _ = push_i64(self.*.free_nodes~, slot);
+             self.*.build_err = AttachErr.AllocFailed;
+             return none_el(self.*.root_id);
+@@ -1030,5 +1049,7 @@
+     fn attach_child(self: UiCore<@s>@s, parent: El, child: El) -> bool {
+         if child.slot < 0 { return true; }
+-        if parent.slot < 0 || parent.slot >= self.*.nodes.len() || !self.*.nodes[parent.slot].alive {
++        if parent.root_id != self.*.root_id || parent.slot < 0 || parent.slot >= self.*.nodes.len() ||
++           !self.*.nodes[parent.slot].alive || self.*.nodes[parent.slot].gen != parent.gen ||
++           self.*.nodes[parent.slot].owner_scope != self.cur_scope_id() {
+             self.*.build_err = AttachErr.CrossBatch;
+             return false;
+@@ -1051,4 +1072,12 @@
+             return false;
+         }
++        var ancestor = self.*.nodes[parent.slot].parent_slot;
++        while ancestor >= 0 {
++            if ancestor == child.slot {
++                self.*.build_err = AttachErr.DuplicateChild;
++                return false;
++            }
++            ancestor = self.*.nodes[ancestor].parent_slot;
++        }
+         if !push_i64(self.*.nodes[parent.slot].children~, child.slot) {
+             self.*.build_err = AttachErr.AllocFailed;
+@@ -1307,5 +1336,5 @@
+         }
+         // Reject synchronous re-entrant dispatch if somehow invoked while dispatch_depth > 0
+-        if u.*.dispatch_depth > 0 { return DispatchRes.Revoked; }
++        if u.*.committing || u.*.dispatch_depth > 0 { return DispatchRes.Revoked; }
+         u.*.dispatch_depth += 1;
+         var res = DispatchRes.Revoked;
+@@ -1405,35 +1434,23 @@
+     }
+
+-    // Reconcile branch (0=closed, 1=Branch A, 2=Branch B) with live A -> failing B rollback!
+-    fn reconcile_when(self: UiHost<@s>@s) -> bool {
++    // 小批量编辑直接叠加队列的更改。只有普通提交读取队列，tent 使用自己的草稿。
++    fn preview_item(self: UiHost<@s>@s, item: ItemRec, edited: bool) -> ItemRec {
++        if !edited { return item; }
+         let u = self.*.core;
+-        let want_mode = u.*.data.*.branch_mode;
+-        if want_mode == u.*.when_mounted_mode { return true; }
+-        if want_mode == 0 {
+-            let old = u.*.when_active_scope_slot;
+-            u.*.when_active_scope_slot = -1;
+-            u.*.when_mounted_mode = 0;
+-            u.*.when_mounted_el = none_el(u.*.root_id);
+-            u.*.when_branch_btn_hit = empty_hit(u.*.root_id);
+-            self.revoke_scope_slot(old);
+-            u.repair_focus_after_unmount();
+-            return true;
+-        }
+-        let cand = self.prepare_branch(want_mode);
+-        if !cand.ok {
+-            // Keep committed branch_mode & live Branch A untouched!
+-            u.*.data.*.branch_mode = u.*.when_mounted_mode;
+-            return false;
++        var result = item;
++        for qi in 0..u.*.inbox.*.queue.len() {
++            let cmd = u.*.inbox.*.queue[qi];
++            cmd.kind match {
++                CmdKind.EditRow => {
++                    if cmd.arg0 == item.biz_key {
++                        result.text_code = cmd.arg1;
++                        result.cursor_pos = 4;
++                        result.content_rev += 1;
++                    }
++                }
++                _ => {}
++            };
+         }
+-        // Atomic swap -> publish candidate -> revoke old branch scope!
+-        let old = u.*.when_active_scope_slot;
+-        u.*.when_active_scope_slot = cand.scope_slot;
+-        u.*.when_mounted_mode = want_mode;
+-        u.*.when_mounted_el = cand.root_el;
+-        u.*.when_branch_btn_hit = cand.close_btn_hit;
+-        u.*.when_last_async = cand.async_ticket;
+-        u.*.focus = cand.focus;
+-        self.revoke_scope_slot(old);
+-        return true;
++        return result;
+     }
+
+@@ -1441,5 +1458,5 @@
+     // Supports arbitrary reorder, deletion, undo, variable window size (5 -> 64 -> 5),
+     // real visible content updates, and whole-window atomic candidate rollback!
+-    fn reconcile_list_from(self: UiHost<@s>@s, top: i64, win_size: i64, items: Vec<ItemRec>^) -> bool {
++    fn reconcile_list_from(self: UiHost<@s>@s, top: i64, win_size: i64, items: Vec<ItemRec>^, edited: bool) -> bool {
+         let u = self.*.core;
+         let total = items.len();
+@@ -1469,5 +1486,5 @@
+         var i: i64 = 0;
+         while i < count {
+-            let item = items[actual_top + i];
++            let item = self.preview_item(items[actual_top + i], edited);
+             // Search existing live window by stable biz_key (works under ANY reorder/delete/insert!)
+             var match_j: i64 = -1;
+@@ -1484,4 +1501,14 @@
+                 keep[match_j] = true;
+                 let reused = u.*.rows[match_j];
++                // 已经显示的同一版本必须有相同内容。未经 edit_draft 的静默修改拒绝发布。
++                if reused.content_rev == item.content_rev &&
++                   (u.*.nodes[reused.txt_slot].text_val != item.text_code ||
++                    u.*.nodes[reused.txt_slot].cursor_pos != item.cursor_pos) {
++                    for q in 0..next_rows.len() {
++                        if fresh_flags[q] { self.revoke_scope_slot(next_rows[q].scope_slot); }
++                    }
++                    u.*.metrics.*.rollbacks += 1;
++                    return false;
++                }
+                 next_rows.try_push(reused) match { .ok(()) => {}, .err(_) => { return false; } };
+                 fresh_flags.try_push(false) match { .ok(()) => {}, .err(_) => { return false; } };
+@@ -1558,5 +1585,5 @@
+         var u_i: i64 = 0;
+         while u_i < count {
+-            let item = items[actual_top + u_i];
++            let item = self.preview_item(items[actual_top + u_i], edited);
+             if !fresh_flags[u_i] && next_rows[u_i].content_rev != item.content_rev {
+                 let ts = next_rows[u_i].txt_slot;
+@@ -1595,21 +1622,45 @@
+         }
+
+-        var r_i: i64 = 0;
+-        while r_i < evicted_scopes.len() {
+-            self.revoke_scope_slot(evicted_scopes[r_i]);
+-            r_i += 1;
++        // 当前窗口已经切换。离开的行须等业务值、选择与版本一起发布后再释放。
++        u.*.retired_rows = evicted_scopes;
++        return true;
++    }
++
++    fn finish_rows(self: UiHost<@s>@s) {
++        let u = self.*.core;
++        for i in 0..u.*.retired_rows.len() {
++            self.revoke_scope_slot(u.*.retired_rows[i]);
+         }
++        u.*.retired_rows.clear();
+         u.repair_focus_after_unmount();
+-        return true;
++    }
++
++    fn commit(self: UiHost<@s>@s) -> bool {
++        return self.commit_checked(false);
++    }
++
++    fn commit_tent(self: UiHost<@s>@s) -> bool {
++        return self.commit_checked(true);
++    }
++
++    fn commit_checked(self: UiHost<@s>@s, draft: bool) -> bool {
++        let u = self.*.core;
++        if u.*.dispatch_depth > 0 || u.*.committing { return false; }
++        u.*.committing = true;
++        let ok = if draft { self.publish_draft() } else { self.publish_commands() };
++        if ok { self.finish_rows(); }
++        u.*.committing = false;
++        return ok;
+     }
+
+     // Cross-boundary `tent` commit: atomically validates version conflict + buffer budget + list/UI candidate!
+     // On conflict or build failure: discards entire draft, preserves external commit & committed_ver!
+-    fn commit_tent(self: UiHost<@s>@s) -> bool {
++    fn publish_draft(self: UiHost<@s>@s) -> bool {
+         let u = self.*.core;
+         if !u.*.data.*.tent.active { return false; }
+
+         // 1. Version conflict check (external concurrent commit occurred!)
+-        if u.*.data.*.tent.base_ver != u.*.data.*.committed_ver {
++        if u.*.data.*.tent.base_ver != u.*.data.*.committed_ver ||
++           u.*.data.*.tent.base_top != u.*.data.*.scroll_top {
+             u.*.data.abort_tent();
+             u.*.metrics.*.rollbacks += 1;
+@@ -1628,5 +1679,5 @@
+         let draft_top = u.*.data.*.tent.scroll_top;
+         let win_sz = u.*.data.*.win_size;
+-        if !self.reconcile_list_from(draft_top, win_sz, u.*.data.*.tent.items^) {
++        if !self.reconcile_list_from(draft_top, win_sz, u.*.data.*.tent.items^, false) {
+             // Candidate failed (e.g. row 3 failed) -> abort ENTIRE tent (scalar + list + selection)!
+             u.*.data.abort_tent();
+@@ -1652,46 +1703,82 @@
+     }
+
+-    // Phase-2 Commit: drains ordered CmdInbox queue, reconciles branch + list + KeySel!
+-    fn commit(self: UiHost<@s>@s) -> bool {
++    // 单线程、固定构建器的参考路径。命令失败时队列留给调用者重试或显式丢弃。
++    fn publish_commands(self: UiHost<@s>@s) -> bool {
+         let u = self.*.core;
+-        // Drain ordered command queue (preserves exact click sequence: 2 toggles -> open then close!)
+-        let qn = u.*.inbox.*.queue.len();
+-        var qi: i64 = 0;
+-        while qi < qn {
++        let d = u.*.data;
++        var mode = d.*.branch_mode;
++        var selected = d.*.selected_key;
++        var edited = false;
++        for qi in 0..u.*.inbox.*.queue.len() {
+             let cmd = u.*.inbox.*.queue[qi];
+             cmd.kind match {
+-                CmdKind.ToggleBranch => {
+-                    if u.*.data.*.branch_mode == 0 {
+-                        u.*.data.*.branch_mode = 1;
+-                    } else {
+-                        u.*.data.*.branch_mode = 0;
+-                    }
+-                }
+-                CmdKind.SwitchBranchB => {
+-                    u.*.data.*.branch_mode = 2;
+-                }
+-                CmdKind.CloseBranch => {
+-                    u.*.data.*.branch_mode = 0;
+-                }
+-                CmdKind.SelectRow => {
+-                    u.*.data.*.selected_key = cmd.arg0;
+-                }
++                CmdKind.ToggleBranch => { mode = if mode == 0 { 1 } else { 0 }; }
++                CmdKind.SwitchBranchB => { mode = 2; }
++                CmdKind.CloseBranch => { mode = 0; }
++                CmdKind.SelectRow => { selected = cmd.arg0; }
+                 CmdKind.EditRow => {
+-                    _ = u.*.data.edit_item(cmd.arg0, cmd.arg1, 4);
++                    let idx = d.*.find_item_idx(cmd.arg0);
++                    if idx < 0 { return false; }
++                    edited = true;
+                 }
+             };
+-            qi += 1;
+         }
+-        u.*.inbox.*.queue.clear();
+-
+-        if !self.reconcile_when() { return false; }
+-        if !self.reconcile_list_from(u.*.data.*.scroll_top, u.*.data.*.win_size, u.*.data.*.items^) {
++        let previous = u.*.when_mounted_mode;
++        let changing = previous != mode;
++        var cand = BranchCandidate {
++            ok: true, scope_slot: -1, root_el: none_el(u.*.root_id),
++            close_btn_hit: empty_hit(u.*.root_id), focus: empty_focus(u.*.root_id),
++            async_ticket: AsyncTicket { root_id: u.*.root_id, scope_id: 0, task_slot: -1, req_gen: 0 },
++        };
++        if changing && mode != 0 {
++            cand = self.prepare_branch(mode);
++            if !cand.ok { d.*.branch_mode = previous; return false; }
++        }
++        let ok = self.reconcile_list_from(d.*.scroll_top, d.*.win_size, d.*.items^, edited);
++        if !ok {
++            if cand.scope_slot >= 0 { self.revoke_scope_slot(cand.scope_slot); }
++            d.*.branch_mode = previous;
+             return false;
+         }
+-        u.set_keysel(u.*.data.*.selected_key);
++        if edited {
++            for qi in 0..u.*.inbox.*.queue.len() {
++                let cmd = u.*.inbox.*.queue[qi];
++                cmd.kind match {
++                    CmdKind.EditRow => {
++                        let idx = d.*.find_item_idx(cmd.arg0);
++                        d.*.items[idx].text_code = cmd.arg1;
++                        d.*.items[idx].cursor_pos = 4;
++                        d.*.items[idx].content_rev += 1;
++                    }
++                    _ => {}
++                };
++            }
++        }
++        if selected != d.*.selected_key || edited { d.*.committed_ver += 1; }
++        d.*.selected_key = selected;
++        d.*.branch_mode = mode;
++        u.set_keysel(selected);
++        self.publish_branch(mode, cand);
++        u.*.inbox.*.queue.clear();
+         u.*.metrics.*.commit_publishes += 1;
+         return true;
+     }
+
++    fn publish_branch(self: UiHost<@s>@s, mode: i64, cand: BranchCandidate) {
++        let u = self.*.core;
++        let changing = u.*.when_mounted_mode != mode;
++        if changing {
++            let old = u.*.when_active_scope_slot;
++            u.*.when_active_scope_slot = cand.scope_slot;
++            u.*.when_mounted_mode = mode;
++            u.*.when_mounted_el = cand.root_el;
++            u.*.when_branch_btn_hit = cand.close_btn_hit;
++            u.*.when_last_async = cand.async_ticket;
++            if mode != 0 { u.*.focus = cand.focus; }
++            self.revoke_scope_slot(old);
++            u.repair_focus_after_unmount();
++        }
++    }
++
+     fn shutdown(self: UiHost<@s>@s) {
+         let u = self.*.core;
+@@ -1845,4 +1932,6 @@
+         batch_depth: 0,
+         dispatch_depth: 0,
++        committing: false,
++        retired_rows: Vec.new(),
+         build_err: AttachErr.None,
+         focus: empty_focus(root_id),

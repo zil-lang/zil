@@ -1,0 +1,11 @@
+        // 仅在诊断副本把候选行的第一次节点归属登记模拟为失败。
+        data.*.scroll_top = 1;
+        data.*.inject_fail_row_key = -2;
+        if h1.commit() { return 150; }
+        if core1.count_reachable_from(panel.root.slot) != 22 || core1.*.live_nodes != 23 { return 151; }
+        h1.shutdown();
+        h2.shutdown();
+        if core1.*.live_nodes != 1 || core1.*.live_scopes != 0 { return 152; }
+    }
+    return 0;
+}
