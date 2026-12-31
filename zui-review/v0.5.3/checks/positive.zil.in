@@ -1,0 +1,46 @@
+        let initial = core1.*.rows;
+        let builds = m.*.row_builds;
+        let drops = m.*.total_drops;
+        model.*.scroll_top = 1;
+        if !h1.commit() || m.*.row_builds != builds + 1 || m.*.total_drops != drops + 1 { return 81; }
+        for i in 0..4 {
+            let item = core1.*.rows[i];
+            if item.scope != initial[i + 1].scope || item.hit.node_gen != initial[i + 1].hit.node_gen { return 82; }
+        }
+        h1.dispatch_hit(initial[0].hit) match { DispatchRes.Revoked => {}, _ => { return 83; } };
+        h1.dispatch_hit(initial[1].hit) match { DispatchRes.Fired => {}, _ => { return 84; } };
+        model.*.data_rev = 2;
+        if !h1.commit() || model.*.selected_id != 1 || m.*.row_updates != 5 { return 85; }
+        if m.*.row_builds != builds + 1 || m.*.total_drops != drops + 1 { return 86; }
+
+        let saved = core1.*.rows;
+        let live = core1.*.live_nodes;
+        let scopes = core1.*.live_scopes;
+        model.*.data_rev = 3;
+        model.*.inject_fail = true;
+        // 首轮复用两行后在末行失败。次轮在第三行失败。
+        for top in [4, 6] {
+            model.*.scroll_top = top;
+            if h1.commit() || m.*.row_updates != 5 || core1.*.live_nodes != live || core1.*.live_scopes != scopes { return 87; }
+            if m.*.live_guards != 6 || m.*.live_listeners != 5 || h1.*.actions.pool.len() != 6 { return 88; }
+            for i in 0..5 {
+                let r = core1.*.rows[i];
+                if r.key != saved[i].key || r.hit.node_gen != saved[i].hit.node_gen || r.rev != 2 { return 89; }
+                var found = false;
+                for j in 0..core1.*.nodes.len() {
+                    let n = core1.*.nodes[j];
+                    if n.alive && n.parent_slot == r.hit.node_slot && n.kind == 4 && n.label_rev == 2 { found = true; }
+                }
+                if !found { return 90; }
+                h1.dispatch_hit(saved[i].hit) match { DispatchRes.Fired => {}, _ => { return 91; } };
+            }
+        }
+        model.*.inject_fail = false;
+        if !h1.commit() || core1.*.rows[2].key != 8 || core1.*.rows[2].rev != 3 { return 92; }
+        h1.dispatch_hit(core1.*.rows[2].hit) match { DispatchRes.Fired => {}, _ => { return 93; } };
+        if !h1.commit() || model.*.selected_id != 8 { return 94; }
+        h1.shutdown();
+        if core1.*.live_scopes != 0 || m.*.live_guards != 0 || m.*.live_listeners != 0 || h1.*.actions.pool.len() != 0 { return 95; }
+    }
+    return 0;
+}

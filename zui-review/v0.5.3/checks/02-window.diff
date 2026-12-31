@@ -1,0 +1,188 @@
+--- a/k1.zil
++++ b/k1.zil
+@@ -123,8 +123,12 @@
+     when_last_async: AsyncTicket,
+     // Fixed-window virtual list (5 slots over 10,000 logical rows)
+-    list_row_keys: Vec<i64>,
+-    list_row_revs: Vec<i64>,
+-    list_row_scope_slots: Vec<i64>,
+-    list_row_hits: Vec<HitTarget>,
++    rows: [VisibleRow; 5],
++}
++
++struct VisibleRow { key: i64, rev: i64, scope: i64, hit: HitTarget }
++
++fn empty_window(root_id: i64) -> [VisibleRow; 5] {
++    let row = VisibleRow { key: -1, rev: -1, scope: -1, hit: empty_hit(root_id) };
++    return [row, row, row, row, row];
+ }
+
+@@ -562,59 +566,66 @@
+     }
+
+-    fn reconcile_list(self: UiHost<@s>@s) {
+-        let win_size: i64 = 5;
+-        let top = self.*.core.*.model.*.scroll_top;
+-        let cur_rev = self.*.core.*.model.*.data_rev;
+-
+-        while self.*.core.*.list_row_keys.len() < win_size {
+-            let n = self.*.core.*.list_row_keys.len();
+-            _ = self.*.core.*.list_row_keys.reserve(n + 1);
+-            _ = self.*.core.*.list_row_keys.try_push(-1);
+-            _ = self.*.core.*.list_row_revs.reserve(n + 1);
+-            _ = self.*.core.*.list_row_revs.try_push(-1);
+-            _ = self.*.core.*.list_row_scope_slots.reserve(n + 1);
+-            _ = self.*.core.*.list_row_scope_slots.try_push(-1);
+-            _ = self.*.core.*.list_row_hits.reserve(n + 1);
+-            _ = self.*.core.*.list_row_hits.try_push(empty_hit(self.*.core.*.root_id));
+-        }
+-
+-        var slot: i64 = 0;
+-        while slot < win_size {
+-            let want_key = top + slot;
+-            var old_key: i64 = -1;
+-            var old_rev: i64 = -1;
+-            var old_sc: i64 = -1;
+-            self.*.core.*.list_row_keys.get(slot) match { Option.Some(v) => { old_key = v.*; }, Option.None() => {} };
+-            self.*.core.*.list_row_revs.get(slot) match { Option.Some(v) => { old_rev = v.*; }, Option.None() => {} };
+-            self.*.core.*.list_row_scope_slots.get(slot) match { Option.Some(v) => { old_sc = v.*; }, Option.None() => {} };
+-
+-            if old_key == want_key && old_sc >= 0 {
+-                if old_rev != cur_rev {
+-                    self.*.core.*.list_row_revs.get_mut(slot) match { Option.Some(v) => { v.* = cur_rev; }, Option.None() => {} };
+-                    self.*.core.*.metrics.*.row_updates += 1;
+-                }
++    // 五行、连续非负键、固定形态。仅模拟列表边界提交，无外部副作用。
++    // 用旧首键作偏移，任意重排时须换成当前窗口的稳定键索引。
++    fn reconcile_list(self: UiHost<@s>@s) -> bool {
++        let u = self.*.core;
++        let top = u.*.model.*.scroll_top;
++        let rev = u.*.model.*.data_rev;
++        if top < 0 || top > 9995 { return false; }
++        let old = u.*.rows;
++        var next = empty_window(u.*.root_id);
++        var keep = [false, false, false, false, false];
++        var fresh = [false, false, false, false, false];
++
++        // 准备阶段只写候选，旧行内容与命中均保持不变。
++        for i in 0..5 {
++            let k = top + i;
++            let j = k - old[0].key;
++            if j >= 0 && j < 5 && old[j].scope >= 0 && old[j].key == k {
++                keep[j] = true;
++                next[i] = old[j];
+             } else {
+-                let cand = self.*.core.alloc_scope();
+-                let prev = self.*.core.*.cur_scope_slot;
+-                self.*.core.*.cur_scope_slot = cand;
+-                self.*.core.*.build_err = AttachErr.None;
+-
+-                var row_el = none_el(self.*.core.*.root_id);
++                let sc = u.alloc_scope();
++                let prev = u.*.cur_scope_slot;
++                u.*.cur_scope_slot = sc;
++                u.*.build_err = AttachErr.None;
++                var el = none_el(u.*.root_id);
+                 self.*.row_builders.get(0) match {
+-                    Option.Some(b) => { row_el = b.*.build_row(want_key, cur_rev); }
++                    Option.Some(b) => { el = b.*.build_row(k, rev); }
+                     Option.None() => {}
+                 };
+-                self.*.core.*.cur_scope_slot = prev;
+-
+-                let hit = self.snapshot_hit(row_el);
+-                self.*.core.*.list_row_keys.get_mut(slot) match { Option.Some(v) => { v.* = want_key; }, Option.None() => {} };
+-                self.*.core.*.list_row_revs.get_mut(slot) match { Option.Some(v) => { v.* = cur_rev; }, Option.None() => {} };
+-                self.*.core.*.list_row_scope_slots.get_mut(slot) match { Option.Some(v) => { v.* = cand; }, Option.None() => {} };
+-                self.*.core.*.list_row_hits.get_mut(slot) match { Option.Some(v) => { v.* = hit; }, Option.None() => {} };
++                u.*.cur_scope_slot = prev;
++                let hit = self.snapshot_hit(el);
++                if u.has_err() || el.root_id != u.*.root_id || hit.action_slot < 0 ||
++                   u.*.nodes[el.slot].owner_scope != u.*.scopes[sc].scope_id {
++                    u.*.build_err = AttachErr.None;
++                    self.revoke_scope_slot(sc);
++                    for q in 0..i {
++                        if fresh[q] { self.revoke_scope_slot(next[q].scope); }
++                    }
++                    return false;
++                }
++                fresh[i] = true;
++                next[i] = VisibleRow { key: k, rev: rev, scope: sc, hit: hit };
++            }
++        }
+
+-                self.revoke_scope_slot(old_sc);
++        // 此段没有可失败的业务调用。该样例中只有行按钮的 label_rev 依赖内容。
++        for i in 0..5 {
++            if next[i].rev != rev {
++                let sc = next[i].scope;
++                for j in 0..u.*.scopes[sc].node_slots.len() {
++                    let n = u.*.scopes[sc].node_slots[j];
++                    if u.*.nodes[n].kind == 4 { u.*.nodes[n].label_rev = rev; }
++                }
++                next[i].rev = rev;
++                u.*.metrics.*.row_updates += 1;
+             }
+-            slot += 1;
+         }
++        u.*.rows = next;
++        for i in 0..5 {
++            if !keep[i] && old[i].scope >= 0 { self.revoke_scope_slot(old[i].scope); }
++        }
++        return true;
+     }
+
+@@ -628,7 +639,6 @@
+             self.*.core.*.pending_select_row = -1;
+         }
+-        let ok = self.reconcile_when();
+-        self.reconcile_list();
+-        return ok;
++        if !self.reconcile_when() { return false; }
++        return self.reconcile_list();
+     }
+
+@@ -639,14 +649,7 @@
+         self.revoke_scope_slot(wsc);
+
+-        var slot: i64 = 0;
+-        while slot < self.*.core.*.list_row_scope_slots.len() {
+-            var sc: i64 = -1;
+-            self.*.core.*.list_row_scope_slots.get_mut(slot) match {
+-                Option.Some(v) => { sc = v.*; v.* = -1; }
+-                Option.None() => {}
+-            };
+-            self.revoke_scope_slot(sc);
+-            slot += 1;
+-        }
++        let old = self.*.core.*.rows;
++        self.*.core.*.rows = empty_window(self.*.core.*.root_id);
++        for i in 0..5 { self.revoke_scope_slot(old[i].scope); }
+
+         let rsc = self.*.core.*.root_scope_slot;
+@@ -748,8 +751,5 @@
+         when_branch_btn_hit: empty_hit(root_id),
+         when_last_async: AsyncTicket { scope_id: 0, req_gen: 0 },
+-        list_row_keys: Vec.new(),
+-        list_row_revs: Vec.new(),
+-        list_row_scope_slots: Vec.new(),
+-        list_row_hits: Vec.new(),
++        rows: empty_window(root_id),
+     };
+ }
+@@ -842,6 +842,5 @@
+         }
+
+-        var old_row_hit = empty_hit(1);
+-        core1.*.list_row_hits.get(0) match { Option.Some(v) => { old_row_hit = v.*; }, Option.None() => {} };
++        let old_row_hit = core1.*.rows[0].hit;
+
+         var s: i64 = 2;
+@@ -863,6 +862,5 @@
+         // Stale row hit rejected; live row hit selects row 5005; same-key content rev updates without rebuild!
+         h1.dispatch_hit(old_row_hit) match { DispatchRes.Revoked => {}, _ => { return 46; } };
+-        var cur_row_hit = empty_hit(1);
+-        core1.*.list_row_hits.get(0) match { Option.Some(v) => { cur_row_hit = v.*; }, Option.None() => {} };
++        let cur_row_hit = core1.*.rows[0].hit;
+         h1.dispatch_hit(cur_row_hit) match { DispatchRes.Fired => {}, _ => { return 47; } };
+         _ = h1.commit();

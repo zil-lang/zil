@@ -1,0 +1,238 @@
+--- a/k1.zil
++++ b/k1.zil
+@@ -154,16 +154,41 @@
+ }
+
++// Keep each pool and its typed handles in one owner. A cleared slot retains
++// a stale key until reuse. Only the owner can resolve it via Pool.get.
++// Pool.put can still abort on allocation failure.
++struct Entry<@p> { key: Key<@p> }
++struct Store<T> { pool: Pool<T>, slots: Vec<Entry<@self.pool>> }
++impl<T> Store<T> {
++    fn set(self~, i: i64, v: T) -> bool {
++        if i < 0 || i > self.slots.len() { return false; }
++        if i < self.slots.len() { self.get(i) match { Option.Some(_) => { return false; }, Option.None() => {} }; }
++        if i == self.slots.len() && !self.slots.reserve(i + 1) { return false; }
++        let k = self.pool.put(v);
++        if i == self.slots.len() {
++            self.slots.try_push(Entry { key: k }) match {
++                .ok(()) => { return true; },
++                .err(_) => { _ = self.pool.remove(k); return false; }
++            };
++        }
++        self.slots[i] = Entry { key: k };
++        return true;
++    }
++    fn get(self^, i: i64) -> Option<T^> {
++        if i < 0 || i >= self.slots.len() { return Option.None(); }
++        let row = self.slots.at(i).*;
++        return self.pool.get(row.key);
++    }
++    fn erase(self~, i: i64) {
++        if i < 0 || i >= self.slots.len() { return; }
++        let row = self.slots.at(i).*;
++        _ = self.pool.remove(row.key);
++    }
++}
+ struct UiHost<@s> {
+     core: UiCore<@s>@s,
+-    // Pool holds actual Box<dyn ActionCb> payloads -> immediate Drop on remove!
+-    actions: Pool<ActionEntry<@s>>,
+-    // Freelist-backed key indirection table -> O(live) bounded length!
+-    action_keys: Vec<Option<Key<@self.actions>>>,
++    actions: Store<ActionEntry<@s>>,
+     free_action_slots: Vec<i64>,
+-    // Delayed builders owned in Pools -> immediately dropped on shutdown!
+-    branches: Pool<Box<dyn BranchBuilder, Ctx<@s>>>,
+-    when_builder_key: Option<Key<@self.branches>>,
+-    row_builders: Pool<Box<dyn RowBuilder, Ctx<@s>>>,
+-    list_builder_key: Option<Key<@self.row_builders>>,
++    branches: Store<Box<dyn BranchBuilder, Ctx<@s>>>,
++    row_builders: Store<Box<dyn RowBuilder, Ctx<@s>>>,
+ }
+
+@@ -361,20 +386,13 @@
+         box_new.<dyn ActionCb, Ctx<@s>>(FnAction { f: f }) match {
+             .ok(b) => {
+-                let k = self.*.actions.put(ActionEntry { gen: gen, cb: b });
+                 var aslot: i64 = -1;
+                 if self.*.free_action_slots.len() > 0 {
+                     self.*.free_action_slots.pop() match { Option.Some(v) => { aslot = v; }, Option.None() => {} };
+                 }
+-                if aslot >= 0 {
+-                    self.*.action_keys.get_mut(aslot) match {
+-                        Option.Some(dst) => { dst.* = Option.Some(k); }
+-                        Option.None() => {}
+-                    };
+-                } else {
+-                    aslot = self.*.action_keys.len();
+-                    _ = self.*.action_keys.reserve(aslot + 1);
+-                    _ = self.*.action_keys.try_push(Option.Some(k));
++                if aslot < 0 { aslot = self.*.actions.slots.len(); }
++                if !self.*.actions.set(aslot, ActionEntry { gen: gen, cb: b }) {
++                    self.*.core.*.build_err = AttachErr.AllocFailed;
++                    return none_el(self.*.core.*.root_id);
+                 }
+-
+                 let sslot = self.*.core.*.cur_scope_slot;
+                 if sslot >= 0 && sslot < self.*.core.*.scopes.len() {
+@@ -424,10 +442,6 @@
+         while i < n_actions {
+             let aslot = self.*.core.*.scopes[scope_slot].action_slots[i];
+-            if aslot >= 0 && aslot < self.*.action_keys.len() {
+-                self.*.action_keys[aslot] match {
+-                    Option.Some(k) => { _ = self.*.actions.remove(k); }
+-                    Option.None() => {}
+-                };
+-                self.*.action_keys[aslot] = Option.None();
++            if aslot >= 0 && aslot < self.*.actions.slots.len() {
++                self.*.actions.erase(aslot);
+                 let fa = self.*.free_action_slots.len();
+                 _ = self.*.free_action_slots.reserve(fa + 1);
+@@ -484,19 +498,9 @@
+         if !ok { return DispatchRes.Revoked; }
+
+-        var kcopy: Option<Key<@self.actions>> = Option.None();
+-        self.*.action_keys.get(hit.action_slot) match {
+-            Option.Some(v) => { kcopy = v.*; }
+-            Option.None() => {}
+-        };
+-        kcopy match {
+-            Option.Some(k) => {
+-                self.*.actions.get(k) match {
+-                    Option.Some(entry) => {
+-                        if entry.*.gen != hit.action_gen { return DispatchRes.Revoked; }
+-                        entry.*.cb.call();
+-                        return DispatchRes.Fired;
+-                    }
+-                    Option.None() => { return DispatchRes.Revoked; }
+-                };
++        self.*.actions.get(hit.action_slot) match {
++            Option.Some(entry) => {
++                if entry.*.gen != hit.action_gen { return DispatchRes.Revoked; }
++                entry.*.cb.call();
++                return DispatchRes.Fired;
+             }
+             Option.None() => { return DispatchRes.Revoked; }
+@@ -507,5 +511,5 @@
+         let slot = self.*.core.alloc_node(5, 0);
+         box_new.<dyn BranchBuilder, Ctx<@s>>(FnBranch { f: f }) match {
+-            .ok(b) => { self.*.when_builder_key = Option.Some(self.*.branches.put(b)); }
++            .ok(b) => { if !self.*.branches.set(0, b) { self.*.core.*.build_err = AttachErr.AllocFailed; return none_el(self.*.core.*.root_id); } }
+             .err(_) => { self.*.core.*.build_err = AttachErr.AllocFailed; return none_el(self.*.core.*.root_id); }
+         };
+@@ -516,5 +520,5 @@
+         let slot = self.*.core.alloc_node(6, 0);
+         box_new.<dyn RowBuilder, Ctx<@s>>(FnRow { f: f }) match {
+-            .ok(b) => { self.*.list_builder_key = Option.Some(self.*.row_builders.put(b)); }
++            .ok(b) => { if !self.*.row_builders.set(0, b) { self.*.core.*.build_err = AttachErr.AllocFailed; return none_el(self.*.core.*.root_id); } }
+             .err(_) => { self.*.core.*.build_err = AttachErr.AllocFailed; return none_el(self.*.core.*.root_id); }
+         };
+@@ -538,11 +542,6 @@
+
+         var built = none_el(self.*.core.*.root_id);
+-        self.*.when_builder_key match {
+-            Option.Some(k) => {
+-                self.*.branches.get(k) match {
+-                    Option.Some(b) => { built = b.*.build(); }
+-                    Option.None() => { self.*.core.*.build_err = AttachErr.AllocFailed; }
+-                };
+-            }
++        self.*.branches.get(0) match {
++            Option.Some(b) => { built = b.*.build(); }
+             Option.None() => { self.*.core.*.build_err = AttachErr.AllocFailed; }
+         };
+@@ -602,11 +601,6 @@
+
+                 var row_el = none_el(self.*.core.*.root_id);
+-                self.*.list_builder_key match {
+-                    Option.Some(k) => {
+-                        self.*.row_builders.get(k) match {
+-                            Option.Some(b) => { row_el = b.*.build_row(want_key, cur_rev); }
+-                            Option.None() => {}
+-                        };
+-                    }
++                self.*.row_builders.get(0) match {
++                    Option.Some(b) => { row_el = b.*.build_row(want_key, cur_rev); }
+                     Option.None() => {}
+                 };
+@@ -660,8 +654,6 @@
+         self.revoke_scope_slot(rsc);
+
+-        self.*.when_builder_key match { Option.Some(k) => { _ = self.*.branches.remove(k); }, Option.None() => {} };
+-        self.*.when_builder_key = Option.None();
+-        self.*.list_builder_key match { Option.Some(k) => { _ = self.*.row_builders.remove(k); }, Option.None() => {} };
+-        self.*.list_builder_key = Option.None();
++        self.*.branches.erase(0);
++        self.*.row_builders.erase(0);
+     }
+ }
+@@ -779,11 +771,8 @@
+         let h1: UiHost<@outer>@outer = UiHost {
+             core: core1,
+-            actions: Pool.new(),
+-            action_keys: Vec.new(),
++            actions: Store { pool: Pool.new(), slots: Vec.new() },
+             free_action_slots: Vec.new(),
+-            branches: Pool.new(),
+-            when_builder_key: Option.None(),
+-            row_builders: Pool.new(),
+-            list_builder_key: Option.None(),
++            branches: Store { pool: Pool.new(), slots: Vec.new() },
++            row_builders: Store { pool: Pool.new(), slots: Vec.new() },
+         }@outer;
+
+@@ -800,5 +789,5 @@
+         if panel.root.slot < 0 || core1.has_err() { return 12; }
+         if !h1.commit() { return 13; }
+-        if m.*.live_guards != 6 || m.*.live_listeners != 5 || h1.*.actions.len() != 6 { return 14; }
++        if m.*.live_guards != 6 || m.*.live_listeners != 5 || h1.*.actions.pool.len() != 6 { return 14; }
+
+         // Warmup 1 toggle + 1 scroll to establish exact high-water table sizes
+@@ -818,5 +807,5 @@
+         let hw_nodes_vec = core1.*.nodes.len();
+         let hw_scopes_vec = core1.*.scopes.len();
+-        let hw_akeys_vec = h1.*.action_keys.len();
++        let hw_akeys_vec = h1.*.actions.slots.len();
+
+         // 3. Stress loop: 1,000 toggles + 200 candidate rollbacks + 1,000 scrolls (5,000 row evictions)
+@@ -827,9 +816,9 @@
+             let stale_async = core1.*.when_last_async;
+             let stale_hit = core1.*.when_branch_btn_hit;
+-            if h1.*.actions.len() != 7 || m.*.live_guards != 7 || m.*.live_listeners != 6 { return 22; }
++            if h1.*.actions.pool.len() != 7 || m.*.live_guards != 7 || m.*.live_listeners != 6 { return 22; }
+
+             h1.dispatch_hit(stale_hit) match { DispatchRes.Fired => {}, _ => { return 23; } };
+             if !h1.commit() { return 24; }
+-            if h1.*.actions.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 25; }
++            if h1.*.actions.pool.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 25; }
+
+             // Old visible frame hit & late async from unmounted branch MUST BOTH be rejected!
+@@ -846,5 +835,5 @@
+             if h1.commit() { return 30; }
+             if core1.*.when_mounted || model.*.focus_node != saved_focus { return 31; }
+-            if h1.*.actions.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 32; }
++            if h1.*.actions.pool.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 32; }
+             h1.dispatch_hit(core1.*.when_branch_btn_hit) match { DispatchRes.Revoked => {}, _ => { return 33; } };
+             model.*.open = false;
+@@ -860,5 +849,5 @@
+             model.*.scroll_top = s * 5;
+             _ = h1.commit();
+-            if h1.*.actions.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 40; }
++            if h1.*.actions.pool.len() != 6 || m.*.live_guards != 6 || m.*.live_listeners != 5 { return 40; }
+             s += 1;
+         }
+@@ -867,5 +856,5 @@
+         if core1.*.nodes.len() != hw_nodes_vec { return 41; }
+         if core1.*.scopes.len() != hw_scopes_vec { return 42; }
+-        if h1.*.action_keys.len() != hw_akeys_vec { return 43; }
++        if h1.*.actions.slots.len() != hw_akeys_vec { return 43; }
+         // Exact drop count: warmup (1 toggle + 5 scroll) + 1000 toggles + 200 rollbacks + 5000 scrolls = 6206!
+         if m.*.total_drops != 6206 { return 44; }
+@@ -888,5 +877,5 @@
+         // 4. Clean Shutdown -> 0 live guards, 0 listeners, 0 Pool actions, 0 live scopes, 6212 total drops!
+         h1.shutdown();
+-        if m.*.live_guards != 0 || m.*.live_listeners != 0 || h1.*.actions.len() != 0 { return 50; }
++        if m.*.live_guards != 0 || m.*.live_listeners != 0 || h1.*.actions.pool.len() != 0 { return 50; }
+         if core1.*.live_scopes != 0 || m.*.total_drops != 6212 { return 51; }
+     }

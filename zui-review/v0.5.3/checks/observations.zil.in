@@ -1,0 +1,79 @@
+        // 观察性断言。为 0 表示重现现状，修正后应逐条反转相应预期。
+        // 61: 两次挂接拒绝在 root scope 创建前就已经留下 3 + 1 个节点。
+        let before = core1.*.live_nodes;
+        let old_hit = core1.*.list_row_hits[1];
+        let builds = m.*.row_builds;
+        let drops = m.*.total_drops;
+        model.*.scroll_top = 1;
+        if !h1.commit() { return 60; }
+        // 62: [0,5) -> [1,6) 重叠 4 个键，但实际 5 建 5 删。
+        if core1.*.list_row_keys[0] != 1 || m.*.row_builds != builds + 5 || m.*.total_drops != drops + 5 { return 62; }
+        h1.dispatch_hit(old_hit) match { DispatchRes.Revoked => {}, _ => { return 63; } };
+        // 64: 版本已更新，但读取五个行内按钮的实际值仍是旧版本。
+        model.*.data_rev = 2;
+        if !h1.commit() || m.*.row_updates != 5 { return 64; }
+        var stale: i64 = 0;
+        for i in 0..5 {
+            let row = core1.*.list_row_hits[i];
+            if core1.*.list_row_revs[i] != 2 { return 65; }
+            for j in 0..core1.*.nodes.len() {
+                let n = core1.*.nodes[j];
+                if n.alive && n.kind == 4 && n.parent_slot == row.node_slot && n.label_rev == 1 { stale += 1; }
+            }
+        }
+        if stale != 5 { return 66; }
+
+        // 67: 同一 Commit 前两次成功点击，布尔邮箱只消费一次。
+        let fires = m.*.cb_fires;
+        _ = h1.dispatch_hit(panel.toggle_hit);
+        _ = h1.dispatch_hit(panel.toggle_hit);
+        if m.*.cb_fires != fires + 2 || !h1.commit() || !core1.*.when_mounted { return 67; }
+        // 68: 同一请求的两次终态回执都被接收。
+        let ticket = core1.*.when_last_async;
+        if !core1.deliver_async(ticket, 10) || !core1.deliver_async(ticket, 11) || model.*.async_value != 11 { return 68; }
+        // 69: 两根恰有同号请求，第二根的票经第一根误投时被接收。
+        for i in 0..ticket.scope_id { core2.*.cur_scope_slot = core2.alloc_scope(); }
+        let other = core2.start_async();
+        if other.scope_id != ticket.scope_id || other.req_gen != ticket.req_gen { return 69; }
+        if !core1.deliver_async(other, 12) || model.*.async_value != 12 { return 70; }
+        let focused = model.*.focus_node;
+        _ = h1.dispatch_hit(core1.*.when_branch_btn_hit);
+        if !h1.commit() || core1.*.when_mounted || focused == 0 || model.*.focus_node != focused { return 71; }
+        for i in 0..core1.*.nodes.len() {
+            if core1.*.nodes[i].alive && core1.*.nodes[i].gen == focused { return 72; }
+        }
+
+        // 75: 行构建器在第 3 行返回失败，其余路径完全沿用原实现。
+        let prior = core1.*.list_row_hits[2];
+        model.*.scroll_top = 6;
+        model.*.inject_fail = true;
+        if !h1.commit() || core1.has_err() { return 75; }
+        if core1.*.list_row_keys[2] != 8 || core1.*.list_row_hits[2].node_slot >= 0 { return 76; }
+        h1.dispatch_hit(prior) match { DispatchRes.Revoked => {}, _ => { return 77; } };
+        model.*.inject_fail = false;
+        if !h1.commit() || core1.*.list_row_hits[2].node_slot >= 0 { return 78; }
+
+        // 79: 回调可捕获完整宿主，并同步执行另一个动作。这里仅嵌套一次。
+        let inner = core1.*.list_row_hits[0];
+        let nested = h1.attach_action(core1.btn(31), move () => { _ = h1.dispatch_hit(inner); });
+        let prior_fires = m.*.cb_fires;
+        _ = h1.dispatch_hit(h1.snapshot_hit(nested));
+        if m.*.cb_fires != prior_fires + 100 { return 79; }
+
+        // 73: 跨批次把旧根作为首个子项，再让第二项跨根失败，撤销后旧根指向死槽。
+        let owner = core1.*.cur_scope_slot;
+        let cand = core1.alloc_scope();
+        core1.*.cur_scope_slot = cand;
+        _ = core1.col([ panel.root, foreign_el ]);
+        core1.*.cur_scope_slot = owner;
+        if !core1.has_err() { return 73; }
+        core1.*.build_err = AttachErr.None;
+        h1.revoke_scope_slot(cand);
+        let bad_parent = core1.*.nodes[panel.root.slot].parent_slot;
+        if bad_parent < 0 || core1.*.nodes[bad_parent].alive { return 74; }
+
+        h1.shutdown();
+        if before <= 3 || core1.*.live_nodes != 3 || core2.*.live_nodes != 1 || core1.*.live_scopes != 0 { return 61; }
+    }
+    return 0;
+}
