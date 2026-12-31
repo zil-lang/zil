@@ -1041,8 +1041,14 @@ fn lower_program_with_observed_baseline(
         .iter()
         .map(|f| prev_obs.fns.get(f.name.as_str()))
         .collect();
-    let mut plan =
-        observed::plan_observed_reuse(&items, &is_ct_flags, &curr_obs, prev_obs, &prev_fn_recs);
+    let mut plan = observed::plan_observed_reuse(
+        &items,
+        &types,
+        &is_ct_flags,
+        &curr_obs,
+        prev_obs,
+        &prev_fn_recs,
+    );
     let fn_count = items.fns.len();
     let mut thir: Vec<Option<Rc<thir::ThirFn>>> = vec![None; fn_count];
     let mut attempted_infer = vec![false; fn_count];
@@ -1090,8 +1096,12 @@ fn lower_program_with_observed_baseline(
             owned_susp_summaries = suspend_summary::compute_program_suspend_summaries(modules);
             &owned_susp_summaries
         };
-    let prev_idx =
-        incremental::PrevModuleIndex::new(base.prev_module, base.prev_source_map, base.prev_cert);
+    let prev_idx = incremental::PrevModuleIndex::with_prev_roots(
+        base.prev_module,
+        base.prev_source_map,
+        base.prev_cert,
+        Some(&prev_obs.fns),
+    );
 
     // Phase A: pre-register all non-generic ADTs, foreigns, and root functions,
     // and immediately remap all `ReuseImmediate` root functions.
@@ -1105,7 +1115,9 @@ fn lower_program_with_observed_baseline(
     let mut lowered_dirty = vec![false; fn_count];
     let mut seeded_fn_susp = vec![false; fn_count];
     let mut phase_a_demoted: Vec<usize> = Vec::new();
+    #[cfg(feature = "ide")]
     let mut clean_closure_demoted = vec![false; fn_count];
+    let mut preserved_obs_demoted = vec![false; fn_count];
     let mut non_clean_phase_a_demoted = false;
     let mut reused_certs: Vec<Option<FunctionCertificate>> =
         vec![None; pre_mono.module.functions.len()];
@@ -1131,7 +1143,7 @@ fn lower_program_with_observed_baseline(
                 observed::FnReuseStatus::ReuseImmediate(sr) => sr.as_ref(),
                 observed::FnReuseStatus::TentativeReuse(_) | observed::FnReuseStatus::Dirty => None,
             };
-            if let Some(remapped_cert) = incremental::try_reuse_root_fn(
+            match incremental::try_reuse_root_fn(
                 &prev_idx,
                 &f.name,
                 curr_fn_id,
@@ -1141,26 +1153,50 @@ fn lower_program_with_observed_baseline(
                 sr,
                 &mut pre_mono,
             ) {
-                reused[i] = true;
-                reused_fns += 1;
-                committed_roots += 1;
-                if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
-                    *slot = remapped_cert;
+                incremental::ReuseRootOutcome::Committed(remapped_cert) => {
+                    reused[i] = true;
+                    reused_fns += 1;
+                    committed_roots += 1;
+                    if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
+                        *slot = remapped_cert;
+                    }
+                    let func = &pre_mono.module.functions[curr_fn_id.index()];
+                    if incremental::body_contains_suspend(&func.body)
+                        || prev_fn_recs[i].is_some_and(|r| r.may_suspend)
+                    {
+                        seeded_fn_susp[i] = true;
+                    }
                 }
-                let func = &pre_mono.module.functions[curr_fn_id.index()];
-                if incremental::body_contains_suspend(&func.body)
-                    || prev_fn_recs[i].is_some_and(|r| r.may_suspend)
-                {
-                    seeded_fn_susp[i] = true;
+                incremental::ReuseRootOutcome::UnsupportedIrFeature => {
+                    // Unmodified `ReuseImmediate` root whose IR could not be remapped only
+                    // due to a benign unsupported IR feature (monomorphized non-root callee,
+                    // generic ADT, closure/dyn). Demote to Dirty for fresh IR lowering while
+                    // preserving its exact observed summary without triggering a full wave cascade.
+                    plan.status[i] = observed::FnReuseStatus::Dirty;
+                    phase_a_demoted.push(i);
+                    if prev_fn_recs[i].is_some() {
+                        preserved_obs_demoted[i] = true;
+                        #[cfg(feature = "ide")]
+                        if is_clean_closure_imm {
+                            clean_closure_demoted[i] = true;
+                        }
+                    } else {
+                        non_clean_phase_a_demoted = true;
+                    }
                 }
-            } else {
-                // Fail-closed rollback: demote to Dirty!
-                plan.status[i] = observed::FnReuseStatus::Dirty;
-                phase_a_demoted.push(i);
-                if is_clean_closure_imm && prev_fn_recs[i].is_some() {
-                    clean_closure_demoted[i] = true;
-                } else {
-                    non_clean_phase_a_demoted = true;
+                incremental::ReuseRootOutcome::Mismatch => {
+                    // Fail-closed rollback: demote to Dirty!
+                    plan.status[i] = observed::FnReuseStatus::Dirty;
+                    phase_a_demoted.push(i);
+                    if is_clean_closure_imm && prev_fn_recs[i].is_some() {
+                        #[cfg(feature = "ide")]
+                        {
+                            clean_closure_demoted[i] = true;
+                        }
+                        preserved_obs_demoted[i] = true;
+                    } else {
+                        non_clean_phase_a_demoted = true;
+                    }
                 }
             }
         }
@@ -1180,15 +1216,15 @@ fn lower_program_with_observed_baseline(
     }
 
     // Pre-seed baseline `BodyDomainSummary` and `BodyEffectSummary` ONLY for
-    // already-settled Phase-A reused roots and unmodified clean-closure roots whose
-    // IR could not be directly remapped (`clean_closure_demoted`). `TentativeReuse`
+    // already-settled Phase-A reused roots and unmodified `ReuseImmediate` roots whose
+    // IR could not be directly remapped (`preserved_obs_demoted`). `TentativeReuse`
     // nodes must NOT be trusted until their own SCC level settles without invalidation.
     let mut seeded_domain_summaries: Vec<Option<Arc<domain_borrow_deps::BodyDomainSummary>>> =
         vec![None; fn_count];
     let mut seeded_body_effects: Vec<Option<Arc<BodyEffectSummary>>> =
         vec![None; pre_parts.module.functions.len()];
     for i in 0..fn_count {
-        if (reused[i] || clean_closure_demoted[i])
+        if (reused[i] || preserved_obs_demoted[i])
             && let Some(prev_rec) = prev_fn_recs[i]
         {
             seeded_domain_summaries[i] = prev_rec.domain_summary.clone();
@@ -1327,7 +1363,7 @@ fn lower_program_with_observed_baseline(
         // ONLY Phase-A reused/clean-closure roots and already-settled tentative roots
         // (never unsettled higher-level `TentativeReuse` nodes whose producers may flip).
         let known_susp_mask: Vec<bool> = (0..fn_count)
-            .map(|k| reused[k] || clean_closure_demoted[k] || settled_tentative[k])
+            .map(|k| reused[k] || preserved_obs_demoted[k] || settled_tentative[k])
             .collect();
 
         // Infer generic templates in modules transitively imported by this level's dirty fns.
@@ -1672,7 +1708,7 @@ fn lower_program_with_observed_baseline(
                         None
                     }
                 };
-                if let Some(remapped_cert) = incremental::try_reuse_root_fn(
+                match incremental::try_reuse_root_fn(
                     &prev_idx,
                     &f.name,
                     curr_fn_id,
@@ -1682,24 +1718,35 @@ fn lower_program_with_observed_baseline(
                     sr,
                     &mut commit_mono,
                 ) {
-                    reused[i] = true;
-                    reused_fns += 1;
-                    committed_roots += 1;
-                    if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
-                        *slot = remapped_cert;
+                    incremental::ReuseRootOutcome::Committed(remapped_cert) => {
+                        reused[i] = true;
+                        reused_fns += 1;
+                        committed_roots += 1;
+                        if let Some(slot) = reused_certs.get_mut(curr_fn_id.index()) {
+                            *slot = remapped_cert;
+                        }
+                        let func = &commit_mono.module.functions[curr_fn_id.index()];
+                        if incremental::body_contains_suspend(&func.body) {
+                            seeded_fn_susp[i] = true;
+                        }
                     }
-                    let func = &commit_mono.module.functions[curr_fn_id.index()];
-                    if incremental::body_contains_suspend(&func.body) {
-                        seeded_fn_susp[i] = true;
+                    incremental::ReuseRootOutcome::UnsupportedIrFeature
+                        if settled_tentative[i] && prev_fn_recs[i].is_some() =>
+                    {
+                        plan.status[i] = observed::FnReuseStatus::Dirty;
+                        preserved_obs_demoted[i] = true;
+                        fallback_dirty.push(i);
                     }
-                } else {
-                    plan.status[i] = observed::FnReuseStatus::Dirty;
-                    seeded_domain_summaries[i] = None;
-                    seeded_fn_susp[i] = false;
-                    if let Some(slot) = seeded_body_effects.get_mut(curr_fn_id.index()) {
-                        *slot = None;
+                    incremental::ReuseRootOutcome::UnsupportedIrFeature
+                    | incremental::ReuseRootOutcome::Mismatch => {
+                        plan.status[i] = observed::FnReuseStatus::Dirty;
+                        seeded_domain_summaries[i] = None;
+                        seeded_fn_susp[i] = false;
+                        if let Some(slot) = seeded_body_effects.get_mut(curr_fn_id.index()) {
+                            *slot = None;
+                        }
+                        fallback_dirty.push(i);
                     }
-                    fallback_dirty.push(i);
                 }
             }
         }
@@ -1846,7 +1893,7 @@ fn lower_program_with_observed_baseline(
     }
 
     // Compute exact domain + body effect summaries ONLY for genuinely dirty roots
-    // lowered in Phase D (skipping unmodified clean-closure roots whose exact
+    // lowered in Phase D (skipping unmodified reused/preserved roots whose exact
     // observed summaries are already valid in `prev_obs.fns`).
     let fallback_roots: Vec<(usize, FnId)> = pre
         .root_fn_ids
@@ -1855,7 +1902,7 @@ fn lower_program_with_observed_baseline(
         .filter_map(|(i, id_opt)| {
             let fn_id = (*id_opt)?;
             if wave_computed_records[i].is_none()
-                && !((reused[i] || clean_closure_demoted[i]) && prev_fn_recs[i].is_some())
+                && !((reused[i] || preserved_obs_demoted[i]) && prev_fn_recs[i].is_some())
                 && thir[i].is_some()
                 && module.functions.get(fn_id.index()).is_some()
             {
@@ -1934,7 +1981,7 @@ fn lower_program_with_observed_baseline(
             prev_fn_recs[i].is_some()
                 && (wave_computed_records[i].is_some()
                     || reused[i]
-                    || clean_closure_demoted[i]
+                    || preserved_obs_demoted[i]
                     || (fb_domain_analysis.is_some()
                         && thir[i].is_some()
                         && module.functions.get(fn_id.index()).is_some()))
@@ -1954,7 +2001,7 @@ fn lower_program_with_observed_baseline(
         let meta = &curr_obs.fn_meta[i];
         if let Some(rec) = wave_computed_records[i].take() {
             next_fns.insert(Arc::from(fdecl.name.as_str()), rec);
-        } else if (reused[i] || clean_closure_demoted[i])
+        } else if (reused[i] || preserved_obs_demoted[i])
             && let Some(prev_rec) = prev_fn_recs[i]
         {
             if Arc::ptr_eq(&prev_rec.spans, &meta.spans)
@@ -2131,16 +2178,18 @@ fn lower_program_with_baseline(
             if prev_idx.has_unique_candidate(&f.name) {
                 candidate_roots += 1;
             }
-            if let Some(remapped_cert) = incremental::try_reuse_root_fn(
-                &prev_idx,
-                &f.name,
-                curr_fn_id,
-                &pre.root_by_name,
-                &pre.adt_by_name,
-                &pre.foreign_by_sym,
-                None,
-                &mut pre_mono,
-            ) {
+            if let incremental::ReuseRootOutcome::Committed(remapped_cert) =
+                incremental::try_reuse_root_fn(
+                    &prev_idx,
+                    &f.name,
+                    curr_fn_id,
+                    &pre.root_by_name,
+                    &pre.adt_by_name,
+                    &pre.foreign_by_sym,
+                    None,
+                    &mut pre_mono,
+                )
+            {
                 reused[i] = true;
                 reused_fns += 1;
                 committed_roots += 1;

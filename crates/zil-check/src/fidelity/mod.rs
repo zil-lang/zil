@@ -8,8 +8,9 @@
 
 mod entries;
 pub use entries::{
-    EntryResolveError, VerifiedEntryCandidate, VerifiedEntryTable, VerifiedWasmEntry,
-    verify_fidelity_and_entries,
+    EntryResolveError, VerifiedEntryCandidate, VerifiedEntryTable, VerifiedFidelity,
+    VerifiedWasmEntry, verify_entries_with_fidelity, verify_fidelity_and_entries,
+    verify_fidelity_shared,
 };
 
 use std::collections::{HashMap, HashSet};

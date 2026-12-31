@@ -135,8 +135,8 @@ use zil_base::{
 };
 use zil_check::{
     CheckBudget, VerifiedEntryTable, VerifiedModule, check_async_deployment_for_entry,
-    check_fidelity_with_modules, check_module_shared_for_target_with_cancel,
-    check_wasm32_deployment, verify_fidelity_and_entries,
+    check_module_shared_for_target_with_cancel, check_wasm32_deployment,
+    verify_entries_with_fidelity, verify_fidelity_shared,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey};
 use zil_syntax::parse_with_limits;
@@ -3085,9 +3085,11 @@ impl CompilationSession {
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
                     }
-                    let fidelity_ok =
-                        check_fidelity_with_modules(&cand_mod, &cand_smap, &ast_pairs).is_ok();
-                    if fidelity_ok {
+                    if let Ok(cand_fidelity) = verify_fidelity_shared(
+                        Arc::clone(&cand_mod),
+                        Arc::clone(&cand_smap),
+                        &ast_pairs,
+                    ) {
                         #[cfg(feature = "ide")]
                         if let Some(m) = meta.as_deref_mut()
                             && let Err(abort) = maybe_publish_fast_path_a_early_cold(
@@ -3131,12 +3133,9 @@ impl CompilationSession {
                                         err,
                                     );
                                 }
-                                if let Ok(cand_entries) = verify_fidelity_and_entries(
-                                    &v,
-                                    &cand_smap,
-                                    &ast_pairs,
-                                    root_mod_path,
-                                ) {
+                                if let Ok(cand_entries) =
+                                    verify_entries_with_fidelity(&v, &cand_fidelity, root_mod_path)
+                                {
                                     report.verification_runs += 1;
                                     let fn_cnt = v.module().functions.len();
                                     report.reused_typeck_fns = fn_cnt;
@@ -3411,7 +3410,7 @@ impl CompilationSession {
                 let mut captured_idx: Option<
                     Arc<zil_typeck::semantic_index::SemanticIndex>,
                 > = None;
-                let mut lowered = if let Some(ref base_cand) = baseline {
+                let lowered = if let Some(ref base_cand) = baseline {
                     let base_recs = &base_cand.dep_records;
                     let base_mod = &base_cand.module;
                     let base_smap = &base_cand.source_map;
@@ -3686,87 +3685,111 @@ impl CompilationSession {
                     return FrontendResult::Stopped(report);
                 }
 
-                if let Err(e) =
-                    check_fidelity_with_modules(&lowered.module, &lowered.source_map, &ast_pairs)
-                {
-                    if used_incremental {
-                        if options.cancellation.is_cancelled() {
-                            return stop_cancelled(report, Phase::Verify, start);
-                        }
-                        // Fail-closed fallback: purge baseline and re-lower freshly.
-                        used_incremental = false;
-                        #[cfg(feature = "ide")]
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.captured_semantic_index = None;
-                        }
-                        report.candidate_rejections += 1;
-                        report.full_fallback_rebuilds += 1;
-                        report.fallback_reason = Some(format!("fidelity_mismatch:{:?}", e.reason));
-                        semantic_cache_poisoned = true;
-                        self.purge_incremental_state(
-                            None,
-                            inc_scope_key,
-                            options.semantic_cache.as_deref(),
-                        );
-                        let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
-                            file_ids: &file_ids,
-                            text_fps: &text_fps,
-                            coherence_fps: &curr_coherence_fps,
-                            prev: None,
-                            suspend_summaries: curr_suspend_summaries.as_ref(),
-                        });
-                        lowered = match zil_typeck::lower_program_with_observed_and_cancel(
-                            &mod_inputs,
-                            typeck_limits,
-                            Some(&mut ct),
-                            None,
-                            fresh_obs_ctx,
-                            Some(&options.cancellation),
-                        ) {
-                            Ok(l) => l,
-                            Err(diags) => {
-                                report.phase = Phase::Types;
-                                report.status = highest_category(&diags);
-                                report.diagnostics = diags;
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
+                let mut lowered_mod = Arc::new(lowered.module);
+                let mut smap_arc = Arc::new(lowered.source_map);
+                let mut lowered_reused_fns = lowered.reused_fns;
+                let mut lowered_total_root_fns = lowered.total_root_fns;
+                let mut lowered_reused_certs = lowered.reused_certs;
+                let mut lowered_incremental_stats = lowered.incremental_stats;
+                let mut lowered_observed_baseline = lowered.observed_baseline;
+
+                let mut fidelity = match verify_fidelity_shared(
+                    Arc::clone(&lowered_mod),
+                    Arc::clone(&smap_arc),
+                    &ast_pairs,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if used_incremental {
+                            if options.cancellation.is_cancelled() {
+                                return stop_cancelled(report, Phase::Verify, start);
                             }
-                        };
-                        if options.cancellation.is_cancelled() {
-                            return stop_cancelled(report, Phase::Verify, start);
-                        }
-                        if let Err(e2) = check_fidelity_with_modules(
-                            &lowered.module,
-                            &lowered.source_map,
-                            &ast_pairs,
-                        ) {
+                            // Fail-closed fallback: purge baseline and re-lower freshly.
+                            used_incremental = false;
+                            #[cfg(feature = "ide")]
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.captured_semantic_index = None;
+                            }
+                            report.candidate_rejections += 1;
+                            report.full_fallback_rebuilds += 1;
+                            report.fallback_reason =
+                                Some(format!("fidelity_mismatch:{:?}", e.reason));
+                            semantic_cache_poisoned = true;
+                            self.purge_incremental_state(
+                                None,
+                                inc_scope_key,
+                                options.semantic_cache.as_deref(),
+                            );
+                            let fresh_obs_ctx = obs_enabled.then(|| zil_typeck::ObservedContext {
+                                file_ids: &file_ids,
+                                text_fps: &text_fps,
+                                coherence_fps: &curr_coherence_fps,
+                                prev: None,
+                                suspend_summaries: curr_suspend_summaries.as_ref(),
+                            });
+                            let fresh = match zil_typeck::lower_program_with_observed_and_cancel(
+                                &mod_inputs,
+                                typeck_limits,
+                                Some(&mut ct),
+                                None,
+                                fresh_obs_ctx,
+                                Some(&options.cancellation),
+                            ) {
+                                Ok(l) => l,
+                                Err(diags) => {
+                                    report.phase = Phase::Types;
+                                    report.status = highest_category(&diags);
+                                    report.diagnostics = diags;
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
+                            };
+                            lowered_mod = Arc::new(fresh.module);
+                            smap_arc = Arc::new(fresh.source_map);
+                            lowered_reused_fns = fresh.reused_fns;
+                            lowered_total_root_fns = fresh.total_root_fns;
+                            lowered_reused_certs = fresh.reused_certs;
+                            lowered_incremental_stats = fresh.incremental_stats;
+                            lowered_observed_baseline = fresh.observed_baseline;
+                            if options.cancellation.is_cancelled() {
+                                return stop_cancelled(report, Phase::Verify, start);
+                            }
+                            match verify_fidelity_shared(
+                                Arc::clone(&lowered_mod),
+                                Arc::clone(&smap_arc),
+                                &ast_pairs,
+                            ) {
+                                Ok(f2) => f2,
+                                Err(e2) => {
+                                    report.phase = Phase::Verify;
+                                    report.status = ResultCategory::SafeReject;
+                                    report.diagnostics.push(Diagnostic::error(
+                                        Phase::Verify,
+                                        "E-SOURCE-FIDELITY",
+                                        None,
+                                        format!(
+                                            "fidelity check failed in {:?}: {}",
+                                            e2.function, e2.reason
+                                        ),
+                                    ));
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
+                            }
+                        } else {
                             report.phase = Phase::Verify;
                             report.status = ResultCategory::SafeReject;
                             report.diagnostics.push(Diagnostic::error(
                                 Phase::Verify,
                                 "E-SOURCE-FIDELITY",
                                 None,
-                                format!(
-                                    "fidelity check failed in {:?}: {}",
-                                    e2.function, e2.reason
-                                ),
+                                format!("fidelity check failed in {:?}: {}", e.function, e.reason),
                             ));
                             report.seconds = start.elapsed().as_secs_f64();
                             return FrontendResult::Stopped(report);
                         }
-                    } else {
-                        report.phase = Phase::Verify;
-                        report.status = ResultCategory::SafeReject;
-                        report.diagnostics.push(Diagnostic::error(
-                            Phase::Verify,
-                            "E-SOURCE-FIDELITY",
-                            None,
-                            format!("fidelity check failed in {:?}: {}", e.function, e.reason),
-                        ));
-                        report.seconds = start.elapsed().as_secs_f64();
-                        return FrontendResult::Stopped(report);
                     }
-                }
+                };
 
                 #[cfg(feature = "ide")]
                 if let Some(m) = meta.as_deref_mut()
@@ -3779,7 +3802,7 @@ impl CompilationSession {
                     return stop_early_publish_abort(report, Phase::Types, start, abort);
                 }
 
-                // Fast-Path C: reuse pre-remapped candidate certificates from `lowered.reused_certs`
+                // Fast-Path C: reuse pre-remapped candidate certificates from `lowered_reused_certs`
                 // (immune to `FnId`/`TyTable` shifts across edits!) and optionally consult the
                 // in-memory `SessionCertCache` for any remaining unchanged functions.
                 let cert_cache = semantic_cache::SessionCertCache::new(&self.fn_cert_cache);
@@ -3797,11 +3820,11 @@ impl CompilationSession {
                 }
 
                 let solve_res = zil_solve::solve_module_with_prebuilt_cache_and_cancel(
-                    &lowered.module,
+                    &lowered_mod,
                     SolveBudget {
                         steps: analysis_steps,
                     },
-                    &lowered.reused_certs,
+                    &lowered_reused_certs,
                     if use_cert_cache {
                         Some(&cert_cache)
                     } else {
@@ -3842,7 +3865,7 @@ impl CompilationSession {
                                 prev: None,
                                 suspend_summaries: curr_suspend_summaries.as_ref(),
                             });
-                            lowered = match zil_typeck::lower_program_with_observed_and_cancel(
+                            let fresh = match zil_typeck::lower_program_with_observed_and_cancel(
                                 &mod_inputs,
                                 typeck_limits,
                                 Some(&mut ct),
@@ -3878,39 +3901,48 @@ impl CompilationSession {
                                     return FrontendResult::Stopped(report);
                                 }
                             };
+                            lowered_mod = Arc::new(fresh.module);
+                            smap_arc = Arc::new(fresh.source_map);
+                            lowered_reused_fns = fresh.reused_fns;
+                            lowered_total_root_fns = fresh.total_root_fns;
+                            lowered_incremental_stats = fresh.incremental_stats;
+                            lowered_observed_baseline = fresh.observed_baseline;
                             if options.cancellation.is_cancelled() {
                                 return stop_cancelled(report, Phase::Analyze, start);
                             }
-                            if let Err(ef) = check_fidelity_with_modules(
-                                &lowered.module,
-                                &lowered.source_map,
+                            fidelity = match verify_fidelity_shared(
+                                Arc::clone(&lowered_mod),
+                                Arc::clone(&smap_arc),
                                 &ast_pairs,
                             ) {
-                                report.candidate_rejections += 1;
-                                report.full_fallback_rebuilds += 1;
-                                report.fallback_reason =
-                                    Some("incremental_diverged_fidelity".to_string());
-                                self.purge_incremental_state(
-                                    None,
-                                    inc_scope_key,
-                                    options.semantic_cache.as_deref(),
-                                );
-                                report.phase = Phase::Verify;
-                                report.status = ResultCategory::SafeReject;
-                                report.diagnostics.push(Diagnostic::error(
-                                    Phase::Verify,
-                                    "E-SOURCE-FIDELITY",
-                                    None,
-                                    format!(
-                                        "fidelity check failed in {:?}: {}",
-                                        ef.function, ef.reason
-                                    ),
-                                ));
-                                report.seconds = start.elapsed().as_secs_f64();
-                                return FrontendResult::Stopped(report);
-                            }
+                                Ok(f) => f,
+                                Err(ef) => {
+                                    report.candidate_rejections += 1;
+                                    report.full_fallback_rebuilds += 1;
+                                    report.fallback_reason =
+                                        Some("incremental_diverged_fidelity".to_string());
+                                    self.purge_incremental_state(
+                                        None,
+                                        inc_scope_key,
+                                        options.semantic_cache.as_deref(),
+                                    );
+                                    report.phase = Phase::Verify;
+                                    report.status = ResultCategory::SafeReject;
+                                    report.diagnostics.push(Diagnostic::error(
+                                        Phase::Verify,
+                                        "E-SOURCE-FIDELITY",
+                                        None,
+                                        format!(
+                                            "fidelity check failed in {:?}: {}",
+                                            ef.function, ef.reason
+                                        ),
+                                    ));
+                                    report.seconds = start.elapsed().as_secs_f64();
+                                    return FrontendResult::Stopped(report);
+                                }
+                            };
                             match zil_solve::solve_module_with_prebuilt_cache_and_cancel(
-                                &lowered.module,
+                                &lowered_mod,
                                 SolveBudget {
                                     steps: analysis_steps,
                                 },
@@ -3939,8 +3971,8 @@ impl CompilationSession {
                                     return stop_solve_errors_cold(
                                         report,
                                         &se,
-                                        &lowered.module,
-                                        &lowered.source_map,
+                                        &lowered_mod,
+                                        &smap_arc,
                                         &ast_pairs,
                                         start,
                                     );
@@ -3950,8 +3982,8 @@ impl CompilationSession {
                             return stop_solve_errors_cold(
                                 report,
                                 &e,
-                                &lowered.module,
-                                &lowered.source_map,
+                                &lowered_mod,
+                                &smap_arc,
                                 &ast_pairs,
                                 start,
                             );
@@ -3971,16 +4003,15 @@ impl CompilationSession {
                 }
 
                 if options.stop_after <= Stage::Analyze {
-                    report.reused_typeck_fns = lowered.reused_fns;
-                    report.total_typeck_fns = lowered.total_root_fns;
+                    report.reused_typeck_fns = lowered_reused_fns;
+                    report.total_typeck_fns = lowered_total_root_fns;
                     report.reused_cert_fns = cert_hits;
-                    report.incremental_reuse = lowered.incremental_stats;
+                    report.incremental_reuse = lowered_incremental_stats;
                     report.phase = Phase::Analyze;
                     report.seconds = start.elapsed().as_secs_f64();
                     return FrontendResult::Stopped(report);
                 }
 
-                let lowered_mod = Arc::new(lowered.module);
                 if options.cancellation.is_cancelled() {
                     return stop_cancelled(report, Phase::Verify, start);
                 }
@@ -4074,38 +4105,44 @@ impl CompilationSession {
                                 if options.cancellation.is_cancelled() {
                                     return stop_cancelled(report, Phase::Verify, start);
                                 }
-                                if let Err(ef) = check_fidelity_with_modules(
-                                    &fresh.module,
-                                    &fresh.source_map,
+                                let fresh_mod_arc = Arc::new(fresh.module);
+                                let fresh_smap_arc = Arc::new(fresh.source_map);
+                                let fresh_fidelity = match verify_fidelity_shared(
+                                    Arc::clone(&fresh_mod_arc),
+                                    Arc::clone(&fresh_smap_arc),
                                     &ast_pairs,
                                 ) {
-                                    report.candidate_rejections += 1;
-                                    report.full_fallback_rebuilds += 1;
-                                    report.fallback_reason =
-                                        Some("incremental_diverged_fidelity".to_string());
-                                    self.purge_incremental_state(
-                                        None,
-                                        inc_scope_key,
-                                        options.semantic_cache.as_deref(),
-                                    );
-                                    report.phase = Phase::Verify;
-                                    report.status = ResultCategory::SafeReject;
-                                    report.diagnostics.push(Diagnostic::error(
-                                        Phase::Verify,
-                                        "E-SOURCE-FIDELITY",
-                                        None,
-                                        format!(
-                                            "fidelity check failed in {:?}: {}",
-                                            ef.function, ef.reason
-                                        ),
-                                    ));
-                                    report.seconds = start.elapsed().as_secs_f64();
-                                    return FrontendResult::Stopped(report);
-                                }
+                                    Ok(f) => f,
+                                    Err(ef) => {
+                                        report.candidate_rejections += 1;
+                                        report.full_fallback_rebuilds += 1;
+                                        report.fallback_reason =
+                                            Some("incremental_diverged_fidelity".to_string());
+                                        self.purge_incremental_state(
+                                            None,
+                                            inc_scope_key,
+                                            options.semantic_cache.as_deref(),
+                                        );
+                                        report.phase = Phase::Verify;
+                                        report.status = ResultCategory::SafeReject;
+                                        report.diagnostics.push(Diagnostic::error(
+                                            Phase::Verify,
+                                            "E-SOURCE-FIDELITY",
+                                            None,
+                                            format!(
+                                                "fidelity check failed in {:?}: {}",
+                                                ef.function, ef.reason
+                                            ),
+                                        ));
+                                        report.seconds = start.elapsed().as_secs_f64();
+                                        return FrontendResult::Stopped(report);
+                                    }
+                                };
                                 (
-                                    Arc::new(fresh.module),
+                                    fresh_mod_arc,
                                     Some((
-                                        fresh.source_map,
+                                        fresh_smap_arc,
+                                        fresh_fidelity,
                                         fresh.total_root_fns,
                                         fresh.incremental_stats,
                                         fresh.observed_baseline,
@@ -4146,6 +4183,7 @@ impl CompilationSession {
                                             report.candidate_rejections += 1;
                                             if let Some((
                                                 fresh_smap,
+                                                fresh_fidelity,
                                                 fresh_total,
                                                 fresh_stats,
                                                 fresh_obs,
@@ -4160,11 +4198,12 @@ impl CompilationSession {
                                                     inc_scope_key,
                                                     options.semantic_cache.as_deref(),
                                                 );
-                                                lowered.source_map = fresh_smap;
-                                                lowered.reused_fns = 0;
-                                                lowered.total_root_fns = fresh_total;
-                                                lowered.incremental_stats = fresh_stats;
-                                                lowered.observed_baseline = fresh_obs;
+                                                smap_arc = fresh_smap;
+                                                fidelity = fresh_fidelity;
+                                                lowered_reused_fns = 0;
+                                                lowered_total_root_fns = fresh_total;
+                                                lowered_incremental_stats = fresh_stats;
+                                                lowered_observed_baseline = fresh_obs;
                                             } else {
                                                 report.fallback_reason =
                                                     Some("cert_cache_rejected".to_string());
@@ -4212,8 +4251,8 @@ impl CompilationSession {
                                     }
                                     let smap_ref = fresh_meta
                                         .as_ref()
-                                        .map(|(sm, _, _, _)| sm)
-                                        .unwrap_or(&lowered.source_map);
+                                        .map(|(sm, _, _, _, _)| sm.as_ref())
+                                        .unwrap_or(smap_arc.as_ref());
                                     return stop_solve_errors_cold(
                                         report, &se, &fresh_mod, smap_ref, &ast_pairs, start,
                                     );
@@ -4238,33 +4277,31 @@ impl CompilationSession {
                     return stop_input_consistency(report, Phase::Verify, start, err);
                 }
 
-                let smap_arc = Arc::new(lowered.source_map);
-                let entries = match verify_fidelity_and_entries(
-                    &verified,
-                    &smap_arc,
-                    &ast_pairs,
-                    root_mod_path,
-                ) {
-                    Ok(table) => table,
-                    Err(ef) => {
-                        report.phase = Phase::Verify;
-                        report.status = ResultCategory::SafeReject;
-                        report.diagnostics.push(Diagnostic::error(
-                            Phase::Verify,
-                            "E-SOURCE-FIDELITY",
-                            None,
-                            format!("fidelity check failed in {:?}: {}", ef.function, ef.reason),
-                        ));
-                        report.seconds = start.elapsed().as_secs_f64();
-                        return FrontendResult::Stopped(report);
-                    }
-                };
+                let entries =
+                    match verify_entries_with_fidelity(&verified, &fidelity, root_mod_path) {
+                        Ok(table) => table,
+                        Err(ef) => {
+                            report.phase = Phase::Verify;
+                            report.status = ResultCategory::SafeReject;
+                            report.diagnostics.push(Diagnostic::error(
+                                Phase::Verify,
+                                "E-SOURCE-FIDELITY",
+                                None,
+                                format!(
+                                    "fidelity check failed in {:?}: {}",
+                                    ef.function, ef.reason
+                                ),
+                            ));
+                            report.seconds = start.elapsed().as_secs_f64();
+                            return FrontendResult::Stopped(report);
+                        }
+                    };
 
-                report.reused_typeck_fns = lowered.reused_fns;
-                report.total_typeck_fns = lowered.total_root_fns;
+                report.reused_typeck_fns = lowered_reused_fns;
+                report.total_typeck_fns = lowered_total_root_fns;
                 report.reused_cert_fns = cert_hits;
-                report.incremental_reuse = lowered.incremental_stats;
-                if lowered.reused_fns > 0 {
+                report.incremental_reuse = lowered_incremental_stats;
+                if lowered_reused_fns > 0 {
                     report.cache_hit = true;
                 }
 
@@ -4284,7 +4321,7 @@ impl CompilationSession {
                 // subsequent resident/session compilations.
                 let retained_smap = if self.capacity > 0 {
                     let smap_for_prog = retain_sources.then(|| Arc::clone(&smap_arc));
-                    let next_obs_arc = lowered.observed_baseline.map(Arc::new);
+                    let next_obs_arc = lowered_observed_baseline.map(Arc::new);
                     if let Some(ref next_obs) = next_obs_arc {
                         self.sync_observed_graph_now(
                             inc_scope_key,
@@ -5480,9 +5517,9 @@ fn publish_observed_module_node(
     mrec: &zil_typeck::ModuleObservedRecord,
 ) -> zil_db::PublishDiff {
     use zil_base::FingerprintBuilder;
-    use zil_db::{ComputedNode, Dimension};
+    use zil_db::Dimension;
 
-    let mut dims = BTreeMap::new();
+    let mut dims = [None; Dimension::COUNT];
     let mut nv_h = FingerprintBuilder::new();
     nv_h.update(b"ZIL-MOD-NV-V1\0");
     nv_h.update(&(mrec.pub_fn_names.len() as u64).to_le_bytes());
@@ -5490,19 +5527,18 @@ fn publish_observed_module_node(
         nv_h.update(&(name.len() as u64).to_le_bytes());
         nv_h.update(name.as_bytes());
     }
-    dims.insert(Dimension::NameVisibility, nv_h.digest());
-    dims.insert(Dimension::LayoutAbi, mrec.coherence_fp);
-    dims.insert(Dimension::BuildInputs, mrec.non_fn_items_fp);
-    dims.insert(Dimension::SourcePositions, mrec.text_fp);
+    dims[Dimension::NameVisibility.index()] = Some(nv_h.digest());
+    dims[Dimension::LayoutAbi.index()] = Some(mrec.coherence_fp);
+    dims[Dimension::BuildInputs.index()] = Some(mrec.non_fn_items_fp);
+    dims[Dimension::SourcePositions.index()] = Some(mrec.text_fp);
     let key = mod_node_key(scope_key, mpath);
-    graph.publish(
+    graph.publish_dims_with_completeness(
         key,
         mrec.text_fp,
-        ComputedNode {
-            value: Some(mrec.non_fn_items_fp),
-            dimensions: dims,
-            edges: Vec::new(),
-        },
+        Some(mrec.non_fn_items_fp),
+        dims,
+        Vec::new(),
+        true,
     )
 }
 
@@ -5514,9 +5550,9 @@ fn publish_observed_fn_node(
     frec: &zil_typeck::FnObservedRecord,
 ) {
     use zil_base::FingerprintBuilder;
-    use zil_db::{ComputedNode, Dimension, EdgeRecorder};
+    use zil_db::{Dimension, EdgeRecorder};
 
-    let mut dims = BTreeMap::new();
+    let mut dims = [None; Dimension::COUNT];
     let nv_fp = {
         let mut h = FingerprintBuilder::new();
         h.update(b"ZIL-FN-NV-V1\0");
@@ -5524,13 +5560,17 @@ fn publish_observed_fn_node(
         h.update(fname.as_bytes());
         h.digest()
     };
-    dims.insert(Dimension::NameVisibility, nv_fp);
-    dims.insert(Dimension::Signature, frec.sig_fp);
-    dims.insert(Dimension::Effects, frec.effect_fp);
-    dims.insert(Dimension::Implementation, frec.runtime_ast_fp);
-    dims.insert(Dimension::SourcePositions, hash_observed_spans(&frec.spans));
+    dims[Dimension::NameVisibility.index()] = Some(nv_fp);
+    dims[Dimension::Signature.index()] = Some(frec.sig_fp);
+    dims[Dimension::Effects.index()] = Some(frec.effect_fp);
+    dims[Dimension::Implementation.index()] = Some(frec.runtime_ast_fp);
+    dims[Dimension::SourcePositions.index()] = Some(hash_observed_spans(&frec.spans));
 
-    let mut recorder = EdgeRecorder::new();
+    let est_edges = 2
+        + frec.deps.imported_mods_touched.len()
+        + frec.resolved_fn_deps.len() * 2
+        + frec.deps.qualified_reads.len();
+    let mut recorder = EdgeRecorder::with_capacity(est_edges);
     // Record enclosing module coherence + non-fn dependency.
     if let Some(mrec) = curr.modules.get(&frec.module_path) {
         let mk = mod_node_key(scope_key, &frec.module_path);
@@ -5551,9 +5591,11 @@ fn publish_observed_fn_node(
         let fk = fn_node_key(scope_key, &dep.producer_module, &dep.producer_name);
         if let Some(callee) = curr.fns.get(dep.producer_name.as_str()) {
             recorder.record(fk.clone(), Dimension::Signature, callee.sig_fp);
-            recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
             if dep.observes_implementation || callee.is_generic_or_ct_or_inline {
+                recorder.record(fk.clone(), Dimension::Effects, callee.effect_fp);
                 recorder.record(fk, Dimension::Implementation, callee.runtime_ast_fp);
+            } else {
+                recorder.record(fk, Dimension::Effects, callee.effect_fp);
             }
         } else {
             recorder.record_negative(fk, Dimension::NameVisibility);
@@ -5582,14 +5624,12 @@ fn publish_observed_fn_node(
     }
 
     let key = fn_node_key(scope_key, &frec.module_path, fname);
-    graph.publish_with_completeness(
+    graph.publish_dims_with_completeness(
         key,
         frec.runtime_ast_fp,
-        ComputedNode {
-            value: Some(frec.effect_fp),
-            dimensions: dims,
-            edges: recorder.finish(),
-        },
+        Some(frec.effect_fp),
+        dims,
+        recorder.finish(),
         frec.edges_complete,
     );
 }
@@ -5667,16 +5707,14 @@ fn sync_observed_graph(
                                 producer: &zil_db::NodeKey,
                                 dim: Dimension,
                                 dirty: &mut BTreeSet<Arc<str>>| {
-        if let Some(consumers) = graph.consumers_of_ref(producer, dim) {
-            for consumer in consumers {
-                if consumer.context == scope_key
-                    && consumer.kind == QueryKind::FnBody
-                    && let Some((fname, _)) = curr.fns.get_key_value(consumer.def.name.as_str())
-                {
-                    dirty.insert(Arc::clone(fname));
-                }
+        graph.for_each_consumer(producer, dim, |consumer| {
+            if consumer.context == scope_key
+                && consumer.kind == QueryKind::FnBody
+                && let Some((fname, _)) = curr.fns.get_key_value(consumer.def.name.as_str())
+            {
+                dirty.insert(Arc::clone(fname));
             }
-        }
+        });
     };
     let collect_diff_consumers = |diff: &zil_db::PublishDiff, dirty: &mut BTreeSet<Arc<str>>| {
         for consumer in &diff.affected_consumers {

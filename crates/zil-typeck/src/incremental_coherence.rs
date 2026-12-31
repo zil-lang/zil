@@ -162,6 +162,7 @@ impl CoherenceIndex {
         source_texts: &[&str],
         suspend_summaries: &[ModuleSuspendSummary],
         priv_callees: &[Option<ModulePrivateCallees>],
+        cached_impl_fps: &[Option<std::sync::Arc<[Fingerprint]>>],
     ) -> Self {
         let has_any_impl = modules.iter().any(|m| {
             m.ast
@@ -280,15 +281,22 @@ impl CoherenceIndex {
                 .get(mi)
                 .and_then(Option::as_ref)
                 .unwrap_or(&empty_priv);
+            let pre_fps = cached_impl_fps.get(mi).and_then(Option::as_deref);
+            let mut impl_ordinal = 0usize;
             for item in &m.ast.items {
                 let ast::ItemKind::Impl(imp) = &item.kind else {
                     continue;
                 };
-                let mut hi = FingerprintBuilder::new();
-                hi.update(b"zil-coherence-impl-v3\0");
-                hash_str(&mut hi, &m.path);
-                hash_impl_entry(&mut hi, imp, &item.attributes, src, susp, pcal);
-                let imp_fp = hi.digest();
+                let imp_fp = if let Some(fp) = pre_fps.and_then(|s| s.get(impl_ordinal).copied()) {
+                    fp
+                } else {
+                    let mut hi = FingerprintBuilder::new();
+                    hi.update(b"zil-coherence-impl-v3\0");
+                    hash_str(&mut hi, &m.path);
+                    hash_impl_entry(&mut hi, imp, &item.attributes, src, susp, pcal);
+                    hi.digest()
+                };
+                impl_ordinal += 1;
 
                 let mut impl_type_params: Vec<&str> = Vec::new();
                 for gp in &imp.generics {

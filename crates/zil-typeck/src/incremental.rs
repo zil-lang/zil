@@ -96,9 +96,10 @@ struct CachedModuleExportFp {
     export_fp: Fingerprint,
     decl_fp: Fingerprint,
     has_comptime: bool,
+    impl_fps: Option<std::sync::Arc<[Fingerprint]>>,
 }
 
-/// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime)`
+/// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime, impl_fps)`
 /// keyed by exact immutable `Arc<ast::Module>` identity (`Weak` upgrade + `Arc::ptr_eq`),
 /// logical path, `text_fp`, and exact [`ModuleSuspendSummary`] equality.
 #[derive(Default)]
@@ -156,7 +157,7 @@ pub fn compute_module_dep_records_with_coherence_and_suspend(
 }
 
 /// Computes [`ModuleDepRecord`]s, per-module coherence fingerprints, and
-/// [`ProgramSuspendSummaries`], reusing cached per-module export/decl digests
+/// [`ProgramSuspendSummaries`], reusing cached per-module export/decl/impl digests
 /// when `ast_arcs[i]` is the exact same immutable `Arc<ast::Module>` allocation
 /// with identical `text_fp` and identical [`ModuleSuspendSummary`].
 #[allow(clippy::too_many_arguments)]
@@ -176,6 +177,7 @@ pub fn compute_module_dep_records_cached(
     let n = modules.len();
     let suspend_summaries = compute_program_suspend_summaries(modules);
     let mut priv_callees: Vec<Option<ModulePrivateCallees>> = Vec::with_capacity(n);
+    let mut cached_impl_fps: Vec<Option<std::sync::Arc<[Fingerprint]>>> = Vec::with_capacity(n);
     let mut export_fps = Vec::with_capacity(n);
     let mut decl_export_fps = Vec::with_capacity(n);
     let mut has_comptimes = Vec::with_capacity(n);
@@ -194,32 +196,59 @@ pub fn compute_module_dep_records_cached(
                             .is_some_and(|a| std::sync::Arc::ptr_eq(&a, arc))
                         && e.susp == suspend_summaries[i]
                 })
-                .map(|e| (e.export_fp, e.decl_fp, e.has_comptime))
+                .map(|e| {
+                    (
+                        e.export_fp,
+                        e.decl_fp,
+                        e.has_comptime,
+                        e.impl_fps.as_ref().map(std::sync::Arc::clone),
+                    )
+                })
         } else {
             None
         };
 
-        if let Some((exp_fp, decl_fp, has_ct)) = cached_hit {
+        if let Some((exp_fp, decl_fp, has_ct, imp_fps)) = cached_hit {
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            let mod_has_impl = m
-                .ast
-                .items
-                .iter()
-                .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)));
-            if mod_has_impl {
-                priv_callees.push(Some(ModulePrivateCallees::build(m.ast, src)));
-            } else {
-                priv_callees.push(None);
-            }
+            priv_callees.push(None);
+            cached_impl_fps.push(imp_fps);
         } else {
             let pcal = ModulePrivateCallees::build(m.ast, src);
             let (exp_fp, decl_fp) =
                 module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
             let has_ct = module_has_comptime(m.ast);
+            let mod_impl_fps: Option<std::sync::Arc<[Fingerprint]>> = if ast_arc.is_some()
+                && cache.is_some()
+                && m.ast
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.kind, ast::ItemKind::Impl(_)))
+            {
+                let mut fps = Vec::new();
+                for item in &m.ast.items {
+                    if let ast::ItemKind::Impl(imp) = &item.kind {
+                        let mut hi = FingerprintBuilder::new();
+                        hi.update(b"zil-coherence-impl-v3\0");
+                        hash_str(&mut hi, &m.path);
+                        hash_impl_entry(
+                            &mut hi,
+                            imp,
+                            &item.attributes,
+                            src,
+                            &suspend_summaries[i],
+                            &pcal,
+                        );
+                        fps.push(hi.digest());
+                    }
+                }
+                Some(std::sync::Arc::from(fps))
+            } else {
+                None
+            };
             if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref_mut()) {
-                if c.entries.len() >= 1024 {
+                if c.entries.len() >= 128 {
                     c.entries.retain(|_, v| v.ast.strong_count() > 0);
                     if c.entries.len() >= 1024 {
                         c.entries.clear();
@@ -235,17 +264,29 @@ pub fn compute_module_dep_records_cached(
                         export_fp: exp_fp,
                         decl_fp,
                         has_comptime: has_ct,
+                        impl_fps: mod_impl_fps.as_ref().map(std::sync::Arc::clone),
                     },
                 );
             }
             export_fps.push(exp_fp);
             decl_export_fps.push(decl_fp);
             has_comptimes.push(has_ct);
-            priv_callees.push(Some(pcal));
+            priv_callees.push(if mod_impl_fps.is_some() {
+                None
+            } else {
+                Some(pcal)
+            });
+            cached_impl_fps.push(mod_impl_fps);
         }
     }
 
-    let coherence = CoherenceIndex::build(modules, source_texts, &suspend_summaries, &priv_callees);
+    let coherence = CoherenceIndex::build(
+        modules,
+        source_texts,
+        &suspend_summaries,
+        &priv_callees,
+        &cached_impl_fps,
+    );
 
     // 1. Iterative Tarjan's SCC algorithm: stack-safe on 10k+ deep chains, O(V + E).
     //    Tarjan emits SCCs in reverse topological order (sink SCCs first).
@@ -2398,6 +2439,15 @@ pub(crate) struct PrevModuleIndex<'b> {
     prev_fn_by_name: HashMap<&'b str, Option<FnId>>,
     prev_smap_by_fn: HashMap<FnId, &'b FunctionSourceMap>,
     prev_cert_by_fn: HashMap<FnId, &'b FunctionCertificate>,
+    /// When available, the exact set of non-generic root function names from the previous
+    /// observed baseline. Used to distinguish calls to monomorphized/synthesized non-root
+    /// helpers (`UnsupportedIrFeature`) from vanished root functions (`Mismatch`).
+    prev_root_names: Option<
+        &'b std::collections::BTreeMap<
+            std::sync::Arc<str>,
+            std::sync::Arc<crate::observed::FnObservedRecord>,
+        >,
+    >,
 }
 
 impl<'b> PrevModuleIndex<'b> {
@@ -2405,6 +2455,20 @@ impl<'b> PrevModuleIndex<'b> {
         prev_module: &'b Module,
         prev_source_map: &'b SourceMap,
         prev_cert: Option<&'b Certificate>,
+    ) -> Self {
+        Self::with_prev_roots(prev_module, prev_source_map, prev_cert, None)
+    }
+
+    pub(crate) fn with_prev_roots(
+        prev_module: &'b Module,
+        prev_source_map: &'b SourceMap,
+        prev_cert: Option<&'b Certificate>,
+        prev_root_names: Option<
+            &'b std::collections::BTreeMap<
+                std::sync::Arc<str>,
+                std::sync::Arc<crate::observed::FnObservedRecord>,
+            >,
+        >,
     ) -> Self {
         let mut prev_fn_by_name: HashMap<&'b str, Option<FnId>> =
             HashMap::with_capacity(prev_module.functions.len());
@@ -2430,6 +2494,7 @@ impl<'b> PrevModuleIndex<'b> {
             prev_fn_by_name,
             prev_smap_by_fn,
             prev_cert_by_fn,
+            prev_root_names,
         }
     }
 
@@ -2539,13 +2604,30 @@ pub(crate) fn close_reused_fn_suspends(
     }
 }
 
+/// Outcome of attempting transactional IR reuse for a root function.
+#[derive(Debug)]
+pub(crate) enum ReuseRootOutcome {
+    /// Body, source map, and optional certificate were remapped and committed.
+    Committed(Option<FunctionCertificate>),
+    /// IR remapping rolled back cleanly solely because of a benign unsupported
+    /// IR construct (closure/dyn/pooled operand, monomorphized non-root callee,
+    /// or generic/specialized ADT not pre-registered) rather than any semantic,
+    /// structural, or span mismatch.
+    UnsupportedIrFeature,
+    /// Structural, signature, ADT/foreign definition, or span bijection mismatch;
+    /// callers MUST fail closed.
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemapBail {
+    UnsupportedIrFeature,
+    Mismatch,
+}
+
 /// Attempts to reuse `prev_module`'s lowered `Body`, `FunctionSourceMap`, and
 /// optional candidate `FunctionCertificate` for root function `curr_fn_id`
 /// (canonical name `fn_name`) in `mono`.
-///
-/// Returns `Some(remapped_cert)` when the body & source map were reused cleanly,
-/// or `None` after rolling back cleanly so the caller runs normal `infer_fn` +
-/// `Mono::lower_fn`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_reuse_root_fn(
     prev_idx: &PrevModuleIndex<'_>,
@@ -2556,14 +2638,16 @@ pub(crate) fn try_reuse_root_fn(
     curr_foreign_by_sym: &HashMap<String, Option<ForeignId>>,
     span_remap: Option<&crate::observed::FnSpanRemap>,
     mono: &mut Mono<'_, '_, '_>,
-) -> Option<Option<FunctionCertificate>> {
-    let &Some(prev_fn_id) = prev_idx.prev_fn_by_name.get(fn_name)? else {
-        return None;
+) -> ReuseRootOutcome {
+    let Some(&Some(prev_fn_id)) = prev_idx.prev_fn_by_name.get(fn_name) else {
+        return ReuseRootOutcome::Mismatch;
     };
-    let prev_smap = prev_idx.prev_smap_by_fn.get(&prev_fn_id)?;
+    let Some(prev_smap) = prev_idx.prev_smap_by_fn.get(&prev_fn_id) else {
+        return ReuseRootOutcome::Mismatch;
+    };
     let prev_fn = &prev_idx.prev_module.functions[prev_fn_id.index()];
     if prev_fn.body.closure.is_some() || !prev_fn.body.captures.is_empty() {
-        return None;
+        return ReuseRootOutcome::UnsupportedIrFeature;
     }
 
     let checkpoint_statics = mono.module.statics.len();
@@ -2571,6 +2655,7 @@ pub(crate) fn try_reuse_root_fn(
 
     let mut remapper = FnRemapper {
         prev: prev_idx.prev_module,
+        prev_root_names: prev_idx.prev_root_names,
         curr_root_by_name,
         curr_adt_by_name,
         curr_foreign_by_sym,
@@ -2582,21 +2667,39 @@ pub(crate) fn try_reuse_root_fn(
         mono,
     };
 
-    let Some(remapped_sig) = remapper.remap_fn_sig(&prev_fn.sig) else {
-        remapper.rollback(checkpoint_statics, checkpoint_smaps);
-        return None;
+    let remapped_sig = match remapper.remap_fn_sig(&prev_fn.sig) {
+        Ok(sig) => sig,
+        Err(bail) => {
+            remapper.rollback(checkpoint_statics, checkpoint_smaps);
+            return match bail {
+                RemapBail::UnsupportedIrFeature => ReuseRootOutcome::UnsupportedIrFeature,
+                RemapBail::Mismatch => ReuseRootOutcome::Mismatch,
+            };
+        }
     };
     if remapped_sig != remapper.mono.module.functions[curr_fn_id.index()].sig {
         remapper.rollback(checkpoint_statics, checkpoint_smaps);
-        return None;
+        return ReuseRootOutcome::Mismatch;
     }
-    let Some(remapped_body) = remapper.remap_body(&prev_fn.body) else {
-        remapper.rollback(checkpoint_statics, checkpoint_smaps);
-        return None;
+    let remapped_body = match remapper.remap_body(&prev_fn.body) {
+        Ok(body) => body,
+        Err(bail) => {
+            remapper.rollback(checkpoint_statics, checkpoint_smaps);
+            return match bail {
+                RemapBail::UnsupportedIrFeature => ReuseRootOutcome::UnsupportedIrFeature,
+                RemapBail::Mismatch => ReuseRootOutcome::Mismatch,
+            };
+        }
     };
-    let Some(remapped_smap) = remapper.remap_source_map(prev_smap, curr_fn_id) else {
-        remapper.rollback(checkpoint_statics, checkpoint_smaps);
-        return None;
+    let remapped_smap = match remapper.remap_source_map(prev_smap, curr_fn_id) {
+        Ok(smap) => smap,
+        Err(bail) => {
+            remapper.rollback(checkpoint_statics, checkpoint_smaps);
+            return match bail {
+                RemapBail::UnsupportedIrFeature => ReuseRootOutcome::UnsupportedIrFeature,
+                RemapBail::Mismatch => ReuseRootOutcome::Mismatch,
+            };
+        }
     };
     let remapped_cert = prev_idx
         .prev_cert_by_fn
@@ -2610,11 +2713,17 @@ pub(crate) fn try_reuse_root_fn(
     }
     remapper.mono.module.functions[curr_fn_id.index()].body = remapped_body;
     remapper.mono.source_map.functions.push(remapped_smap);
-    Some(remapped_cert)
+    ReuseRootOutcome::Committed(remapped_cert)
 }
 
 struct FnRemapper<'m, 'c, 'a, 'e, 'b> {
     prev: &'b Module,
+    prev_root_names: Option<
+        &'b std::collections::BTreeMap<
+            std::sync::Arc<str>,
+            std::sync::Arc<crate::observed::FnObservedRecord>,
+        >,
+    >,
     curr_root_by_name: &'b HashMap<String, Option<FnId>>,
     curr_adt_by_name: &'b HashMap<String, Option<AdtId>>,
     curr_foreign_by_sym: &'b HashMap<String, Option<ForeignId>>,
@@ -2628,10 +2737,10 @@ struct FnRemapper<'m, 'c, 'a, 'e, 'b> {
 
 impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
     #[inline]
-    fn remap_span(&self, sp: Span) -> Option<Span> {
+    fn remap_span(&self, sp: Span) -> Result<Span, RemapBail> {
         match self.span_remap {
-            None => Some(sp),
-            Some(sr) => sr.remap_span(sp),
+            None => Ok(sp),
+            Some(sr) => sr.remap_span(sp).ok_or(RemapBail::Mismatch),
         }
     }
 
@@ -2641,17 +2750,36 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         self.mono.source_map.functions.truncate(checkpoint_smaps);
     }
 
-    fn remap_adt_id(&mut self, prev_id: AdtId) -> Option<AdtId> {
+    fn remap_adt_id(&mut self, prev_id: AdtId) -> Result<AdtId, RemapBail> {
         if let Some(&mapped) = self.adt_verified.get(&prev_id) {
-            return Some(mapped);
+            return Ok(mapped);
         }
-        let prev_def: &AdtDef = self.prev.tys.get_adt(prev_id)?;
-        let &Some(curr_id) = self.curr_adt_by_name.get(&prev_def.name)? else {
-            return None;
+        let prev_def: &AdtDef = self.prev.tys.get_adt(prev_id).ok_or(RemapBail::Mismatch)?;
+        let curr_id = match self.curr_adt_by_name.get(&prev_def.name) {
+            Some(&Some(id)) => id,
+            Some(&None) => return Err(RemapBail::Mismatch),
+            None => {
+                // `pre_register_non_generic_items` only pre-registers plain non-generic ADTs;
+                // generic or const/scope-specialized ADTs are a benign unsupported IR feature.
+                if prev_def.type_params > 0
+                    || prev_def.region_params > 0
+                    || prev_def.name.contains('$')
+                    || prev_def.name.contains('@')
+                {
+                    return Err(RemapBail::UnsupportedIrFeature);
+                }
+                return Err(RemapBail::Mismatch);
+            }
         };
         // Tentatively insert before checking fields to handle recursive ADT references cleanly.
         self.adt_verified.insert(prev_id, curr_id);
-        let curr_def = self.mono.module.tys.get_adt(curr_id)?.clone();
+        let curr_def = self
+            .mono
+            .module
+            .tys
+            .get_adt(curr_id)
+            .ok_or(RemapBail::Mismatch)?
+            .clone();
         if prev_def.kind != curr_def.kind
             || prev_def.type_params != curr_def.type_params
             || prev_def.region_params != curr_def.region_params
@@ -2663,36 +2791,43 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             || prev_def.variants.len() != curr_def.variants.len()
         {
             self.adt_verified.remove(&prev_id);
-            return None;
+            return Err(RemapBail::Mismatch);
         }
         for (pv, cv) in prev_def.variants.iter().zip(curr_def.variants.iter()) {
             if pv.name != cv.name || pv.fields.len() != cv.fields.len() {
                 self.adt_verified.remove(&prev_id);
-                return None;
+                return Err(RemapBail::Mismatch);
             }
             for (pf, cf) in pv.fields.iter().zip(cv.fields.iter()) {
                 if pf.name != cf.name {
                     self.adt_verified.remove(&prev_id);
-                    return None;
+                    return Err(RemapBail::Mismatch);
                 }
-                let Some(remapped_ty) = self.remap_ty(pf.ty) else {
-                    self.adt_verified.remove(&prev_id);
-                    return None;
+                let remapped_ty = match self.remap_ty(pf.ty) {
+                    Ok(t) => t,
+                    Err(bail) => {
+                        self.adt_verified.remove(&prev_id);
+                        return Err(bail);
+                    }
                 };
                 if remapped_ty != cf.ty {
                     self.adt_verified.remove(&prev_id);
-                    return None;
+                    return Err(RemapBail::Mismatch);
                 }
             }
         }
-        Some(curr_id)
+        Ok(curr_id)
     }
 
-    fn remap_args(&mut self, prev_args: ArgsId) -> Option<ArgsId> {
+    fn remap_args(&mut self, prev_args: ArgsId) -> Result<ArgsId, RemapBail> {
         if let Some(&mapped) = self.args_map.get(&prev_args) {
-            return Some(mapped);
+            return Ok(mapped);
         }
-        let pa = self.prev.tys.get_args(prev_args)?;
+        let pa = self
+            .prev
+            .tys
+            .get_args(prev_args)
+            .ok_or(RemapBail::Mismatch)?;
         let mut tys = Vec::with_capacity(pa.tys.len());
         for &t in &pa.tys {
             tys.push(self.remap_ty(t)?);
@@ -2704,14 +2839,14 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             .tys
             .intern_args(GenericArgs { tys, regions });
         self.args_map.insert(prev_args, curr_args);
-        Some(curr_args)
+        Ok(curr_args)
     }
 
-    fn remap_ty(&mut self, prev_ty: TyId) -> Option<TyId> {
+    fn remap_ty(&mut self, prev_ty: TyId) -> Result<TyId, RemapBail> {
         if let Some(&mapped) = self.ty_map.get(&prev_ty) {
-            return Some(mapped);
+            return Ok(mapped);
         }
-        let kind = match self.prev.tys.get(prev_ty)? {
+        let kind = match self.prev.tys.get(prev_ty).ok_or(RemapBail::Mismatch)? {
             TyKind::Unit => TyKind::Unit,
             TyKind::Bool => TyKind::Bool,
             TyKind::Never => TyKind::Never,
@@ -2774,7 +2909,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 }
             }
             // Bail out cleanly for closures/dyn so fresh Mono creates ClosureDef/DynImpl tables identically.
-            TyKind::Closure { .. } | TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => return None,
+            TyKind::Closure { .. } | TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => {
+                return Err(RemapBail::UnsupportedIrFeature);
+            }
             TyKind::Param(p) => TyKind::Param(*p),
             TyKind::Opaque(o) => {
                 let remapped = match o {
@@ -2839,10 +2976,10 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         let curr_ty = self.mono.module.tys.intern(kind);
         self.deferred_ensure_tys.push(curr_ty);
         self.ty_map.insert(prev_ty, curr_ty);
-        Some(curr_ty)
+        Ok(curr_ty)
     }
 
-    fn remap_fn_sig(&mut self, sig: &FnSig) -> Option<FnSig> {
+    fn remap_fn_sig(&mut self, sig: &FnSig) -> Result<FnSig, RemapBail> {
         let mut params = Vec::with_capacity(sig.params.len());
         for &p in &sig.params {
             params.push(self.remap_ty(p)?);
@@ -2853,9 +2990,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             FnRole::Drop(adt) => FnRole::Drop(self.remap_adt_id(adt)?),
             FnRole::Abandon(adt) => FnRole::Abandon(self.remap_adt_id(adt)?),
             FnRole::LinearMethod(adt) => FnRole::LinearMethod(self.remap_adt_id(adt)?),
-            FnRole::DynSlotImpl { .. } => return None,
+            FnRole::DynSlotImpl { .. } => return Err(RemapBail::UnsupportedIrFeature),
         };
-        Some(FnSig {
+        Ok(FnSig {
             params,
             result,
             type_params: sig.type_params,
@@ -2866,52 +3003,87 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         })
     }
 
-    fn remap_fn_id(&mut self, prev_id: FnId) -> Option<FnId> {
-        let prev_fn = self.prev.functions.get(prev_id.index())?;
-        let &Some(curr_id) = self.curr_root_by_name.get(&prev_fn.name)? else {
-            return None;
+    fn remap_fn_id(&mut self, prev_id: FnId) -> Result<FnId, RemapBail> {
+        let prev_fn = self
+            .prev
+            .functions
+            .get(prev_id.index())
+            .ok_or(RemapBail::Mismatch)?;
+        let curr_id = match self.curr_root_by_name.get(&prev_fn.name) {
+            Some(&Some(id)) => id,
+            Some(&None) => return Err(RemapBail::Mismatch),
+            None => {
+                // If `prev_fn.name` was NOT a root function in `prev_obs.fns`, it is a
+                // monomorphized generic instance, closure body, or synthesized helper.
+                if self
+                    .prev_root_names
+                    .is_some_and(|roots| !roots.contains_key(prev_fn.name.as_str()))
+                {
+                    return Err(RemapBail::UnsupportedIrFeature);
+                }
+                return Err(RemapBail::Mismatch);
+            }
         };
         let remapped_sig = self.remap_fn_sig(&prev_fn.sig)?;
         if remapped_sig != self.mono.module.functions[curr_id.index()].sig {
-            return None;
+            return Err(RemapBail::Mismatch);
         }
-        Some(curr_id)
+        Ok(curr_id)
     }
 
-    fn remap_foreign_id(&mut self, prev_id: ForeignId) -> Option<ForeignId> {
-        let prev_f = self.prev.foreigns.get(prev_id.index())?;
-        let &Some(curr_id) = self.curr_foreign_by_sym.get(&prev_f.symbol)? else {
-            return None;
+    fn remap_foreign_id(&mut self, prev_id: ForeignId) -> Result<ForeignId, RemapBail> {
+        let prev_f = self
+            .prev
+            .foreigns
+            .get(prev_id.index())
+            .ok_or(RemapBail::Mismatch)?;
+        let &Some(curr_id) = self
+            .curr_foreign_by_sym
+            .get(&prev_f.symbol)
+            .ok_or(RemapBail::Mismatch)?
+        else {
+            return Err(RemapBail::Mismatch);
         };
-        let curr_f = self.mono.module.foreigns.get(curr_id.index())?.clone();
+        let curr_f = self
+            .mono
+            .module
+            .foreigns
+            .get(curr_id.index())
+            .ok_or(RemapBail::Mismatch)?
+            .clone();
         if prev_f.abi != curr_f.abi
             || prev_f.params.len() != curr_f.params.len()
             || prev_f.noescape_params != curr_f.noescape_params
             || prev_f.callback_role != curr_f.callback_role
             || prev_f.thread_async_driver_transfer != curr_f.thread_async_driver_transfer
         {
-            return None;
+            return Err(RemapBail::Mismatch);
         }
         for (&pp, &cp) in prev_f.params.iter().zip(curr_f.params.iter()) {
             if self.remap_ty(pp)? != cp {
-                return None;
+                return Err(RemapBail::Mismatch);
             }
         }
         if self.remap_ty(prev_f.result)? != curr_f.result {
-            return None;
+            return Err(RemapBail::Mismatch);
         }
-        Some(curr_id)
+        Ok(curr_id)
     }
 
-    fn remap_static_id(&mut self, prev_id: StaticId) -> Option<StaticId> {
-        let bytes = self.prev.statics.get(prev_id.index())?.clone();
+    fn remap_static_id(&mut self, prev_id: StaticId) -> Result<StaticId, RemapBail> {
+        let bytes = self
+            .prev
+            .statics
+            .get(prev_id.index())
+            .ok_or(RemapBail::Mismatch)?
+            .clone();
         let curr_id = StaticId(self.mono.module.statics.len() as u32);
         self.mono.module.statics.push(bytes);
-        Some(curr_id)
+        Ok(curr_id)
     }
 
-    fn remap_field_ref(&mut self, f: FieldRef) -> Option<FieldRef> {
-        Some(FieldRef {
+    fn remap_field_ref(&mut self, f: FieldRef) -> Result<FieldRef, RemapBail> {
+        Ok(FieldRef {
             adt: self.remap_adt_id(f.adt)?,
             variant: f.variant,
             field: f.field,
@@ -2919,7 +3091,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         })
     }
 
-    fn remap_place(&mut self, p: &Place) -> Option<Place> {
+    fn remap_place(&mut self, p: &Place) -> Result<Place, RemapBail> {
         let mut projections = Vec::with_capacity(p.projections.len());
         for proj in &p.projections {
             let rp = match *proj {
@@ -2933,16 +3105,16 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             };
             projections.push(rp);
         }
-        Some(Place {
+        Ok(Place {
             root: p.root,
             projections,
         })
     }
 
-    fn remap_operand(&mut self, op: &Operand) -> Option<Operand> {
+    fn remap_operand(&mut self, op: &Operand) -> Result<Operand, RemapBail> {
         match op {
-            Operand::Copy(p) => Some(Operand::Copy(self.remap_place(p)?)),
-            Operand::Move(p) => Some(Operand::Move(self.remap_place(p)?)),
+            Operand::Copy(p) => Ok(Operand::Copy(self.remap_place(p)?)),
+            Operand::Move(p) => Ok(Operand::Move(self.remap_place(p)?)),
             Operand::Const(c) => {
                 // Ensure the constant's primitive type is interned in the new module's
                 // TyTable so `zil-check`'s `opspec::operand_ty` lookup always succeeds.
@@ -2953,14 +3125,14 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     zil_ir::body::ConstValue::Float { ty, .. } => TyKind::Float(ty),
                 };
                 self.mono.module.tys.intern(ty_kind);
-                Some(Operand::Const(*c))
+                Ok(Operand::Const(*c))
             }
-            Operand::Pooled(_) => None,
+            Operand::Pooled(_) => Err(RemapBail::UnsupportedIrFeature),
         }
     }
 
-    fn remap_rvalue(&mut self, rv: &Rvalue) -> Option<Rvalue> {
-        Some(match rv {
+    fn remap_rvalue(&mut self, rv: &Rvalue) -> Result<Rvalue, RemapBail> {
+        Ok(match rv {
             Rvalue::Use(op) => Rvalue::Use(self.remap_operand(op)?),
             Rvalue::Ref {
                 region,
@@ -3021,7 +3193,9 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     AggregateKind::Array { element } => AggregateKind::Array {
                         element: self.remap_ty(*element)?,
                     },
-                    AggregateKind::Closure { .. } => return None,
+                    AggregateKind::Closure { .. } => {
+                        return Err(RemapBail::UnsupportedIrFeature);
+                    }
                 };
                 let mut rops = Vec::with_capacity(operands.len());
                 for o in operands {
@@ -3067,7 +3241,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         })
     }
 
-    fn remap_body(&mut self, body: &Body) -> Option<Body> {
+    fn remap_body(&mut self, body: &Body) -> Result<Body, RemapBail> {
         let mut locals = Vec::with_capacity(body.locals.len());
         for l in &body.locals {
             locals.push(LocalDecl {
@@ -3220,7 +3394,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 terminator_span: self.remap_span(blk.terminator_span)?,
             });
         }
-        Some(Body {
+        Ok(Body {
             param_count: body.param_count,
             locals,
             captures: Vec::new(),
@@ -3236,7 +3410,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         &mut self,
         prev_smap: &FunctionSourceMap,
         curr_fn_id: FnId,
-    ) -> Option<FunctionSourceMap> {
+    ) -> Result<FunctionSourceMap, RemapBail> {
         let Some(sr) = self.span_remap else {
             let mut relations = Vec::with_capacity(prev_smap.relations.len());
             for rel in &prev_smap.relations {
@@ -3266,7 +3440,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                 };
                 relations.push(r);
             }
-            return Some(FunctionSourceMap {
+            return Ok(FunctionSourceMap {
                 function: curr_fn_id,
                 module_path: prev_smap.module_path.clone(),
                 declaration: prev_smap.declaration,
@@ -3278,16 +3452,18 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
         };
 
         if prev_smap.declaration != sr.prev_decl_node() {
-            return None;
+            return Err(RemapBail::Mismatch);
         }
         let declaration = sr.curr_decl_node();
-        let declaration_span = sr.remap_span(prev_smap.declaration_span)?;
+        let declaration_span = sr
+            .remap_span(prev_smap.declaration_span)
+            .ok_or(RemapBail::Mismatch)?;
         let curr_decl_start = declaration.0;
         let mut spans = Vec::with_capacity(prev_smap.spans.len());
         let mut span_by_loc: HashMap<OpLocation, Span> =
             HashMap::with_capacity(prev_smap.spans.len());
         for &(at, sp) in &prev_smap.spans {
-            let nsp = sr.remap_span(sp)?;
+            let nsp = sr.remap_span(sp).ok_or(RemapBail::Mismatch)?;
             spans.push((at, nsp));
             span_by_loc.insert(at, nsp);
         }
@@ -3299,7 +3475,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     local: *local,
                 },
                 SourceRelation::FieldSelect { field, at, .. } => {
-                    let nsp = span_by_loc.get(at)?;
+                    let nsp = span_by_loc.get(at).ok_or(RemapBail::Mismatch)?;
                     SourceRelation::FieldSelect {
                         node: NodeId(u32::try_from(nsp.start).unwrap_or(u32::MAX)),
                         field: self.remap_field_ref(*field)?,
@@ -3307,12 +3483,12 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
                     }
                 }
                 SourceRelation::Evaluation { node, ordinal, at } => SourceRelation::Evaluation {
-                    node: sr.remap_node_start(*node)?,
+                    node: sr.remap_node_start(*node).ok_or(RemapBail::Mismatch)?,
                     ordinal: *ordinal,
                     at: *at,
                 },
                 SourceRelation::ResourceOp { at, .. } => {
-                    let nsp = span_by_loc.get(at)?;
+                    let nsp = span_by_loc.get(at).ok_or(RemapBail::Mismatch)?;
                     SourceRelation::ResourceOp {
                         node: NodeId(u32::try_from(nsp.start).unwrap_or(u32::MAX)),
                         at: *at,
@@ -3321,7 +3497,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             };
             relations.push(r);
         }
-        Some(FunctionSourceMap {
+        Ok(FunctionSourceMap {
             function: curr_fn_id,
             module_path: prev_smap.module_path.clone(),
             declaration,
@@ -3342,14 +3518,14 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             let mut init = Vec::with_capacity(inv.init.len());
             for pi in &inv.init {
                 init.push(PlaceInit {
-                    place: self.remap_place(&pi.place)?,
+                    place: self.remap_place(&pi.place).ok()?,
                     state: pi.state,
                 });
             }
             let mut variants = Vec::with_capacity(inv.variants.len());
             for vc in &inv.variants {
                 variants.push(VariantClaim {
-                    place: self.remap_place(&vc.place)?,
+                    place: self.remap_place(&vc.place).ok()?,
                     variant: vc.variant,
                 });
             }
@@ -3357,27 +3533,27 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             for tc in &inv.tags {
                 tags.push(TagClaim {
                     local: tc.local,
-                    place: self.remap_place(&tc.place)?,
+                    place: self.remap_place(&tc.place).ok()?,
                 });
             }
             let mut flags = Vec::with_capacity(inv.flags.len());
             for fc in &inv.flags {
                 flags.push(FlagClaim {
                     flag: fc.flag,
-                    place: self.remap_place(&fc.place)?,
+                    place: self.remap_place(&fc.place).ok()?,
                 });
             }
             let mut scope_owners = Vec::with_capacity(inv.scope_owners.len());
             for sc in &inv.scope_owners {
                 scope_owners.push(zil_ir::body::ScopeOwnerClaim {
-                    place: self.remap_place(&sc.place)?,
+                    place: self.remap_place(&sc.place).ok()?,
                     identity: sc.identity,
                 });
             }
             let mut field_ptr_scopes = Vec::with_capacity(inv.field_ptr_scopes.len());
             for fp in &inv.field_ptr_scopes {
                 field_ptr_scopes.push(zil_ir::body::ScopeOwnerClaim {
-                    place: self.remap_place(&fp.place)?,
+                    place: self.remap_place(&fp.place).ok()?,
                     identity: fp.identity,
                 });
             }
@@ -4914,7 +5090,7 @@ pub fn touch(v: Item) -> i64 {
             &mut mono,
         );
         assert!(
-            res_flag.is_none(),
+            matches!(res_flag, ReuseRootOutcome::Mismatch),
             "AdtDef is_linear mismatch must reject root reuse"
         );
         assert_eq!(mono.module.statics.len(), statics_before);
@@ -4937,11 +5113,11 @@ pub fn touch(v: Item) -> i64 {
             &mut mono,
         );
         assert!(
-            res_dup_adt.is_none(),
+            matches!(res_dup_adt, ReuseRootOutcome::Mismatch),
             "duplicate/ambiguous ADT mapping must reject root reuse"
         );
 
-        // 3. Forged out-of-bounds TyId inside prev_module must return None instead of panicking.
+        // 3. Forged out-of-bounds TyId inside prev_module must return Mismatch instead of panicking.
         let mut oob_mod = lowered.module.clone();
         oob_mod.functions[0].sig.result = TyId(999_999);
         let prev_idx_oob = PrevModuleIndex::new(&oob_mod, &lowered.source_map, None);
@@ -4956,7 +5132,7 @@ pub fn touch(v: Item) -> i64 {
             &mut mono,
         );
         assert!(
-            res_oob.is_none(),
+            matches!(res_oob, ReuseRootOutcome::Mismatch),
             "out-of-bounds TyId in forged baseline must fail closed without panicking"
         );
     }

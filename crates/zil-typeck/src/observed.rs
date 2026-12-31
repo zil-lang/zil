@@ -124,22 +124,45 @@ impl FnSpanRemap {
 }
 
 /// Observed read set of a single function extracted from its stripped runtime AST.
+/// Stored as sorted, deduplicated boxed slices so empty sets incur zero heap
+/// allocations and resident baselines avoid per-function BTree node overhead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FnObservedDeps {
     /// Qualified `(target_module_path, bare_symbol)` accesses (`alias.sym`),
     /// covering both positive lookups and negative lookups (absent symbols).
-    pub qualified_reads: BTreeSet<(String, String)>,
+    pub qualified_reads: Box<[(String, String)]>,
     /// Canonical paths of imported modules referenced by this function.
-    pub imported_mods_touched: BTreeSet<String>,
+    pub imported_mods_touched: Box<[String]>,
     /// Unqualified identifiers referenced by this function (captures same-module
     /// function calls AND detects shadowing when a new local item matches).
-    pub unqualified_idents: BTreeSet<String>,
+    pub unqualified_idents: Box<[String]>,
     /// Member / method names referenced via `x.m`, `.m`, or `x?.m` (tracks concrete
     /// inherent `impl` method dependencies for early cutoff).
-    pub method_calls: BTreeSet<String>,
+    pub method_calls: Box<[String]>,
     /// Fail-closed flag when the function uses compile-time forms, closures,
     /// `dyn` trait objects, or unresolved constructs.
     pub uses_unmodeled_feature: bool,
+}
+
+#[derive(Default)]
+struct FnObservedDepsBuilder {
+    qualified_reads: BTreeSet<(String, String)>,
+    imported_mods_touched: BTreeSet<String>,
+    unqualified_idents: BTreeSet<String>,
+    method_calls: BTreeSet<String>,
+    uses_unmodeled_feature: bool,
+}
+
+impl FnObservedDepsBuilder {
+    fn finish(self) -> FnObservedDeps {
+        FnObservedDeps {
+            qualified_reads: self.qualified_reads.into_iter().collect(),
+            imported_mods_touched: self.imported_mods_touched.into_iter().collect(),
+            unqualified_idents: self.unqualified_idents.into_iter().collect(),
+            method_calls: self.method_calls.into_iter().collect(),
+            uses_unmodeled_feature: self.uses_unmodeled_feature,
+        }
+    }
 }
 
 /// Pure Body-IR interprocedural effect summary capturing parameter-to-return
@@ -409,7 +432,7 @@ pub(crate) fn extract_fn_observed_deps(
     f: &ast::Function,
     import_targets: &BTreeMap<String, String>,
 ) -> FnObservedDeps {
-    let mut out = FnObservedDeps::default();
+    let mut out = FnObservedDepsBuilder::default();
     for g in &f.generics {
         match &g.kind {
             ast::GenericParamKind::Type(bs) => {
@@ -443,13 +466,13 @@ pub(crate) fn extract_fn_observed_deps(
         ast::FunctionBody::Expression(e) => visit_expr_deps(e, import_targets, &mut out),
         ast::FunctionBody::Declaration => {}
     }
-    out
+    out.finish()
 }
 
 fn visit_contract_deps(
     c: &ast::Contract,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     for item in &c.items {
         match item {
@@ -473,7 +496,7 @@ fn visit_contract_deps(
 fn record_path_dep(
     path: &[String],
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     if path.is_empty() {
         return;
@@ -495,7 +518,7 @@ fn record_path_dep(
 fn visit_generic_arg_deps(
     a: &ast::GenericArg,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match a {
         ast::GenericArg::Scope(_) => {}
@@ -519,7 +542,7 @@ fn visit_generic_arg_deps(
 fn visit_ty_deps(
     t: &ast::TypeRef,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match &t.kind {
         ast::TypeKind::Named { path, args } => {
@@ -619,7 +642,7 @@ fn visit_ty_deps(
 fn visit_block_deps(
     b: &ast::Block,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     for s in &b.statements {
         visit_stmt_deps(s, import_targets, out);
@@ -632,7 +655,7 @@ fn visit_block_deps(
 fn visit_stmt_deps(
     s: &ast::Stmt,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match &s.kind {
         ast::StmtKind::Empty => {}
@@ -672,7 +695,7 @@ fn visit_stmt_deps(
 fn visit_cond_deps(
     c: &ast::Condition,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match c {
         ast::Condition::Expression(e) => visit_expr_deps(e, import_targets, out),
@@ -686,7 +709,7 @@ fn visit_cond_deps(
 fn visit_pat_deps(
     p: &ast::Pattern,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match &p.kind {
         ast::PatternKind::Name(_) | ast::PatternKind::Wildcard | ast::PatternKind::Literal(_) => {}
@@ -721,7 +744,7 @@ fn visit_pat_deps(
 fn visit_expr_deps(
     e: &ast::Expr,
     import_targets: &BTreeMap<String, String>,
-    out: &mut FnObservedDeps,
+    out: &mut FnObservedDepsBuilder,
 ) {
     match &e.kind {
         ast::ExprKind::Literal(_) | ast::ExprKind::Continue(_) => {}
@@ -1053,6 +1076,7 @@ fn build_module_observed_record(
                         for m_item in &mut sig_imp.members {
                             hash_attrs_canonical(&mut non_fn_h, &m_item.attributes);
                             if let ast::ItemKind::Function(ref mut f) = m_item.kind
+                                && f.generics.is_empty()
                                 && !fn_is_generic_or_ct_or_inline(f, &m_item.attributes)
                                 && f.name != "drop"
                                 && f.name != "abandon"
@@ -1509,6 +1533,7 @@ fn compute_active_scc_graph(
 /// Plans per-function reuse status, dirty generic templates, and topological SCC levels.
 pub(crate) fn plan_observed_reuse(
     items: &Items<'_>,
+    types: &Types,
     is_ct_flags: &[bool],
     curr: &CurrentObservedProgram<'_>,
     prev: &ObservedBaseline,
@@ -1586,24 +1611,238 @@ pub(crate) fn plan_observed_reuse(
         }
     }
 
-    // Precompute bare names of any `impl` method whose owning module's transitive
-    // text changed, plus whether any `Drop`/`Abandon` impl body changed. This prevents
-    // untouched-closure callers that do not import an orphan/sibling `impl` module from
-    // bypassing method-level body-effect tracking via `ReuseImmediate(None)`.
+    // Identify inherent `impl` / struct-inline methods targeting an ADT defined in the
+    // exact same module as the method. Such local inherent methods can only be called
+    // from modules that transitively import that module (whose `closure_unchanged` is
+    // already `false`), whereas trait `impl` methods, `Drop`/`Abandon` impls, and
+    // inherent impls on foreign/non-ADT types may be observed by non-importing sibling
+    // modules and must remain in `external_visible_impl_fn`.
+    let mut is_local_inherent_impl = vec![false; n];
+    for inh in &items.inherent_impls {
+        if let TyData::Adt { adt: adt_ref, .. } = types.data(inh.target)
+            && let Some(adt) = items.adts.get(adt_ref.0 as usize)
+        {
+            for m in &inh.methods {
+                let idx = m.fn_ref.0 as usize;
+                if idx < n && adt.module == m.module && items.fns[idx].role == FnRoleSpec::Normal {
+                    is_local_inherent_impl[idx] = true;
+                }
+            }
+        }
+    }
+    for adt in &items.adts {
+        for m in &adt.methods {
+            let idx = m.fn_ref.0 as usize;
+            if idx < n
+                && items.fns[idx].module == adt.module
+                && items.fns[idx].role == FnRoleSpec::Normal
+            {
+                is_local_inherent_impl[idx] = true;
+            }
+        }
+    }
+
+    // Compute which functions in changed module closures may have changed directly or
+    // transitively (fail-closed on any non-fn change, comptime, shadowing, unmodeled
+    // feature, changed AST, or changed callee). This avoids marking unmodified `impl`
+    // methods in an edited module (e.g. `app.zil`) as dirty when only an unrelated
+    // top-level function in that file was edited.
+    let mut fn_may_have_changed = vec![false; n];
+    let mut any_changed_closure = false;
+    for (i, fdecl) in items.fns.iter().enumerate() {
+        let Some(minfo) = mod_info.get(fdecl.module.0 as usize) else {
+            fn_may_have_changed[i] = true;
+            any_changed_closure = true;
+            continue;
+        };
+        if minfo.closure_unchanged {
+            continue;
+        }
+        any_changed_closure = true;
+        let meta = &curr.fn_meta[i];
+        let Some(prev_mod) = minfo.prev_mod else {
+            fn_may_have_changed[i] = true;
+            continue;
+        };
+        if is_ct_flags[i]
+            || !minfo.non_fn_prereqs_ok
+            || meta.deps.uses_unmodeled_feature
+            || (!minfo.sym_diff.is_empty()
+                && meta
+                    .deps
+                    .unqualified_idents
+                    .iter()
+                    .any(|id| minfo.sym_diff.contains(id.as_str())))
+        {
+            fn_may_have_changed[i] = true;
+            continue;
+        }
+        let own_ast_changed = if meta.is_top_level {
+            prev_mod.top_fns.get(meta.bare_name).is_none_or(|ptf| {
+                ptf.runtime_ast_fp != meta.runtime_ast_fp
+                    || ptf.public != meta.public
+                    || ptf.is_generic_or_ct_or_inline != meta.is_generic_or_ct_or_inline
+                    || ptf.deps.uses_unmodeled_feature
+            })
+        } else if fdecl.generics.is_empty() {
+            prev_fn_recs.get(i).copied().flatten().is_none_or(|pf| {
+                pf.runtime_ast_fp != meta.runtime_ast_fp
+                    || pf.public != meta.public
+                    || pf.is_generic_or_ct_or_inline != meta.is_generic_or_ct_or_inline
+                    || pf.deps.uses_unmodeled_feature
+            })
+        } else {
+            // Generic `impl` methods, trait `impl` methods, and `Aggregate.methods`
+            // are hashed verbatim (with full bodies) into `non_fn_items_fp`, which
+            // already matched via `minfo.non_fn_prereqs_ok`.
+            false
+        };
+        if own_ast_changed {
+            fn_may_have_changed[i] = true;
+            continue;
+        }
+        let mut dep_changed = false;
+        for tgt_mod in &meta.deps.imported_mods_touched {
+            let (Some(cm), Some(pm)) = (curr.modules.get(tgt_mod), prev.modules.get(tgt_mod))
+            else {
+                dep_changed = true;
+                break;
+            };
+            let tgt_closure_unchanged = cm.file_id == pm.file_id
+                && cm.coherence_fp == pm.coherence_fp
+                && curr.module_transitive_text_fps.get(tgt_mod)
+                    == prev.module_transitive_text_fps.get(tgt_mod);
+            if cm.has_duplicate_fn_names
+                || pm.has_duplicate_fn_names
+                || (!tgt_closure_unchanged && (cm.has_comptime || pm.has_comptime))
+                || cm.non_fn_items_fp != pm.non_fn_items_fp
+                || curr.module_transitive_non_fn_fps.get(tgt_mod)
+                    != prev.module_transitive_non_fn_fps.get(tgt_mod)
+            {
+                dep_changed = true;
+                break;
+            }
+        }
+        if dep_changed {
+            fn_may_have_changed[i] = true;
+            continue;
+        }
+        for (tgt_mod, sym) in &meta.deps.qualified_reads {
+            let (Some(cm), Some(pm)) = (curr.modules.get(tgt_mod), prev.modules.get(tgt_mod))
+            else {
+                dep_changed = true;
+                break;
+            };
+            let prev_pub = pm.pub_fn_names.contains(sym);
+            let curr_pub = cm.pub_fn_names.contains(sym);
+            if prev_pub != curr_pub {
+                dep_changed = true;
+                break;
+            }
+            if !curr_pub {
+                continue;
+            }
+            let (Some(cfn), Some(pfn)) = (cm.top_fns.get(sym), pm.top_fns.get(sym)) else {
+                dep_changed = true;
+                break;
+            };
+            if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                || cfn.is_generic_or_ct_or_inline != pfn.is_generic_or_ct_or_inline
+                || ((cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline)
+                    && !all_top_fn_index.contains_key(&(tgt_mod.as_str(), sym.as_str())))
+            {
+                dep_changed = true;
+                break;
+            }
+        }
+        if dep_changed {
+            fn_may_have_changed[i] = true;
+            continue;
+        }
+        for ident in &meta.deps.unqualified_idents {
+            let curr_local = minfo.curr_mod.local_fn_names.contains(ident);
+            let prev_local = prev_mod.local_fn_names.contains(ident);
+            if curr_local != prev_local {
+                dep_changed = true;
+                break;
+            }
+            if !curr_local {
+                continue;
+            }
+            let (Some(cfn), Some(pfn)) = (
+                minfo.curr_mod.top_fns.get(ident),
+                prev_mod.top_fns.get(ident),
+            ) else {
+                dep_changed = true;
+                break;
+            };
+            if cfn.runtime_ast_fp != pfn.runtime_ast_fp
+                || cfn.is_generic_or_ct_or_inline != pfn.is_generic_or_ct_or_inline
+                || ((cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline)
+                    && !all_top_fn_index.contains_key(&(meta.module_path, ident.as_str())))
+            {
+                dep_changed = true;
+                break;
+            }
+        }
+        if dep_changed {
+            fn_may_have_changed[i] = true;
+        }
+    }
+
+    // Propagate `fn_may_have_changed` backwards through callees (including generic and
+    // `impl` method calls) so any `impl` method transitively calling a changed function
+    // in its module or imports is faithfully marked changed.
+    if any_changed_closure && fn_may_have_changed.iter().any(|&c| c) {
+        loop {
+            let mut changed = false;
+            for (i, meta) in curr.fn_meta.iter().enumerate() {
+                if fn_may_have_changed[i] {
+                    continue;
+                }
+                let hits_changed_callee = meta.deps.qualified_reads.iter().any(|(tgt_mod, sym)| {
+                    all_top_fn_index
+                        .get(&(tgt_mod.as_str(), sym.as_str()))
+                        .is_some_and(|&c| fn_may_have_changed[c])
+                }) || meta.deps.unqualified_idents.iter().any(|ident| {
+                    all_top_fn_index
+                        .get(&(meta.module_path, ident.as_str()))
+                        .is_some_and(|&c| fn_may_have_changed[c])
+                }) || meta.deps.method_calls.iter().any(|mname| {
+                    curr_impl_methods_by_name
+                        .get(mname.as_str())
+                        .is_some_and(|cands| cands.iter().any(|&c| fn_may_have_changed[c]))
+                });
+                if hits_changed_callee {
+                    fn_may_have_changed[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Precompute bare names of any externally-visible `impl` method that actually
+    // changed (directly or transitively), plus whether any `Drop`/`Abandon` impl body
+    // changed. This prevents untouched-closure callers that do not import an orphan/
+    // sibling `impl` module from bypassing method-level body-effect tracking via
+    // `ReuseImmediate(None)` without poisoning untouched modules on unrelated edits.
     let mut dirty_impl_method_names: HashSet<&str> = HashSet::new();
     let mut any_drop_or_abandon_dirty = false;
-    for (&mname, midxs) in &curr_impl_methods_by_name {
-        for &midx in midxs {
-            let mmeta = &curr.fn_meta[midx];
-            if curr.module_transitive_text_fps.get(mmeta.module_path)
-                != prev.module_transitive_text_fps.get(mmeta.module_path)
-            {
-                dirty_impl_method_names.insert(mname);
-                if matches!(
-                    items.fns[midx].role,
-                    FnRoleSpec::Drop(_) | FnRoleSpec::Abandon(_)
-                ) {
-                    any_drop_or_abandon_dirty = true;
+    for (midx, fdecl) in items.fns.iter().enumerate() {
+        if fn_may_have_changed[midx]
+            && matches!(fdecl.role, FnRoleSpec::Drop(_) | FnRoleSpec::Abandon(_))
+        {
+            any_drop_or_abandon_dirty = true;
+        }
+    }
+    if !any_drop_or_abandon_dirty {
+        for (&mname, midxs) in &curr_impl_methods_by_name {
+            for &midx in midxs {
+                if fn_may_have_changed[midx] && !is_local_inherent_impl[midx] {
+                    dirty_impl_method_names.insert(mname);
                 }
             }
         }
@@ -1798,13 +2037,12 @@ pub(crate) fn plan_observed_reuse(
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
                 // Generic, `#[inline]`, or CT callees expand into the caller and may
                 // transitively call private/imported helpers in `tgt_mod`'s closure.
-                let gen_touches_impl = all_top_fn_index
+                let gen_changed = all_top_fn_index
                     .get(&(tgt_mod.as_str(), sym.as_str()))
-                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
+                    .is_none_or(|&g| fn_touches_dirty_impl[g] || fn_may_have_changed[g]);
                 if cfn.runtime_ast_fp != pfn.runtime_ast_fp
-                    || gen_touches_impl
-                    || curr.module_transitive_text_fps.get(tgt_mod)
-                        != prev.module_transitive_text_fps.get(tgt_mod)
+                    || cfn.spans.as_ref() != pfn.spans.as_ref()
+                    || gen_changed
                 {
                     must_be_dirty = true;
                     break;
@@ -1842,13 +2080,12 @@ pub(crate) fn plan_observed_reuse(
                 break;
             };
             if cfn.is_generic_or_ct_or_inline || pfn.is_generic_or_ct_or_inline {
-                let gen_touches_impl = all_top_fn_index
+                let gen_changed = all_top_fn_index
                     .get(&(meta.module_path, ident.as_str()))
-                    .is_some_and(|&g| fn_touches_dirty_impl[g]);
+                    .is_none_or(|&g| fn_touches_dirty_impl[g] || fn_may_have_changed[g]);
                 if cfn.runtime_ast_fp != pfn.runtime_ast_fp
-                    || gen_touches_impl
-                    || curr.module_transitive_text_fps.get(meta.module_path)
-                        != prev.module_transitive_text_fps.get(meta.module_path)
+                    || cfn.spans.as_ref() != pfn.spans.as_ref()
+                    || gen_changed
                 {
                     must_be_dirty = true;
                     break;
@@ -1889,9 +2126,18 @@ pub(crate) fn plan_observed_reuse(
                     || is_ct_flags[midx]
                     || mmeta.is_generic_or_ct_or_inline
                 {
+                    let span_shifted = prev_fn_recs
+                        .get(midx)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|pf| pf.spans.as_ref() != mmeta.spans.as_ref());
+                    let inline_or_type_gen_text_changed = mmeta.is_generic_or_ct_or_inline
+                        && curr.module_transitive_text_fps.get(mmeta.module_path)
+                            != prev.module_transitive_text_fps.get(mmeta.module_path);
                     if fn_touches_dirty_impl[midx]
-                        || curr.module_transitive_text_fps.get(mmeta.module_path)
-                            != prev.module_transitive_text_fps.get(mmeta.module_path)
+                        || fn_may_have_changed[midx]
+                        || span_shifted
+                        || inline_or_type_gen_text_changed
                     {
                         must_be_dirty = true;
                         break;

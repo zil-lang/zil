@@ -4645,7 +4645,14 @@ impl ProgramDomainBorrowAnalysis {
                 );
             }
             for &callee in &callees_scratch {
-                if callee >= num_fns || needed_fn[callee] || !thir_has_body[callee] {
+                if callee >= num_fns
+                    || needed_fn[callee]
+                    || !thir_has_body[callee]
+                    || seeded_fn_summaries
+                        .get(callee)
+                        .and_then(Option::as_ref)
+                        .is_some()
+                {
                     continue;
                 }
                 if !profile_computed[callee] {
@@ -4880,7 +4887,7 @@ impl ProgramDomainBorrowAnalysis {
 
         let mut fn_summaries = vec![BodyDomainSummary::default(); num_fns];
         for (fi, seed) in seeded_fn_summaries.iter().enumerate().take(num_fns) {
-            if !thir_has_body[fi]
+            if !needed_fn[fi]
                 && let Some(s) = seed
             {
                 fn_summaries[fi] = (**s).clone();
