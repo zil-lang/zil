@@ -19,3 +19,22 @@
 **下次就看这一条操作。** 真实窗口打开两份外部记录，中文筛选后定位首差，联动列表、详情与时间轴，再用键盘返回。替换其中一份记录让首差移动，确认结果随数据改变。已验范围单独签收，GPU、引擎、同源 TS 和移动端分别记录。
 
 **上游交接**　[模块身份问题与可执行缩例](zil.md) 已在两版编译器独立复现。由 ZIL 维护窗口跟进。ZUI 侧可继续推进其他工作。
+
+## Blood 的目录组织与 ZUI 的包边界
+
+**评审提案，尚未决定迁移。** 基线 [86be27eb](https://github.com/zil-lang/zil/commit/86be27eb5a90e6c022b3870655563d0697c64df8)。建议当前协同开发期采用同仓独立包。此前规划要求应用能独立消费 ZUI，独立发布和独立 Git 仓库可以分别决定。此提案不改变送审版本或本轮验收结论。
+
+[Blood 工作区](https://github.com/anomalyco/blood/blob/a6ed474eb5e6d3d59badd15c9c70f49265c159a8/workspace.blood)并列组织 std、compiler、pkg 和 apps。[UI 清单](https://github.com/anomalyco/blood/blob/a6ed474eb5e6d3d59badd15c9c70f49265c159a8/pkg/ui/package.blood#L1-L23)声明包依赖与平台链接，[外部项目可单独引入 UI](https://github.com/anomalyco/blood/blob/a6ed474eb5e6d3d59badd15c9c70f49265c159a8/pkg/ui/README.md#L49-L64)。[GPU](https://github.com/anomalyco/blood/blob/a6ed474eb5e6d3d59badd15c9c70f49265c159a8/pkg/gpu/package.blood) 与[示例](https://github.com/anomalyco/blood/blob/a6ed474eb5e6d3d59badd15c9c70f49265c159a8/pkg/ui/examples/package.blood)也有各自清单。
+
+建议在 ZIL 根部并列保留 `crates/`、`lib/std/`、`pkg/` 与 `apps/`。第一方 ZUI 包集中在 `pkg/ui/`，该目录只分组，各包平级，分别维护 `Zil.toml`。两个检查器放在 `apps/` 下，以普通清单引用包。先保持现有包名与公开导入稳定。旧 [std.ui_* 模块](https://github.com/zil-lang/zil/blob/1800dde4d6ab934c22fe5d6f4217616e9dcf865d/crates/zil-driver/src/lib.rs#L4694-L4699)保留给现有调用者。新 UI 不嵌入驱动，平台和 GPU 依赖只由需要的目标选择。两个窗口仍可从各自独立工作树集成，语言修复和 UI 采用可在需要时原子提交。
+
+**为何暂缓嵌套包。** [ZIL 项目](https://github.com/zil-lang/zil/blob/1800dde4d6ab934c22fe5d6f4217616e9dcf865d/docs/projects.md#L10-L21)使用本地依赖，[锁文件实现](https://github.com/zil-lang/zil/blob/1800dde4d6ab934c22fe5d6f4217616e9dcf865d/crates/zil-driver/src/project_manifest.rs#L241-L316)递归纳入依赖目录中的 .zil 文件。Linux x86_64、ZIL `1800dde4` 上，两组最小应用初次 lock 和 check 均通过。只修改未引用的 `pkg/ui/win32/lib.zil` 后得到以下结果。
+
+| 应用声明的唯一依赖 | 再次检查 | 重新生成的锁 |
+|---|---|---|
+| `pkg/ui` 本身为包，内部还有 win32 包 | E-PROJECT-LOCK-MISMATCH | 发生变化 |
+| `pkg/ui/core` 为包，与 win32 平级 | 通过 | 逐字节相同 |
+
+这是锁覆盖范围的差异，不能据此推断未引用的 Win32 代码参与链接。也须单独跟进[模块身份问题](zil.md)。
+
+若采纳，先保留独立工程历史与冻结提交，确认公开范围后再安排一次性归位，避免双主线。交付时提供可单独取得的包与必要依赖，保持相对路径。用已安装的 ZIL 从仓库外构建应用，验证无需编译器源码。按路径分开日常 CI，编译器和标准库变更覆盖对应的 ZUI 消费场景。当前不要求修改包管理器或搬动代码。
