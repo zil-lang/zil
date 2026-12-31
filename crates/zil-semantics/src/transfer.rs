@@ -738,10 +738,13 @@ impl<'a> Kernel<'a> {
         } = kind
             && let Some(env) = self.tys.closure(*def)
             && (crate::ty_has_pool_key(self.tys, env.result)
-                || env
-                    .captures
-                    .iter()
-                    .any(|&ty| crate::ty_has_pool_key(self.tys, ty)))
+                || env.captures.iter().any(|&ty| {
+                    let inner = match self.tys.get(ty) {
+                        Some(TyKind::Ref { pointee, .. }) => *pointee,
+                        _ => ty,
+                    };
+                    crate::ty_has_pool_key(self.tys, inner)
+                }))
             && let Some(summary) = self.closure_summary(*def)
         {
             let source = |ci: u32| {

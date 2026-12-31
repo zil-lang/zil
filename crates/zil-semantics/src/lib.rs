@@ -1418,11 +1418,11 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     .iter()
                     .enumerate()
                     .fold(0u64, |mask, (i, &ty)| {
-                        if matches!(
-                            module.tys.get(ty),
-                            Some(TyKind::Opaque(OpaqueTy::PoolKey { .. }))
-                        ) || ty_has_pool_key(&module.tys, ty)
-                        {
+                        let inner = match module.tys.get(ty) {
+                            Some(TyKind::Ref { pointee, .. }) => *pointee,
+                            _ => ty,
+                        };
+                        if ty_has_pool_key(&module.tys, inner) {
                             mask | (1 << i)
                         } else {
                             mask
@@ -1432,23 +1432,95 @@ pub fn compute_return_summaries(module: &zil_ir::body::Module) -> Vec<zil_ir::bo
                     let pairs = &mut summaries[fi].pool_capture_pairs;
                     pairs.clear();
                     for b in &body.blocks {
-                        if let Terminator::Call {
-                            callee:
-                                Callee::Intrinsic(IntrinsicOp::PoolGet { .. } | IntrinsicOp::PoolRemove),
-                            args,
-                            ..
-                        } = &b.terminator
-                            && let [pool, key] = args.as_slice()
-                        {
-                            let p = op_place_cap_deps(pool, &cap_deps);
-                            let k = op_place_cap_deps(key, &cap_deps);
-                            if p.is_power_of_two()
-                                && k.is_power_of_two()
-                                && p != k
-                                && k & key_mask != 0
-                            {
-                                pairs.push((p.trailing_zeros(), k.trailing_zeros()));
+                        match &b.terminator {
+                            Terminator::Call {
+                                callee:
+                                    Callee::Intrinsic(
+                                        IntrinsicOp::PoolGet { .. } | IntrinsicOp::PoolRemove,
+                                    ),
+                                args,
+                                ..
+                            } => {
+                                if let [pool, key] = args.as_slice() {
+                                    let p = op_place_cap_deps(pool, &cap_deps);
+                                    let k = op_place_cap_deps(key, &cap_deps);
+                                    if p.is_power_of_two()
+                                        && k.is_power_of_two()
+                                        && p != k
+                                        && k & key_mask != 0
+                                    {
+                                        pairs.push((p.trailing_zeros(), k.trailing_zeros()));
+                                    }
+                                }
                             }
+                            Terminator::Call {
+                                callee: Callee::Direct(callee_id),
+                                args,
+                                ..
+                            } => {
+                                if let Some(callee_fn) = module.functions.get(callee_id.index())
+                                    && callee_fn.sig.region_params > 0
+                                {
+                                    for r in 0..callee_fn.sig.region_params {
+                                        let mut pool_caps = Vec::new();
+                                        let mut key_caps = Vec::new();
+                                        for (idx, &pty) in callee_fn.sig.params.iter().enumerate() {
+                                            let Some(arg) = args.get(idx) else {
+                                                continue;
+                                            };
+                                            if let Some(TyKind::Ref {
+                                                region: zil_ir::body::Region::Param(pr),
+                                                pointee,
+                                                ..
+                                            }) = module.tys.get(pty)
+                                                && *pr == r
+                                                && matches!(
+                                                    module.tys.get(*pointee),
+                                                    Some(TyKind::Opaque(OpaqueTy::Pool { .. }))
+                                                )
+                                            {
+                                                let p = op_place_cap_deps(arg, &cap_deps);
+                                                if p.is_power_of_two() {
+                                                    pool_caps.push(p);
+                                                }
+                                            }
+                                            if collect_pool_key_leaves(&module.tys, pty)
+                                                .into_iter()
+                                                .any(|(_, leaf_ty)| {
+                                                    matches!(
+                                                        module.tys.get(leaf_ty),
+                                                        Some(TyKind::Opaque(OpaqueTy::PoolKey {
+                                                            region: zil_ir::body::Region::Param(kr),
+                                                        })) if *kr == r
+                                                    )
+                                                })
+                                            {
+                                                let k = op_place_cap_deps(arg, &cap_deps);
+                                                if k.is_power_of_two() && k & key_mask != 0 {
+                                                    key_caps.push(k);
+                                                }
+                                            }
+                                        }
+                                        for &p in &pool_caps {
+                                            for &k in &key_caps {
+                                                if p != k {
+                                                    pairs.push((
+                                                        p.trailing_zeros(),
+                                                        k.trailing_zeros(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Terminator::Call { .. }
+                            | Terminator::Goto { .. }
+                            | Terminator::Switch { .. }
+                            | Terminator::Return { .. }
+                            | Terminator::Assert { .. }
+                            | Terminator::Unreachable
+                            | Terminator::Trap(_) => {}
                         }
                     }
                     pairs.sort_unstable();
