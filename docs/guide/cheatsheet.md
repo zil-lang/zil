@@ -1,7 +1,8 @@
 # ZIL 0.10 一页语法速查
 
 > 按上手顺序分为 **12 张代码卡片**：前 4 张写通程序，中 4 张掌握 ZIL 最具辨识度的**借用、一等域、池键与错误处理**，后 4 张覆盖**泛型闭包、无色异步、清理与信任边界**。
-> 第 `01` 与第 `12` 张为完整可运行程序（CI 在 `O0`/`O2` 自动实跑）；其余卡片为可直接模仿的独立片段。深入教程见 [`language-tour.md`](language-tour.md)，权威规范见 [`_zil_design.md`](../../_zil_design.md)。
+> 第 `01` 与第 `12` 张为完整可运行程序（CI 在 `O0`/`O2` 自动实跑）；其余卡片为可直接模仿的独立片段。
+> 独立离线打印版（A4 横向单页，含一键复制/下载/打印）：[`cheatsheet.html`](cheatsheet.html) · 深入教程见 [`language-tour.md`](language-tour.md) · 权威规范见 [`_zil_design.md`](../../_zil_design.md)。
 
 ---
 
@@ -100,16 +101,18 @@ scope: {
 自定义域写 `struct @Graph { ... }`（紧凑句柄 `: u32`/`: u16`）；事务并入 `@g { ... }`，权限 `with @p~`。
 
 ## 07 池与代际键（`Pool` / `Key`）
-O(1) 独立删除 · 静态绑池 · 代际防悬垂
+O(1) 独立删除 · 编译期绑池 · 运行期代际
 
 ```zil-snippet
 var pool = Pool.<i32>.new();
-let k = pool.put(42);          // k: Key<@pool>
+let k = pool.put(42);          // k: Key<@pool>（编译期绑池）
 let val = pool.remove(k) ?? 0; // 42
-let old = pool.remove(k);      // None（防复槽/旧键）
+let old = pool.remove(k);      // Option.None（同池代际失效）
+let miss = pool.get(k);        // Option.None（防复槽/无 UAF）
 ```
 
-跨池传键、或替换池后复用旧键，在代码生成前即被独立核验器 `zil-check` 静态拒绝；自有池字段用 `@self.pool`。
+- **编译期静态拒绝**（求解器 + 独立 `zil-check`）：跨池使用键、替换池后复用旧池键、或键逃逸出池作用域等非法用法，在代码生成前直接静态拒绝；自有池字段写 `@self.pool`。
+- **运行期代际检查**（同池逻辑失效）：同一池内 `remove` 删除条目后，再次对该键调用 `get` / `remove` 会安全返回 `Option.None`（无 UAF）。
 
 ## 08 可选值（`T?`）与错误联合（`T!E`）
 缺省 ≠ 失败 · 错误显式 `.err` · `!` 传播
@@ -185,13 +188,13 @@ fn main() -> i32 {
     var n: i32 = 41; bump(n~);
     let row = Row { id: 42 }@; let alias = row;
     var pool = Pool.<i32>.new(); let k = pool.put(42);
-    let item = pool.remove(k) ?? 0; let old = pool.remove(k);
+    let item = pool.remove(k) ?? 0; let old = pool.remove(k); let miss = pool.get(k);
     let pair: (i32, i32) = (84, 2);
     let ans = div(...pair) match { .ok(v) => v, .err(_) => 0 };
     let h = half(84) match { .ok(v) => v, .err(_) => 0 };
     let t = go { 6 * 7 }; let r = t.wait();
     if x == 42 && z == 42 && read(n^) == 42 && alias.id == 42 && item == 42
-        && old.is_none() && ans == 42 && h == 42 && r == 42 { return 0; }
+        && old.is_none() && miss.is_none() && ans == 42 && h == 42 && r == 42 { return 0; }
     return 1;
 }
 ```
@@ -207,4 +210,4 @@ zil prove main.zil --mode smt                      # 对 #spec/#proof 运行可�
 
 ---
 
-> **四条核心边界**：① `struct` / `{...}` 不隐式堆分配 ② `x^`/`x~`/`x@`/`Key<@p>` 权限与来源由独立 `zil-check` 静态核验，跨池与悬垂即拒 ③ `T?`（缺省）与 `T!E`（错误）严格区分，`!` 专司传播 ④ `go`/`serial` 无色协作不染色，禁挂起用 `with sync`，非安全边界必显式写 `trust`。
+> **四条核心边界**：① `struct` / `{...}` 不隐式堆分配 ② `x^`/`x~`/`x@`/`Key<@p>` 权限与来源由求解器与独立 `zil-check` 在编译期静态拒绝跨池/替换池/逃逸，同池删除后旧键经运行期代际检查安全返回 `Option.None` ③ `T?`（缺省）与 `T!E`（错误）严格区分，`!` 专司传播 ④ `go`/`serial` 无色协作不染色，禁挂起用 `with sync`，非安全边界必显式写 `trust`。

@@ -2,7 +2,7 @@
 
 本页带你用最短路径从源码构建 `zil` CLI，并检查、编译和运行第一个 ZIL 程序。
 
-- 一页纸核心速查（支持 A4 横版打印）：[`cheatsheet.md`](cheatsheet.md)
+- 一页纸核心速查：[`cheatsheet.md`](cheatsheet.md) · [A4 横版独立可打印 HTML](cheatsheet.html)
 - 完整可运行语法教程：[`language-tour.md`](language-tour.md)
 - 当前可用能力与边界：[`supported-language.md`](supported-language.md)
 - 完整工具链与 LLVM 23 安装：[`build.md`](build.md)

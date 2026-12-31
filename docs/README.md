@@ -12,7 +12,7 @@ ZIL 文档按四层清晰分离，避免语言规则、编译器内部实现与�
    - [`spec/semantic-kernel.md`](../spec/semantic-kernel.md) / [`spec/source-lowering.md`](../spec/source-lowering.md)：中段语义核与降低合同。
 3. **开发者指南**
    - [快速开始](guide/quickstart.md)：5 分钟构建与运行第一个 ZIL 程序。
-   - [一页语法速查（Cheatsheet）](guide/cheatsheet.md)：A4 横版可打印的一页纸核心语法、所有权/域/错误与 CLI 速查表。
+   - [一页语法速查（Cheatsheet）](guide/cheatsheet.md)（[A4 横版可打印 HTML](guide/cheatsheet.html)）：一页纸核心语法、所有权/域/池键、错误处理与 CLI 速查表。
    - [语言导览](guide/language-tour.md)：面向系统程序员的可运行 ZIL 实践教程（全部示例由 CI 实跑校验）。
    - [域与所有权示例指南](guide/scope-ownership-guide.md)：对应 `spec/scope.md` 的示例与 Rust 对照。
    - [无色异步示例指南](guide/async-guide.md)：对应 `spec/async.md` 的示例与 Rust/Go 对照。
