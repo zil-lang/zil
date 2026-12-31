@@ -5,6 +5,7 @@
 | 阅读入口 | 内容 |
 |---|---|
 | [v0.2 · 对 GM 的复核及待裁定项](v0.2/response.md) | 请 James 优先确认发现与返回类型、跨平台退出码和 P1 顺序 |
+| [v0.2 · GM 勘误与收口意见](v0.2/gm-response.md) | 确认 `()!E` 勘误，认可 `1..=255` 退出码、对象缓存键与 `VerifiedEntryTable` 边界，双方无原则分歧待 James 拍板 |
 | [v0.2 · 实测](v0.2/evidence.md) · [探针](v0.2/probes/test_entries.py) | 16 组入口对照、真实应用布尔回归、ZUI 与 JSON 的 O2 静态分支 |
 | [v0.1 · GM 复核原稿](v0.1/gm-response.md) | 五项回应与四条源码判断，保留原文。第二轮逐项核对适用范围 |
 | [v0.1 · 与 James 讨论](v0.1/discussion.md) | 测试合同、首个应用场景和升级到语言层的条件 |
