@@ -229,7 +229,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             ast::ExprKind::Not { expr } => self.infer_not(expr, span),
             ast::ExprKind::Neg { expr } => self.infer_neg(expr, span),
-            ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, span),
+            ast::ExprKind::Borrow { expr, unique } => self.infer_borrow(expr, *unique, None, span),
             ast::ExprKind::Deref { expr } => self.infer_deref(expr, span),
             ast::ExprKind::NumericCast { expr, target, .. } => {
                 let target_ty =
@@ -1381,7 +1381,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 {
                     Some((ep.clone(), *er))
                 } else {
-                    None
+                    self.lookup_callable_var_hint(et, params.len())
                 };
                 self.infer_closure(
                     *move_capture,
@@ -1428,19 +1428,45 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.infer(expr)
             }
             ast::ExprKind::Array(items) => {
-                if let TyData::Array { element, .. } = ed
+                let array_elem = if let TyData::Array { element, .. }
+                | TyData::ArrayConst { element, .. } = ed
+                {
+                    Some(element)
+                } else if let TyData::ErrorUnion { ok, .. } = ed {
+                    let ok_norm = self.normalize(ok);
+                    if let TyData::Array { element, .. } | TyData::ArrayConst { element, .. } =
+                        *self.types.data(ok_norm)
+                    {
+                        Some(element)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(element) = array_elem
                     && !items.is_empty()
                 {
+                    let Ok(length) = u32::try_from(items.len()) else {
+                        self.diags
+                            .push(diag::limit("array literal too long", expr.span));
+                        return self.err_expr(expr.span);
+                    };
+                    let elem_was_var =
+                        matches!(self.types.data(self.types.shallow(element)), TyData::Var(_));
+                    let first_span = items.first().map(|i| i.span);
                     let mut out = Vec::with_capacity(items.len());
-                    for it in items {
+                    for (idx, it) in items.iter().enumerate() {
                         let v = self.infer_expected(it, element);
-                        let v = self.coerce_value(v, element, it.span);
+                        let origin = if elem_was_var && idx > 0 {
+                            ExpectedOrigin::ArrayElement { first_span }
+                        } else {
+                            ExpectedOrigin::Unknown
+                        };
+                        let v = self.coerce_value_with(v, element, it.span, origin);
                         out.push(v);
                     }
-                    let ty = self.types.intern(TyData::Array {
-                        element,
-                        length: items.len() as u32,
-                    });
+                    let ty = self.types.intern(TyData::Array { element, length });
                     return Expr {
                         kind: ExprKind::Array(out),
                         ty,
@@ -1486,32 +1512,62 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 self.infer_array_repeat(value, length, elem_exp, expr.span)
             }
-            ast::ExprKind::Record {
-                ty: None,
-                base,
-                fields,
-            } => {
-                let target_ty = if let TyData::Adt { adt, .. } = ed {
-                    Some((adt, expected))
-                } else if let TyData::ErrorUnion { ok, .. } = ed {
-                    let ok_s = self.types.shallow(ok);
-                    if let TyData::Adt { adt, .. } = *self.types.data(ok_s) {
-                        Some((adt, ok_s))
+            ast::ExprKind::Record { ty, base, fields } => match ty {
+                None => {
+                    let target_ty = if let TyData::Adt { adt, .. } = ed {
+                        Some((adt, et))
+                    } else if let TyData::ErrorUnion { ok, .. } = ed {
+                        let ok_s = self.normalize(ok);
+                        if let TyData::Adt { adt, .. } = *self.types.data(ok_s) {
+                            Some((adt, ok_s))
+                        } else {
+                            None
+                        }
                     } else {
                         None
+                    };
+                    if let Some((adt, target_adt_ty)) = target_ty
+                        && self.items.adt(adt).kind != AdtKind::Enum
+                    {
+                        let rec = self.record_with_expected(
+                            adt,
+                            0,
+                            None,
+                            Some(target_adt_ty),
+                            base.as_deref(),
+                            fields,
+                            expr.span,
+                        );
+                        self.unify(rec.ty, target_adt_ty, expr.span);
+                        return rec;
                     }
-                } else {
-                    None
-                };
-                if let Some((adt, target_adt_ty)) = target_ty
-                    && self.items.adt(adt).kind != AdtKind::Enum
-                {
-                    let rec = self.record(adt, 0, None, base.as_deref(), fields, expr.span);
-                    self.unify(rec.ty, target_adt_ty, expr.span);
-                    return rec;
+                    self.infer(expr)
                 }
-                self.infer(expr)
-            }
+                Some(ty_expr) => {
+                    let (ty_base, explicit_args) =
+                        if let ast::ExprKind::TypeApply { callee, arguments } = &ty_expr.kind {
+                            (callee.as_ref(), Some(arguments.as_slice()))
+                        } else {
+                            (ty_expr.as_ref(), None)
+                        };
+                    let Some(path) = Self::expr_path(ty_base) else {
+                        self.unsupported("computed record types", expr.span);
+                        return self.err_expr(expr.span);
+                    };
+                    let Some((adt, variant)) = self.resolve_variant_path(&path, expr.span) else {
+                        return self.err_expr(expr.span);
+                    };
+                    self.record_with_expected(
+                        adt,
+                        variant,
+                        explicit_args,
+                        Some(et),
+                        base.as_deref(),
+                        fields,
+                        expr.span,
+                    )
+                }
+            },
             ast::ExprKind::MetaBlock { label, block } => {
                 self.infer_meta_block(label.as_deref(), block, expr.span, Some(expected))
             }
@@ -1596,13 +1652,23 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span: expr.span,
                 }
             }
+            ast::ExprKind::Borrow {
+                expr: operand,
+                unique,
+            } => {
+                let exp_pointee = if let TyData::Ref { pointee, .. } = ed {
+                    Some(pointee)
+                } else {
+                    None
+                };
+                self.infer_borrow(operand, *unique, exp_pointee, expr.span)
+            }
             ast::ExprKind::Literal(_)
             | ast::ExprKind::Name(_)
             | ast::ExprKind::ReceiverMember(_)
             | ast::ExprKind::Ascribed { .. }
             | ast::ExprKind::Not { .. }
             | ast::ExprKind::Neg { .. }
-            | ast::ExprKind::Borrow { .. }
             | ast::ExprKind::Deref { .. }
             | ast::ExprKind::NumericCast { .. }
             | ast::ExprKind::AddrOf { .. }
@@ -1615,7 +1681,6 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             | ast::ExprKind::TypeApply { .. }
             | ast::ExprKind::Index { .. }
             | ast::ExprKind::Slice { .. }
-            | ast::ExprKind::Record { .. }
             | ast::ExprKind::Go { .. } => self.infer(expr),
             ast::ExprKind::Select { arms } => self.infer_select(arms, Some(expected), expr.span),
             ast::ExprKind::SyncBlock { block } => {
@@ -2422,7 +2487,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
     }
 
-    pub(super) fn infer_borrow(&mut self, operand: &ast::Expr, mutable: bool, span: Span) -> Expr {
+    pub(super) fn infer_borrow(
+        &mut self,
+        operand: &ast::Expr,
+        mutable: bool,
+        expected_pointee: Option<Ty>,
+        span: Span,
+    ) -> Expr {
         let mk = |kind, ty| Expr { kind, ty, span };
         if let ast::ExprKind::Slice {
             object,
@@ -2489,7 +2560,26 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty,
             );
         }
-        let x = self.infer(operand);
+        let x = match expected_pointee {
+            Some(exp) => {
+                let exp_norm = self.normalize(exp);
+                if matches!(
+                    self.types.data(exp_norm),
+                    TyData::Dyn { .. } | TyData::Slice(_)
+                ) {
+                    self.infer(operand)
+                } else if matches!(self.types.data(exp_norm), TyData::DynCallable { .. }) {
+                    if matches!(operand.kind, ast::ExprKind::Closure { .. }) {
+                        self.infer_expected(operand, exp_norm)
+                    } else {
+                        self.infer(operand)
+                    }
+                } else {
+                    self.infer_expected(operand, exp_norm)
+                }
+            }
+            None => self.infer(operand),
+        };
         if mutable && is_place(&x.kind) {
             self.check_mutable_place(&x, "borrowed exclusively");
             self.poison_place_scope(&x);
@@ -3422,6 +3512,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         fields: &[ast::RecordField],
         span: Span,
     ) -> Expr {
+        self.record_with_expected(adt, variant, explicit, None, base, fields, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_with_expected(
+        &mut self,
+        adt: AdtRef,
+        variant: u32,
+        explicit: Option<&[ast::GenericArg]>,
+        expected_ty: Option<Ty>,
+        base: Option<&ast::Expr>,
+        fields: &[ast::RecordField],
+        span: Span,
+    ) -> Expr {
         let decl = self.items.adt(adt);
         let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
         let adt_kind = decl.kind;
@@ -3460,7 +3564,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             return self.err_expr(span);
         }
         let args = match explicit {
-            None => self.fresh_args(adt),
+            None => expected_ty
+                .and_then(|e| self.expected_adt_args_for(adt, e))
+                .unwrap_or_else(|| self.fresh_args(adt)),
             Some(given) => {
                 let expected_n = self.items.adt(adt).generics.len();
                 let mut explicit_tys = Vec::new();
@@ -3478,7 +3584,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
                 if explicit_tys.is_empty() {
-                    self.fresh_args(adt)
+                    expected_ty
+                        .and_then(|e| self.expected_adt_args_for(adt, e))
+                        .unwrap_or_else(|| self.fresh_args(adt))
                 } else if explicit_tys.len() != expected_n {
                     self.error(diag::TYPE_ARGUMENT, span, "wrong number of type arguments");
                     self.fresh_args(adt)
@@ -3494,6 +3602,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             } else {
                 Vec::new()
             };
+        let adt_generic_bounds = self.items.adt(adt).generic_bounds.clone();
+        let saved_callable_hints =
+            self.push_callable_var_hints(&adt_generic_bounds, &args, &scope_addrs);
         let struct_arena = scope_struct_addr.map(|s_addr| {
             let addr_spec = ScopeAddrSpec::Concrete(s_addr);
             let arena_ty = self
@@ -3682,9 +3793,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             .default
                             .clone();
                         if let Some(def_expr) = default_expr {
-                            let v = self.infer(&def_expr);
                             let ft =
                                 self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
+                            let v = self.infer_expected(&def_expr, ft);
                             out.push(self.coerce_value_with(
                                 v,
                                 ft,
@@ -3703,6 +3814,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         }
+        self.callable_var_hints.truncate(saved_callable_hints);
         if !missing_fields.is_empty() {
             self.report_missing_record_fields(&adt_name, adt_span, span, missing_fields, false);
         }

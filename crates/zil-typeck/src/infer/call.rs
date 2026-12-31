@@ -845,17 +845,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 if explicit.is_none()
                     && let Some(exp) = expected
+                    && let Some(exp_args) = self.expected_adt_args_for(AdtRef(0), exp)
                 {
-                    let exp_norm = self.normalize(exp);
-                    if let TyData::Adt {
-                        adt: AdtRef(0),
-                        args: exp_args,
-                        ..
-                    } = self.types.data(exp_norm).clone()
-                        && exp_args.len() == 1
-                    {
-                        args = exp_args;
-                    }
+                    args = exp_args;
                 }
                 let mut fields = Vec::with_capacity(arguments.len());
                 for (i, a) in arguments.iter().enumerate() {
@@ -904,20 +896,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         );
                         return self.err_expr(span);
                     }
-                    let mut args = self.fresh_args(adt);
-                    if let Some(exp) = expected {
-                        let exp_norm = self.normalize(exp);
-                        if let TyData::Adt {
-                            adt: exp_adt,
-                            args: exp_args,
-                            ..
-                        } = self.types.data(exp_norm).clone()
-                            && exp_adt == adt
-                            && exp_args.len() == args.len()
-                        {
-                            args = exp_args;
-                        }
-                    }
+                    let args = expected
+                        .and_then(|exp| self.expected_adt_args_for(adt, exp))
+                        .unwrap_or_else(|| self.fresh_args(adt));
+                    let adt_generic_bounds = self.items.adt(adt).generic_bounds.clone();
+                    let saved_callable_hints =
+                        self.push_callable_var_hints(&adt_generic_bounds, &args, &[]);
                     let mut fields = Vec::new();
                     for (i, a) in arguments.iter().enumerate() {
                         let ft = self.field_ty(adt, v_idx, i as u32, &args);
@@ -925,6 +909,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         let value = self.coerce_value(value, ft, a.span);
                         fields.push(value);
                     }
+                    self.callable_var_hints.truncate(saved_callable_hints);
                     let ty = self.adt_ty(adt, &args);
                     return Expr {
                         kind: ExprKind::Adt {
@@ -3936,7 +3921,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             found = Some((
                                 entailed.trait_ref,
                                 entailed.trait_args,
-                                m.generics.len(),
+                                m.generics.clone(),
                                 m.params.clone(),
                                 m.result,
                                 m.requires_trust,
@@ -3965,7 +3950,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 (
                                     imp.trait_ref,
                                     resolved_targs,
-                                    m.generics.len(),
+                                    m.generics.clone(),
                                     m.params.clone(),
                                     m.result,
                                     m.requires_trust,
@@ -3994,7 +3979,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                                 (
                                     imp.trait_ref,
                                     resolved_targs,
-                                    m.generics.len(),
+                                    m.generics.clone(),
                                     m.params.clone(),
                                     m.result,
                                     m.requires_trust,
@@ -4005,7 +3990,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 try_lookup(self_ty, self.types)
             };
             let self_ty = resolved_self_ty;
-            if let Some((tr_ref, tr_args, m_generics_len, m_params, m_result, m_requires_trust)) =
+            if let Some((tr_ref, tr_args, m_generics, m_params, m_result, m_requires_trust)) =
                 found_trait
             {
                 if m_requires_trust && self.in_unsafe == 0 {
@@ -4031,7 +4016,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 let Some(method_args) = self.resolve_explicit_type_args(
                     explicit.map(Vec::as_slice),
-                    m_generics_len,
+                    m_generics.len(),
                     span,
                 ) else {
                     return self.err_expr(span);
@@ -4075,12 +4060,21 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     *two_phase = true;
                 }
                 args.push(coerced_rec);
+                let mut full_generics = self.items.trait_decl(tr_ref).generics.clone();
+                full_generics.extend(m_generics);
+                let saved_callable_hints = self.push_callable_var_hints_with_self(
+                    &full_generics,
+                    &full_subst,
+                    &[],
+                    Some(self_ty),
+                );
                 for (a, pt) in arguments.iter().zip(&m_params[1..]) {
                     let expected = self.types.subst_with_self(*pt, &full_subst, self_ty);
                     let expected = self.normalize(expected);
-                    let v = self.infer(&a.value);
+                    let v = self.infer_expected(&a.value, expected);
                     args.push(self.coerce_arg(v, expected, a.span));
                 }
+                self.callable_var_hints.truncate(saved_callable_hints);
                 let ret = self.types.subst_with_self(m_result, &full_subst, self_ty);
                 let ret = self.normalize(ret);
                 return Expr {

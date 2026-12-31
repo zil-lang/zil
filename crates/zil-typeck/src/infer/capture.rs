@@ -45,7 +45,9 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
             TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
                 xs.iter().any(|x| walk(items, types, *x, depth + 1))
             }
-            TyData::Array { element, .. } => walk(items, types, element, depth + 1),
+            TyData::Array { element, .. } | TyData::ArrayConst { element, .. } => {
+                walk(items, types, element, depth + 1)
+            }
             TyData::ErrorUnion { ok, err } => {
                 walk(items, types, ok, depth + 1) || walk(items, types, err, depth + 1)
             }
@@ -71,7 +73,6 @@ pub(super) fn ty_is_non_copy(items: &Items, types: &mut crate::ty::Types, ty: Ty
             | TyData::OpaqueReturn { .. }
             | TyData::SelfParam
             | TyData::Assoc { .. }
-            | TyData::ArrayConst { .. }
             | TyData::ConstParam(_)
             | TyData::ConstU32(_)
             | TyData::Type
