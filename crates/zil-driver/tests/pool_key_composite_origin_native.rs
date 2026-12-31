@@ -815,3 +815,354 @@ pub fn main() -> i32 { return run(false); }
         WRONG_POOL,
     );
 }
+
+#[test]
+fn pool_key_scope_placed_struct_sibling_vec_dual_native() {
+    let dir = temp_dir("scope_placed_sibling_vec");
+    // 1. Exact Issue #311 minimal reproduction: scope-placed Holder with Vec<Key<@self.pool>>.
+    run_dual_native(
+        &dir,
+        "scope_placed_holder_vec_key_minimal",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+
+pub fn main() -> i32 {
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let k = h.pool.put(42);
+        h.keys.push(k);
+        let got = h.pool.get(h.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+        if got == 42 { return 0; }
+        return 1;
+    }
+}
+"#,
+        0,
+    );
+
+    // 2. Scope-placed Holder with Vec<Slot<@self.pool>>, pop(), ScopePtr copy,
+    //    method calls, helper taking `Holder@s`, vec clear+repopulate, and pre-populated move into `@s`.
+    run_dual_native(
+        &dir,
+        "scope_placed_holder_vec_slot_full_matrix",
+        r#"
+struct Slot<@p> {
+    key: Key<@p>,
+}
+
+struct Holder {
+    pool: Pool<i64>,
+    slots: Vec<Slot<@self.pool>>,
+}
+
+impl Holder {
+    fn push_val(self~, v: i64) {
+        let k = .pool.put(v);
+        .slots.push(Slot { key: k });
+    }
+
+    fn read_at(self^, idx: i64) -> i64 {
+        let s = .slots.at(idx).*;
+        return .pool.get(s.key) match {
+            Option.Some(r) => r.*,
+            Option.None() => 0,
+        };
+    }
+}
+
+fn read_via_scope_ptr<@r>(h: Holder@r) -> i64 {
+    let s = h.slots.at(0).*;
+    return h.pool.get(s.key) match {
+        Option.Some(r) => r.*,
+        Option.None() => 0,
+    };
+}
+
+pub fn main() -> i32 {
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), slots: Vec.new() }@s;
+        h.push_val(10);
+        let k2 = h.pool.put(20);
+        h.slots.push(Slot { key: k2 });
+        let h2 = h;
+        let a = read_via_scope_ptr(h2);
+        let b = h2.read_at(1);
+        let popped = h.slots.pop() match {
+            Option.Some(sl) => h.pool.get(sl.key) match {
+                Option.Some(r) => r.*,
+                Option.None() => 0,
+            },
+            Option.None() => 0,
+        };
+        h.slots = Vec.new();
+        let k3 = h.pool.put(12);
+        h.slots.push(Slot { key: k3 });
+        let c = h.pool.get(h.slots.at(0).*.key) match {
+            Option.Some(r) => r.*,
+            Option.None() => 0,
+        };
+
+        var pre = Holder { pool: Pool.<i64>.new(), slots: Vec.new() };
+        let kp = pre.pool.put(7);
+        pre.slots.push(Slot { key: kp });
+        let hp = pre@s;
+        let d = hp.pool.get(hp.slots.at(0).*.key) match {
+            Option.Some(r) => r.*,
+            Option.None() => 0,
+        };
+
+        // 10 + 20 + 20 + 12 + 7 = 69
+        if a + b + popped + c + d == 69 { return 0; }
+        return 1;
+    }
+}
+"#,
+        0,
+    );
+}
+
+#[test]
+fn pool_key_scope_placed_struct_counterexamples_rejected() {
+    let dir = temp_dir("scope_placed_counterexamples");
+    const WRONG_POOL: &str = "Pool key does not belong to this Pool instance";
+    const ESCAPING_BORROW: &str = "EscapingLocalBorrow";
+
+    // 1. Cross-pool push into scope-placed struct's sibling Vec<Key<@self.pool>> MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_placed_cross_pool_push",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+pub fn main() -> i32 {
+    var other = Pool.<i64>.new();
+    let ok = other.put(9);
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        h.keys.push(ok);
+        return 0;
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 2. Two distinct Holders placed in the SAME scope `@s`: reading h1's key from h2's pool
+    //    MUST be rejected (their sibling pools have distinct identities, not shared `@s`).
+    expect_safe_reject(
+        &dir,
+        "scope_placed_same_scope_two_holders_cross_read",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+pub fn main() -> i32 {
+    s: {
+        let h1 = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let h2 = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let k1 = h1.pool.put(42);
+        h1.keys.push(k1);
+        let _ = h2.pool.put(99);
+        return h2.pool.get(h1.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 3. Replacing pool on scope-placed Holder without clearing sibling keys MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_placed_replace_pool_stale_keys",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+pub fn main() -> i32 {
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let k = h.pool.put(42);
+        h.keys.push(k);
+        h.pool = Pool.<i64>.new();
+        let _ = h.pool.put(99);
+        return h.pool.get(h.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+
+    // 4a. Swapping pool directly on scope-placed Holder MUST be rejected (borrow/safety violation).
+    expect_safe_reject(
+        &dir,
+        "scope_placed_swap_pool_stale_keys",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+impl Holder {
+    fn push_val(self~, v: i64) {
+        let k = .pool.put(v);
+        .keys.push(k);
+    }
+}
+pub fn main() -> i32 {
+    var other = Pool.<i64>.new();
+    let _ = other.put(99);
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        h.push_val(42);
+        swap(h.pool, other);
+        return h.pool.get(h.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        "LoanConflict",
+    );
+
+    // 4b. Method replacing `.pool` without clearing sibling keys on scope-placed Holder MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_placed_method_reset_pool_stale_keys",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+impl Holder {
+    fn push_val(self~, v: i64) {
+        let k = .pool.put(v);
+        .keys.push(k);
+    }
+    fn bad_reset(self~) {
+        .pool = Pool.<i64>.new();
+    }
+}
+pub fn main() -> i32 {
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        h.push_val(42);
+        h.bad_reset();
+        return h.pool.get(h.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 5. Placing an inconsistent Holder (after swap) into `@s` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_place_inconsistent_swapped_holder",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+impl Holder {
+    fn push_val(self~, v: i64) {
+        let k = .pool.put(v);
+        .keys.push(k);
+    }
+}
+pub fn main() -> i32 {
+    var other = Pool.<i64>.new();
+    let _ = other.put(99);
+    var tmp = Holder { pool: Pool.<i64>.new(), keys: Vec.new() };
+    tmp.push_val(42);
+    swap(tmp.pool, other);
+    s: {
+        let h = tmp@s;
+        return h.pool.get(h.keys.at(0).*) match {
+            Option.Some(r) => i32(r.*),
+            Option.None() => 0,
+        };
+    }
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 6. Escaping a borrow from scope-placed Holder's pool out of `@s` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_placed_pool_ref_escape_scope",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+pub fn main() -> i32 {
+    var leaked: Option<i64^> = Option.None();
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let k = h.pool.put(42);
+        h.keys.push(k);
+        leaked = h.pool.get(h.keys.at(0).*);
+    }
+    return leaked match {
+        Option.Some(r) => i32(r.*),
+        Option.None() => 0,
+    };
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+
+    // 7. Escaping a borrowed element reference from scope-placed Holder's sibling Vec out of `@s` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "scope_placed_vec_elem_ref_escape_scope",
+        r#"
+struct Holder {
+    pool: Pool<i64>,
+    keys: Vec<Key<@self.pool>>,
+}
+pub fn main() -> i32 {
+    var leaked: Option<Key<@s>^> = Option.None();
+    s: {
+        let h = Holder { pool: Pool.<i64>.new(), keys: Vec.new() }@s;
+        let k = h.pool.put(42);
+        h.keys.push(k);
+        leaked = Option.Some(h.keys.at(0));
+    }
+    return leaked match {
+        Option.Some(_) => 1,
+        Option.None() => 0,
+    };
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+}

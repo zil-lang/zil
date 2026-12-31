@@ -503,9 +503,16 @@ impl<'a> Kernel<'a> {
             InstructionKind::ScopeExit { scope, .. } => {
                 let id = zil_ir::body::ScopeIdentity::Lexical(*scope);
                 let live_after = self.live.after(at);
-                self.check_scope_close(state, id, live_after, None)
-                    .map_err(fail)?;
-                state.live_scopes.remove(&id);
+                let mut closing = vec![id];
+                self.expand_closing_child_scopes(state, &mut closing);
+                for &cid in &closing {
+                    self.check_scope_close(state, cid, live_after, None)
+                        .map_err(fail)?;
+                    state.live_scopes.remove(&cid);
+                }
+                if closing.len() > 1 {
+                    state.scope_owners.retain(|_, oid| !closing.contains(oid));
+                }
                 self.prune(state, live_after);
                 return Ok(());
             }
@@ -780,7 +787,7 @@ impl<'a> Kernel<'a> {
         // Capture scope identity facts before accesses/invalidation run.
         let pre_scope_action =
             if let InstructionKind::Drop { place } | InstructionKind::Abandon { place } = kind {
-                let ids: Vec<zil_ir::body::ScopeIdentity> = state
+                let mut ids: Vec<zil_ir::body::ScopeIdentity> = state
                     .scope_owners
                     .iter()
                     .filter(|(p, _)| {
@@ -789,6 +796,7 @@ impl<'a> Kernel<'a> {
                     })
                     .map(|(_, &id)| id)
                     .collect();
+                self.expand_closing_child_scopes(state, &mut ids);
                 Some((ids, place.clone()))
             } else {
                 None
@@ -908,7 +916,11 @@ impl<'a> Kernel<'a> {
                     | Rvalue::Reserve { place, .. }
                     | Rvalue::SliceRef { place, .. } => {
                         let cx = self.body.cx(self.tys);
-                        if let Some(slot) = crate::loans::extract_scope_slot(place, &cx, self.tys) {
+                        if let Some(id) = self.resolve_self_pool_field_ref_scope(state, place) {
+                            Some(id)
+                        } else if let Some(slot) =
+                            crate::loans::extract_scope_slot(place, &cx, self.tys)
+                        {
                             slot.ptr_local
                                 .and_then(|l| state.ptr_scopes.get(&l).copied())
                                 .or_else(|| {
@@ -1404,14 +1416,14 @@ impl<'a> Kernel<'a> {
         // Apply flow-sensitive scope ownership and pointer provenance updates.
         if let Some((dropped_ids, drop_place)) = pre_scope_action {
             let live_after = self.live.after(at);
-            for id in dropped_ids {
+            for &id in &dropped_ids {
                 self.check_scope_close(state, id, live_after, drop_place.as_local())
                     .map_err(fail)?;
                 state.live_scopes.remove(&id);
             }
             state
                 .scope_owners
-                .retain(|p, _| !drop_place.is_prefix_of(p));
+                .retain(|p, id| !drop_place.is_prefix_of(p) && !dropped_ids.contains(id));
         }
         if let InstructionKind::Replace { place, value, old } = kind {
             let old_place = Place::local(*old);
@@ -2091,6 +2103,10 @@ impl<'a> Kernel<'a> {
                             }
                             let cx = self.body.cx(self.tys);
                             let val_ty = type_place(vp, &cx).ok().map(|t| t.ty());
+                            if let Some(vt) = val_ty {
+                                self.check_struct_self_pool_invariant(&state, vp, vt)
+                                    .map_err(fail)?;
+                            }
                             let (owner_adt_ty, lexical_owner_local) =
                                 self.scope_owner_info(&state, final_id);
                             // Check `Send` / `Share` against final target `struct @S` (`§5, §12 L532`).
@@ -2452,24 +2468,43 @@ impl<'a> Kernel<'a> {
                     )
                 ) {
                     if let Some(lane_id) = call_arg1_scope {
-                        self.check_scope_close(
-                            &s,
-                            lane_id,
-                            self.live.entry(target),
-                            call_arg1_local,
-                        )
-                        .map_err(fail)?;
-                        s.live_scopes.remove(&lane_id);
-                        s.merge_parents.remove(&lane_id);
-                        s.scope_owners.retain(|_, id| *id != lane_id);
+                        let mut closing = vec![lane_id];
+                        self.expand_closing_child_scopes(&s, &mut closing);
+                        for &cid in &closing {
+                            self.check_scope_close(
+                                &s,
+                                cid,
+                                self.live.entry(target),
+                                if cid == lane_id {
+                                    call_arg1_local
+                                } else {
+                                    None
+                                },
+                            )
+                            .map_err(fail)?;
+                            s.live_scopes.remove(&cid);
+                            s.merge_parents.remove(&cid);
+                        }
+                        s.scope_owners.retain(|_, id| !closing.contains(id));
                     }
                 } else if matches!(
                     callee,
                     zil_ir::body::Callee::Intrinsic(zil_ir::body::IntrinsicOp::ScopeArenaReset)
                 ) {
                     if let Some(id) = call_arg0_scope {
-                        self.check_scope_close(&s, id, self.live.entry(target), None)
-                            .map_err(fail)?;
+                        let mut closing = vec![id];
+                        self.expand_closing_child_scopes(&s, &mut closing);
+                        for &cid in &closing {
+                            self.check_scope_close(&s, cid, self.live.entry(target), None)
+                                .map_err(fail)?;
+                            if cid != id {
+                                s.live_scopes.remove(&cid);
+                            }
+                        }
+                        if closing.len() > 1 {
+                            s.scope_owners
+                                .retain(|_, oid| *oid == id || !closing.contains(oid));
+                        }
                     }
                 } else if matches!(
                     callee,
@@ -2534,6 +2569,12 @@ impl<'a> Kernel<'a> {
                             &mut dest_pools,
                             &mut dest_bindings,
                         );
+                        if !dest_pools.is_empty()
+                            && let Terminator::Call { args, .. } = term
+                            && let Some(Operand::Move(vp)) = args.get(1)
+                        {
+                            self.transfer_scope_owners(&mut s, vp, &deref_dest);
+                        }
                         for (pi, pp) in dest_pools.into_iter().enumerate() {
                             if s.scope_owners.get(&pp).is_none() {
                                 let loc = if pi == 0 {
@@ -3701,6 +3742,24 @@ impl<'a> Kernel<'a> {
     }
 
     fn invalidate_root(&self, state: &mut State, root: PlaceRoot) {
+        let mut orphaned_deref_scopes: Vec<(
+            zil_ir::body::ScopeIdentity,
+            zil_ir::body::ScopeIdentity,
+        )> = Vec::new();
+        if let PlaceRoot::Local(rl) = root
+            && !state.scope_owners.is_empty()
+            && let Some(enclosing_scope) = state.ptr_scopes.get(&rl).copied()
+        {
+            for (p, &child_id) in state.scope_owners.iter() {
+                if p.root == root
+                    && p.first_deref().is_some()
+                    && child_id != enclosing_scope
+                    && !orphaned_deref_scopes.iter().any(|(c, _)| *c == child_id)
+                {
+                    orphaned_deref_scopes.push((child_id, enclosing_scope));
+                }
+            }
+        }
         state.variants.retain(|p, _| p.root != root);
         state
             .tags
@@ -3718,6 +3777,30 @@ impl<'a> Kernel<'a> {
                 Self::invalidate_arith_root_cold(state, rl);
             }
             state.ptr_scopes.remove(&rl);
+        }
+        for (child_id, enclosing_scope) in orphaned_deref_scopes {
+            if state.scope_owners.iter().any(|(_, &id)| id == child_id) {
+                continue;
+            }
+            let rebound_locals: Vec<Local> = state
+                .ptr_scopes
+                .iter()
+                .filter(|(_, id)| **id == child_id)
+                .map(|(&l, _)| l)
+                .collect();
+            for l in rebound_locals {
+                state.ptr_scopes.insert(l, enclosing_scope);
+            }
+            let rebound_fields: Vec<Place> = state
+                .field_ptr_scopes
+                .iter()
+                .filter(|(_, id)| **id == child_id)
+                .map(|(p, _)| p.clone())
+                .collect();
+            for p in rebound_fields {
+                state.field_ptr_scopes.insert(p, enclosing_scope);
+            }
+            state.live_scopes.remove(&child_id);
         }
     }
 
@@ -4141,8 +4224,41 @@ impl<'a> Kernel<'a> {
         Ok(())
     }
 
-    /// Resolves the scope identity carried by `place`.
-    fn resolve_ptr_scope(
+    /// Expands `closing` with any scope/pool identities owned behind a `ScopePtr`
+    /// whose enclosing scope is already in `closing` (transitively).
+    fn expand_closing_child_scopes(
+        &self,
+        state: &State,
+        closing: &mut Vec<zil_ir::body::ScopeIdentity>,
+    ) {
+        if closing.is_empty() || state.scope_owners.is_empty() {
+            return;
+        }
+        let cx = self.body.cx(self.tys);
+        loop {
+            let before = closing.len();
+            for (owner_place, &child_id) in state.scope_owners.iter() {
+                if closing.contains(&child_id) {
+                    continue;
+                }
+                if let Some(slot) = crate::loans::extract_scope_slot(owner_place, &cx, self.tys)
+                    && let Some(parent_id) = slot
+                        .ptr_local
+                        .and_then(|l| state.ptr_scopes.get(&l).copied())
+                        .or_else(|| slot.static_region.map(zil_ir::body::ScopeIdentity::Param))
+                    && closing.contains(&parent_id)
+                {
+                    closing.push(child_id);
+                }
+            }
+            if closing.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Looks up an exact (or field-path equivalent) `field_ptr_scopes` entry for `place`.
+    fn resolve_exact_field_ptr_scope(
         &self,
         state: &State,
         place: &Place,
@@ -4167,6 +4283,42 @@ impl<'a> Kernel<'a> {
                     return Some(id);
                 }
             }
+        }
+        None
+    }
+
+    /// For a borrow of a `@self.<pool>` sibling field (or a sub-place inside it),
+    /// returns the sibling pool's `ScopeIdentity` iff the field's tracked provenance
+    /// still matches its sibling pool owner. This preserves pool identity behind a
+    /// `ScopePtr` deref (`(*h).keys`) without weakening escape checks when the pool
+    /// has been swapped/replaced.
+    fn resolve_self_pool_field_ref_scope(
+        &self,
+        state: &State,
+        place: &Place,
+    ) -> Option<zil_ir::body::ScopeIdentity> {
+        for len in (1..=place.projections.len()).rev() {
+            let prefix = place.prefix(len);
+            if let Some((pool_place, _)) = self.resolve_field_self_pool_target(&prefix) {
+                let field_id = self.resolve_exact_field_ptr_scope(state, &prefix)?;
+                let pool_id = self.resolve_scope_owner(state, &pool_place)?;
+                if field_id == pool_id {
+                    return Some(field_id);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Resolves the scope identity carried by `place`.
+    fn resolve_ptr_scope(
+        &self,
+        state: &State,
+        place: &Place,
+    ) -> Option<zil_ir::body::ScopeIdentity> {
+        if let Some(id) = self.resolve_exact_field_ptr_scope(state, place) {
+            return Some(id);
         }
         if let Some(l) = place.as_local()
             && let Some(id) = state.ptr_scopes.get(&l).copied()
