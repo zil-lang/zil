@@ -1166,3 +1166,261 @@ pub fn main() -> i32 {
         ESCAPING_BORROW,
     );
 }
+
+#[test]
+fn self_pool_option_key_none_some_branch_method_and_scope_placement_dual_backend() {
+    let dir = temp_dir("self_pool_opt_pos");
+    run_dual_native(
+        &dir,
+        "self_pool_opt_pos",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+
+impl Host {
+    fn save_val(self~, v: i32) {
+        let k = .entries.put(v);
+        .saved = Option.Some(k);
+    }
+
+    fn read_saved(self^) -> i32 {
+        return .saved match {
+            Option.Some(k) => .entries.get(k) match {
+                Option.Some(r) => r.*,
+                Option.None() => -1,
+            },
+            Option.None() => 0,
+        };
+    }
+
+    fn reset(self~) {
+        .saved = Option.None();
+        .entries = Pool.<i32>.new();
+    }
+
+    fn reset_if_none(self~) {
+        .saved match {
+            Option.None() => {
+                .entries = Pool.<i32>.new();
+                return;
+            },
+            Option.Some(_) => {},
+        };
+    }
+}
+
+fn touch(h: Host^) -> i32 {
+    return h.read_saved();
+}
+
+fn make_branched(cond: bool) -> Host {
+    var p = Pool.<i32>.new();
+    let opt = if cond {
+        let k = p.put(31);
+        Option.Some(k)
+    } else {
+        Option.None()
+    };
+    return Host { entries: p, saved: opt };
+}
+
+pub fn main() -> i32 {
+    // 1. Construct with Option.None() and borrow
+    var h = Host { entries: Pool.<i32>.new(), saved: Option.None() };
+    if h.entries.len() != 0 || touch(h^) != 0 { return 1; }
+
+    // 2. Assign Some(k), read, clear back to None, touch, then replace pool directly
+    let k1 = h.entries.put(17);
+    h.saved = Option.Some(k1);
+    if touch(h^) != 17 { return 2; }
+    h.saved = Option.None();
+    if touch(h^) != 0 { return 3; }
+    h.entries = Pool.<i32>.new();
+    if h.entries.len() != 0 { return 4; }
+
+    // 3. Method-internal save -> read -> clear + pool replace -> reset_if_none
+    h.save_val(29);
+    if h.read_saved() != 29 { return 5; }
+    h.reset();
+    if h.read_saved() != 0 || h.entries.len() != 0 { return 6; }
+    h.reset_if_none();
+    if h.entries.len() != 0 { return 7; }
+
+    // 4. Branch join Some(k) / None into Host constructor
+    let b_some = make_branched(true);
+    let b_none = make_branched(false);
+    if b_some.read_saved() != 31 || b_none.read_saved() != 0 { return 8; }
+
+    // 5. Scope-placed Host with Option<Key<@self.entries>>
+    s: {
+        let sh = Host { entries: Pool.<i32>.new(), saved: Option.None() }@s;
+        if sh.read_saved() != 0 { return 9; }
+        let sk = sh.entries.put(42);
+        sh.saved = Option.Some(sk);
+        if sh.read_saved() != 42 { return 10; }
+        sh.saved = Option.None();
+        if sh.read_saved() != 0 { return 11; }
+    }
+    return 0;
+}
+"#,
+        0,
+    );
+}
+
+#[test]
+fn self_pool_option_key_negatives_strictly_rejected() {
+    let dir = temp_dir("self_pool_opt_neg");
+    const WRONG_POOL: &str = "Pool key does not belong to this Pool instance";
+    const ESCAPING_BORROW: &str = "EscapingLocalBorrow";
+
+    // 1. Construct Host with Option.Some(foreign_key) MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_ctor_foreign_key",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+pub fn main() -> i32 {
+    var other = Pool.<i32>.new();
+    let fk = other.put(1);
+    let h = Host { entries: Pool.<i32>.new(), saved: Option.Some(fk) };
+    if h.entries.len() == 0 { return 0; }
+    return 1;
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 2. Assign h.saved = Option.Some(foreign_key) MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_assign_foreign_key",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+pub fn main() -> i32 {
+    var other = Pool.<i32>.new();
+    let fk = other.put(1);
+    var h = Host { entries: Pool.<i32>.new(), saved: Option.None() };
+    h.saved = Option.Some(fk);
+    if h.entries.len() == 0 { return 0; }
+    return 1;
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 3. Branch join Option.Some(foreign_key) / Option.None() into Host constructor MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_branch_foreign_key",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+fn bad(cond: bool) -> i32 {
+    var p = Pool.<i32>.new();
+    var other = Pool.<i32>.new();
+    let opt = if cond {
+        Option.Some(other.put(7))
+    } else {
+        Option.None()
+    };
+    let h = Host { entries: p, saved: opt };
+    return i32(h.entries.len());
+}
+pub fn main() -> i32 {
+    return bad(true);
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 4. Replacing h.entries while h.saved = Option.Some(k) is still active MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_replace_pool_with_live_some",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+fn touch(h: Host^) -> i32 {
+    return h.saved match {
+        Option.Some(k) => h.entries.get(k) match {
+            Option.Some(r) => r.*,
+            Option.None() => 0,
+        },
+        Option.None() => 0,
+    };
+}
+pub fn main() -> i32 {
+    var h = Host { entries: Pool.<i32>.new(), saved: Option.None() };
+    let k = h.entries.put(42);
+    h.saved = Option.Some(k);
+    h.entries = Pool.<i32>.new();
+    return touch(h^);
+}
+"#,
+        "E-SAFETY-SOLVE",
+        ESCAPING_BORROW,
+    );
+
+    // 5. Method replacing .entries without clearing .saved MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_method_replace_pool_without_clearing_saved",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+impl Host {
+    fn bad_reset(self~) {
+        .entries = Pool.<i32>.new();
+    }
+}
+pub fn main() -> i32 {
+    var h = Host { entries: Pool.<i32>.new(), saved: Option.None() };
+    h.bad_reset();
+    return 0;
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+
+    // 6. Scope-placed Host assigning Option.Some(foreign_key) MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "opt_scope_placed_foreign_key",
+        r#"
+struct Host {
+    entries: Pool<i32>,
+    saved: Option<Key<@self.entries>>,
+}
+pub fn main() -> i32 {
+    var other = Pool.<i32>.new();
+    let fk = other.put(5);
+    s: {
+        let sh = Host { entries: Pool.<i32>.new(), saved: Option.None() }@s;
+        sh.saved = Option.Some(fk);
+    }
+    return 0;
+}
+"#,
+        "E-SAFETY-SOLVE",
+        WRONG_POOL,
+    );
+}

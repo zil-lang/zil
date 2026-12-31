@@ -942,3 +942,400 @@ fn main() -> i32 {
 "#;
     run_dual_native(&dir, "pool_o1_freelist_churn", src, 0);
 }
+
+#[test]
+fn scope_ptr_ref_in_vec_option_tuple_struct_dual_native() {
+    let dir = temp_dir("scope_ptr_ref_composites");
+    let src = r#"
+struct Ui { n: i64 }
+struct Wrap<@r> { p: (Ui@r)^ }
+struct WrapMut<@r> { p: (Ui@r)~ }
+struct Outer<@r> { w: Wrap<@r> }
+struct PairRef<@a, @b> { a: (Ui@a)^, b: (Ui@b)^ }
+
+pub fn main() -> i32 {
+    u: {
+        var u_ptr = Ui { n: 10 }@u;
+
+        // 1. Vec<Ui@u>.get(0) unpacked via Option.Some(cb) => cb.*.*.n
+        var v: Vec<Ui@u> = Vec.new();
+        v.push(u_ptr);
+        let r1 = v.get(0) match {
+            Option.Some(cb) => cb.*.*.n,
+            Option.None() => 0,
+        };
+
+        // 2. Option<(Ui@u)^> unpacked via match
+        let opt: Option<(Ui@u)^> = Option.Some(u_ptr^);
+        let r2 = opt match {
+            Option.Some(cb) => cb.*.*.n,
+            Option.None() => 0,
+        };
+
+        // 3. Tuple (u^, 1): both unpacked binding and direct projection deref
+        let t = (u_ptr^, 1);
+        let cb = t.0;
+        let r3 = cb.*.*.n + t.0.*.*.n;
+
+        // 4. Struct Wrap { p: u^ } and nested Outer { w: Wrap { p: u^ } }
+        let w = Wrap { p: u_ptr^ };
+        let r4 = w.p.*.*.n;
+        let o = Outer { w: Wrap { p: u_ptr^ } };
+        let r5 = o.w.p.*.*.n;
+
+        // 5. Two distinct scopes in one struct PairRef<@u, @v>
+        var r6: i64 = 0;
+        v_sc: {
+            let v_ptr = Ui { n: 7 }@v_sc;
+            let pr = PairRef { a: u_ptr^, b: v_ptr^ };
+            r6 = pr.a.*.*.n + pr.b.*.*.n;
+        }
+
+        // 6. Mutable ref inside WrapMut { p: u~ }
+        let wm = WrapMut { p: u_ptr~ };
+        wm.p.*.*.n = 25;
+        let r7 = wm.p.*.*.n;
+
+        // 10 + 10 + 20 + 10 + 10 + 17 + 25 = 102
+        if r1 + r2 + r3 + r4 + r5 + r6 + r7 == 102 {
+            return 0;
+        }
+        return 1;
+    }
+}
+"#;
+    run_dual_native(&dir, "scope_ptr_ref_composites_pos", src, 0);
+}
+
+#[test]
+fn scope_ptr_ref_in_composite_escape_and_cross_scope_rejected() {
+    let dir = temp_dir("scope_ptr_ref_composites_neg");
+
+    // 1. Escaping cb from Vec<Ui@u>.get(0) out of `u` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "vec_get_scope_ptr_ref_escape",
+        r#"
+struct Ui { n: i64 }
+pub fn main() -> i32 {
+    var escaped: Option<(Ui@u)^> = Option.None();
+    u: {
+        let u_ptr = Ui { n: 10 }@u;
+        var v: Vec<Ui@u> = Vec.new();
+        v.push(u_ptr);
+        escaped = v.get(0);
+    }
+    return escaped match {
+        Option.Some(cb) => i32(cb.*.*.n),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 2. Escaping Option<(Ui@u)^> out of `u` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "option_scope_ptr_ref_escape",
+        r#"
+struct Ui { n: i64 }
+pub fn main() -> i32 {
+    var escaped: Option<(Ui@u)^> = Option.None();
+    u: {
+        let u_ptr = Ui { n: 10 }@u;
+        escaped = Option.Some(u_ptr^);
+    }
+    return escaped match {
+        Option.Some(cb) => i32(cb.*.*.n),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 3. Escaping tuple carrying (Ui@u)^ out of `u` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "tuple_scope_ptr_ref_escape",
+        r#"
+struct Ui { n: i64 }
+pub fn main() -> i32 {
+    var escaped: Option<((Ui@u)^, i64)> = Option.None();
+    u: {
+        let u_ptr = Ui { n: 10 }@u;
+        let t = (u_ptr^, 1);
+        escaped = Option.Some(t);
+    }
+    return escaped match {
+        Option.Some(t) => i32(t.0.*.*.n),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 4. Escaping Wrap { p: u^ } out of `u` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "struct_wrap_scope_ptr_ref_escape",
+        r#"
+struct Ui { n: i64 }
+struct Wrap<@r> { p: (Ui@r)^ }
+pub fn main() -> i32 {
+    var escaped: Option<Wrap<@u>> = Option.None();
+    u: {
+        let u_ptr = Ui { n: 10 }@u;
+        let w = Wrap { p: u_ptr^ };
+        escaped = Option.Some(w);
+    }
+    return escaped match {
+        Option.Some(w) => i32(w.p.*.*.n),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 5. Cross-scope mixing via PairRef { a: u^, b: v^ }: storing pr.a.* into a @v slot MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "pair_ref_cross_scope_store",
+        r#"
+struct Node { val: i64, next: Option<Node@> }
+struct PairRef<@a, @b> { a: (Node@a)^, b: (Node@b)^ }
+pub fn main() -> i32 {
+    u: {
+        let u_node = Node { val: 1, next: Option.None() }@u;
+        v: {
+            let v_node = Node { val: 2, next: Option.None() }@v;
+            let pr = PairRef { a: u_node^, b: v_node^ };
+            v_node.*.next = Option.Some(pr.a.*);
+        }
+    }
+    return 0;
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 6. Escaping unpacked ScopePtr `cb.*` from Vec<Ui@u>.get(0) out of `u` MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "vec_get_unpacked_scope_ptr_escape",
+        r#"
+struct Ui { n: i64 }
+pub fn main() -> i32 {
+    var escaped: Option<Ui@u> = Option.None();
+    u: {
+        let u_ptr = Ui { n: 10 }@u;
+        var v: Vec<Ui@u> = Vec.new();
+        v.push(u_ptr);
+        v.get(0) match {
+            Option.Some(cb) => { escaped = Option.Some(cb.*); },
+            Option.None() => {},
+        };
+    }
+    return escaped match {
+        Option.Some(p) => i32(p.*.n),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+}
+
+#[test]
+fn local_closure_composite_scope_ptr_params_dual_native() {
+    let dir = temp_dir("closure_composite_scope_ptr_pos");
+    let src = r#"
+struct A { x: i64 }
+struct View<@a> { a: A@a }
+struct Pair<@a, @b> { a: A@a, b: A@b }
+struct Outer<@a, @b> { v: View<@a>, t: (A@b, i64) }
+struct RefView<@a> { a: (A@a)^ }
+
+pub fn main() -> i32 {
+    a: {
+        let oa = A { x: 42 }@a;
+
+        // 1. Single-scope struct View<@a>
+        let f_view = (p: View<@a>) => p.a.*.x;
+        let r1 = f_view(View { a: oa });
+
+        // 2. Borrowed View<@a>^ and RefView<@a>
+        let f_ref = (p: View<@a>^) => p.*.a.*.x;
+        let vw = View { a: oa };
+        let r2 = f_ref(vw^);
+
+        let f_rview = (p: RefView<@a>) => p.a.*.*.x;
+        let r3 = f_rview(RefView { a: oa^ });
+
+        // 3. Option<A@a> parameter
+        let f_opt = (p: Option<A@a>) => p match {
+            Option.Some(x) => x.*.x,
+            Option.None() => 5,
+        };
+        let r4 = f_opt(Option.Some(oa)) + f_opt(Option.None());
+
+        // 4. Dual-scope Pair<@a, @b> and nested struct+tuple Outer<@a, @b>
+        var r5: i64 = 0;
+        var r6: i64 = 0;
+        b: {
+            let ob = A { x: 11 }@b;
+            let f_pair = (p: Pair<@a, @b>) => p.a.*.x + p.b.*.x;
+            r5 = f_pair(Pair { a: oa, b: ob });
+
+            let f_outer = (p: Outer<@a, @b>) => p.v.a.*.x + p.t.0.*.x + p.t.1;
+            r6 = f_outer(Outer { v: View { a: oa }, t: (ob, 3) });
+
+            // 5. Direct tuple parameter (A@a, A@b)
+            let f_tup = (p: (A@a, A@b)) => p.0.*.x - p.1.*.x;
+            r6 = r6 + f_tup((oa, ob));
+        }
+
+        // r1=42, r2=42, r3=42, r4=47, r5=53, r6=(42+11+3)+(42-11)=87 -> total 313
+        if r1 + r2 + r3 + r4 + r5 + r6 == 313 {
+            return 0;
+        }
+        return 1;
+    }
+}
+"#;
+    run_dual_native(&dir, "closure_composite_scope_ptr_pos", src, 0);
+}
+
+#[test]
+fn local_closure_composite_scope_ptr_params_negatives_rejected() {
+    let dir = temp_dir("closure_composite_scope_ptr_neg");
+
+    // 1a. Cross-scope write inside local closure taking distinct elided-scope fields:
+    //     both `p.a` and `p.b` have elided `Node@` type so typeck passes them to zil-semantics,
+    //     which MUST assign distinct ScopeIdentity IDs and reject `p.b.*.next = Option.Some(p.a)`
+    //     with E-SAFETY-SOLVE.
+    expect_safe_reject(
+        &dir,
+        "closure_pair_elided_cross_scope_write",
+        r#"
+struct Node { val: i64, next: Node@? }
+struct @G { head: Node@? }
+struct Pair { a: Node@, b: Node@ }
+pub fn main() -> i32 {
+    var g1 = G { head: Option.None };
+    var g2 = G { head: Option.None };
+    let na = Node { val: 1, next: Option.None }@g1;
+    let nb = Node { val: 2, next: Option.None }@g2;
+    let f = (p: Pair) => {
+        p.b.*.next = Option.Some(p.a);
+    };
+    f(Pair { a: na, b: nb });
+    return 0;
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 1b. Cross-scope write inside local closure taking explicitly parameterized Pair<@a, @b>
+    //     MUST also be rejected (caught at typeck or safety).
+    expect_safe_reject(
+        &dir,
+        "closure_pair_cross_scope_write",
+        r#"
+struct Node { val: i64, next: Node@? }
+struct Pair<@a, @b> { a: Node@a, b: Node@b }
+pub fn main() -> i32 {
+    a: {
+        let na = Node { val: 1, next: Option.None }@a;
+        b: {
+            let nb = Node { val: 2, next: Option.None }@b;
+            let f = (p: Pair<@a, @b>) => {
+                p.b.*.next = Option.Some(p.a);
+            };
+            f(Pair { a: na, b: nb });
+        }
+    }
+    return 0;
+}
+"#,
+        None,
+    );
+
+    // 2. Storing an inner local-scope pointer into a closure parameter's elided @ slot MUST be rejected.
+    expect_safe_reject(
+        &dir,
+        "closure_view_inner_scope_write",
+        r#"
+struct Node { val: i64, next: Node@? }
+struct @G { head: Node@? }
+struct View { a: Node@ }
+pub fn main() -> i32 {
+    var g = G { head: Option.None };
+    let na = Node { val: 1, next: Option.None }@g;
+    let f = (p: View) => {
+        var inner_g = G { head: Option.None };
+        let loc = Node { val: 9, next: Option.None }@inner_g;
+        p.a.*.next = Option.Some(loc);
+    };
+    f(View { a: na });
+    return 0;
+}
+"#,
+        None,
+    );
+
+    // 3. Returning View from local closure (p: View) => p and escaping past scope owner `g` MUST be rejected with E-SAFETY-SOLVE.
+    expect_safe_reject(
+        &dir,
+        "closure_view_return_escape_scope",
+        r#"
+struct A { x: i64 }
+struct @G { head: A@? }
+struct View { a: A@ }
+pub fn main() -> i32 {
+    var escaped: Option<View> = Option.None;
+    {
+        var g = G { head: Option.None };
+        let obj = A { x: 42 }@g;
+        let f = (p: View) => p;
+        escaped = Option.Some(f(View { a: obj }));
+    }
+    return escaped match {
+        Option.Some(v) => i32(v.a.*.x),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+
+    // 4. Returning Pair from local closure (p: Pair) => p and escaping past inner scope owner `g2` MUST be rejected with E-SAFETY-SOLVE.
+    expect_safe_reject(
+        &dir,
+        "closure_pair_return_inner_escape_scope",
+        r#"
+struct A { x: i64 }
+struct @G { head: A@? }
+struct Pair { a: A@, b: A@ }
+pub fn main() -> i32 {
+    var g1 = G { head: Option.None };
+    let oa = A { x: 1 }@g1;
+    var escaped: Option<Pair> = Option.None;
+    {
+        var g2 = G { head: Option.None };
+        let ob = A { x: 2 }@g2;
+        let f = (p: Pair) => p;
+        escaped = Option.Some(f(Pair { a: oa, b: ob }));
+    }
+    return escaped match {
+        Option.Some(p) => i32(p.b.*.x),
+        Option.None() => 0,
+    };
+}
+"#,
+        Some("E-SAFETY-SOLVE"),
+    );
+}

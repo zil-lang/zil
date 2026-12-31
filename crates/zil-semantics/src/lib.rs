@@ -1565,6 +1565,97 @@ pub(crate) fn collect_pool_key_leaves(
     out
 }
 
+/// Returns `true` iff `ty` is a non-parameterized (`Static` or `Var`) `ScopePtr`,
+/// or a chain of `Ref`s pointing to one.
+pub(crate) fn ty_is_non_param_scope_ptr_or_ref(
+    tys: &zil_ir::body::TyTable,
+    mut ty: zil_ir::body::TyId,
+) -> bool {
+    use zil_ir::body::{Region, TyKind};
+    for _ in 0..8 {
+        match tys.get(ty) {
+            Some(TyKind::ScopePtr {
+                region: Region::Static | Region::Var(_),
+                ..
+            }) => return true,
+            Some(TyKind::Ref { pointee, .. }) => ty = *pointee,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Collects every non-parameterized (`Static` or `Var`) `ScopePtr` (or `Ref` to one)
+/// nested inside structs, enums, tuples, or error unions (excluding scope-owning
+/// `struct @S` ADTs whose internal `@` fields belong to their owning struct scope).
+pub(crate) fn collect_non_param_scope_ptr_leaves(
+    tys: &zil_ir::body::TyTable,
+    ty: zil_ir::body::TyId,
+) -> Vec<(Vec<zil_ir::body::PoolLeafStep>, zil_ir::body::TyId)> {
+    use zil_ir::body::{PoolLeafStep, TyId, TyKind};
+    fn walk(
+        tys: &zil_ir::body::TyTable,
+        ty: TyId,
+        prefix: &mut Vec<PoolLeafStep>,
+        seen: &mut Vec<TyId>,
+        out: &mut Vec<(Vec<PoolLeafStep>, TyId)>,
+    ) {
+        if prefix.len() >= 8 || seen.contains(&ty) {
+            return;
+        }
+        if ty_is_non_param_scope_ptr_or_ref(tys, ty) {
+            out.push((prefix.clone(), ty));
+            return;
+        }
+        match tys.get(ty) {
+            Some(TyKind::Tuple(elems)) => {
+                seen.push(ty);
+                for (i, &elem) in elems.iter().enumerate() {
+                    prefix.push(PoolLeafStep::TupleField(i as u32));
+                    walk(tys, elem, prefix, seen, out);
+                    prefix.pop();
+                }
+                seen.pop();
+            }
+            Some(TyKind::ErrorUnion { ok, err }) => {
+                seen.push(ty);
+                prefix.push(PoolLeafStep::ErrorArm(true));
+                walk(tys, *ok, prefix, seen, out);
+                prefix.pop();
+                prefix.push(PoolLeafStep::ErrorArm(false));
+                walk(tys, *err, prefix, seen, out);
+                prefix.pop();
+                seen.pop();
+            }
+            Some(TyKind::Adt { adt, args }) => {
+                let Some(def) = tys.get_adt(*adt) else {
+                    return;
+                };
+                if def.scope_addr.is_some() {
+                    return;
+                }
+                seen.push(ty);
+                for (vi, v) in def.variants.iter().enumerate() {
+                    for (fi, f) in v.fields.iter().enumerate() {
+                        if f.self_pool_field.is_some() {
+                            continue;
+                        }
+                        let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                        prefix.push(PoolLeafStep::AdtField(vi as u32, fi as u32));
+                        walk(tys, fty, prefix, seen, out);
+                        prefix.pop();
+                    }
+                }
+                seen.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(tys, ty, &mut Vec::new(), &mut Vec::new(), &mut out);
+    out
+}
+
 pub(crate) fn ty_has_pool_key(tys: &zil_ir::body::TyTable, ty: zil_ir::body::TyId) -> bool {
     !collect_pool_key_leaves(tys, ty).is_empty()
 }
