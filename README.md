@@ -133,7 +133,7 @@ cargo build --locked -p zil-cli
 推荐按以下顺序阅读，所有标注可运行的页面均由 CI 自动编译实跑：
 
 1. [**快速开始**](docs/guide/quickstart.md) — 构建 CLI、运行首个 `Pool<T>` 程序与常用命令表。
-2. [**一页语法速查（Cheatsheet）**](docs/guide/cheatsheet.md) — A4 横版一页纸对照 `T^` / `T~` / `T@p` / `T?` / `T!E` 与核心语法。
+2. [**一页语法速查（Cheatsheet）**](docs/guide/cheatsheet.md)（[**A4 横版可打印 HTML**](docs/guide/cheatsheet.html)）— 一页纸对照 `T^` / `T~` / `T@p` / `Key<@p>` / `T?` / `T!E` 与核心语法。
 3. [**语言导览**](docs/guide/language-tour.md) — 从控制流、错误联合到域与并发的完整可运行教程。
 4. **专题深入**：[**域与所有权指南**](docs/guide/scope-ownership-guide.md) · [**无色异步指南**](docs/guide/async-guide.md) · [**标准库参考**](docs/guide/stdlib-reference.md) · [**编辑器与 `zil-lsp`**](docs/guide/editors.md)。
 5. **规范与验证**：[**语言规范 `_zil_design.md`**](_zil_design.md) · [**文档总导航**](docs/README.md) · [**产品门与验证依据**](validation/README.md) · [**独立 `goal` 看板**](https://github.com/zil-lang/zil/blob/goal/goal.md)（代理协作先读 [`AGENTS.md`](AGENTS.md)）。
