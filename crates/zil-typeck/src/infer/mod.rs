@@ -184,6 +184,19 @@ pub struct FnCx<'c, 'a, 'e> {
     /// earlier error in this function; maps each poisoned variable to the root-cause span
     /// so downstream `E-TYPE-INFERENCE` diagnostics are classified as `DiagnosticOrigin::Derived`.
     poisoned_vars: HashMap<crate::ty::VarId, Span>,
+    /// Active callable-bound signature hints (`where F: Fn*(...) -> ...`) attached to
+    /// generic inference variables while checking arguments of a generic call or fields
+    /// of a generic record/variant literal.
+    callable_var_hints: Vec<CallableVarHint>,
+}
+
+/// Expected callable parameter/return signature carried by a generic inference variable
+/// from a `where F: Fn*(...) -> ...` bound.
+#[derive(Clone, Debug)]
+struct CallableVarHint {
+    target: Ty,
+    params: Vec<Ty>,
+    result: Option<Ty>,
 }
 
 /// Explicit, zero-allocation provenance for an expected type at a coercion site.
@@ -451,6 +464,7 @@ fn infer_fn_inner<'a>(
         array_repeat_copy_checks: Vec::new(),
         tolerant_member_receivers: capture_receivers.then(HashMap::new),
         poisoned_vars: HashMap::new(),
+        callable_var_hints: Vec::new(),
     };
     if decl.name == "main"
         && decl.self_ty.is_none()
@@ -4326,6 +4340,231 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
     fn fresh_args(&mut self, adt: AdtRef) -> Vec<Ty> {
         let n = self.items.adt(adt).generics.len();
         (0..n).map(|_| self.types.fresh(VarKind::General)).collect()
+    }
+
+    pub(super) fn expected_adt_args_for(
+        &mut self,
+        adt: AdtRef,
+        expected_ty: Ty,
+    ) -> Option<Vec<Ty>> {
+        let expected_n = self.items.adt(adt).generics.len();
+        if expected_n == 0 {
+            return None;
+        }
+        let exp_norm = self.normalize(expected_ty);
+        let exp_data = self.types.data(exp_norm).clone();
+        if let TyData::Adt {
+            adt: exp_adt,
+            args: exp_args,
+            ..
+        } = exp_data
+        {
+            return (exp_adt == adt && exp_args.len() == expected_n).then_some(exp_args);
+        }
+        if let TyData::ErrorUnion { ok, .. } = exp_data {
+            let ok_norm = self.normalize(ok);
+            if let TyData::Adt {
+                adt: exp_adt,
+                args: exp_args,
+                ..
+            } = self.types.data(ok_norm).clone()
+                && exp_adt == adt
+                && exp_args.len() == expected_n
+            {
+                return Some(exp_args);
+            }
+            return None;
+        }
+        if let TyData::Union { members, .. } = exp_data {
+            let mut found: Option<Vec<Ty>> = None;
+            for m in members {
+                let m_norm = self.normalize(m);
+                if let TyData::Adt {
+                    adt: exp_adt,
+                    args: exp_args,
+                    ..
+                } = self.types.data(m_norm).clone()
+                    && exp_adt == adt
+                    && exp_args.len() == expected_n
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(exp_args);
+                }
+            }
+            return found;
+        }
+        None
+    }
+
+    pub(super) fn push_callable_var_hints(
+        &mut self,
+        generics: &[crate::items::GenericInfo],
+        type_args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+    ) -> usize {
+        self.push_callable_var_hints_with_self(generics, type_args, scope_addrs, None)
+    }
+
+    pub(super) fn push_callable_var_hints_with_self(
+        &mut self,
+        generics: &[crate::items::GenericInfo],
+        type_args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+        self_ty: Option<Ty>,
+    ) -> usize {
+        let saved = self.callable_var_hints.len();
+        for (g_idx, (g, &arg_ty)) in generics.iter().zip(type_args.iter()).enumerate() {
+            let Some((_, wp, wr)) = &g.callable else {
+                continue;
+            };
+            let target = self.types.shallow(arg_ty);
+            if !matches!(self.types.data(target), TyData::Var(_)) {
+                continue;
+            }
+            let subst_hint_ty = |this: &mut Self, ty: Ty| -> Ty {
+                let s = match self_ty {
+                    Some(st) => this.types.subst_with_self(ty, type_args, st),
+                    None => this.types.subst(ty, type_args),
+                };
+                let s = if scope_addrs.is_empty() {
+                    s
+                } else {
+                    this.types.subst_scope_addrs(s, scope_addrs)
+                };
+                this.types.erase_regions(s)
+            };
+            let params: Vec<Ty> = wp.iter().map(|wt| subst_hint_ty(self, *wt)).collect();
+            let is_wildcard_output = matches!(
+                self.types.data(self.types.shallow(*wr)),
+                TyData::Assoc {
+                    base,
+                    trait_ref: None,
+                    name,
+                } if name == "Output"
+                    && matches!(
+                        *self.types.data(self.types.shallow(*base)),
+                        TyData::Param(i) if i as usize == g_idx
+                    )
+            );
+            let result = if is_wildcard_output {
+                None
+            } else {
+                Some(subst_hint_ty(self, *wr))
+            };
+            self.callable_var_hints.push(CallableVarHint {
+                target,
+                params,
+                result,
+            });
+        }
+        saved
+    }
+
+    /// Resolves a unique expected callable signature `(params, result)` for a closure
+    /// whose expected type is an unbound generic inference variable (or reference to one)
+    /// carrying a `where F: Fn*(...) -> ...` bound. Returns `None` if no matching bound
+    /// exists, arity mismatches, or multiple conflicting bounds apply to the same variable.
+    pub(super) fn lookup_callable_var_hint(
+        &mut self,
+        expected: Ty,
+        param_count: usize,
+    ) -> Option<(Vec<Ty>, Ty)> {
+        if self.callable_var_hints.is_empty() {
+            return None;
+        }
+        let et = self.normalize(expected);
+        let target_var = match *self.types.data(et) {
+            TyData::Var(_) => et,
+            TyData::Ref { pointee, .. } => {
+                let pt = self.normalize(pointee);
+                if matches!(self.types.data(pt), TyData::Var(_)) {
+                    pt
+                } else {
+                    return None;
+                }
+            }
+            TyData::ErrorUnion { ok, .. } => {
+                let ok_t = self.normalize(ok);
+                if matches!(self.types.data(ok_t), TyData::Var(_)) {
+                    ok_t
+                } else {
+                    return None;
+                }
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Adt { .. }
+            | TyData::Tuple(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::Slice(_)
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Error => return None,
+        };
+        let mut merged_params: Option<Vec<Ty>> = None;
+        let mut merged_result: Option<Option<Ty>> = None;
+        let hint_count = self.callable_var_hints.len();
+        for i in 0..hint_count {
+            let hint_target = self.types.shallow(self.callable_var_hints[i].target);
+            if hint_target != target_var {
+                continue;
+            }
+            let raw_params = self.callable_var_hints[i].params.clone();
+            let raw_result = self.callable_var_hints[i].result;
+            let norm_params: Vec<Ty> = raw_params.into_iter().map(|t| self.normalize(t)).collect();
+            let norm_result = raw_result.map(|r| self.normalize(r));
+            match (&mut merged_params, &mut merged_result) {
+                (None, None) => {
+                    merged_params = Some(norm_params);
+                    merged_result = Some(norm_result);
+                }
+                (Some(prev_params), Some(prev_result)) => {
+                    if prev_params.len() != norm_params.len()
+                        || prev_params
+                            .iter()
+                            .zip(norm_params.iter())
+                            .any(|(a, b)| a != b)
+                    {
+                        return None;
+                    }
+                    match (*prev_result, norm_result) {
+                        (Some(a), Some(b)) if a != b => return None,
+                        (None, Some(b)) => *prev_result = Some(b),
+                        (Some(_), Some(_)) | (Some(_), None) | (None, None) => {}
+                    }
+                }
+                (Some(_), None) | (None, Some(_)) => unreachable!(),
+            }
+        }
+        let params = merged_params?;
+        if params.len() != param_count {
+            return None;
+        }
+        let result = merged_result
+            .flatten()
+            .unwrap_or_else(|| self.types.fresh(VarKind::General));
+        Some((params, result))
     }
 
     fn adt_ty(&mut self, adt: AdtRef, args: &[Ty]) -> Ty {
