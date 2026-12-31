@@ -1,0 +1,10 @@
+import std.cmp as cmp;
+#[derive(cmp.Eq)]
+struct Pair { n: i32, }
+fn same<T: cmp.Eq>(a: T^, b: T^) -> bool { return a.eq(b); }
+fn main() -> i32 {
+    let a = Pair { n: 42 };
+    let b = Pair { n: 42 };
+    if same(a^, b^) { return 0; }
+    return 1;
+}

@@ -1,0 +1,27 @@
+namespace checks
+
+@derive(Eq)
+priv struct Pair { n: i32 }
+
+priv type Month = u64 where self >= 1 && self <= 12
+
+priv fn expired(limit: u64) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() >= limit
+}
+
+test "clock and data" {
+    provide { std.sys.Clock.Fixed } {
+        assert !expired(1)
+        assert expired(0)
+    }
+    let a = Pair { n: 42 }
+    let b = Pair { n: 42 }
+    assert a == b
+    assert Month.check(12) is .Some(_)
+    assert Month.check(13) is .None
+}
+
+test "intentional counterexample" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(100)
+    assert n < 5
+}
