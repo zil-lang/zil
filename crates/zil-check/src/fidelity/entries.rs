@@ -6,6 +6,7 @@
 //! generics, sync-ness, and exact ABI signatures.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use zil_base::{Fingerprint, NodeId, ResolvedTarget, Span, WasmAbiKind};
 use zil_ir::body::{
     FnId, FnRole, FunctionOrigin, IntTy, Module, Mutability, SourceMap, TyId, TyKind,
@@ -379,6 +380,56 @@ struct AstTopFn<'a> {
     func: &'a ast::Function,
 }
 
+/// Sealed proof token produced strictly by [`verify_fidelity_shared`] after full
+/// source→IR fidelity verification (`check_fidelity_with_modules`) succeeds on
+/// the exact `(Arc<Module>, Arc<SourceMap>, sources)` triple. Holding `Arc<Module>`
+/// and borrowing `sources` ensures neither the IR module nor the parsed AST slice
+/// can be mutated or substituted before [`verify_entries_with_fidelity`].
+pub struct VerifiedFidelity<'src> {
+    module: Arc<Module>,
+    source_map: Arc<SourceMap>,
+    sources: &'src [(&'src str, &'src ast::Module)],
+}
+
+/// Runs full source→IR fidelity verification on a shared `Arc<Module>` and
+/// `Arc<SourceMap>` and returns a sealed [`VerifiedFidelity`] token that can be
+/// paired with a [`VerifiedModule`] wrapping the exact same `Arc<Module>` to
+/// derive [`VerifiedEntryTable`] without running fidelity verification twice.
+pub fn verify_fidelity_shared<'src>(
+    module: Arc<Module>,
+    source_map: Arc<SourceMap>,
+    sources: &'src [(&'src str, &'src ast::Module)],
+) -> Result<VerifiedFidelity<'src>, FidelityError> {
+    check_fidelity_with_modules(&module, &source_map, sources)?;
+    Ok(VerifiedFidelity {
+        module,
+        source_map,
+        sources,
+    })
+}
+
+/// Derives a sealed [`VerifiedEntryTable`] from a [`VerifiedModule`] and an
+/// already-checked [`VerifiedFidelity`] proof token, failing closed if the
+/// fidelity proof was not produced for the exact same `Arc<Module>`.
+pub fn verify_entries_with_fidelity<'src>(
+    verified: &VerifiedModule,
+    fidelity: &VerifiedFidelity<'src>,
+    root_module_path: &str,
+) -> Result<VerifiedEntryTable, FidelityError> {
+    if !Arc::ptr_eq(&verified.shared_module(), &fidelity.module) {
+        return Err(FidelityError {
+            function: FnId(0),
+            reason: "fidelity proof does not match verified module",
+        });
+    }
+    derive_verified_entries(
+        verified,
+        &fidelity.source_map,
+        fidelity.sources,
+        root_module_path,
+    )
+}
+
 /// Runs full source→IR fidelity verification and independently derives a sealed
 /// [`VerifiedEntryTable`] directly from the parsed AST modules.
 pub fn verify_fidelity_and_entries(
@@ -389,6 +440,16 @@ pub fn verify_fidelity_and_entries(
 ) -> Result<VerifiedEntryTable, FidelityError> {
     let module = verified.module();
     check_fidelity_with_modules(module, source_map, sources)?;
+    derive_verified_entries(verified, source_map, sources, root_module_path)
+}
+
+fn derive_verified_entries(
+    verified: &VerifiedModule,
+    source_map: &SourceMap,
+    sources: &[(&str, &ast::Module)],
+    root_module_path: &str,
+) -> Result<VerifiedEntryTable, FidelityError> {
+    let module = verified.module();
 
     let can_suspend = zil_semantics::compute_stackless_suspend_summary(module);
 

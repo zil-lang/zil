@@ -8,7 +8,9 @@
 //! verification capability (`zil-check`) or mathematical proof authority
 //! (`zil-prove`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use zil_base::{Diagnostic, Fingerprint, FingerprintBuilder, Phase, ResultCategory};
 
 /// Domain-separated tombstone fingerprint published for deleted definitions
@@ -20,15 +22,30 @@ pub fn tombstone_fingerprint() -> Fingerprint {
     Fingerprint::of(TOMBSTONE_TAG)
 }
 
+#[inline]
+fn intern_static_tag(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "mod" => Cow::Borrowed("mod"),
+        "module" => Cow::Borrowed("module"),
+        "val" => Cow::Borrowed("val"),
+        "fn" => Cow::Borrowed("fn"),
+        "proof" => Cow::Borrowed("proof"),
+        "goal" => Cow::Borrowed("goal"),
+        "dep" => Cow::Borrowed("dep"),
+        _ => Cow::Owned(s.to_owned()),
+    }
+}
+
 /// Persistent definition identity independent of per-compilation numeric IDs
 /// (`FnId`, `TyId`, `Local`, `BlockId`) and source byte offsets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DefKey {
-    pub package: String,
+    pub package: Cow<'static, str>,
     pub logical_module: String,
-    pub namespace: String,
-    pub owner: String,
-    pub item_kind: String,
+    pub namespace: Cow<'static, str>,
+    pub owner: Cow<'static, str>,
+    pub item_kind: Cow<'static, str>,
     pub name: String,
     pub disambiguator: u32,
 }
@@ -36,11 +53,11 @@ pub struct DefKey {
 impl DefKey {
     pub fn module(logical_module: impl Into<String>) -> Self {
         Self {
-            package: String::new(),
+            package: Cow::Borrowed(""),
             logical_module: logical_module.into(),
-            namespace: "mod".to_owned(),
-            owner: String::new(),
-            item_kind: "module".to_owned(),
+            namespace: Cow::Borrowed("mod"),
+            owner: Cow::Borrowed(""),
+            item_kind: Cow::Borrowed("module"),
             name: String::new(),
             disambiguator: 0,
         }
@@ -48,16 +65,16 @@ impl DefKey {
 
     pub fn symbol(
         logical_module: impl Into<String>,
-        namespace: impl Into<String>,
-        item_kind: impl Into<String>,
+        namespace: impl AsRef<str>,
+        item_kind: impl AsRef<str>,
         name: impl Into<String>,
     ) -> Self {
         Self {
-            package: String::new(),
+            package: Cow::Borrowed(""),
             logical_module: logical_module.into(),
-            namespace: namespace.into(),
-            owner: String::new(),
-            item_kind: item_kind.into(),
+            namespace: intern_static_tag(namespace.as_ref()),
+            owner: Cow::Borrowed(""),
+            item_kind: intern_static_tag(item_kind.as_ref()),
             name: name.into(),
             disambiguator: 0,
         }
@@ -68,11 +85,11 @@ impl DefKey {
         let mut h = FingerprintBuilder::new();
         h.update(b"ZIL-DEF-KEY-V1\0");
         for part in [
-            self.package.as_str(),
+            self.package.as_ref(),
             self.logical_module.as_str(),
-            self.namespace.as_str(),
-            self.owner.as_str(),
-            self.item_kind.as_str(),
+            self.namespace.as_ref(),
+            self.owner.as_ref(),
+            self.item_kind.as_ref(),
             self.name.as_str(),
         ] {
             h.update(&(part.len() as u64).to_le_bytes());
@@ -164,6 +181,37 @@ pub enum Dimension {
     BuildInputs,
 }
 
+impl Dimension {
+    pub const COUNT: usize = 9;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::NameVisibility,
+        Self::Signature,
+        Self::Effects,
+        Self::Implementation,
+        Self::LayoutAbi,
+        Self::SourcePositions,
+        Self::ProofContract,
+        Self::PrivateProof,
+        Self::BuildInputs,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::NameVisibility => 0,
+            Self::Signature => 1,
+            Self::Effects => 2,
+            Self::Implementation => 3,
+            Self::LayoutAbi => 4,
+            Self::SourcePositions => 5,
+            Self::ProofContract => 6,
+            Self::PrivateProof => 7,
+            Self::BuildInputs => 8,
+        }
+    }
+}
+
 /// Single observed read edge from a consumer to `(producer, dimension)`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObservedEdge {
@@ -179,7 +227,7 @@ pub struct NodeRevision {
     /// Dependency validation metadata only — never safety or proof authority.
     pub verified_at: u64,
     /// Per-dimension revision at which that facet's fingerprint last changed.
-    pub changed_at: BTreeMap<Dimension, u64>,
+    changed_at: [u64; Dimension::COUNT],
 }
 
 /// Published (or tombstoned) node entry stored in [`ObservedGraph`].
@@ -188,7 +236,7 @@ pub struct NodeEntry<V> {
     /// `None` represents a deleted or absent definition tombstone.
     pub value: Option<V>,
     pub input_fp: Fingerprint,
-    pub dimensions: BTreeMap<Dimension, Fingerprint>,
+    dimensions: [Option<Fingerprint>; Dimension::COUNT],
     pub edges: Vec<ObservedEdge>,
     /// True when the node computation completed cleanly (not failed/invalidated).
     pub complete: bool,
@@ -199,22 +247,21 @@ pub struct NodeEntry<V> {
 }
 
 impl<V> NodeEntry<V> {
+    #[inline]
     pub fn dimension_fp(&self, dim: Dimension) -> Fingerprint {
-        self.dimensions
-            .get(&dim)
-            .copied()
-            .unwrap_or_else(tombstone_fingerprint)
+        self.dimensions[dim.index()].unwrap_or_else(tombstone_fingerprint)
     }
 
+    #[inline]
     pub fn changed_at(&self, dim: Dimension) -> u64 {
-        self.revision.changed_at.get(&dim).copied().unwrap_or(0)
+        self.revision.changed_at[dim.index()]
     }
 }
 
 /// Transactional edge recorder populated while computing a node.
 #[derive(Clone, Debug, Default)]
 pub struct EdgeRecorder {
-    edges: BTreeMap<(NodeKey, Dimension), Fingerprint>,
+    edges: Vec<ObservedEdge>,
 }
 
 impl EdgeRecorder {
@@ -222,10 +269,20 @@ impl EdgeRecorder {
         Self::default()
     }
 
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            edges: Vec::with_capacity(cap),
+        }
+    }
+
     /// Record an observed read of `(producer, dimension)` returning `observed`.
     /// Negative lookups record `tombstone_fingerprint()`.
     pub fn record(&mut self, producer: NodeKey, dimension: Dimension, observed: Fingerprint) {
-        self.edges.insert((producer, dimension), observed);
+        self.edges.push(ObservedEdge {
+            producer,
+            dimension,
+            observed,
+        });
     }
 
     /// Record a negative lookup (absent name / unmatched candidate bucket).
@@ -234,14 +291,32 @@ impl EdgeRecorder {
     }
 
     pub fn finish(self) -> Vec<ObservedEdge> {
-        self.edges
-            .into_iter()
-            .map(|((producer, dimension), observed)| ObservedEdge {
-                producer,
-                dimension,
-                observed,
-            })
-            .collect()
+        if self.edges.len() > 1 {
+            // Preserve last-write-wins semantics matching BTreeMap::insert on duplicate (producer, dimension).
+            let mut indexed: Vec<(usize, ObservedEdge)> =
+                self.edges.into_iter().enumerate().collect();
+            indexed.sort_by(|(ia, a), (ib, b)| {
+                a.producer
+                    .cmp(&b.producer)
+                    .then_with(|| a.dimension.cmp(&b.dimension))
+                    .then_with(|| ia.cmp(ib))
+            });
+            let mut deduped: Vec<ObservedEdge> = Vec::with_capacity(indexed.len());
+            for (_, edge) in indexed {
+                if let Some(last) = deduped.last_mut()
+                    && last.producer == edge.producer
+                    && last.dimension == edge.dimension
+                {
+                    last.observed = edge.observed;
+                } else {
+                    deduped.push(edge);
+                }
+            }
+            deduped.shrink_to_fit();
+            deduped
+        } else {
+            self.edges
+        }
     }
 }
 
@@ -294,8 +369,10 @@ pub struct ObservedGraph<V> {
     current_revision: u64,
     bound_snapshot: Option<Fingerprint>,
     graph_available: bool,
-    entries: BTreeMap<NodeKey, NodeEntry<V>>,
-    reverse_index: BTreeMap<(NodeKey, Dimension), BTreeSet<NodeKey>>,
+    entries: BTreeMap<Arc<NodeKey>, NodeEntry<V>>,
+    key_ids: HashMap<Arc<NodeKey>, u32>,
+    id_keys: Vec<Arc<NodeKey>>,
+    reverse_index: Vec<[Vec<u32>; Dimension::COUNT]>,
     active: BTreeSet<NodeKey>,
 }
 
@@ -306,7 +383,9 @@ impl<V> Default for ObservedGraph<V> {
             bound_snapshot: None,
             graph_available: false,
             entries: BTreeMap::new(),
-            reverse_index: BTreeMap::new(),
+            key_ids: HashMap::new(),
+            id_keys: Vec::new(),
+            reverse_index: Vec::new(),
             active: BTreeSet::new(),
         }
     }
@@ -319,6 +398,30 @@ fn cycle_error(msg: &str) -> Diagnostic {
 impl<V: Clone> ObservedGraph<V> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn intern_key(&mut self, key: &NodeKey) -> (u32, Arc<NodeKey>) {
+        if let Some(&id) = self.key_ids.get(key) {
+            return (id, Arc::clone(&self.id_keys[id as usize]));
+        }
+        let id = u32::try_from(self.id_keys.len()).expect("ObservedGraph node id overflow");
+        let arc = Arc::new(key.clone());
+        self.id_keys.push(Arc::clone(&arc));
+        self.key_ids.insert(Arc::clone(&arc), id);
+        self.reverse_index.push(std::array::from_fn(|_| Vec::new()));
+        (id, arc)
+    }
+
+    fn intern_owned_key(&mut self, key: NodeKey) -> (u32, Arc<NodeKey>) {
+        if let Some(&id) = self.key_ids.get(&key) {
+            return (id, Arc::clone(&self.id_keys[id as usize]));
+        }
+        let id = u32::try_from(self.id_keys.len()).expect("ObservedGraph node id overflow");
+        let arc = Arc::new(key);
+        self.id_keys.push(Arc::clone(&arc));
+        self.key_ids.insert(Arc::clone(&arc), id);
+        self.reverse_index.push(std::array::from_fn(|_| Vec::new()));
+        (id, arc)
     }
 
     pub fn current_revision(&self) -> u64 {
@@ -355,6 +458,8 @@ impl<V: Clone> ObservedGraph<V> {
     /// advancing the revision so stale nodes can never be read back.
     pub fn mark_unavailable(&mut self) {
         self.entries.clear();
+        self.key_ids.clear();
+        self.id_keys.clear();
         self.reverse_index.clear();
         self.active.clear();
         self.bound_snapshot = None;
@@ -373,7 +478,7 @@ impl<V: Clone> ObservedGraph<V> {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = (&NodeKey, &NodeEntry<V>)> {
-        self.entries.iter()
+        self.entries.iter().map(|(k, v)| (k.as_ref(), v))
     }
 
     pub fn len(&self) -> usize {
@@ -390,6 +495,8 @@ impl<V: Clone> ObservedGraph<V> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.key_ids.clear();
+        self.id_keys.clear();
         self.reverse_index.clear();
         self.active.clear();
         self.bound_snapshot = None;
@@ -416,19 +523,26 @@ impl<V: Clone> ObservedGraph<V> {
 
     /// Direct reverse-index consumers currently observing `(producer, dimension)`.
     pub fn consumers_of(&self, producer: &NodeKey, dimension: Dimension) -> BTreeSet<NodeKey> {
-        self.reverse_index
-            .get(&(producer.clone(), dimension))
-            .cloned()
-            .unwrap_or_default()
+        let mut out = BTreeSet::new();
+        self.for_each_consumer(producer, dimension, |k| {
+            out.insert(k.clone());
+        });
+        out
     }
 
-    /// Borrowed view of direct reverse-index consumers observing `(producer, dimension)`.
-    pub fn consumers_of_ref(
+    /// Visits every direct reverse-index consumer currently observing
+    /// `(producer, dimension)` without allocating or cloning keys.
+    pub fn for_each_consumer(
         &self,
         producer: &NodeKey,
         dimension: Dimension,
-    ) -> Option<&BTreeSet<NodeKey>> {
-        self.reverse_index.get(&(producer.clone(), dimension))
+        mut f: impl FnMut(&NodeKey),
+    ) {
+        if let Some(&pid) = self.key_ids.get(producer) {
+            for &cid in &self.reverse_index[pid as usize][dimension.index()] {
+                f(self.id_keys[cid as usize].as_ref());
+            }
+        }
     }
 
     /// Advances `verified_at` to `current_revision` for every live, complete Layer-1
@@ -453,41 +567,37 @@ impl<V: Clone> ObservedGraph<V> {
     /// Collects all direct consumers whose observed dimension changed.
     fn collect_affected(
         &self,
-        producer: &NodeKey,
+        producer_id: u32,
         changed_dims: &BTreeSet<Dimension>,
     ) -> BTreeSet<NodeKey> {
         let mut out = BTreeSet::new();
+        let buckets = &self.reverse_index[producer_id as usize];
         for &dim in changed_dims {
-            if let Some(consumers) = self.reverse_index.get(&(producer.clone(), dim)) {
-                out.extend(consumers.iter().cloned());
+            for &cid in &buckets[dim.index()] {
+                out.insert((*self.id_keys[cid as usize]).clone());
             }
         }
         out
     }
 
-    fn replace_reverse_edges(
-        &mut self,
-        consumer: &NodeKey,
-        old_edges: &[ObservedEdge],
-        new_edges: &[ObservedEdge],
-    ) {
+    fn remove_reverse_edges(&mut self, consumer_id: u32, old_edges: &[ObservedEdge]) {
         for edge in old_edges {
-            let key = (edge.producer.clone(), edge.dimension);
-            let remove_bucket = if let Some(set) = self.reverse_index.get_mut(&key) {
-                set.remove(consumer);
-                set.is_empty()
-            } else {
-                false
-            };
-            if remove_bucket {
-                self.reverse_index.remove(&key);
+            if let Some(&pid) = self.key_ids.get(&edge.producer) {
+                let list = &mut self.reverse_index[pid as usize][edge.dimension.index()];
+                if let Ok(pos) = list.binary_search(&consumer_id) {
+                    list.remove(pos);
+                }
             }
         }
+    }
+
+    fn add_reverse_edges(&mut self, consumer_id: u32, new_edges: &[ObservedEdge]) {
         for edge in new_edges {
-            self.reverse_index
-                .entry((edge.producer.clone(), edge.dimension))
-                .or_default()
-                .insert(consumer.clone());
+            let (pid, _) = self.intern_key(&edge.producer);
+            let list = &mut self.reverse_index[pid as usize][edge.dimension.index()];
+            if let Err(pos) = list.binary_search(&consumer_id) {
+                list.insert(pos, consumer_id);
+            }
         }
     }
 
@@ -515,43 +625,75 @@ impl<V: Clone> ObservedGraph<V> {
         computed: ComputedNode<V>,
         edges_complete: bool,
     ) -> PublishDiff {
-        let rev = self.current_revision;
-        let old = self.entries.get(&node).cloned();
-
-        let mut all_dims: BTreeSet<Dimension> = computed.dimensions.keys().copied().collect();
-        if let Some(prev) = &old {
-            all_dims.extend(prev.dimensions.keys().copied());
+        let mut dims = [None; Dimension::COUNT];
+        for (dim, fp) in computed.dimensions {
+            dims[dim.index()] = Some(fp);
         }
+        self.publish_dims_with_completeness(
+            node,
+            input_fp,
+            computed.value,
+            dims,
+            computed.edges,
+            edges_complete,
+        )
+    }
+
+    /// Zero-BTreeMap fast path for publishing a completed node using a fixed-size
+    /// per-dimension array. Semantics are identical to [`publish_with_completeness`].
+    pub fn publish_dims_with_completeness(
+        &mut self,
+        node: NodeKey,
+        input_fp: Fingerprint,
+        value: Option<V>,
+        dimensions: [Option<Fingerprint>; Dimension::COUNT],
+        edges: Vec<ObservedEdge>,
+        edges_complete: bool,
+    ) -> PublishDiff {
+        let rev = self.current_revision;
+        let (node_id, node_arc) = self.intern_owned_key(node);
 
         let mut changed_dimensions = BTreeSet::new();
-        let mut changed_at = BTreeMap::new();
-        for dim in all_dims {
-            let new_fp = computed
-                .dimensions
-                .get(&dim)
-                .copied()
-                .unwrap_or_else(tombstone_fingerprint);
-            let old_fp = old.as_ref().map(|p| p.dimension_fp(dim));
-            let prev_changed = old.as_ref().map(|p| p.changed_at(dim)).unwrap_or(0);
-            if old_fp == Some(new_fp) && old.as_ref().is_some_and(|p| p.complete) {
-                changed_at.insert(dim, prev_changed);
+        let mut changed_at = [0u64; Dimension::COUNT];
+        let old_entry = self.entries.remove(node_arc.as_ref());
+
+        let had_old = old_entry.is_some();
+        for dim in Dimension::ALL {
+            let idx = dim.index();
+            let has_new = dimensions[idx].is_some();
+            let has_old = old_entry
+                .as_ref()
+                .is_some_and(|p| p.dimensions[idx].is_some());
+            if !has_new && !has_old {
+                continue;
+            }
+            let new_fp = dimensions[idx].unwrap_or_else(tombstone_fingerprint);
+            let old_fp = old_entry.as_ref().map(|p| p.dimension_fp(dim));
+            let prev_changed = old_entry.as_ref().map(|p| p.changed_at(dim)).unwrap_or(0);
+            if old_fp == Some(new_fp) && old_entry.as_ref().is_some_and(|p| p.complete) {
+                changed_at[idx] = prev_changed;
             } else {
                 changed_dimensions.insert(dim);
-                changed_at.insert(dim, rev);
+                changed_at[idx] = rev;
             }
         }
 
-        let old_edges = old.as_ref().map(|p| p.edges.as_slice()).unwrap_or(&[]);
-        let edges_changed = old_edges != computed.edges.as_slice();
-        if edges_changed || old.is_none() {
-            self.replace_reverse_edges(&node, old_edges, &computed.edges);
+        let edges_changed = match &old_entry {
+            Some(prev) => prev.edges.as_slice() != edges.as_slice(),
+            None => !edges.is_empty(),
+        };
+        if edges_changed || !had_old {
+            if let Some(prev) = &old_entry {
+                self.remove_reverse_edges(node_id, &prev.edges);
+            }
+            self.add_reverse_edges(node_id, &edges);
         }
 
         let entry = NodeEntry {
-            value: computed.value,
+            value,
             input_fp,
-            dimensions: computed.dimensions,
-            edges: computed.edges,
+            dimensions,
+            edges,
             complete: true,
             edges_complete,
             revision: NodeRevision {
@@ -559,8 +701,12 @@ impl<V: Clone> ObservedGraph<V> {
                 changed_at,
             },
         };
-        self.entries.insert(node.clone(), entry);
-        let affected_consumers = self.collect_affected(&node, &changed_dimensions);
+        self.entries.insert(node_arc, entry);
+        let affected_consumers = if changed_dimensions.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.collect_affected(node_id, &changed_dimensions)
+        };
         PublishDiff {
             changed_dimensions,
             affected_consumers,
@@ -572,17 +718,9 @@ impl<V: Clone> ObservedGraph<V> {
     /// `NameVisibility` (and any previously published dimension) so negative-
     /// and positive-lookup consumers both invalidate.
     pub fn publish_tombstone(&mut self, node: NodeKey, input_fp: Fingerprint) -> PublishDiff {
-        let mut dims = BTreeMap::new();
-        dims.insert(Dimension::NameVisibility, tombstone_fingerprint());
-        self.publish(
-            node,
-            input_fp,
-            ComputedNode {
-                value: None,
-                dimensions: dims,
-                edges: Vec::new(),
-            },
-        )
+        let mut dims = [None; Dimension::COUNT];
+        dims[Dimension::NameVisibility.index()] = Some(tombstone_fingerprint());
+        self.publish_dims_with_completeness(node, input_fp, None, dims, Vec::new(), true)
     }
 
     /// Marks an existing entry as incomplete/failed at the current revision so

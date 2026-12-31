@@ -17,8 +17,9 @@ pub use certificate::{
     CheckBudget, CheckError, CheckErrorKind, check_function, check_function_with_cancel,
 };
 pub use fidelity::{
-    EntryResolveError, FidelityError, VerifiedEntryCandidate, VerifiedEntryTable,
-    VerifiedWasmEntry, check_fidelity, check_fidelity_with_modules, verify_fidelity_and_entries,
+    EntryResolveError, FidelityError, VerifiedEntryCandidate, VerifiedEntryTable, VerifiedFidelity,
+    VerifiedWasmEntry, check_fidelity, check_fidelity_with_modules, verify_entries_with_fidelity,
+    verify_fidelity_and_entries, verify_fidelity_shared,
 };
 pub use scc::{CallScc, SccContractError, call_graph_sccs, validate_scc_contracts};
 pub use zil_semantics::{

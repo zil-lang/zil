@@ -5,7 +5,7 @@ on:
       targets:
         description: 'Comma-separated label=sha pairs to benchmark on one Windows host'
         required: false
-        default: 'v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=444e0f6,track_a=b0ed7e311327ef14154d2bce0c7b57aa4d9cef7a'
+        default: 'v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=HEAD'
       resident_samples:
         description: 'Samples per resident scenario'
         required: false
@@ -91,7 +91,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $outDir = Join-Path $env:RUNNER_TEMP "winperf-artifacts"
-          $targets = if ($env:INPUT_TARGETS) { $env:INPUT_TARGETS } else { "v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=444e0f6,track_a=b0ed7e311327ef14154d2bce0c7b57aa4d9cef7a" }
+          $targets = if ($env:INPUT_TARGETS) { $env:INPUT_TARGETS } else { "v0_10_0=fd29a73,baseline_b=0fa88bd,g10_11=076abb5,current_main=HEAD" }
           $resSamples = if ($env:INPUT_RES_SAMPLES) { $env:INPUT_RES_SAMPLES } else { "15" }
           $cliPairs = if ($env:INPUT_CLI_PAIRS) { $env:INPUT_CLI_PAIRS } else { "7" }
           python tools/ci/run_windows_paired_perf.py `
