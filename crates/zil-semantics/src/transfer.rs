@@ -293,6 +293,7 @@ impl<'a> Kernel<'a> {
         let mut ptr_scopes = MustFacts::default();
         let mut field_ptr_scopes = MustFacts::default();
         let mut live_scopes = MustFacts::default();
+        let mut next_param_scope_leaf_id: u32 = 60_000;
         for p in self.body.params() {
             if let Some(decl) = self.body.locals.get(p.index()) {
                 let ty = decl.ty;
@@ -309,10 +310,7 @@ impl<'a> Kernel<'a> {
                     })) => {
                         ptr_scopes.insert(p, zil_ir::body::ScopeIdentity::Param(*r));
                     }
-                    Some(TyKind::ScopePtr {
-                        region: zil_ir::body::Region::Static | zil_ir::body::Region::Var(_),
-                        ..
-                    }) => {
+                    _ if crate::ty_is_non_param_scope_ptr_or_ref(self.tys, ty) => {
                         let id = zil_ir::body::ScopeIdentity::Param(30_000 + p.0);
                         live_scopes.insert(id, ());
                         ptr_scopes.insert(p, id);
@@ -337,6 +335,31 @@ impl<'a> Kernel<'a> {
                         scope_owners.insert(Place::local(p), id);
                     }
                     _ => {}
+                }
+                if !crate::ty_is_non_param_scope_ptr_or_ref(self.tys, ty) {
+                    let (leaf_base, leaf_root_ty) = match self.tys.get(ty) {
+                        Some(TyKind::Ref { pointee, .. }) if !self.ty_owns_scope(*pointee) => {
+                            (Place::local(p).project(Projection::Deref), *pointee)
+                        }
+                        _ => (Place::local(p), ty),
+                    };
+                    for (steps, _) in
+                        crate::collect_non_param_scope_ptr_leaves(self.tys, leaf_root_ty)
+                    {
+                        if (!steps.is_empty() || !leaf_base.projections.is_empty())
+                            && let Some(lp) = crate::place_with_leaf_steps(
+                                self.tys,
+                                &leaf_base,
+                                leaf_root_ty,
+                                &steps,
+                            )
+                        {
+                            let id = zil_ir::body::ScopeIdentity::Param(next_param_scope_leaf_id);
+                            next_param_scope_leaf_id = next_param_scope_leaf_id.saturating_add(1);
+                            live_scopes.insert(id, ());
+                            field_ptr_scopes.insert(lp, id);
+                        }
+                    }
                 }
                 for (steps, leaf_ty) in crate::collect_pool_key_leaves(self.tys, ty) {
                     if !steps.is_empty()
@@ -925,17 +948,11 @@ impl<'a> Kernel<'a> {
                     Rvalue::Ref { place, .. }
                     | Rvalue::Reserve { place, .. }
                     | Rvalue::SliceRef { place, .. } => {
-                        let cx = self.body.cx(self.tys);
                         if let Some(id) = self.resolve_self_pool_field_ref_scope(state, place) {
                             Some(id)
-                        } else if let Some(slot) =
-                            crate::loans::extract_scope_slot(place, &cx, self.tys)
+                        } else if let Some(id) = self.resolve_enclosing_scope_slot_id(state, place)
                         {
-                            slot.ptr_local
-                                .and_then(|l| state.ptr_scopes.get(&l).copied())
-                                .or_else(|| {
-                                    slot.static_region.map(zil_ir::body::ScopeIdentity::Param)
-                                })
+                            Some(id)
                         } else if let Some(id) = self.resolve_ptr_scope(state, place) {
                             Some(id)
                         } else if let PlaceRoot::Local(rl) = place.root {
@@ -1291,16 +1308,15 @@ impl<'a> Kernel<'a> {
                         reason: "cannot store scope pointer into a different scope instance",
                     })));
                 }
-                if addr != zil_ir::body::ScopeAddr::Native
-                    && let Some(slot) = crate::loans::extract_scope_slot(dest, &cx, self.tys)
-                    && let Some(target_id) = slot
-                        .ptr_local
-                        .and_then(|l| state.ptr_scopes.get(&l).copied())
-                        .or_else(|| slot.static_region.map(zil_ir::body::ScopeIdentity::Param))
+                if let Some(target_id) = self.resolve_enclosing_scope_slot_id(state, dest)
                     && target_id != val_scope
                 {
                     return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
-                        reason: "cannot store compact scope pointer into a different scope instance",
+                        reason: if addr != zil_ir::body::ScopeAddr::Native {
+                            "cannot store compact scope pointer into a different scope instance"
+                        } else {
+                            "cannot store scope pointer into a different scope instance"
+                        },
                     })));
                 }
             }
@@ -1423,7 +1439,31 @@ impl<'a> Kernel<'a> {
                             }
                         }
                     }
-                    _ => {}
+                    Rvalue::Use(Operand::Const(_) | Operand::Pooled(_))
+                    | Rvalue::ErrorUnion {
+                        value: Operand::Const(_) | Operand::Pooled(_),
+                        ..
+                    }
+                    | Rvalue::Aggregate {
+                        kind: AggregateKind::Array { .. } | AggregateKind::Closure { .. },
+                        ..
+                    }
+                    | Rvalue::Ref { .. }
+                    | Rvalue::Reserve { .. }
+                    | Rvalue::SliceRef { .. }
+                    | Rvalue::AddrOf { .. }
+                    | Rvalue::PtrCast { .. }
+                    | Rvalue::PtrAdd { .. }
+                    | Rvalue::UnsizeDyn { .. }
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Convert { .. }
+                    | Rvalue::Discriminant(_)
+                    | Rvalue::ErrorArm(_)
+                    | Rvalue::Len(_)
+                    | Rvalue::FnRef(_)
+                    | Rvalue::ForeignFnRef(_)
+                    | Rvalue::StaticUtf(_) => {}
                 }
             }
         }
@@ -1461,11 +1501,36 @@ impl<'a> Kernel<'a> {
             value: Operand::Move(vp) | Operand::Copy(vp),
             ..
         } = kind
-            && let Some((pool_place, field_ty)) = self.resolve_field_self_pool_target(place)
         {
-            let pool_id = self.resolve_scope_owner(state, &pool_place);
-            self.check_self_pool_value_matches_pool(state, vp, field_ty, pool_id, false)
-                .map_err(fail)?;
+            if !place.projections.is_empty()
+                && let Ok(pt) = type_place(place, &self.body.cx(self.tys))
+                && let Some(addr) = self.ty_elided_scope_ptr_addr(pt.ty())
+                && let Some(val_scope) = pre_replace_new_scope
+            {
+                if let Some(dest_owner) = self.resolve_scope_owner(state, place)
+                    && dest_owner != val_scope
+                {
+                    return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
+                        reason: "cannot store scope pointer into a different scope instance",
+                    })));
+                }
+                if let Some(target_id) = self.resolve_enclosing_scope_slot_id(state, place)
+                    && target_id != val_scope
+                {
+                    return Err(fail(ViolationKind::Constraint(ConstraintError::Operator {
+                        reason: if addr != zil_ir::body::ScopeAddr::Native {
+                            "cannot store compact scope pointer into a different scope instance"
+                        } else {
+                            "cannot store scope pointer into a different scope instance"
+                        },
+                    })));
+                }
+            }
+            if let Some((pool_place, field_ty)) = self.resolve_field_self_pool_target(place) {
+                let pool_id = self.resolve_scope_owner(state, &pool_place);
+                self.check_self_pool_value_matches_pool(state, vp, field_ty, pool_id, false)
+                    .map_err(fail)?;
+            }
         }
         // Before `Drop` or `Aggregate` consumes a `Task<@s, T>` handle without waiting on it,
         // transfer its carried loans to its owning `AsyncTaskScope` so borrowed buffers stay
@@ -4502,6 +4567,38 @@ impl<'a> Kernel<'a> {
         None
     }
 
+    /// Resolves the scope identity of the innermost `ScopePtr` dereference in `place`
+    /// (works whether the `ScopePtr` is a local, a capture, or a composite field).
+    fn resolve_enclosing_scope_slot_id(
+        &self,
+        state: &State,
+        place: &Place,
+    ) -> Option<zil_ir::body::ScopeIdentity> {
+        place.first_deref()?;
+        let cx = self.body.cx(self.tys);
+        let mut cur_ty = match place.root {
+            PlaceRoot::Local(l) => cx.local_ty(l),
+            PlaceRoot::Capture(i) => cx.capture_ty(i),
+        };
+        let mut found: Option<(usize, zil_ir::body::Region)> = None;
+        for (idx, step) in place.projections.iter().enumerate() {
+            let Some(ct) = cur_ty else { break };
+            if matches!(step, Projection::Deref | Projection::CompactDeref(_))
+                && let Some(TyKind::ScopePtr { region, .. }) = self.tys.get(ct)
+            {
+                found = Some((idx, *region));
+            }
+            let next_prefix = place.prefix(idx + 1);
+            cur_ty = type_place(&next_prefix, &cx).ok().map(|t| t.ty());
+        }
+        let (deref_idx, region) = found?;
+        let base = place.prefix(deref_idx);
+        self.resolve_ptr_scope(state, &base).or(match region {
+            zil_ir::body::Region::Param(r) => Some(zil_ir::body::ScopeIdentity::Param(r)),
+            zil_ir::body::Region::Static | zil_ir::body::Region::Var(_) => None,
+        })
+    }
+
     /// Rejects storing an uncommitted merge-lane scope pointer into any outer scope slot,
     /// parent scope owner field, or dereferenced reference before commit (`zil_scope.md §8.2.2, §12 L513`).
     fn check_no_merge_lane_escape(
@@ -4517,11 +4614,8 @@ impl<'a> Kernel<'a> {
             return Ok(());
         }
         let cx = self.body.cx(self.tys);
-        if let Some(slot) = crate::loans::extract_scope_slot(dest, &cx, self.tys) {
-            let target_id = slot
-                .ptr_local
-                .and_then(|l| state.ptr_scopes.get(&l).copied())
-                .or_else(|| slot.static_region.map(zil_ir::body::ScopeIdentity::Param));
+        if crate::loans::extract_scope_slot(dest, &cx, self.tys).is_some() {
+            let target_id = self.resolve_enclosing_scope_slot_id(state, dest);
             if target_id != Some(val_scope) {
                 return Err(ViolationKind::Constraint(ConstraintError::Operator {
                     reason: "cannot store merge-lane scope pointer into outer scope slot before commit",
