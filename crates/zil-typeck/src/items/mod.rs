@@ -1101,6 +1101,7 @@ impl<'a> Items<'a> {
                     wp,
                     *wr,
                     &impl_args,
+                    &[],
                     env_generics,
                     types,
                     depth,
@@ -1940,6 +1941,30 @@ impl<'a> Items<'a> {
         env_generics: &[GenericInfo],
         types: &mut Types,
     ) -> bool {
+        self.satisfies_callable_bound_with_scopes(
+            ty,
+            want_k,
+            want_params,
+            want_result,
+            subst_args,
+            &[],
+            env_generics,
+            types,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn satisfies_callable_bound_with_scopes(
+        &self,
+        ty: Ty,
+        want_k: ClosureKind,
+        want_params: &[Ty],
+        want_result: Ty,
+        subst_args: &[Ty],
+        scope_addrs: &[crate::ty::ScopeAddrSpec],
+        env_generics: &[GenericInfo],
+        types: &mut Types,
+    ) -> bool {
         let mut memo = SolveMemo::default();
         self.satisfies_callable_bound_depth(
             ty,
@@ -1947,6 +1972,7 @@ impl<'a> Items<'a> {
             want_params,
             want_result,
             subst_args,
+            scope_addrs,
             env_generics,
             types,
             0,
@@ -1962,6 +1988,7 @@ impl<'a> Items<'a> {
         want_params: &[Ty],
         want_result: Ty,
         subst_args: &[Ty],
+        scope_addrs: &[crate::ty::ScopeAddrSpec],
         env_generics: &[GenericInfo],
         types: &mut Types,
         solve_depth: u32,
@@ -1990,6 +2017,11 @@ impl<'a> Items<'a> {
             let gp_n = self.normalize_ty_depth(gp, env_generics, types, 0, solve_depth, memo);
             let gp_n = types.erase_regions(gp_n);
             let wp_s = types.subst(wp, subst_args);
+            let wp_s = if scope_addrs.is_empty() {
+                wp_s
+            } else {
+                types.subst_scope_addrs(wp_s, scope_addrs)
+            };
             let wp_n = self.normalize_ty_depth(wp_s, env_generics, types, 0, solve_depth, memo);
             let wp_n = types.erase_regions(wp_n);
             if matches!(types.data(gp_n), TyData::Error | TyData::Var(_))
@@ -2004,6 +2036,11 @@ impl<'a> Items<'a> {
         let gr_n = self.normalize_ty_depth(got_res, env_generics, types, 0, solve_depth, memo);
         let gr_n = types.erase_regions(gr_n);
         let wr_s = types.subst(want_result, subst_args);
+        let wr_s = if scope_addrs.is_empty() {
+            wr_s
+        } else {
+            types.subst_scope_addrs(wr_s, scope_addrs)
+        };
         let wr_n = self.normalize_ty_depth(wr_s, env_generics, types, 0, solve_depth, memo);
         let wr_n = types.erase_regions(wr_n);
         if matches!(types.data(gr_n), TyData::Error | TyData::Var(_))

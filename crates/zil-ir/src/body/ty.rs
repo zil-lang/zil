@@ -1839,6 +1839,29 @@ impl TyTable {
                         (None, Some(_)) | (Some(_), None) => false,
                     }
             }
+            (
+                TyKind::Closure {
+                    def: da,
+                    args: args_a,
+                },
+                TyKind::Closure {
+                    def: db,
+                    args: args_b,
+                },
+            ) => {
+                if da != db {
+                    return false;
+                }
+                let (Some(ga), Some(gb)) = (self.get_args(*args_a), self.get_args(*args_b)) else {
+                    return false;
+                };
+                ga.tys.len() == gb.tys.len()
+                    && ga
+                        .tys
+                        .iter()
+                        .zip(&gb.tys)
+                        .all(|(x, y)| self.same_erased_region(*x, *y))
+            }
             _ => false,
         }
     }

@@ -1180,8 +1180,13 @@ pub(super) fn collect_inherent_impl<'a>(
                     &mut state_contracts,
                     diags,
                 );
-                let result_scope_param =
-                    detect_result_scope_param(&params, result, implicit_result_scope, types);
+                let result_scope_param = detect_result_scope_param(
+                    &params,
+                    &combined_generics,
+                    result,
+                    implicit_result_scope,
+                    types,
+                );
                 let requires_trust = decls::contract_has_trust(f.with_contract.as_ref());
                 let sync_only = decls::contract_has_sync(f.with_contract.as_ref());
                 items.fns.push(FnDecl {

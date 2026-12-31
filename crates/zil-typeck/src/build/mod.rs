@@ -308,6 +308,59 @@ pub(crate) fn resolve_call_scope_context(
             }
             types.collect_region_bindings(p_sub, a_ty, &mut region_bindings);
         }
+        for (g, &ta) in decl.generics.iter().zip(closed_type_args.iter()) {
+            let Some((_, wp, wr)) = &g.callable else {
+                continue;
+            };
+            let concrete = items.normalize_ty(ta, types);
+            let concrete_sig = match types.data(types.shallow(concrete)).clone() {
+                TyData::Closure { params, result, .. }
+                | TyData::ImplCallable { params, result, .. }
+                | TyData::FnPtr { params, result, .. }
+                | TyData::DynCallable { params, result, .. } => Some((params, result)),
+                TyData::Unit
+                | TyData::Bool
+                | TyData::Never
+                | TyData::Int(_)
+                | TyData::Float(_)
+                | TyData::Adt { .. }
+                | TyData::Tuple(_)
+                | TyData::Union { .. }
+                | TyData::Array { .. }
+                | TyData::Slice(_)
+                | TyData::Ref { .. }
+                | TyData::ScopePtr { .. }
+                | TyData::RawPtr { .. }
+                | TyData::Opaque(_)
+                | TyData::ErrorUnion { .. }
+                | TyData::OpaqueReturn { .. }
+                | TyData::Dyn { .. }
+                | TyData::BoxDyn { .. }
+                | TyData::Param(_)
+                | TyData::SelfParam
+                | TyData::Assoc { .. }
+                | TyData::ArrayConst { .. }
+                | TyData::ConstParam(_)
+                | TyData::ConstU32(_)
+                | TyData::Type
+                | TyData::Var(_)
+                | TyData::Error => None,
+            };
+            if let Some((gp, gr)) = concrete_sig {
+                for (&wp_ty, &gp_ty) in wp.iter().zip(gp.iter()) {
+                    let mut wp_sub = types.subst(wp_ty, closed_type_args);
+                    if !addr_specs.is_empty() {
+                        wp_sub = types.subst_scope_addrs(wp_sub, &addr_specs);
+                    }
+                    types.collect_region_bindings(wp_sub, gp_ty, &mut region_bindings);
+                }
+                let mut wr_sub = types.subst(*wr, closed_type_args);
+                if !addr_specs.is_empty() {
+                    wr_sub = types.subst_scope_addrs(wr_sub, &addr_specs);
+                }
+                types.collect_region_bindings(wr_sub, gr, &mut region_bindings);
+            }
+        }
 
         let mut origins: Vec<CallScopeOrigin> = Vec::with_capacity(callee_regions as usize);
         let mut origin_addrs: Vec<ScopeAddr> = Vec::with_capacity(callee_regions as usize);
@@ -1070,14 +1123,6 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
         if !addr_specs.is_empty() {
             r = self.types.subst_scope_addrs(r, &addr_specs);
         }
-        let result = match self.lower_ty(r, span) {
-            Some(rt) => rt,
-            None => {
-                self.active_scope_ctx = prev_scope_ctx;
-                return None;
-            }
-        };
-        self.active_scope_ctx = prev_scope_ctx;
         // Append hidden arena references for placing scope parameters (`&mut ScopeArena`)
         // and non-native compact scope parameters (`&ScopeArena`).
         let placing_params = decl.placing_scope_params.clone();
@@ -1121,6 +1166,33 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             });
             params.push(ref_ty);
         }
+        if decl_region_count > 0 && decl.generics.iter().any(|g| g.callable.is_some()) {
+            let mut param_regions: HashSet<u32> = HashSet::new();
+            for &pt in &params {
+                for pr in self.module.tys.regions_in(pt) {
+                    param_regions.insert(pr);
+                }
+            }
+            let mut res_region_map: Vec<Option<u32>> = (0..decl_region_count).map(Some).collect();
+            let mut changed = false;
+            for r_idx in 0..decl_region_count {
+                if !param_regions.contains(&r_idx) {
+                    res_region_map[r_idx as usize] = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                r = self.types.subst_regions(r, &res_region_map);
+            }
+        }
+        let result = match self.lower_ty(r, span) {
+            Some(rt) => rt,
+            None => {
+                self.active_scope_ctx = prev_scope_ctx;
+                return None;
+            }
+        };
+        self.active_scope_ctx = prev_scope_ctx;
         let role = match decl.role {
             FnRoleSpec::Normal => {
                 if decl.self_ty.is_some()
@@ -3023,6 +3095,8 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 owner_args,
                 owner_scope_addrs,
                 owner_scope_eq,
+                params,
+                result,
                 ..
             } => {
                 let (sa, seq) = if !owner_scope_addrs.is_empty() || !owner_scope_eq.is_empty() {
@@ -3035,8 +3109,72 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                         _ => (Vec::new(), Vec::new()),
                     }
                 };
-                let def = self.ensure_closure_scoped(owner, owner_args, &sa, &seq, id, span)?;
-                let args = self.args_id(&[], span)?;
+                let def =
+                    self.ensure_closure_scoped(owner, owner_args.clone(), &sa, &seq, id, span)?;
+                let owner_region_count = self.items.func(owner).region_params.len();
+                let mut cl_regions: Vec<Option<u32>> = Vec::new();
+                if owner_region_count > 0
+                    && let Some(thir) = self.ensure_thir(owner)
+                    && let Some(c) = thir.closures.get(id.0 as usize)
+                {
+                    let addr_len = owner_region_count.max(sa.len());
+                    let addr_specs: Vec<ScopeAddrSpec> = (0..addr_len)
+                        .map(|i| {
+                            ScopeAddrSpec::Concrete(sa.get(i).copied().unwrap_or(ScopeAddr::Native))
+                        })
+                        .collect();
+                    let mut bindings: Vec<Option<Option<u32>>> = vec![None; owner_region_count];
+                    for (&cp, &ap) in c.param_tys.iter().zip(params.iter()) {
+                        let mut cp_sub = self.types.subst(cp, &owner_args);
+                        if !addr_specs.is_empty() {
+                            cp_sub = self.types.subst_scope_addrs(cp_sub, &addr_specs);
+                        }
+                        self.types
+                            .collect_region_bindings(cp_sub, ap, &mut bindings);
+                    }
+                    let mut cr_sub = self.types.subst(c.result, &owner_args);
+                    if !addr_specs.is_empty() {
+                        cr_sub = self.types.subst_scope_addrs(cr_sub, &addr_specs);
+                    }
+                    self.types
+                        .collect_region_bindings(cr_sub, result, &mut bindings);
+                    let has_non_identity = bindings
+                        .iter()
+                        .enumerate()
+                        .any(|(i, b)| matches!(b, Some(Some(dst)) if *dst != i as u32));
+                    if has_non_identity {
+                        let mut used_dst: HashSet<u32> = HashSet::new();
+                        let mut mapped: Vec<Option<u32>> = vec![None; owner_region_count];
+                        for (i, b) in bindings.iter().enumerate() {
+                            if let Some(Some(dst)) = b {
+                                mapped[i] = Some(*dst);
+                                used_dst.insert(*dst);
+                            }
+                        }
+                        let mut next_free: u32 = 0;
+                        for (i, slot) in mapped.iter_mut().enumerate() {
+                            if slot.is_none() {
+                                if !used_dst.contains(&(i as u32)) {
+                                    *slot = Some(i as u32);
+                                    used_dst.insert(i as u32);
+                                } else {
+                                    while used_dst.contains(&next_free) {
+                                        next_free = next_free.saturating_add(1);
+                                    }
+                                    *slot = Some(next_free);
+                                    used_dst.insert(next_free);
+                                    next_free = next_free.saturating_add(1);
+                                }
+                            }
+                        }
+                        cl_regions = mapped;
+                    }
+                }
+                let args = if cl_regions.is_empty() {
+                    self.args_id(&[], span)?
+                } else {
+                    self.args_id_with_regions(&[], &cl_regions, span)?
+                };
                 TyKind::Closure { def, args }
             }
             TyData::ImplCallable {
@@ -3193,13 +3331,30 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 self.ensure_instance(err);
             }
             TyKind::Opaque(OpaqueTy::Pool { element }) => self.ensure_instance(element),
+            TyKind::Closure { def, args } => {
+                let has_args = self
+                    .module
+                    .tys
+                    .get_args(args)
+                    .is_some_and(|ga| !ga.tys.is_empty() || !ga.regions.is_empty());
+                if has_args && let Some(c) = self.module.tys.closure(def).cloned() {
+                    for d in c
+                        .captures
+                        .into_iter()
+                        .chain(c.params)
+                        .chain(std::iter::once(c.result))
+                    {
+                        let t = self.module.tys.subst(d, args);
+                        self.ensure_instance(t);
+                    }
+                }
+            }
             TyKind::Unit
             | TyKind::Bool
             | TyKind::Never
             | TyKind::Int(_)
             | TyKind::Float(_)
             | TyKind::FnPtr { .. }
-            | TyKind::Closure { .. }
             | TyKind::Dyn { .. }
             | TyKind::BoxDyn { .. }
             | TyKind::Param(_)
