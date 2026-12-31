@@ -150,6 +150,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                             let arena_op = self.scope_target_ref_operand(target, placing, span);
                             operands.push(arena_op);
                         } else {
+                            let scope_name = decl
+                                .region_params
+                                .get(r_idx as usize)
+                                .map(String::as_str)
+                                .unwrap_or("_");
+                            self.mono.diags.push(diag::error(
+                                diag::TYPE_ARGUMENT,
+                                span,
+                                format!(
+                                    "call to `{}` requires a concrete scope argument for `@{scope_name}`",
+                                    decl.name
+                                ),
+                            ));
                             self.failed = true;
                             return;
                         }
@@ -160,6 +173,19 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                         let ts_op = self.task_scope_target_ref_operand(target, span);
                         operands.push(ts_op);
                     } else {
+                        let scope_name = decl
+                            .region_params
+                            .get(r_idx as usize)
+                            .map(String::as_str)
+                            .unwrap_or("_");
+                        self.mono.diags.push(diag::error(
+                            diag::TYPE_ARGUMENT,
+                            span,
+                            format!(
+                                "call to `{}` requires a task scope argument for `@{scope_name}`",
+                                decl.name
+                            ),
+                        ));
                         self.failed = true;
                         return;
                     }

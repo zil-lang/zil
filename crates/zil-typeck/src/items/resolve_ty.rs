@@ -1263,16 +1263,31 @@ pub(super) fn fn_sig_needs_implicit_scope(
 /// e.g. `fn ring() -> Node@` or `fn chain<@r>(n: i32) -> Node@r?`.
 pub(super) fn detect_result_scope_param(
     params: &[ParamInfo],
+    generics: &[GenericInfo],
     result: Ty,
     implicit_result_scope: Option<u32>,
     types: &Types,
 ) -> Option<u32> {
     let mut param_scope_ptrs = HashSet::new();
+    let mut seen_params = HashSet::new();
     for p in params {
-        collect_scope_ptr_regions_only(p.ty, types, &mut param_scope_ptrs);
+        collect_scope_ptr_regions_only_with_generics(
+            p.ty,
+            generics,
+            types,
+            &mut param_scope_ptrs,
+            &mut seen_params,
+        );
     }
     let mut ret_scope_ptrs = HashSet::new();
-    collect_scope_ptr_regions_only(result, types, &mut ret_scope_ptrs);
+    let mut seen_ret_params = HashSet::new();
+    collect_scope_ptr_regions_only_with_generics(
+        result,
+        &[],
+        types,
+        &mut ret_scope_ptrs,
+        &mut seen_ret_params,
+    );
     let result_only: Vec<u32> = ret_scope_ptrs
         .into_iter()
         .filter(|r| !param_scope_ptrs.contains(r))
@@ -1289,24 +1304,37 @@ pub(super) fn detect_result_scope_param(
 }
 
 /// Collects ONLY scope parameters appearing directly as `TyData::ScopePtr { scope: Some(r), .. }`
-/// (distinct from borrow-only sources `T^r`, per `zil_scope.md §12 L524`).
-pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut HashSet<u32>) {
+/// (distinct from borrow-only sources `T^r`, per `zil_scope.md §12 L524`), traversing callable
+/// types and generic callable/trait bounds when `generics` is provided.
+pub(super) fn collect_scope_ptr_regions_only_with_generics(
+    ty: Ty,
+    generics: &[GenericInfo],
+    types: &Types,
+    out: &mut HashSet<u32>,
+    seen_params: &mut HashSet<u32>,
+) {
     let ty = types.shallow(ty);
     match types.data(ty) {
         TyData::ScopePtr { scope, pointee, .. } => {
             if let Some(r) = scope {
                 out.insert(*r);
             }
-            collect_scope_ptr_regions_only(*pointee, types, out);
+            collect_scope_ptr_regions_only_with_generics(
+                *pointee,
+                generics,
+                types,
+                out,
+                seen_params,
+            );
         }
         TyData::Adt { args, .. } => {
             for &a in args {
-                collect_scope_ptr_regions_only(a, types, out);
+                collect_scope_ptr_regions_only_with_generics(a, generics, types, out, seen_params);
             }
         }
         TyData::Tuple(xs) | TyData::Union { members: xs, .. } => {
             for &x in xs {
-                collect_scope_ptr_regions_only(x, types, out);
+                collect_scope_ptr_regions_only_with_generics(x, generics, types, out, seen_params);
             }
         }
         TyData::Array { element, .. }
@@ -1317,10 +1345,16 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
         }
         | TyData::RawPtr {
             pointee: element, ..
-        } => collect_scope_ptr_regions_only(*element, types, out),
+        } => collect_scope_ptr_regions_only_with_generics(
+            *element,
+            generics,
+            types,
+            out,
+            seen_params,
+        ),
         TyData::ErrorUnion { ok, err } => {
-            collect_scope_ptr_regions_only(*ok, types, out);
-            collect_scope_ptr_regions_only(*err, types, out);
+            collect_scope_ptr_regions_only_with_generics(*ok, generics, types, out, seen_params);
+            collect_scope_ptr_regions_only_with_generics(*err, generics, types, out, seen_params);
         }
         TyData::Opaque(
             OpaqueKind::Mutex(e)
@@ -1331,7 +1365,89 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::Cell(e)
             | OpaqueKind::AsyncTask { result: e, .. }
             | OpaqueKind::AsyncTaskReservation { result: e, .. },
-        ) => collect_scope_ptr_regions_only(*e, types, out),
+        ) => collect_scope_ptr_regions_only_with_generics(*e, generics, types, out, seen_params),
+        TyData::Param(idx) => {
+            if seen_params.insert(*idx)
+                && let Some(g) = generics.get(*idx as usize)
+            {
+                if let Some((_, wp, wr)) = &g.callable {
+                    for &pt in wp {
+                        collect_scope_ptr_regions_only_with_generics(
+                            pt,
+                            generics,
+                            types,
+                            out,
+                            seen_params,
+                        );
+                    }
+                    collect_scope_ptr_regions_only_with_generics(
+                        *wr,
+                        generics,
+                        types,
+                        out,
+                        seen_params,
+                    );
+                }
+                for tb in &g.traits {
+                    for &ta in &tb.trait_args {
+                        collect_scope_ptr_regions_only_with_generics(
+                            ta,
+                            generics,
+                            types,
+                            out,
+                            seen_params,
+                        );
+                    }
+                    for &(_, aty) in &tb.assoc_bindings {
+                        collect_scope_ptr_regions_only_with_generics(
+                            aty,
+                            generics,
+                            types,
+                            out,
+                            seen_params,
+                        );
+                    }
+                }
+            }
+        }
+        TyData::FnPtr { params, result, .. }
+        | TyData::Closure { params, result, .. }
+        | TyData::ImplCallable { params, result, .. }
+        | TyData::DynCallable { params, result, .. } => {
+            for &pt in params {
+                collect_scope_ptr_regions_only_with_generics(pt, generics, types, out, seen_params);
+            }
+            collect_scope_ptr_regions_only_with_generics(
+                *result,
+                generics,
+                types,
+                out,
+                seen_params,
+            );
+        }
+        TyData::Dyn {
+            trait_args,
+            assoc_bindings,
+            ..
+        }
+        | TyData::BoxDyn {
+            trait_args,
+            assoc_bindings,
+            ..
+        } => {
+            for &ta in trait_args {
+                collect_scope_ptr_regions_only_with_generics(ta, generics, types, out, seen_params);
+            }
+            for &(_, aty) in assoc_bindings {
+                collect_scope_ptr_regions_only_with_generics(
+                    aty,
+                    generics,
+                    types,
+                    out,
+                    seen_params,
+                );
+            }
+        }
         TyData::Opaque(
             OpaqueKind::ForeignHandle
             | OpaqueKind::CVoid
@@ -1342,20 +1458,13 @@ pub(super) fn collect_scope_ptr_regions_only(ty: Ty, types: &Types, out: &mut Ha
             | OpaqueKind::AsyncTaskScope(_)
             | OpaqueKind::AsyncTaskGroup,
         )
-        | TyData::FnPtr { .. }
-        | TyData::Closure { .. }
-        | TyData::ImplCallable { .. }
         | TyData::OpaqueReturn { .. }
-        | TyData::Dyn { .. }
-        | TyData::DynCallable { .. }
-        | TyData::BoxDyn { .. }
         | TyData::Assoc { .. }
         | TyData::Unit
         | TyData::Bool
         | TyData::Never
         | TyData::Int(_)
         | TyData::Float(_)
-        | TyData::Param(_)
         | TyData::ConstParam(_)
         | TyData::ConstU32(_)
         | TyData::SelfParam

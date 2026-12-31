@@ -2015,8 +2015,42 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             args.push(coerced_rec);
         }
         let generics = self.items.func(f).generics.clone();
-        let saved_callable_hints =
-            self.push_callable_var_hints(&generics, &type_args, &scope_addrs);
+        let build_region_map = |types: &mut Types,
+                                param_tys: &[Ty],
+                                inferred_args: &[Expr],
+                                type_args: &[Ty],
+                                scope_addrs: &[ScopeAddrSpec],
+                                resolved_scopes: &[Option<ResolvedScope>],
+                                region_count: usize|
+         -> Vec<Option<u32>> {
+            if region_count == 0 {
+                return Vec::new();
+            }
+            let mut region_map: Vec<Option<u32>> = vec![None; region_count];
+            for (i, opt_rs) in resolved_scopes.iter().enumerate() {
+                if let Some(rs) = opt_rs
+                    && rs.region.is_some()
+                {
+                    region_map[i] = rs.region;
+                }
+            }
+            let mut bindings: Vec<Option<Option<u32>>> = vec![None; region_count];
+            for (p, arg) in param_tys.iter().zip(inferred_args) {
+                let p_sub = types.subst(*p, type_args);
+                let p_sub = if scope_addrs.is_empty() {
+                    p_sub
+                } else {
+                    types.subst_scope_addrs(p_sub, scope_addrs)
+                };
+                types.collect_region_bindings(p_sub, arg.ty, &mut bindings);
+            }
+            for (slot, bound) in region_map.iter_mut().zip(bindings) {
+                if slot.is_none() {
+                    *slot = bound.flatten();
+                }
+            }
+            region_map
+        };
         for (arg_idx, (p, a)) in param_iter.zip(arguments).enumerate() {
             let expected = self.types.subst(*p, &type_args);
             let expected = if scope_addrs.is_empty() {
@@ -2025,7 +2059,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.types.subst_scope_addrs(expected, &scope_addrs)
             };
             let expected = self.types.erase_regions(expected);
+            let hint_region_map = build_region_map(
+                self.types,
+                &param_tys,
+                &args,
+                &type_args,
+                &scope_addrs,
+                &resolved_scopes,
+                region_count,
+            );
+            let saved_callable_hints = self.push_callable_var_hints_with_regions(
+                &generics,
+                &type_args,
+                &scope_addrs,
+                None,
+                (!hint_region_map.is_empty()).then_some(CallableRegionContext {
+                    region_map: hint_region_map.as_slice(),
+                    resolved_scopes: resolved_scopes.as_slice(),
+                }),
+            );
             let value = self.infer_expected(&a.value, expected);
+            self.callable_var_hints.truncate(saved_callable_hints);
             let value = self.coerce_arg_with(
                 value,
                 expected,
@@ -2039,7 +2093,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             );
             args.push(value);
         }
-        self.callable_var_hints.truncate(saved_callable_hints);
+        let bound_region_map = build_region_map(
+            self.types,
+            &param_tys,
+            &args,
+            &type_args,
+            &scope_addrs,
+            &resolved_scopes,
+            region_count,
+        );
         for (g, a) in generics.iter().zip(type_args.iter()) {
             if let Some((want_k, wp, wr)) = &g.callable {
                 let resolved = self.normalize(*a);
@@ -2066,12 +2128,30 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     } else {
                         for (gp_ty, wp_ty) in gp.iter().zip(wp.iter()) {
                             let wp_sub = self.types.subst(*wp_ty, &type_args);
-                            let wp_sub = self.types.erase_regions(wp_sub);
+                            let wp_sub = if scope_addrs.is_empty() {
+                                wp_sub
+                            } else {
+                                self.types.subst_scope_addrs(wp_sub, &scope_addrs)
+                            };
+                            let wp_sub = if region_count == 0 {
+                                self.types.erase_regions(wp_sub)
+                            } else {
+                                self.types.subst_regions(wp_sub, &bound_region_map)
+                            };
                             let wp_sub = self.normalize(wp_sub);
                             self.unify(*gp_ty, wp_sub, span);
                         }
                         let wr_sub = self.types.subst(*wr, &type_args);
-                        let wr_sub = self.types.erase_regions(wr_sub);
+                        let wr_sub = if scope_addrs.is_empty() {
+                            wr_sub
+                        } else {
+                            self.types.subst_scope_addrs(wr_sub, &scope_addrs)
+                        };
+                        let wr_sub = if region_count == 0 {
+                            self.types.erase_regions(wr_sub)
+                        } else {
+                            self.types.subst_regions(wr_sub, &bound_region_map)
+                        };
                         let wr_sub = self.normalize(wr_sub);
                         let gr_norm = self.normalize(gr);
                         let mut reported_nominal_err = false;
@@ -2192,14 +2272,35 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.types
                     .collect_region_bindings(p_sub, arg.ty, &mut bindings);
             }
-            let mut region_map: Vec<Option<u32>> =
-                bindings.into_iter().map(Option::flatten).collect();
+            for (g, a) in generics.iter().zip(type_args.iter()) {
+                if let Some((_, wp, wr)) = &g.callable {
+                    let resolved = self.normalize(*a);
+                    let resolved = self.types.shallow(resolved);
+                    if let Some((_, gp, gr, _)) = self.callable_view(resolved) {
+                        for (wp_ty, gp_ty) in wp.iter().zip(gp.iter()) {
+                            let wp_sub = self.types.subst(*wp_ty, &type_args);
+                            let wp_sub = self.types.subst_scope_addrs(wp_sub, &scope_addrs);
+                            self.types
+                                .collect_region_bindings(wp_sub, *gp_ty, &mut bindings);
+                        }
+                        let wr_sub = self.types.subst(*wr, &type_args);
+                        let wr_sub = self.types.subst_scope_addrs(wr_sub, &scope_addrs);
+                        self.types
+                            .collect_region_bindings(wr_sub, gr, &mut bindings);
+                    }
+                }
+            }
+            let mut region_map: Vec<Option<u32>> = vec![None; region_count];
             for (i, opt_rs) in resolved_scopes.iter().enumerate() {
-                if region_map[i].is_none()
-                    && let Some(rs) = opt_rs
+                if let Some(rs) = opt_rs
                     && rs.region.is_some()
                 {
                     region_map[i] = rs.region;
+                }
+            }
+            for (slot, bound) in region_map.iter_mut().zip(bindings) {
+                if slot.is_none() {
+                    *slot = bound.flatten();
                 }
             }
             self.types.subst_regions(ty, &region_map)

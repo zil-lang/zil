@@ -54,6 +54,12 @@ struct ResolvedScope {
     addr: ScopeAddrSpec,
 }
 
+#[derive(Clone, Copy)]
+struct CallableRegionContext<'r> {
+    region_map: &'r [Option<u32>],
+    resolved_scopes: &'r [Option<ResolvedScope>],
+}
+
 /// Flow-maintained provenance for a local variable carrying a scope pointer or wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalScopeProv {
@@ -4404,7 +4410,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         type_args: &[Ty],
         scope_addrs: &[ScopeAddrSpec],
     ) -> usize {
-        self.push_callable_var_hints_with_self(generics, type_args, scope_addrs, None)
+        self.push_callable_var_hints_with_regions(generics, type_args, scope_addrs, None, None)
     }
 
     pub(super) fn push_callable_var_hints_with_self(
@@ -4414,7 +4420,19 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         scope_addrs: &[ScopeAddrSpec],
         self_ty: Option<Ty>,
     ) -> usize {
+        self.push_callable_var_hints_with_regions(generics, type_args, scope_addrs, self_ty, None)
+    }
+
+    fn push_callable_var_hints_with_regions(
+        &mut self,
+        generics: &[crate::items::GenericInfo],
+        type_args: &[Ty],
+        scope_addrs: &[ScopeAddrSpec],
+        self_ty: Option<Ty>,
+        region_context: Option<CallableRegionContext<'_>>,
+    ) -> usize {
         let saved = self.callable_var_hints.len();
+        let active_regions = region_context.filter(|ctx| !ctx.region_map.is_empty());
         for (g_idx, (g, &arg_ty)) in generics.iter().zip(type_args.iter()).enumerate() {
             let Some((_, wp, wr)) = &g.callable else {
                 continue;
@@ -4423,19 +4441,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if !matches!(self.types.data(target), TyData::Var(_)) {
                 continue;
             }
-            let subst_hint_ty = |this: &mut Self, ty: Ty| -> Ty {
+            let subst_base = |this: &mut Self, ty: Ty| -> Ty {
                 let s = match self_ty {
                     Some(st) => this.types.subst_with_self(ty, type_args, st),
                     None => this.types.subst(ty, type_args),
                 };
-                let s = if scope_addrs.is_empty() {
+                if scope_addrs.is_empty() {
                     s
                 } else {
                     this.types.subst_scope_addrs(s, scope_addrs)
-                };
-                this.types.erase_regions(s)
+                }
             };
-            let params: Vec<Ty> = wp.iter().map(|wt| subst_hint_ty(self, *wt)).collect();
+            let params: Vec<Ty> = wp
+                .iter()
+                .map(|wt| {
+                    let s = subst_base(self, *wt);
+                    match active_regions {
+                        Some(ctx) => self.types.subst_regions(s, ctx.region_map),
+                        None => self.types.erase_regions(s),
+                    }
+                })
+                .collect();
             let is_wildcard_output = matches!(
                 self.types.data(self.types.shallow(*wr)),
                 TyData::Assoc {
@@ -4451,7 +4477,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             let result = if is_wildcard_output {
                 None
             } else {
-                Some(subst_hint_ty(self, *wr))
+                let s = subst_base(self, *wr);
+                let r = match active_regions {
+                    Some(ctx) => {
+                        self.subst_callable_hint_ret(s, ctx.region_map, ctx.resolved_scopes)
+                    }
+                    None => self.types.erase_regions(s),
+                };
+                Some(r)
             };
             self.callable_var_hints.push(CallableVarHint {
                 target,
@@ -4460,6 +4493,109 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             });
         }
         saved
+    }
+
+    fn subst_callable_hint_ret(
+        &mut self,
+        ty: Ty,
+        region_map: &[Option<u32>],
+        resolved_scopes: &[Option<ResolvedScope>],
+    ) -> Ty {
+        let is_unresolved = |r: Option<u32>| -> bool {
+            let Some(i) = r else { return false };
+            region_map.get(i as usize).copied().flatten().is_none()
+                && resolved_scopes.get(i as usize).copied().flatten().is_none()
+        };
+        let ty = self.types.shallow(ty);
+        match self.types.data(ty).clone() {
+            TyData::ScopePtr { scope, .. } if is_unresolved(scope) => {
+                self.types.fresh(VarKind::General)
+            }
+            TyData::Ref { region, .. } if is_unresolved(region) => {
+                self.types.fresh(VarKind::General)
+            }
+            TyData::Adt {
+                adt,
+                args,
+                regions,
+                scope_addrs,
+            } => {
+                if regions.iter().any(|&r| is_unresolved(r)) {
+                    return self.types.fresh(VarKind::General);
+                }
+                let args = args
+                    .into_iter()
+                    .map(|a| self.subst_callable_hint_ret(a, region_map, resolved_scopes))
+                    .collect();
+                let regions = regions
+                    .into_iter()
+                    .map(|r| r.and_then(|i| region_map.get(i as usize).copied().flatten()))
+                    .collect();
+                self.types.intern(TyData::Adt {
+                    adt,
+                    args,
+                    regions,
+                    scope_addrs,
+                })
+            }
+            TyData::Tuple(items) => {
+                let items = items
+                    .into_iter()
+                    .map(|it| self.subst_callable_hint_ret(it, region_map, resolved_scopes))
+                    .collect();
+                self.types.intern(TyData::Tuple(items))
+            }
+            TyData::ErrorUnion { ok, err } => {
+                let ok = self.subst_callable_hint_ret(ok, region_map, resolved_scopes);
+                let err = self.subst_callable_hint_ret(err, region_map, resolved_scopes);
+                self.types.intern(TyData::ErrorUnion { ok, err })
+            }
+            TyData::Unit
+            | TyData::Bool
+            | TyData::Never
+            | TyData::Int(_)
+            | TyData::Float(_)
+            | TyData::Union { .. }
+            | TyData::Array { .. }
+            | TyData::Slice(_)
+            | TyData::Ref { .. }
+            | TyData::ScopePtr { .. }
+            | TyData::RawPtr { .. }
+            | TyData::Opaque(_)
+            | TyData::FnPtr { .. }
+            | TyData::Closure { .. }
+            | TyData::ImplCallable { .. }
+            | TyData::OpaqueReturn { .. }
+            | TyData::Dyn { .. }
+            | TyData::DynCallable { .. }
+            | TyData::BoxDyn { .. }
+            | TyData::Param(_)
+            | TyData::SelfParam
+            | TyData::Assoc { .. }
+            | TyData::ArrayConst { .. }
+            | TyData::ConstParam(_)
+            | TyData::ConstU32(_)
+            | TyData::Type
+            | TyData::Var(_)
+            | TyData::Error => self.types.subst_regions(ty, region_map),
+        }
+    }
+
+    fn merge_callable_hint_ty(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        if a == b {
+            return Some(a);
+        }
+        let ea = self.types.erase_regions(a);
+        let eb = self.types.erase_regions(b);
+        if ea == eb {
+            if a != ea && b == eb {
+                return Some(a);
+            }
+            if b != eb && a == ea {
+                return Some(b);
+            }
+        }
+        None
     }
 
     /// Resolves a unique expected callable signature `(params, result)` for a closure
@@ -4540,18 +4676,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     merged_result = Some(norm_result);
                 }
                 (Some(prev_params), Some(prev_result)) => {
-                    if prev_params.len() != norm_params.len()
-                        || prev_params
-                            .iter()
-                            .zip(norm_params.iter())
-                            .any(|(a, b)| a != b)
-                    {
+                    if prev_params.len() != norm_params.len() {
                         return None;
                     }
+                    let mut combined_params = Vec::with_capacity(prev_params.len());
+                    for (&a, &b) in prev_params.iter().zip(norm_params.iter()) {
+                        combined_params.push(self.merge_callable_hint_ty(a, b)?);
+                    }
+                    *prev_params = combined_params;
                     match (*prev_result, norm_result) {
-                        (Some(a), Some(b)) if a != b => return None,
+                        (Some(a), Some(b)) => {
+                            *prev_result = Some(self.merge_callable_hint_ty(a, b)?);
+                        }
                         (None, Some(b)) => *prev_result = Some(b),
-                        (Some(_), Some(_)) | (Some(_), None) | (None, None) => {}
+                        (Some(_), None) | (None, None) => {}
                     }
                 }
                 (Some(_), None) | (None, Some(_)) => unreachable!(),

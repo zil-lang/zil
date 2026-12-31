@@ -578,6 +578,17 @@ impl Finalizer<'_, '_> {
         subst_args: &[Ty],
         span: Span,
     ) {
+        self.check_generic_bounds_with_scopes(generics, type_args, subst_args, &[], span);
+    }
+
+    pub(super) fn check_generic_bounds_with_scopes(
+        &mut self,
+        generics: &[crate::items::GenericInfo],
+        type_args: &[Ty],
+        subst_args: &[Ty],
+        scope_addrs: &[crate::ty::ScopeAddrSpec],
+        span: Span,
+    ) {
         for (g, a) in generics.iter().zip(type_args.iter()) {
             if g.copy && !self.is_copy(*a) {
                 self.report_copy_bound_error(*a, &g.name, span);
@@ -604,12 +615,13 @@ impl Finalizer<'_, '_> {
                 );
             }
             if let Some((want_k, wp, wr)) = &g.callable
-                && !self.items.satisfies_callable_bound(
+                && !self.items.satisfies_callable_bound_with_scopes(
                     *a,
                     *want_k,
                     wp,
                     *wr,
                     subst_args,
+                    scope_addrs,
                     self.generics,
                     self.types,
                 )
@@ -1093,7 +1105,13 @@ impl Finalizer<'_, '_> {
                     *sa = self.types.zonk_scope_addr(*sa);
                 }
                 let generics = self.items.func(*callee).generics.clone();
-                self.check_generic_bounds(&generics, type_args, type_args, span);
+                self.check_generic_bounds_with_scopes(
+                    &generics,
+                    type_args,
+                    type_args,
+                    scope_addrs,
+                    span,
+                );
                 args.iter_mut().for_each(|a| self.expr(a));
             }
             ExprKind::IndirectCall { callee, args } => {

@@ -570,8 +570,13 @@ pub(super) fn collect_adt_methods<'a>(
                     &mut state_contracts,
                     diags,
                 );
-                let result_scope_param =
-                    detect_result_scope_param(&params, result, implicit_result_scope, types);
+                let result_scope_param = detect_result_scope_param(
+                    &params,
+                    &combined_generics,
+                    result,
+                    implicit_result_scope,
+                    types,
+                );
                 let requires_trust = contract_has_trust(f.with_contract.as_ref());
                 let sync_only = contract_has_sync(f.with_contract.as_ref());
                 items.fns.push(FnDecl {
@@ -1231,7 +1236,7 @@ pub(super) fn collect_fn<'a>(
     };
     let result = raw_result;
     let result_scope_param =
-        detect_result_scope_param(&params, result, implicit_result_scope, types);
+        detect_result_scope_param(&params, &generics, result, implicit_result_scope, types);
     let requires_trust = contract_has_trust(f.with_contract.as_ref());
     let sync_only = contract_has_sync(f.with_contract.as_ref());
     FnDecl {

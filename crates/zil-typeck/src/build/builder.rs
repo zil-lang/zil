@@ -1123,6 +1123,17 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
 
     pub(super) fn finish(mut self) -> (Body, Vec<SourceRelation>) {
         if self.failed {
+            if self.mono.diags.is_empty() {
+                let decl = self.mono.items.func(self.owner_fn);
+                self.mono.diags.push(diag::error(
+                    diag::TYPE_INFERENCE,
+                    decl.ast.span,
+                    format!(
+                        "internal: lowering failed for `{}` without an earlier diagnostic",
+                        decl.name
+                    ),
+                ));
+            }
             self.blocks.clear();
             self.eval_relations.clear();
         }
@@ -1332,6 +1343,27 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
             }
             ScopeTarget::ParamArena(r_idx) => {
                 let Some(&param_local) = self.param_scope_arenas.get(&r_idx) else {
+                    let owner_decl = self.mono.items.func(self.owner_fn);
+                    let scope_name = owner_decl
+                        .region_params
+                        .get(r_idx as usize)
+                        .map(String::as_str)
+                        .unwrap_or("_");
+                    let mut d = diag::error(
+                        diag::TYPE_ARGUMENT,
+                        span,
+                        format!(
+                            "scope `@{scope_name}` in `{}` does not have placement arena permission here",
+                            owner_decl.name
+                        ),
+                    );
+                    if mutable {
+                        d = d.with_note(format!(
+                            "add `with @{scope_name}~` or `with @{scope_name}{{@}}` to `{}` if placement into `@{scope_name}` is intended",
+                            owner_decl.name
+                        ));
+                    }
+                    self.mono.diags.push(d);
                     self.failed = true;
                     return Operand::Const(ConstValue::Unit);
                 };
@@ -1375,6 +1407,20 @@ impl<'m, 'c, 'a, 'e> Builder<'m, 'c, 'a, 'e> {
                 if let Some(&l) = self.param_scope_arenas.get(&r_idx) {
                     l
                 } else {
+                    let owner_decl = self.mono.items.func(self.owner_fn);
+                    let scope_name = owner_decl
+                        .region_params
+                        .get(r_idx as usize)
+                        .map(String::as_str)
+                        .unwrap_or("_");
+                    self.mono.diags.push(diag::error(
+                        diag::TYPE_ARGUMENT,
+                        span,
+                        format!(
+                            "scope `@{scope_name}` in `{}` has no arena reference available for this operation",
+                            owner_decl.name
+                        ),
+                    ));
                     self.failed = true;
                     Local(0)
                 }
