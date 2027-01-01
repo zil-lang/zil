@@ -443,6 +443,7 @@ fn trust_and_contract_rejections_and_migration() {
         &[zil_typeck::ModuleInput {
             path: "api".to_string(),
             ast: &old_ast,
+            resolved_imports: None,
         }],
         0,
         &old_mod.text,
@@ -452,6 +453,7 @@ fn trust_and_contract_rejections_and_migration() {
         &[zil_typeck::ModuleInput {
             path: "api".to_string(),
             ast: &new_ast,
+            resolved_imports: None,
         }],
         0,
         &new_mod.text,

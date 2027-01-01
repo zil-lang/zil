@@ -10,7 +10,7 @@ mod entries;
 pub use entries::{
     EntryResolveError, VerifiedEntryCandidate, VerifiedEntryTable, VerifiedFidelity,
     VerifiedWasmEntry, verify_entries_with_fidelity, verify_fidelity_and_entries,
-    verify_fidelity_shared,
+    verify_fidelity_shared, verify_fidelity_shared_with_imports,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -45,17 +45,48 @@ pub fn check_fidelity_with_modules(
     source_map: &SourceMap,
     sources: &[(&str, &ast::Module)],
 ) -> Result<(), FidelityError> {
+    check_fidelity_inner(module, source_map, sources, None)
+}
+
+/// Module-path- and resolved-import-aware fidelity check for multi-package
+/// programs where an importer's local import path (e.g. `detail` or `base.lib`)
+/// maps to a distinct canonical module path (e.g. `a.detail` or `base`).
+///
+/// `resolved_imports[i]` must be a validated 1-to-1 list of `(alias, target_mod_path)`
+/// pairs corresponding to every non-syntax, non-builtin `ItemKind::Import` in
+/// `sources[i]`, with each `target_mod_path` present in `sources`.
+pub fn check_fidelity_with_imports(
+    module: &Module,
+    source_map: &SourceMap,
+    sources: &[(&str, &ast::Module)],
+    resolved_imports: &[&[(&str, &str)]],
+) -> Result<(), FidelityError> {
+    check_fidelity_inner(module, source_map, sources, Some(resolved_imports))
+}
+
+fn check_fidelity_inner(
+    module: &Module,
+    source_map: &SourceMap,
+    sources: &[(&str, &ast::Module)],
+    resolved_imports: Option<&[&[(&str, &str)]]>,
+) -> Result<(), FidelityError> {
+    let module_imports = build_validated_module_imports(sources, resolved_imports)?;
     let ast_only: Vec<&ast::Module> = sources.iter().map(|(_, m)| *m).collect();
     let ast_fields = collect_ast_field_indices(&ast_only);
     let (ast_selects, ast_serial_blocks, ast_labeled_blocks, ast_jump_targets) =
         collect_ast_field_selects(&ast_only);
-    let ast_impl_methods = collect_ast_impl_methods(sources);
-    let ast_impl_blocks = collect_ast_impl_blocks(sources);
+    let ast_impl_methods = collect_ast_impl_methods(sources, &module_imports);
+    let ast_impl_blocks = collect_ast_impl_blocks(sources, &module_imports);
     let ast_trait_defaults = collect_ast_trait_default_methods(sources);
     let ast_adt_index = collect_ast_adt_index(sources);
-    let ast_trait_slot_contracts = collect_ast_trait_slot_contracts(sources, &ast_adt_index);
-    let mut ast_fn_scope_contracts =
-        collect_ast_fn_scope_contracts(sources, &ast_adt_index, &ast_trait_slot_contracts);
+    let ast_trait_slot_contracts =
+        collect_ast_trait_slot_contracts(sources, &module_imports, &ast_adt_index);
+    let mut ast_fn_scope_contracts = collect_ast_fn_scope_contracts(
+        sources,
+        &module_imports,
+        &ast_adt_index,
+        &ast_trait_slot_contracts,
+    );
     ast_fn_scope_contracts.sort_unstable_by_key(|af| af.start);
     let matching_ast_fn_contracts = |decl_start: u32| -> &[AstFnScopeContract] {
         let lo = ast_fn_scope_contracts.partition_point(|af| af.start < decl_start);
@@ -166,7 +197,7 @@ pub fn check_fidelity_with_modules(
             let decl_start = fn_map.declaration.0;
             let fn_file = fn_map.spans.first().map(|(_, sp)| sp.file);
             let impl_matches = |mod_path: &str,
-                                imports: &HashMap<&str, String>,
+                                imports: &ModuleImportMap<'_>,
                                 impl_type_params: &[&str],
                                 impl_const_params: &[&str],
                                 qualified_trait: &str,
@@ -1276,12 +1307,18 @@ fn collect_ast_field_indices<'a>(
     map
 }
 
+#[derive(Clone, Default)]
+struct ModuleImportMap<'a> {
+    by_alias: HashMap<&'a str, String>,
+    by_written_path: HashMap<String, String>,
+}
+
 struct AstImplMethod<'a> {
     file: zil_base::FileId,
     start: u32,
     end: u32,
     mod_path: &'a str,
-    imports: HashMap<&'a str, String>,
+    imports: ModuleImportMap<'a>,
     impl_type_params: Vec<&'a str>,
     impl_const_params: Vec<&'a str>,
     qualified_trait: String,
@@ -1291,8 +1328,8 @@ struct AstImplMethod<'a> {
     method_name: &'a str,
 }
 
-fn collect_module_imports(m: &ast::Module) -> HashMap<&str, String> {
-    let mut imports = HashMap::new();
+fn collect_module_imports(m: &ast::Module) -> ModuleImportMap<'_> {
+    let mut map = ModuleImportMap::default();
     for item in &m.items {
         if let ast::ItemKind::Import(imp) = &item.kind
             && !imp.syntax
@@ -1303,11 +1340,90 @@ fn collect_module_imports(m: &ast::Module) -> HashMap<&str, String> {
                 .as_deref()
                 .unwrap_or_else(|| imp.path.last().map_or("", String::as_str));
             if !alias.is_empty() {
-                imports.insert(alias, imp.path.join("."));
+                let joined = imp.path.join(".");
+                map.by_alias.insert(alias, joined.clone());
+                map.by_written_path.insert(joined.clone(), joined);
             }
         }
     }
-    imports
+    map
+}
+
+fn build_validated_module_imports<'a>(
+    sources: &[(&'a str, &'a ast::Module)],
+    resolved_imports: Option<&[&[(&str, &str)]]>,
+) -> Result<Vec<ModuleImportMap<'a>>, FidelityError> {
+    let Some(resolved_all) = resolved_imports else {
+        return Ok(sources
+            .iter()
+            .map(|&(_, m)| collect_module_imports(m))
+            .collect());
+    };
+    if resolved_all.len() != sources.len() {
+        return Err(FidelityError {
+            function: FnId(0),
+            reason: "resolved import table length mismatch",
+        });
+    }
+    let valid_mod_paths: HashSet<&str> = sources.iter().map(|(p, _)| *p).collect();
+    let mut out = Vec::with_capacity(sources.len());
+    for (&(_, m), &edges) in sources.iter().zip(resolved_all.iter()) {
+        let mut edge_by_alias: HashMap<&str, &str> = HashMap::with_capacity(edges.len());
+        for &(alias, target_mod_path) in edges {
+            if alias.is_empty()
+                || !valid_mod_paths.contains(target_mod_path)
+                || edge_by_alias.insert(alias, target_mod_path).is_some()
+            {
+                return Err(FidelityError {
+                    function: FnId(0),
+                    reason: "invalid resolved import mapping",
+                });
+            }
+        }
+        let mut map = ModuleImportMap::default();
+        let mut ast_import_count = 0usize;
+        for item in &m.items {
+            if let ast::ItemKind::Import(imp) = &item.kind {
+                if imp.syntax {
+                    continue;
+                }
+                if imp.path.len() == 2
+                    && imp.path[0] == "std"
+                    && (imp.path[1] == "meta" || imp.path[1] == "syntax")
+                {
+                    continue;
+                }
+                let alias = imp
+                    .alias
+                    .as_deref()
+                    .unwrap_or_else(|| imp.path.last().map_or("", String::as_str));
+                if alias.is_empty() {
+                    return Err(FidelityError {
+                        function: FnId(0),
+                        reason: "empty import alias in AST",
+                    });
+                }
+                ast_import_count += 1;
+                let Some(&target_mod_path) = edge_by_alias.get(alias) else {
+                    return Err(FidelityError {
+                        function: FnId(0),
+                        reason: "AST import missing from resolved import mapping",
+                    });
+                };
+                map.by_alias.insert(alias, target_mod_path.to_string());
+                map.by_written_path
+                    .insert(imp.path.join("."), target_mod_path.to_string());
+            }
+        }
+        if ast_import_count != edges.len() {
+            return Err(FidelityError {
+                function: FnId(0),
+                reason: "resolved import mapping adds or omits an AST import",
+            });
+        }
+        out.push(map);
+    }
+    Ok(out)
 }
 
 fn is_builtin_unqualified_type(name: &str) -> bool {
@@ -1334,9 +1450,17 @@ fn is_builtin_unqualified_type(name: &str) -> bool {
     )
 }
 
+fn qualify_mod_member(mod_path: &str, member: &str) -> String {
+    if mod_path.is_empty() {
+        member.to_string()
+    } else {
+        format!("{mod_path}.{member}")
+    }
+}
+
 fn resolve_ast_qualified(
     mod_path: &str,
-    imports: &HashMap<&str, String>,
+    imports: &ModuleImportMap<'_>,
     ast_path: &[String],
 ) -> String {
     if ast_path.is_empty() {
@@ -1349,8 +1473,14 @@ fn resolve_ast_qualified(
         }
         return format!("{mod_path}.{name}");
     }
-    if let Some(full_mod) = imports.get(ast_path[0].as_str()) {
-        return format!("{full_mod}.{}", ast_path[1..].join("."));
+    if ast_path.len() >= 3 {
+        let prefix = ast_path[..ast_path.len() - 1].join(".");
+        if let Some(full_mod) = imports.by_written_path.get(&prefix) {
+            return qualify_mod_member(full_mod, ast_path.last().unwrap());
+        }
+    }
+    if let Some(full_mod) = imports.by_alias.get(ast_path[0].as_str()) {
+        return qualify_mod_member(full_mod, &ast_path[1..].join("."));
     }
     ast_path.join(".")
 }
@@ -1524,7 +1654,7 @@ fn ast_trait_matches_dyn_def(
     dyn_def: &zil_ir::body::DynDef,
     tys: &zil_ir::body::TyTable,
     mod_path: &str,
-    imports: &HashMap<&str, String>,
+    imports: &ModuleImportMap<'_>,
     impl_type_params: &[&str],
     impl_const_params: &[&str],
     has_module_paths: bool,
@@ -1583,7 +1713,7 @@ fn ast_target_matches_ir_ty(
     ir_ty: zil_ir::body::TyId,
     tys: &zil_ir::body::TyTable,
     mod_path: &str,
-    imports: &HashMap<&str, String>,
+    imports: &ModuleImportMap<'_>,
     impl_type_params: &[&str],
     impl_const_params: &[&str],
     has_module_paths: bool,
@@ -1881,10 +2011,12 @@ fn collect_impl_const_params(imp: &ast::ImplBlock) -> Vec<&str> {
 /// Collects full module-qualified `(file, span_start, span_end, trait_ast, target_ast, method_name)`
 /// for every method declared inside an `impl Trait for Target` block in the
 /// original parsed AST.
-fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<AstImplMethod<'a>> {
+fn collect_ast_impl_methods<'a>(
+    sources: &[(&'a str, &'a ast::Module)],
+    module_imports: &[ModuleImportMap<'a>],
+) -> Vec<AstImplMethod<'a>> {
     let mut out = Vec::new();
-    for &(mod_path, m) in sources {
-        let imports = collect_module_imports(m);
+    for (&(mod_path, m), imports) in sources.iter().zip(module_imports.iter()) {
         for item in &m.items {
             if let ast::ItemKind::Impl(imp) = &item.kind
                 && !imp.negative
@@ -1894,7 +2026,7 @@ fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<A
                 } = &trait_ref.kind
                 && !trait_path.is_empty()
             {
-                let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
+                let qualified_trait = resolve_ast_qualified(mod_path, imports, trait_path);
                 let impl_type_params = collect_impl_type_params(imp);
                 let impl_const_params = collect_impl_const_params(imp);
                 for member in &imp.members {
@@ -1925,7 +2057,7 @@ fn collect_ast_impl_methods<'a>(sources: &[(&'a str, &'a ast::Module)]) -> Vec<A
 
 struct AstTraitImplBlock<'a> {
     mod_path: &'a str,
-    imports: HashMap<&'a str, String>,
+    imports: ModuleImportMap<'a>,
     impl_type_params: Vec<&'a str>,
     impl_const_params: Vec<&'a str>,
     qualified_trait: String,
@@ -1937,10 +2069,10 @@ struct AstTraitImplBlock<'a> {
 
 fn collect_ast_impl_blocks<'a>(
     sources: &[(&'a str, &'a ast::Module)],
+    module_imports: &[ModuleImportMap<'a>],
 ) -> Vec<AstTraitImplBlock<'a>> {
     let mut out = Vec::new();
-    for &(mod_path, m) in sources {
-        let imports = collect_module_imports(m);
+    for (&(mod_path, m), imports) in sources.iter().zip(module_imports.iter()) {
         for item in &m.items {
             if let ast::ItemKind::Impl(imp) = &item.kind
                 && !imp.negative
@@ -1950,7 +2082,7 @@ fn collect_ast_impl_blocks<'a>(
                 } = &trait_ref.kind
                 && !trait_path.is_empty()
             {
-                let qualified_trait = resolve_ast_qualified(mod_path, &imports, trait_path);
+                let qualified_trait = resolve_ast_qualified(mod_path, imports, trait_path);
                 let impl_type_params = collect_impl_type_params(imp);
                 let impl_const_params = collect_impl_const_params(imp);
                 let overridden_methods = imp
@@ -2080,7 +2212,7 @@ fn collect_ast_adt_index(sources: &[(&str, &ast::Module)]) -> AstAdtIndex {
 fn resolve_ast_adt_name(
     index: &AstAdtIndex,
     mod_path: &str,
-    imports: &HashMap<&str, String>,
+    imports: &ModuleImportMap<'_>,
     prefix: &[String],
     depth: usize,
 ) -> Option<String> {
@@ -2088,11 +2220,7 @@ fn resolve_ast_adt_name(
         return None;
     }
     if prefix.len() == 1 {
-        let cand = if mod_path.is_empty() {
-            prefix[0].clone()
-        } else {
-            format!("{mod_path}.{}", prefix[0])
-        };
+        let cand = qualify_mod_member(mod_path, &prefix[0]);
         if index.adts.contains(&cand) {
             return Some(cand);
         }
@@ -2102,20 +2230,30 @@ fn resolve_ast_adt_name(
         {
             return resolve_ast_adt_name(index, am, imports, target, depth + 1);
         }
-        if let Some(imported) = imports.get(prefix[0].as_str()) {
+        if let Some(imported) = imports.by_alias.get(prefix[0].as_str()) {
             if index.adts.contains(imported) {
                 return Some(imported.clone());
             }
             if let Some((im, iname)) = imported.rsplit_once('.')
                 && let Some((am, target)) = index.aliases.get(&(im.to_string(), iname.to_string()))
             {
-                return resolve_ast_adt_name(index, am, &HashMap::new(), target, depth + 1);
+                let empty = ModuleImportMap::default();
+                return resolve_ast_adt_name(index, am, &empty, target, depth + 1);
             }
         }
         None
     } else {
-        if let Some(imp_mod) = imports.get(prefix[0].as_str()) {
-            let cand = format!("{imp_mod}.{}", prefix[1..].join("."));
+        if prefix.len() >= 3 {
+            let pfx = prefix[..prefix.len() - 1].join(".");
+            if let Some(imp_mod) = imports.by_written_path.get(&pfx) {
+                let cand = qualify_mod_member(imp_mod, prefix.last().unwrap());
+                if index.adts.contains(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Some(imp_mod) = imports.by_alias.get(prefix[0].as_str()) {
+            let cand = qualify_mod_member(imp_mod, &prefix[1..].join("."));
             if index.adts.contains(&cand) {
                 return Some(cand);
             }
@@ -2132,7 +2270,7 @@ fn extract_ast_scope_contracts(
     contract: Option<&ast::Contract>,
     lifetimes: &[&str],
     mod_path: &str,
-    imports: &HashMap<&str, String>,
+    imports: &ModuleImportMap<'_>,
     adt_index: &AstAdtIndex,
 ) -> Vec<zil_ir::body::ScopeAccessContract> {
     let Some(c) = contract else {
@@ -2300,11 +2438,11 @@ type AstTraitSlotContract<'a> = (
 
 fn collect_ast_trait_slot_contracts<'a>(
     sources: &[(&str, &'a ast::Module)],
+    module_imports: &[ModuleImportMap<'_>],
     adt_index: &AstAdtIndex,
 ) -> Vec<AstTraitSlotContract<'a>> {
     let mut out = Vec::new();
-    for &(mod_path, m) in sources {
-        let imports = collect_module_imports(m);
+    for (&(mod_path, m), imports) in sources.iter().zip(module_imports.iter()) {
         for item in &m.items {
             if let ast::ItemKind::Trait(tr) = &item.kind {
                 let qual = if mod_path.is_empty() {
@@ -2335,7 +2473,7 @@ fn collect_ast_trait_slot_contracts<'a>(
                             f.with_contract.as_ref(),
                             &full_lifetimes,
                             mod_path,
-                            &imports,
+                            imports,
                             adt_index,
                         );
                         if matches!(f.body, ast::FunctionBody::Declaration) {
@@ -2373,13 +2511,13 @@ struct AstFnScopeContract {
 
 fn collect_ast_fn_scope_contracts(
     sources: &[(&str, &ast::Module)],
+    module_imports: &[ModuleImportMap<'_>],
     adt_index: &AstAdtIndex,
     trait_slots: &[AstTraitSlotContract<'_>],
 ) -> Vec<AstFnScopeContract> {
     let has_module_paths = sources.iter().any(|(p, _)| !p.is_empty());
     let mut out = Vec::new();
-    for &(mod_path, m) in sources {
-        let imports = collect_module_imports(m);
+    for (&(mod_path, m), imports) in sources.iter().zip(module_imports.iter()) {
         let mut push_fn =
             |f: &ast::Function,
              outer_lifetimes: &[&str],
@@ -2394,7 +2532,7 @@ fn collect_ast_fn_scope_contracts(
                     f.with_contract.as_ref(),
                     &lifetimes,
                     mod_path,
-                    &imports,
+                    imports,
                     adt_index,
                 );
                 for sc in inherited {
@@ -2424,19 +2562,7 @@ fn collect_ast_fn_scope_contracts(
                     let trait_lookup = imp.trait_type.as_ref().and_then(|tt| {
                         if let ast::TypeKind::Named { path, args } = &tt.kind {
                             let bare = path.last()?.as_str();
-                            let qual = if path.len() == 1 {
-                                imports.get(bare).cloned().unwrap_or_else(|| {
-                                    if mod_path.is_empty() {
-                                        bare.to_string()
-                                    } else {
-                                        format!("{mod_path}.{bare}")
-                                    }
-                                })
-                            } else if let Some(imp_mod) = imports.get(path[0].as_str()) {
-                                format!("{imp_mod}.{}", path[1..].join("."))
-                            } else {
-                                path.join(".")
-                            };
+                            let qual = resolve_ast_qualified(mod_path, imports, path);
                             let mut region_args: Vec<Option<u32>> = Vec::new();
                             for a in args {
                                 if let ast::GenericArg::Scope(sr) = a {

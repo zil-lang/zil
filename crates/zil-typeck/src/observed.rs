@@ -1005,18 +1005,58 @@ fn visit_expr_deps(
     }
 }
 
+fn resolve_module_observed_imports(
+    m: &ModuleInput<'_>,
+    modules: &[ModuleInput<'_>],
+    path_to_mod: &HashMap<&str, usize>,
+) -> (Fingerprint, BTreeMap<String, String>) {
+    let mut import_targets = BTreeMap::new();
+    let mut imp_h = FingerprintBuilder::new();
+    imp_h.update(b"ZIL-MOD-IMPORTS-V2\0");
+    for item in &m.ast.items {
+        if let ast::ItemKind::Import(imp) = &item.kind {
+            let written = imp.path.join(".");
+            let alias = imp
+                .alias
+                .as_deref()
+                .or_else(|| imp.path.last().map(String::as_str))
+                .unwrap_or("");
+            let canonical = if imp.syntax {
+                written.clone()
+            } else {
+                m.resolve_import_target(imp, path_to_mod)
+                    .and_then(|tgt| modules.get(tgt))
+                    .map(|tm| tm.path.clone())
+                    .unwrap_or_else(|| written.clone())
+            };
+            imp_h.update(&[u8::from(imp.syntax)]);
+            hash_bytes(&mut imp_h, &written);
+            hash_bytes(&mut imp_h, &canonical);
+            hash_bytes(&mut imp_h, alias);
+            if !imp.syntax && !alias.is_empty() {
+                import_targets.insert(alias.to_string(), canonical);
+            }
+        }
+    }
+    (imp_h.digest(), import_targets)
+}
+
 fn build_module_observed_record(
     m: &ModuleInput<'_>,
     file_id: u32,
     text_fp: Fingerprint,
     coherence_fp: Fingerprint,
+    imports_fp: Fingerprint,
+    import_targets: BTreeMap<String, String>,
     prev: Option<&Arc<ModuleObservedRecord>>,
 ) -> Arc<ModuleObservedRecord> {
     // Fast path: unmodified file reuses cached AST prints, span tables, and dep sets
-    // in O(1) via `Arc::clone` when coherence also matches!
+    // in O(1) via `Arc::clone` when resolved imports and coherence also match!
     if let Some(p) = prev
         && p.file_id == file_id
         && p.text_fp == text_fp
+        && p.imports_fp == imports_fp
+        && p.import_targets == import_targets
     {
         if p.coherence_fp == coherence_fp {
             return Arc::clone(p);
@@ -1027,9 +1067,6 @@ fn build_module_observed_record(
     }
 
     let has_comptime = module_has_comptime(m.ast);
-    let mut import_targets = BTreeMap::new();
-    let mut imp_h = FingerprintBuilder::new();
-    imp_h.update(b"ZIL-MOD-IMPORTS-V1\0");
     let mut non_fn_h = FingerprintBuilder::new();
     non_fn_h.update(b"ZIL-MOD-NONFN-V1\0");
 
@@ -1040,20 +1077,7 @@ fn build_module_observed_record(
 
     for item in &m.ast.items {
         match &item.kind {
-            ast::ItemKind::Import(imp) => {
-                let full = imp.path.join(".");
-                let alias = imp
-                    .alias
-                    .as_deref()
-                    .or_else(|| imp.path.last().map(String::as_str))
-                    .unwrap_or("");
-                imp_h.update(&[u8::from(imp.syntax)]);
-                hash_bytes(&mut imp_h, &full);
-                hash_bytes(&mut imp_h, alias);
-                if !imp.syntax && !alias.is_empty() {
-                    import_targets.insert(alias.to_string(), full);
-                }
-            }
+            ast::ItemKind::Import(_) => {}
             ast::ItemKind::Function(f) => {
                 if !local_fn_names.insert(f.name.clone()) {
                     has_duplicate_fn_names = true;
@@ -1152,7 +1176,7 @@ fn build_module_observed_record(
         text_fp,
         has_comptime,
         has_duplicate_fn_names,
-        imports_fp: imp_h.digest(),
+        imports_fp,
         import_targets,
         non_fn_items_fp: non_fn_h.digest(),
         coherence_fp,
@@ -1257,6 +1281,10 @@ pub(crate) fn build_current_observed_program<'a>(
     items: &'a Items<'a>,
     ctx: &ObservedContext<'_>,
 ) -> CurrentObservedProgram<'a> {
+    let mut path_to_mod: HashMap<&str, usize> = HashMap::with_capacity(modules.len());
+    for (i, m) in modules.iter().enumerate() {
+        path_to_mod.insert(m.path.as_str(), i);
+    }
     let mut mod_recs = BTreeMap::new();
     let mut mod_recs_by_idx: Vec<Arc<ModuleObservedRecord>> = Vec::with_capacity(modules.len());
     let mut mod_same_file: Vec<bool> = Vec::with_capacity(modules.len());
@@ -1268,9 +1296,24 @@ pub(crate) fn build_current_observed_program<'a>(
             .get(i)
             .copied()
             .unwrap_or(Fingerprint::ZERO);
+        let (imports_fp, import_targets) =
+            resolve_module_observed_imports(m, modules, &path_to_mod);
         let prev_mod = ctx.prev.and_then(|p| p.modules.get(&m.path));
-        let same_file = prev_mod.is_some_and(|pm| pm.file_id == file_id && pm.text_fp == text_fp);
-        let rec = build_module_observed_record(m, file_id, text_fp, coherence_fp, prev_mod);
+        let same_file = prev_mod.is_some_and(|pm| {
+            pm.file_id == file_id
+                && pm.text_fp == text_fp
+                && pm.imports_fp == imports_fp
+                && pm.import_targets == import_targets
+        });
+        let rec = build_module_observed_record(
+            m,
+            file_id,
+            text_fp,
+            coherence_fp,
+            imports_fp,
+            import_targets,
+            prev_mod,
+        );
         mod_same_file.push(same_file);
         mod_recs_by_idx.push(Arc::clone(&rec));
         mod_recs.insert(m.path.clone(), rec);

@@ -129,6 +129,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p1.module,
+            resolved_imports: None,
         }],
         0,
         src_v1,
@@ -138,6 +139,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p2.module,
+            resolved_imports: None,
         }],
         0,
         &src_v2_private_proof_edit,
@@ -147,6 +149,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p3.module,
+            resolved_imports: None,
         }],
         0,
         &src_v3_public_spec_edit,
@@ -310,6 +313,7 @@ fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p_tr.module,
+            resolved_imports: None,
         }],
         0,
         trait_src,
@@ -345,6 +349,7 @@ fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p_m1.module,
+            resolved_imports: None,
         }],
         0,
         method_plain,
@@ -354,6 +359,7 @@ fn formal_interface_covers_trait_defaults_and_public_impl_methods() {
         &[zil_typeck::ModuleInput {
             path: "formal".into(),
             ast: &p_m2.module,
+            resolved_imports: None,
         }],
         0,
         method_trust,
@@ -394,6 +400,7 @@ fn formal_interface_field_defaults_const_extern_read_contracts_and_private_proof
             &[zil_typeck::ModuleInput {
                 path: "formal".into(),
                 ast: &p.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -504,6 +511,7 @@ fn formal_interface_resolved_modifiable_ranges_for_aliases_and_default_receivers
             &[zil_typeck::ModuleInput {
                 path: "formal".into(),
                 ast: &p.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -615,6 +623,7 @@ fn formal_interface_generic_aliases_traits_generic_impls_and_canonical_identity(
             &[zil_typeck::ModuleInput {
                 path: "formal".into(),
                 ast: &p.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -757,6 +766,7 @@ fn structural_canonical_type_digests_distinguish_compound_groupings() {
             &[zil_typeck::ModuleInput {
                 path: "formal".into(),
                 ast: &p.module,
+                resolved_imports: None,
             }],
             0,
             src,

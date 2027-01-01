@@ -408,6 +408,23 @@ pub fn verify_fidelity_shared<'src>(
     })
 }
 
+/// Runs full source→IR fidelity verification with validated per-module resolved
+/// import edges on a shared `Arc<Module>` and `Arc<SourceMap>` and returns a
+/// sealed [`VerifiedFidelity`] token.
+pub fn verify_fidelity_shared_with_imports<'src>(
+    module: Arc<Module>,
+    source_map: Arc<SourceMap>,
+    sources: &'src [(&'src str, &'src ast::Module)],
+    resolved_imports: &[&[(&str, &str)]],
+) -> Result<VerifiedFidelity<'src>, FidelityError> {
+    super::check_fidelity_with_imports(&module, &source_map, sources, resolved_imports)?;
+    Ok(VerifiedFidelity {
+        module,
+        source_map,
+        sources,
+    })
+}
+
 /// Derives a sealed [`VerifiedEntryTable`] from a [`VerifiedModule`] and an
 /// already-checked [`VerifiedFidelity`] proof token, failing closed if the
 /// fidelity proof was not produced for the exact same `Arc<Module>`.

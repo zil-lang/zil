@@ -1166,6 +1166,7 @@ fn main() -> i32 {
             &[ModuleInput {
                 path: "main".to_string(),
                 ast: &ast,
+                resolved_imports: None,
             }],
             crate::Limits::default(),
             None,

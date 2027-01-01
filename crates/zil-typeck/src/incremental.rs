@@ -92,6 +92,7 @@ pub struct ProgramSuspendSummaries(pub(crate) Vec<crate::suspend_summary::Module
 struct CachedModuleExportFp {
     ast: std::sync::Weak<ast::Module>,
     text_fp: Fingerprint,
+    imports_fp: Fingerprint,
     susp: crate::suspend_summary::ModuleSuspendSummary,
     export_fp: Fingerprint,
     decl_fp: Fingerprint,
@@ -101,7 +102,7 @@ struct CachedModuleExportFp {
 
 /// Session-scoped accelerator caching per-module `(export_fp, decl_fp, has_comptime, impl_fps)`
 /// keyed by exact immutable `Arc<ast::Module>` identity (`Weak` upgrade + `Arc::ptr_eq`),
-/// logical path, `text_fp`, and exact [`ModuleSuspendSummary`] equality.
+/// logical path, `text_fp`, resolved import targets, and exact [`ModuleSuspendSummary`] equality.
 #[derive(Default)]
 pub struct ModuleExportFpCache {
     entries: HashMap<(usize, String), CachedModuleExportFp>,
@@ -111,6 +112,28 @@ impl ModuleExportFpCache {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+pub(crate) fn resolved_imports_fp(m: &ModuleInput<'_>, modules: &[ModuleInput<'_>]) -> Fingerprint {
+    let mut h = FingerprintBuilder::new();
+    h.update(b"zil-mod-resolved-imports-v1\0");
+    if let Some(edges) = m.resolved_imports {
+        h.update(&[1u8]);
+        h.update(&(edges.len() as u64).to_le_bytes());
+        for edge in edges {
+            hash_str(&mut h, &edge.alias);
+            hash_str(&mut h, &edge.written_path);
+            if let Some(target_mod) = modules.get(edge.target) {
+                h.update(&[1u8]);
+                hash_str(&mut h, &target_mod.path);
+            } else {
+                h.update(&[0u8]);
+            }
+        }
+    } else {
+        h.update(&[0u8]);
+    }
+    h.digest()
 }
 
 /// Computes both [`ModuleDepRecord`]s and per-module fine-grained coherence
@@ -159,7 +182,7 @@ pub fn compute_module_dep_records_with_coherence_and_suspend(
 /// Computes [`ModuleDepRecord`]s, per-module coherence fingerprints, and
 /// [`ProgramSuspendSummaries`], reusing cached per-module export/decl/impl digests
 /// when `ast_arcs[i]` is the exact same immutable `Arc<ast::Module>` allocation
-/// with identical `text_fp` and identical [`ModuleSuspendSummary`].
+/// with identical `text_fp`, resolved imports, and identical [`ModuleSuspendSummary`].
 #[allow(clippy::too_many_arguments)]
 pub fn compute_module_dep_records_cached(
     modules: &[ModuleInput<'_>],
@@ -185,12 +208,14 @@ pub fn compute_module_dep_records_cached(
     for (i, m) in modules.iter().enumerate() {
         let src = source_texts.get(i).copied().unwrap_or("");
         let ast_arc = ast_arcs.get(i);
+        let mod_imports_fp = resolved_imports_fp(m, modules);
         let cached_hit = if let (Some(arc), Some(c)) = (ast_arc, cache.as_deref()) {
             let ptr_key = std::sync::Arc::as_ptr(arc) as usize;
             c.entries
                 .get(&(ptr_key, m.path.clone()))
                 .filter(|e| {
                     e.text_fp == text_fps[i]
+                        && e.imports_fp == mod_imports_fp
                         && e.ast
                             .upgrade()
                             .is_some_and(|a| std::sync::Arc::ptr_eq(&a, arc))
@@ -216,8 +241,14 @@ pub fn compute_module_dep_records_cached(
             cached_impl_fps.push(imp_fps);
         } else {
             let pcal = ModulePrivateCallees::build(m.ast, src);
-            let (exp_fp, decl_fp) =
-                module_export_and_decl_fps(&m.path, m.ast, src, &suspend_summaries[i], &pcal);
+            let (exp_fp, decl_fp) = module_export_and_decl_fps(
+                &m.path,
+                m.ast,
+                src,
+                &suspend_summaries[i],
+                &pcal,
+                mod_imports_fp,
+            );
             let has_ct = module_has_comptime(m.ast);
             let mod_impl_fps: Option<std::sync::Arc<[Fingerprint]>> = if ast_arc.is_some()
                 && cache.is_some()
@@ -232,6 +263,7 @@ pub fn compute_module_dep_records_cached(
                         let mut hi = FingerprintBuilder::new();
                         hi.update(b"zil-coherence-impl-v3\0");
                         hash_str(&mut hi, &m.path);
+                        hi.update(&mod_imports_fp.0);
                         hash_impl_entry(
                             &mut hi,
                             imp,
@@ -260,6 +292,7 @@ pub fn compute_module_dep_records_cached(
                     CachedModuleExportFp {
                         ast: std::sync::Arc::downgrade(arc),
                         text_fp: text_fps[i],
+                        imports_fp: mod_imports_fp,
                         susp: suspend_summaries[i].clone(),
                         export_fp: exp_fp,
                         decl_fp,
@@ -2018,7 +2051,15 @@ pub fn module_export_signature_fp(
 ) -> Fingerprint {
     let susp = compute_module_suspend_summary(ast_mod, src);
     let priv_callees = ModulePrivateCallees::build(ast_mod, src);
-    module_export_and_decl_fps(logical_path, ast_mod, src, &susp, &priv_callees).0
+    module_export_and_decl_fps(
+        logical_path,
+        ast_mod,
+        src,
+        &susp,
+        &priv_callees,
+        Fingerprint::ZERO,
+    )
+    .0
 }
 
 fn module_export_and_decl_fps(
@@ -2027,10 +2068,12 @@ fn module_export_and_decl_fps(
     src: &str,
     susp: &ModuleSuspendSummary,
     priv_callees: &ModulePrivateCallees,
+    imports_fp: Fingerprint,
 ) -> (Fingerprint, Fingerprint) {
     let mut h = FingerprintBuilder::new();
-    h.update(b"zil-mod-export-v6\0");
+    h.update(b"zil-mod-export-v7\0");
     hash_str(&mut h, logical_path);
+    h.update(&imports_fp.0);
 
     let mut impl_items = Vec::new();
     for (item_idx, item) in ast_mod.items.iter().enumerate() {
@@ -3744,14 +3787,17 @@ fn main() -> i32 {
                 ModuleInput {
                     path: "app".into(),
                     ast: &ast_app,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "mid".into(),
                     ast: &ast_mid,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "lib".into(),
                     ast: &ast_lib,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -3826,14 +3872,17 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
                 ModuleInput {
                     path: "app".into(),
                     ast: &ast_app,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "mid".into(),
                     ast: &ast_t_mid,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "lib".into(),
                     ast: &ast_lib,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -3884,6 +3933,7 @@ pub fn forward_drive<S: lib.Puller>(s: S~) -> i64 {
                     } else {
                         &base_ast
                     },
+                    resolved_imports: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -4005,14 +4055,17 @@ pub fn run_counter(c: Counter~) -> i64 {
                 ModuleInput {
                     path: "app".into(),
                     ast: &ast_app,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "peer".into(),
                     ast: &ast_peer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "lib".into(),
                     ast: &ast_lib,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4133,14 +4186,17 @@ pub fn compute(x: i64) -> i64 {
                 ModuleInput {
                     path: "consumer".into(),
                     ast: &ast_consumer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "peer".into(),
                     ast: &ast_peer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "core".into(),
                     ast: &ast_core,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4320,10 +4376,12 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
                 ModuleInput {
                     path: "caller".into(),
                     ast: &ast_caller,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "lib".into(),
                     ast: &ast_lib,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4400,6 +4458,7 @@ pub fn run<@w>(s: lib.State@w) -> i64 with @w^ {
         let inputs = [ModuleInput {
             path: "deep".into(),
             ast: &ast_mod,
+            resolved_imports: None,
         }];
         let file_ids = [0u32];
         let text_fps = [Fingerprint::of(src.as_bytes())];
@@ -4469,14 +4528,17 @@ pub fn flip(b: bool) -> bool {
                 ModuleInput {
                     path: "caller".into(),
                     ast: &ast_caller,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "peer".into(),
                     ast: &ast_peer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "ext".into(),
                     ast: &ast_ext,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4625,10 +4687,12 @@ pub fn read(v: i64) -> i64 {
                 ModuleInput {
                     path: "consumer".into(),
                     ast: &ast_consumer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "core".into(),
                     ast: &ast_core,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4708,10 +4772,12 @@ pub fn read_u8() -> i64 {
                 ModuleInput {
                     path: "consumer".into(),
                     ast: &ast_consumer,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "core".into(),
                     ast: &ast_core,
+                    resolved_imports: None,
                 },
             ];
             let text_fps = vec![
@@ -4807,6 +4873,7 @@ impl Show for u8 {
             let inputs = [ModuleInput {
                 path: "chain".into(),
                 ast: ast_mod,
+                resolved_imports: None,
             }];
             let file_ids = [0u32];
             let text_fps = [Fingerprint::of(src.as_bytes())];
@@ -4965,10 +5032,12 @@ fn main() -> i32 {
                 ModuleInput {
                     path: "lib".into(),
                     ast: &lib_ast,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "main".into(),
                     ast: &app1_ast,
+                    resolved_imports: None,
                 },
             ],
             crate::Limits::default(),
@@ -4982,10 +5051,12 @@ fn main() -> i32 {
                 ModuleInput {
                     path: "lib".into(),
                     ast: &lib_ast,
+                    resolved_imports: None,
                 },
                 ModuleInput {
                     path: "main".into(),
                     ast: &app2_ast,
+                    resolved_imports: None,
                 },
             ],
             crate::Limits::default(),
@@ -5036,6 +5107,7 @@ pub fn touch(v: Item) -> i64 {
             &[ModuleInput {
                 path: "m".into(),
                 ast: &base_ast,
+                resolved_imports: None,
             }],
             crate::Limits::default(),
             None,
@@ -5048,6 +5120,7 @@ pub fn touch(v: Item) -> i64 {
             &[ModuleInput {
                 path: "m".into(),
                 ast: &base_ast,
+                resolved_imports: None,
             }],
             &mut types,
             &mut diags,

@@ -1548,6 +1548,7 @@ pub fn lazy_nested_pull<S: Source>(s: S~) -> i64 {
         let input = [ModuleInput {
             path: "pkg".to_string(),
             ast: &p.module,
+            resolved_imports: None,
         }];
         extract_effective_signature(&input, 0, src).expect("extract effective sig")
     };

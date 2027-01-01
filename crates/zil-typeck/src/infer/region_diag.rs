@@ -1310,6 +1310,7 @@ mod tests {
             &[crate::ModuleInput {
                 path: "main".to_string(),
                 ast: &ast,
+                resolved_imports: None,
             }],
             crate::Limits::default(),
             None,

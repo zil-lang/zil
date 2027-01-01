@@ -136,13 +136,13 @@ use zil_base::{
 use zil_check::{
     CheckBudget, VerifiedEntryTable, VerifiedModule, check_async_deployment_for_entry,
     check_module_shared_for_target_with_cancel, check_wasm32_deployment,
-    verify_entries_with_fidelity, verify_fidelity_shared,
+    verify_entries_with_fidelity, verify_fidelity_shared_with_imports,
 };
 use zil_solve::{Budget as SolveBudget, CertCacheKey};
 use zil_syntax::parse_with_limits;
 #[cfg(feature = "ide")]
 use zil_syntax::{SyntaxNameSpans, parse_with_limits_and_name_spans};
-use zil_typeck::{Limits as TypeckLimits, ModuleInput};
+use zil_typeck::{Limits as TypeckLimits, ModuleInput, ResolvedImportEdge};
 
 #[allow(dead_code)]
 pub(crate) mod project {
@@ -2350,13 +2350,17 @@ impl CompilationSession {
             #[cfg(feature = "ide")]
             name_spans: Option<Arc<SyntaxNameSpans>>,
             imports: Vec<(String, zil_check::ct_original::CtOriginalImportTarget)>,
+            resolved_imports: Vec<ResolvedImportEdge>,
         }
         let mut probed_missing_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let root_fs_path = if search_root.is_some() || options.project.is_some() {
+            Some(input.canonicalize(Path::new(&source.path)))
+        } else {
+            fs::canonicalize(&source.path).ok()
+        };
         let mut loaded: Vec<LoadedMod> = vec![LoadedMod {
             logical_path: String::new(),
-            fs_path: search_root
-                .map(|_| input.canonicalize(Path::new(&source.path)))
-                .or_else(|| fs::canonicalize(&source.path).ok()),
+            fs_path: root_fs_path,
             file_id: source.file_id.0,
             fingerprint: source.fingerprint(),
             text: source.text.clone(),
@@ -2364,10 +2368,13 @@ impl CompilationSession {
             #[cfg(feature = "ide")]
             name_spans: entry_name_spans,
             imports: Vec::new(),
+            resolved_imports: Vec::new(),
         }];
         let mut result = (|| -> FrontendResult {
-            let mut by_logical: HashMap<String, ModuleId> = HashMap::new();
-            by_logical.insert(String::new(), ModuleId(0));
+            let mut by_canonical: HashMap<CanonicalModuleKey, ModuleId> = HashMap::new();
+            if let Some(ref root_path) = loaded[0].fs_path {
+                by_canonical.insert(CanonicalModuleKey::File(root_path.clone()), ModuleId(0));
+            }
 
             enum PendingSource {
                 Embedded(SourceUnit),
@@ -2416,6 +2423,7 @@ impl CompilationSession {
                         })
                         .collect();
                     let mut edges = Vec::with_capacity(raw_imports.len());
+                    let mut resolved_edges = Vec::with_capacity(raw_imports.len());
                     for (imp_path, alias, imp_span) in raw_imports {
                         if imp_path.len() == 2 && imp_path[0] == "std" && imp_path[1] == "meta" {
                             edges.push((
@@ -2431,20 +2439,10 @@ impl CompilationSession {
                             ));
                             continue;
                         }
-                        let logical = imp_path.join(".");
-                        if let Some(&mid) = by_logical.get(&logical) {
-                            edges.push((
-                                alias,
-                                zil_check::ct_original::CtOriginalImportTarget::Module(mid),
-                            ));
-                            continue;
-                        }
-                        let next_id = (loaded.len() + pending.len()) as u32;
+                        let written_path = imp_path.join(".");
                         let resolved = match resolve_import_target(
                             &imp_path,
                             imp_span,
-                            FileId(next_id),
-                            ModuleId(next_id),
                             loaded[idx].fs_path.as_deref(),
                             search_root,
                             options,
@@ -2461,26 +2459,78 @@ impl CompilationSession {
                                 return FrontendResult::Stopped(report);
                             }
                         };
-                        let pending_src = match resolved {
-                            ResolvedImportSource::Embedded(unit) => PendingSource::Embedded(unit),
-                            ResolvedImportSource::File(path) => PendingSource::File {
-                                path,
-                                file_id: FileId(next_id),
-                                module_id: ModuleId(next_id),
-                            },
+                        let key = match &resolved {
+                            ResolvedImportSource::Embedded { canonical_path, .. } => {
+                                CanonicalModuleKey::Embedded(canonical_path.clone())
+                            }
+                            ResolvedImportSource::File(path) => {
+                                CanonicalModuleKey::File(input.canonicalize(path))
+                            }
                         };
-                        let mid = ModuleId(next_id);
-                        by_logical.insert(logical.clone(), mid);
-                        pending.push(PendingLoad {
-                            logical,
-                            source: pending_src,
-                        });
+                        let mid = if let Some(&existing_mid) = by_canonical.get(&key) {
+                            existing_mid
+                        } else {
+                            let next_id = (loaded.len() + pending.len()) as u32;
+                            let mid = ModuleId(next_id);
+                            let file_id = FileId(next_id);
+                            let (logical, pending_src) = match resolved {
+                                ResolvedImportSource::Embedded {
+                                    canonical_path,
+                                    virtual_path,
+                                    text,
+                                } => (
+                                    canonical_path,
+                                    PendingSource::Embedded(SourceUnit::new(
+                                        file_id,
+                                        mid,
+                                        virtual_path,
+                                        text.to_string(),
+                                    )),
+                                ),
+                                ResolvedImportSource::File(path) => {
+                                    let canon = match &key {
+                                        CanonicalModuleKey::File(p) => p.clone(),
+                                        CanonicalModuleKey::Embedded(_) => {
+                                            input.canonicalize(&path)
+                                        }
+                                    };
+                                    let logical = canonical_file_module_path(
+                                        &canon,
+                                        loaded[0].fs_path.as_deref(),
+                                        search_root,
+                                        options.project.as_deref(),
+                                        &imp_path,
+                                        input,
+                                    );
+                                    (
+                                        logical,
+                                        PendingSource::File {
+                                            path: canon,
+                                            file_id,
+                                            module_id: mid,
+                                        },
+                                    )
+                                }
+                            };
+                            by_canonical.insert(key, mid);
+                            pending.push(PendingLoad {
+                                logical,
+                                source: pending_src,
+                            });
+                            mid
+                        };
                         edges.push((
-                            alias,
+                            alias.clone(),
                             zil_check::ct_original::CtOriginalImportTarget::Module(mid),
                         ));
+                        resolved_edges.push(ResolvedImportEdge {
+                            alias,
+                            written_path,
+                            target: mid.0 as usize,
+                        });
                     }
                     loaded[idx].imports = edges;
+                    loaded[idx].resolved_imports = resolved_edges;
                 }
                 frontier_start = frontier_end;
 
@@ -2718,6 +2768,7 @@ impl CompilationSession {
                             #[cfg(feature = "ide")]
                             name_spans: mod_spans,
                             imports: Vec::new(),
+                            resolved_imports: Vec::new(),
                         });
                     }
                 } else {
@@ -2909,6 +2960,7 @@ impl CompilationSession {
                             #[cfg(feature = "ide")]
                             name_spans: mod_spans,
                             imports: Vec::new(),
+                            resolved_imports: Vec::new(),
                         });
                     }
                 }
@@ -2952,6 +3004,17 @@ impl CompilationSession {
                 .iter()
                 .map(|m| (m.logical_path.as_str(), m.ast.as_ref()))
                 .collect();
+            let fidelity_import_vecs: Vec<Vec<(&str, &str)>> = loaded
+                .iter()
+                .map(|m| {
+                    m.resolved_imports
+                        .iter()
+                        .map(|e| (e.alias.as_str(), loaded[e.target].logical_path.as_str()))
+                        .collect()
+                })
+                .collect();
+            let fidelity_imports: Vec<&[(&str, &str)]> =
+                fidelity_import_vecs.iter().map(Vec::as_slice).collect();
             let ct_import_vecs: Vec<Vec<zil_check::ct_original::CtOriginalImport<'_>>> = loaded
                 .iter()
                 .map(|m| {
@@ -3001,12 +3064,25 @@ impl CompilationSession {
                 .collect();
             let base_sem_key =
                 semantic_cache::program_semantic_key(&mod_fps, &options.target, &options.limits);
-            let program_sem_key = if probed_missing_paths.is_empty() {
-                base_sem_key
-            } else {
+            let program_sem_key = {
                 let mut h = zil_base::FingerprintBuilder::new();
-                h.update(b"zil.driver.sem_key.missing.v1\0");
+                h.update(b"zil.driver.sem_key.graph.v1\0");
                 h.update(&base_sem_key.0);
+                h.update(&(loaded.len() as u64).to_le_bytes());
+                for m in &loaded {
+                    h.update(m.logical_path.as_bytes());
+                    h.update(b"\0");
+                    h.update(&(m.resolved_imports.len() as u64).to_le_bytes());
+                    for e in &m.resolved_imports {
+                        h.update(e.alias.as_bytes());
+                        h.update(b"\0");
+                        h.update(e.written_path.as_bytes());
+                        h.update(b"\0");
+                        h.update(loaded[e.target].logical_path.as_bytes());
+                        h.update(b"\0");
+                    }
+                }
+                h.update(&(probed_missing_paths.len() as u64).to_le_bytes());
                 for p in &probed_missing_paths {
                     h.update(p.to_string_lossy().as_bytes());
                     h.update(b"\0");
@@ -3085,10 +3161,11 @@ impl CompilationSession {
                     if options.cancellation.is_cancelled() {
                         return stop_cancelled(report, Phase::Verify, start);
                     }
-                    if let Ok(cand_fidelity) = verify_fidelity_shared(
+                    if let Ok(cand_fidelity) = verify_fidelity_shared_with_imports(
                         Arc::clone(&cand_mod),
                         Arc::clone(&cand_smap),
                         &ast_pairs,
+                        &fidelity_imports,
                     ) {
                         #[cfg(feature = "ide")]
                         if let Some(m) = meta.as_deref_mut()
@@ -3275,6 +3352,7 @@ impl CompilationSession {
                     .map(|m| ModuleInput {
                         path: m.logical_path.clone(),
                         ast: m.ast.as_ref(),
+                        resolved_imports: Some(m.resolved_imports.as_slice()),
                     })
                     .collect();
 
@@ -3400,6 +3478,7 @@ impl CompilationSession {
                                 .name_spans
                                 .as_deref()
                                 .expect("checked all name_spans Some"),
+                            resolved_imports: Some(m.resolved_imports.as_slice()),
                         })
                         .collect()
                 } else {
@@ -3693,10 +3772,11 @@ impl CompilationSession {
                 let mut lowered_incremental_stats = lowered.incremental_stats;
                 let mut lowered_observed_baseline = lowered.observed_baseline;
 
-                let mut fidelity = match verify_fidelity_shared(
+                let mut fidelity = match verify_fidelity_shared_with_imports(
                     Arc::clone(&lowered_mod),
                     Arc::clone(&smap_arc),
                     &ast_pairs,
+                    &fidelity_imports,
                 ) {
                     Ok(f) => f,
                     Err(e) => {
@@ -3754,10 +3834,11 @@ impl CompilationSession {
                             if options.cancellation.is_cancelled() {
                                 return stop_cancelled(report, Phase::Verify, start);
                             }
-                            match verify_fidelity_shared(
+                            match verify_fidelity_shared_with_imports(
                                 Arc::clone(&lowered_mod),
                                 Arc::clone(&smap_arc),
                                 &ast_pairs,
+                                &fidelity_imports,
                             ) {
                                 Ok(f2) => f2,
                                 Err(e2) => {
@@ -3910,10 +3991,11 @@ impl CompilationSession {
                             if options.cancellation.is_cancelled() {
                                 return stop_cancelled(report, Phase::Analyze, start);
                             }
-                            fidelity = match verify_fidelity_shared(
+                            fidelity = match verify_fidelity_shared_with_imports(
                                 Arc::clone(&lowered_mod),
                                 Arc::clone(&smap_arc),
                                 &ast_pairs,
+                                &fidelity_imports,
                             ) {
                                 Ok(f) => f,
                                 Err(ef) => {
@@ -4107,10 +4189,11 @@ impl CompilationSession {
                                 }
                                 let fresh_mod_arc = Arc::new(fresh.module);
                                 let fresh_smap_arc = Arc::new(fresh.source_map);
-                                let fresh_fidelity = match verify_fidelity_shared(
+                                let fresh_fidelity = match verify_fidelity_shared_with_imports(
                                     Arc::clone(&fresh_mod_arc),
                                     Arc::clone(&fresh_smap_arc),
                                     &ast_pairs,
+                                    &fidelity_imports,
                                 ) {
                                     Ok(f) => f,
                                     Err(ef) => {
@@ -4964,19 +5047,85 @@ pub(crate) fn highest_category(diags: &[Diagnostic]) -> ResultCategory {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CanonicalModuleKey {
+    Embedded(String),
+    File(PathBuf),
+}
+
+pub(crate) fn rel_path_to_module_name(
+    rel: &Path,
+    canon_file: &Path,
+    input: &dyn InputView,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(os) = comp else {
+            return None;
+        };
+        parts.push(os.to_str()?.to_owned());
+    }
+    let last = parts.last_mut()?;
+    if let Some(stem) = last.strip_suffix(".zil") {
+        *last = stem.to_owned();
+    }
+    if parts.len() >= 2 && parts.last().map(String::as_str) == Some("mod") {
+        let sibling_zil = canon_file.parent().map(|dir| {
+            let mut os = dir.as_os_str().to_os_string();
+            os.push(".zil");
+            PathBuf::from(os)
+        });
+        if sibling_zil.is_none_or(|p| !input.file_state(&input.canonicalize(&p)).exists()) {
+            parts.pop();
+        }
+    }
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts.join("."))
+}
+
+pub(crate) fn canonical_file_module_path(
+    canon_file: &Path,
+    root_entry: Option<&Path>,
+    search_root: Option<&Path>,
+    project: Option<&ProjectManifest>,
+    fallback_imp_path: &[String],
+    input: &dyn InputView,
+) -> String {
+    if root_entry == Some(canon_file) {
+        return String::new();
+    }
+    if let Some(proj) = project
+        && let Some(path) = proj.canonical_module_path(canon_file, input)
+    {
+        return path;
+    }
+    if let Some(root_dir) = search_root {
+        let canon_root = input.canonicalize(root_dir);
+        if let Ok(rel) = canon_file.strip_prefix(&canon_root)
+            && let Some(path) = rel_path_to_module_name(rel, canon_file, input)
+        {
+            return path;
+        }
+    }
+    fallback_imp_path.join(".")
+}
+
 pub(crate) enum ResolvedImportSource {
-    Embedded(SourceUnit),
+    Embedded {
+        canonical_path: String,
+        virtual_path: String,
+        text: &'static str,
+    },
     File(PathBuf),
 }
 
 /// Shared single-authority import resolution helper used by both
 /// `prepare_verified_inner` and `semantic_query_snapshot` (E7.4).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_import_target(
     imp_path: &[String],
     imp_span: Span,
-    file_id: FileId,
-    module_id: ModuleId,
     importer_path: Option<&Path>,
     search_root: Option<&Path>,
     options: &CompileOptions,
@@ -4995,12 +5144,11 @@ pub(crate) fn resolve_import_target(
                 None,
             ));
         }
-        return Ok(Some(ResolvedImportSource::Embedded(SourceUnit::new(
-            file_id,
-            module_id,
+        return Ok(Some(ResolvedImportSource::Embedded {
+            canonical_path: imp_path.join("."),
             virtual_path,
-            text.to_string(),
-        ))));
+            text,
+        }));
     }
     if let Some(proj) = options.project.as_deref()
         && let Some(imp_fs) = importer_path

@@ -20,6 +20,7 @@ struct Package {
     entry: PathBuf,
     dependencies: BTreeMap<String, usize>,
     manifest: Vec<u8>,
+    canonical_id: String,
 }
 fn error(code: &str, message: impl Into<String>) -> Vec<Diagnostic> {
     vec![Diagnostic::error(Phase::Driver, code, None, message)]
@@ -130,6 +131,7 @@ impl ProjectManifest {
         }
         let (fingerprint, locked_sources) =
             Self::content_fingerprint(&packages, limits, remaining)?;
+        Self::assign_canonical_ids(&mut packages);
         Ok(Self {
             path: manifest,
             entry: packages[0].entry.clone(),
@@ -138,6 +140,63 @@ impl ProjectManifest {
             packages,
             locked_sources,
         })
+    }
+    fn assign_canonical_ids(packages: &mut [Package]) {
+        if packages.is_empty() {
+            return;
+        }
+        packages[0].canonical_id = String::new();
+        // Collect direct dependency aliases from the root package (packages[0]).
+        // BTreeMap iteration ensures deterministic lexicographical selection when
+        // multiple root aliases refer to the same canonical dependency directory.
+        let mut root_alias_for_pkg: BTreeMap<usize, String> = BTreeMap::new();
+        for (alias, &dep_idx) in &packages[0].dependencies {
+            root_alias_for_pkg
+                .entry(dep_idx)
+                .or_insert_with(|| alias.clone());
+        }
+        let mut any_alias_for_pkg: BTreeMap<usize, String> = BTreeMap::new();
+        for pkg in packages.iter() {
+            for (alias, &dep_idx) in &pkg.dependencies {
+                any_alias_for_pkg
+                    .entry(dep_idx)
+                    .or_insert_with(|| alias.clone());
+            }
+        }
+        for (idx, pkg) in packages.iter_mut().enumerate().skip(1) {
+            if let Some(root_alias) = root_alias_for_pkg.get(&idx) {
+                // Direct dependency of the root package: guaranteed disjoint from
+                // `"std"`, all other direct dependencies, and all root-local modules
+                // (since root resolves `root_alias` to this dependency first).
+                pkg.canonical_id = root_alias.clone();
+            } else {
+                // Transitive-only dependency: include `$<idx>` so it can NEVER
+                // collide with root-local modules, `"std"`, direct dependencies,
+                // or another transitive package sharing the same alias or folder name.
+                let base = any_alias_for_pkg
+                    .get(&idx)
+                    .cloned()
+                    .or_else(|| {
+                        pkg.directory
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|name| {
+                                name.chars()
+                                    .map(|c| {
+                                        if c.is_ascii_alphanumeric() || c == '_' {
+                                            c
+                                        } else {
+                                            '_'
+                                        }
+                                    })
+                                    .collect::<String>()
+                            })
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "pkg".to_string());
+                pkg.canonical_id = format!("{base}${idx}");
+            }
+        }
     }
     fn load_package(
         path: &Path,
@@ -183,6 +242,7 @@ impl ProjectManifest {
             entry,
             dependencies: BTreeMap::new(),
             manifest,
+            canonical_id: String::new(),
         });
         known.insert(path.clone(), index);
         active.insert(path.clone());
@@ -418,7 +478,7 @@ impl ProjectManifest {
         input: &dyn InputView,
         probed_missing: &mut BTreeSet<PathBuf>,
     ) -> CompileResult<PathBuf> {
-        let owner = self.owner(importer)?;
+        let owner = self.owner_with_input(importer, input)?;
         let package = &self.packages[owner];
         if let Some(&dependency) = package.dependencies.get(&logical[0]) {
             let dependency = &self.packages[dependency];
@@ -467,6 +527,51 @@ impl ProjectManifest {
                     "importer is outside declared project roots",
                 )
             })
+    }
+    pub(super) fn owner_with_input(
+        &self,
+        importer: &Path,
+        input: &dyn InputView,
+    ) -> CompileResult<usize> {
+        let canon_importer = input.canonicalize(importer);
+        self.packages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, package)| {
+                let dir = input.canonicalize(&package.directory);
+                canon_importer
+                    .starts_with(&dir)
+                    .then_some((index, dir.as_os_str().len()))
+            })
+            .max_by_key(|(_, len)| *len)
+            .map(|(index, _)| index)
+            .ok_or_else(|| {
+                error(
+                    "E-PROJECT-PATH",
+                    "importer is outside declared project roots",
+                )
+            })
+    }
+    /// Computes the deterministic, package-qualified, import-order-independent
+    /// canonical module path for a file-backed module inside this project.
+    pub(super) fn canonical_module_path(
+        &self,
+        canon_file: &Path,
+        input: &dyn InputView,
+    ) -> Option<String> {
+        let owner = self.owner_with_input(canon_file, input).ok()?;
+        let package = &self.packages[owner];
+        if owner > 0 && canon_file == input.canonicalize(&package.entry) {
+            return Some(package.canonical_id.clone());
+        }
+        let pkg_dir = input.canonicalize(&package.directory);
+        let rel = canon_file.strip_prefix(&pkg_dir).ok()?;
+        let rel_mod = super::rel_path_to_module_name(rel, canon_file, input)?;
+        if package.canonical_id.is_empty() {
+            Some(rel_mod)
+        } else {
+            Some(format!("{}.{rel_mod}", package.canonical_id))
+        }
     }
 }
 fn parse_manifest(text: &str) -> CompileResult<(String, Vec<String>, BTreeMap<String, String>)> {

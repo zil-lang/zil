@@ -522,6 +522,7 @@ fn compile_verified_for_interp(src: &str) -> zil_check::VerifiedModule {
     let inputs = [zil_typeck::ModuleInput {
         path: "interp_oracle".into(),
         ast: &parsed.module,
+        resolved_imports: None,
     }];
     let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
         .expect("interp source must lower cleanly");

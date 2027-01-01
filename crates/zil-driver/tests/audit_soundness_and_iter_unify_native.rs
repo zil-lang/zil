@@ -722,14 +722,17 @@ fn main() -> i32 {
         zil_typeck::ModuleInput {
             path: "mod_a".to_string(),
             ast: &pa.module,
+            resolved_imports: None,
         },
         zil_typeck::ModuleInput {
             path: "mod_b".to_string(),
             ast: &pb.module,
+            resolved_imports: None,
         },
         zil_typeck::ModuleInput {
             path: "main".to_string(),
             ast: &pm.module,
+            resolved_imports: None,
         },
     ];
     let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
@@ -953,6 +956,7 @@ pub fn via_async_helper(x: i64) -> i64 {
     let inputs = [ModuleInput {
         path: "pkg".to_string(),
         ast: &parsed.module,
+        resolved_imports: None,
     }];
     let sig = extract_effective_signature(&inputs, 0, src).expect("extract effective sig");
 
@@ -1040,10 +1044,12 @@ pub fn via_async_helper(x: i64) -> i64 {
         ModuleInput {
             path: "helper".to_string(),
             ast: &ph.module,
+            resolved_imports: None,
         },
         ModuleInput {
             path: "cross".to_string(),
             ast: &pc.module,
+            resolved_imports: None,
         },
     ];
     let cross_sig =
@@ -1387,10 +1393,12 @@ pub fn nested_generic_cb_sync() -> i64 {
         ModuleInput {
             path: "std.iter".to_string(),
             ast: &parsed_iter,
+            resolved_imports: None,
         },
         ModuleInput {
             path: "pkg".to_string(),
             ast: &parsed,
+            resolved_imports: None,
         },
     ];
     let sig = extract_effective_signature(&inputs, 1, src).expect("extract effective sig");
@@ -1871,10 +1879,12 @@ pub fn pick<F: Fn^() -> i64>(flag: bool, a: F, b: F) -> i64 {
         ModuleInput {
             path: "std.iter".to_string(),
             ast: &parsed_iter,
+            resolved_imports: None,
         },
         ModuleInput {
             path: "lib".to_string(),
             ast: &parsed,
+            resolved_imports: None,
         },
     ];
     let sig = extract_effective_signature(&inputs, 1, mod_src).expect("extract effective sig");

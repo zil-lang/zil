@@ -337,6 +337,10 @@ pub struct ModuleScope {
     pub names: HashMap<String, ItemRef>,
     pub publics: HashSet<String>,
     pub imports: HashMap<String, ModIdx>,
+    /// Written import path (e.g. `"base.lib"`, `"sub.detail"`) -> resolved target module.
+    pub import_paths: HashMap<String, ModIdx>,
+    /// True when the driver provided explicit resolved imports for this module.
+    pub strict_imports: bool,
     pub type_aliases: Vec<(usize, Ty)>,
     pub type_alias_spans: Vec<Span>,
     pub const_u32: HashMap<String, u32>,
@@ -2849,14 +2853,20 @@ fn lookup_item_in(
     from: ModIdx,
     path: &[String],
 ) -> Option<ItemRef> {
+    let from_scope = &modules[from.0 as usize];
     match path {
-        [name] => modules[from.0 as usize].names.get(name).copied(),
+        [name] => from_scope.names.get(name).copied(),
         [alias, name] => {
-            let target = modules[from.0 as usize]
+            let target = from_scope
                 .imports
                 .get(alias)
                 .copied()
-                .or_else(|| mod_by_path.get(alias).copied())?;
+                .or_else(|| from_scope.import_paths.get(alias).copied())
+                .or_else(|| {
+                    (!from_scope.strict_imports)
+                        .then(|| mod_by_path.get(alias).copied())
+                        .flatten()
+                })?;
             let scope = &modules[target.0 as usize];
             if target != from && !scope.publics.contains(name) {
                 return None;
@@ -2866,7 +2876,15 @@ fn lookup_item_in(
         parts if parts.len() >= 3 => {
             let mod_path = parts[..parts.len() - 1].join(".");
             let name = parts.last()?;
-            let target = *mod_by_path.get(&mod_path)?;
+            let target = from_scope
+                .import_paths
+                .get(&mod_path)
+                .copied()
+                .or_else(|| {
+                    (!from_scope.strict_imports)
+                        .then(|| mod_by_path.get(&mod_path).copied())
+                        .flatten()
+                })?;
             let scope = &modules[target.0 as usize];
             if target != from && !scope.publics.contains(name) {
                 return None;
@@ -2883,13 +2901,19 @@ fn lookup_private_item_in(
     from: ModIdx,
     path: &[String],
 ) -> Option<ItemRef> {
+    let from_scope = &modules[from.0 as usize];
     match path {
         [alias, name] => {
-            let target = modules[from.0 as usize]
+            let target = from_scope
                 .imports
                 .get(alias)
                 .copied()
-                .or_else(|| mod_by_path.get(alias).copied())?;
+                .or_else(|| from_scope.import_paths.get(alias).copied())
+                .or_else(|| {
+                    (!from_scope.strict_imports)
+                        .then(|| mod_by_path.get(alias).copied())
+                        .flatten()
+                })?;
             let scope = &modules[target.0 as usize];
             if target != from && !scope.publics.contains(name) {
                 return scope.names.get(name).copied();
@@ -2899,7 +2923,15 @@ fn lookup_private_item_in(
         parts if parts.len() >= 3 => {
             let mod_path = parts[..parts.len() - 1].join(".");
             let name = parts.last()?;
-            let target = *mod_by_path.get(&mod_path)?;
+            let target = from_scope
+                .import_paths
+                .get(&mod_path)
+                .copied()
+                .or_else(|| {
+                    (!from_scope.strict_imports)
+                        .then(|| mod_by_path.get(&mod_path).copied())
+                        .flatten()
+                })?;
             let scope = &modules[target.0 as usize];
             if target != from && !scope.publics.contains(name) {
                 return scope.names.get(name).copied();
@@ -2972,6 +3004,8 @@ pub fn collect_program<'a>(
             names: HashMap::new(),
             publics: HashSet::new(),
             imports: HashMap::new(),
+            import_paths: HashMap::new(),
+            strict_imports: inp.resolved_imports.is_some(),
             type_aliases: Vec::new(),
             type_alias_spans: Vec::new(),
             const_u32: HashMap::new(),
@@ -3212,7 +3246,22 @@ pub fn collect_program<'a>(
                         continue;
                     }
                     let target_path = imp.path.join(".");
-                    let Some(&target_mod) = items.mod_by_path.get(&target_path) else {
+                    let alias = imp
+                        .alias
+                        .clone()
+                        .or_else(|| imp.path.last().cloned())
+                        .unwrap_or_default();
+                    let target_mod = if let Some(edges) = inp.resolved_imports {
+                        edges
+                            .iter()
+                            .find(|e| e.alias == alias && e.written_path == target_path)
+                            .and_then(|e| {
+                                (e.target < inputs.len()).then_some(ModIdx(e.target as u32))
+                            })
+                    } else {
+                        items.mod_by_path.get(&target_path).copied()
+                    };
+                    let Some(target_mod) = target_mod else {
                         diags.push(diag::error(
                             diag::NAME_UNRESOLVED,
                             item.span,
@@ -3220,12 +3269,10 @@ pub fn collect_program<'a>(
                         ));
                         continue;
                     };
-                    let alias = imp
-                        .alias
-                        .clone()
-                        .or_else(|| imp.path.last().cloned())
-                        .unwrap_or_default();
                     items.modules[m_i].imports.insert(alias, target_mod);
+                    items.modules[m_i]
+                        .import_paths
+                        .insert(target_path, target_mod);
                     continue;
                 }
                 ast::ItemKind::Function(f) => {
