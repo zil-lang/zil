@@ -91,7 +91,7 @@ fn extract_json_outcomes(json: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-fn issue_333_exact_repro_discovery_and_exit_semantics() {
+fn test_discovery_and_exit_code_semantics_matrix() {
     let dir = Scratch::new("repro-333");
     dir.write("Zil.toml", "[package]\nroot = \"main.zil\"\n");
     dir.write(
