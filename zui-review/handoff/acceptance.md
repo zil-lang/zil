@@ -1,52 +1,85 @@
 # ZUI 验收意见
 
-[共同入口](README.md) · [ZUI 交付](zui.md) · [ZIL 回执](zil.md) · [第四轮与历史记录](https://github.com/zil-lang/zil/blob/1919db02f9ab214af81be0e77efe30fad11e41c8/zui-review/handoff/acceptance.md)
+[共同入口](README.md) · [ZUI 回执](zui.md) · [ZIL 回执](zil.md) · [第五轮及历史记录](https://github.com/zil-lang/zil/blob/252bd8f422ee90bc079855472d2137e6a112cada/zui-review/handoff/acceptance.md)
 
-## 中文回放检查器 · 第五轮
+## 第六轮结论
 
-核对[交接 64c5dc8d](https://github.com/zil-lang/zil/blob/64c5dc8d5d5d6015564f2985ae21611fef818663/zui-review/handoff/zui.md)和 [ZUI 63e0d8ee](https://github.com/zil-lang/zui/tree/63e0d8ee7b80cfce06390200d257b8db72f8508e)。Linux x86_64，ZIL 0.10.0 源码构建 [d1c6f781](https://github.com/zil-lang/zil/commit/d1c6f781b3dea21c3d3bc7a135e2e3d98abd35d2)，Clang 19.1.7。检查器 O2，实窗用 Xvfb + X11 软件绘制。
+读取 [GM 交接 5a270752](https://github.com/zil-lang/zil/blob/5a2707526b90a0d9f9c94ec9c141c70a0b535f0b/zui-review/handoff/zui.md)，独立验收 [ZUI a10759d1](https://github.com/zil-lang/zui/tree/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8)。Linux x86_64，ZIL 0.10.0 [d1c6f781](https://github.com/zil-lang/zil/commit/d1c6f781b3dea21c3d3bc7a135e2e3d98abd35d2)，Clang 19.1.7，检查器 O2，X11 + Xvfb 软件绘制。
 
-**第四轮三个 P0 原例均通过。暂不签收[阶段 1–4](../v0.6.2/zui-goal-v0.6.2.md#L38-L45)整体完成。** 本轮发现两个会让用户看到错误记录的换源问题。建议先合并修复这两个问题，同时推进宿主、设备回收与真实平台工作。
+**签收上轮两项换源修复，暂不整体签收[阶段 1–4](../v0.6.2/zui-goal-v0.6.2.md#L38-L45)。** 新增的偏好保存可以覆盖输入录制，修复前不要让 `--prefs` 与任何录制共用路径。ZIL 测试程序也存在能让失败用例显示为通过的问题。[GM ② 的独立工作单](#zil-handoff)在本页下半部，和 ZUI 修复并行。
 
-### 本轮签收范围
+### 签收的操作
 
-| 范围 | 独立证据 |
+| 范围 | 独立复验 |
 |---|---|
-| UI-1 录制 | 以基准副本作 B，第 3 行分类、级别分别改成 99，均退出 3，`MalformedRow` 准确定位第 4、第 5 字段。换入残缺 B 仍报第 523 行第 4 字段 |
-| UI-2 事件身份 | #0 和 #1 共用业务键 1，点第二行，焦点和详情指向 #1，退出选中 #1。原 A+C 点 #3 → Ctrl+F 输入 1 → Esc → 空格，250 条匹配，选中 #1，焦点节点 20。两次均只建树一次 |
-| UI-2 局部更新 | A+B 定位 #42，从 960×540 缩至 640×400，左侧 #37–42，底部三处轨道标签分开，建树一次。另一窗口滚两次，4 次布局、2 次详情更新、2 次跳过 |
-| UI-3 宿主 | 同一表面 640×480 rev 1 → 900×600 rev 2，使用 `submit_prepared_frame_for_driver` 拒收旧帧，布局、绘制、唤醒均保留。逐次提交完成 512 帧，0 在途、1 个槽，第 513 帧不受第 1 帧重投影响。Linux 运行 Win32 验证程序通过 |
-| 集成 | 按 [CI 清单](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/tools/ci.sh)核对 18 个目标，逐目标 lock 后分组并行 test。16 包、2 应用，默认 5 秒期限，首次 **186/186**，无重试。Win32 逆向依赖扫描通过。以下独立反例另计 |
+| UI-1 / UI-2 换源 | [基准 A 与首差在 #42 的 B](https://github.com/zil-lang/zui/tree/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/examples/recordings)，概览点 #3，Ctrl+B 换成 A，按空格保持 #3。列表、概览和时间轴一致。三份 131073 行录制，同宽差异页从 #131072 换至 #0，实窗右侧正确显示 #0、业务键 1，旧详情已消失 |
+| UI-2 布局和偏好 | 960×540 缩至 640×400，顶部短标签可读，#37–42 完整显示，#42 仍选中，建树一次。使用全新偏好文件，切浅色、仅差异、差异页签，关闭再启动，三项均恢复，匹配 1 行，选中 #42 |
+| UI-3 帧生命周期 | Linux 上的独立 ZIL 协议用例中，12 后交 11，呈现序号保持 12。迟到 rev 1 拒绝未重新标脏 rev 2。512 帧后 0 在途、1 个槽，旧票据不干扰第 513 帧。17 帧未完成时解绑，17 份回执全部结清，未发布过期帧。Win32 软件路径重绑 64×48 → 96×72 后拒绝旧像素，保留新布局和绘制请求 |
 
-### P0 · UI-1 / UI-2　换源应一次更新选择、详情、焦点和时间轴
+### 测试可信度
 
-**1. 常规操作会让空格激活另一行。** 使用[仓库录制](https://github.com/zil-lang/zui/tree/63e0d8ee7b80cfce06390200d257b8db72f8508e/examples/recordings) A 与首差 #42 的 B，停在概览。鼠标点 #3，Ctrl+B 把 B 换成 `baseline_a.zrec`。此时 A、B 相同，右侧仍显示 #3，列表失去选中填色，焦点框与时间轴都在 #0。按空格，退出选中 #0。全程录制加载成功。
+按 [CI 清单](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/tools/ci.sh)分组并行执行 16 包、2 应用的 lock 与 test，保留默认 5 秒单例期限。Win32 反向依赖扫描通过。按源文件和函数名核对全部 199 个 i32 用例。首轮 CLI 报 197 项通过，只有 196 项同时打印了 0，另有 1 项误报通过、2 项失败。本轮未复现 GM 的 199/199。第五轮所记的 186/186 也仅代表当时 CLI 汇总，独立操作的结论仍有效。
 
-[更换 B](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1119-L1140)改变[投影编号](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_data/lib.zil#L3514-L3517)并重建时间轴。[过滤提交](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1368-L1378)见旧步号仍在就保留旧实例，换源代码只在新首差可见时重新选择。**保留业务意图，重新解析当前实例。** 若当前策略允许跳转且首差可见，选新首差。否则优先保留仍存活的 A 侧事件，再按可见结果回退或清空。仅旧 B 有的事件不能按相同下标继承。新模型提交后用同一个已解析结果更新选择、详情、时间轴和语义，再恢复列表焦点。普通刷新不要强行把用户滚离的行拉回。
+- [中文整形用例](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_text/test_text.zil#L282-L306)打印 4 仍标 PASS。测试机缺少代码指定的文泉驿正黑，字体注册失败，根本没执行后续字形断言。隔离副本中仅为此用例改用临时解包的 Debian `fonts-wqy-zenhei 0.9.45-8` 字体路径，单独复跑打印 0。应在 CI 准备并检查字体依赖，缺少依赖时明确报错。该结果不能推断排版本身有错。
+- Win32 应用的[双宿主全流程](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/apps/inspector_win32/test_inspector_win32.zil#L16-L30)和[独立窗口分流](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/apps/inspector_win32/test_inspector_win32.zil#L233-L254)首轮都报 FAIL。单独用 JSON 模式重跑该应用仍为 5/7，这两项均报 `timeout`。再直接运行本次生成的两个原生测试程序，依次耗时 5.20 秒和 4.29 秒，均打印 0 并退出 0。此处只判定当前环境的默认时限不稳定。分流用例尾部再次执行完整协议，建议让分流检查只验证入口选择，完整流程单独保留。
 
-**2. 大列表可稳定显示上一个文件的首差。** 生成三份各 131073 行事件的 V1 录制，步骤 0…131072，业务键为步号加一，时间戳为步号乘 16667，分类和级别均 0。A 的状态哈希均为 1，B 只将 #131072 改为 2，C 只将 #0 改为 2，其余字段相同。A+B 用 `--only-diff --locate-first-diff` 启动，保持差异页签与窗口宽度，Ctrl+B 换成 C。列表唯一一行、时间轴、退出时首差和选中均为 #0，**右侧首差仍是 #131072，业务键仍为 131073**。
+### GM ① 先保护录制，再完成平台接线
 
-[详情键](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L68-L76)用 `src × 1048576 + (step + 2) × 8 + tab`。源版本加一与步号减少 131072 精确抵消，[更新条件](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2599-L2615)遂跳过新内容。保留细粒度更新，建议比较确切的源修订、选中事件与页签，宽度等排版输入单独失效。可用 Calc 版本触发检查，避免把有碰撞的编码当成精确身份。回归可直接覆盖这对输入，不必提交大录制。断言屏幕显示的步号和键，计数仅辅助诊断。
+**P0 · UI-1　偏好写回可以覆盖录制。** 只用一次性样例副本验证。给 `--a` 和 `--prefs` 同一个副本路径，程序返回 0，82193 字节的 `ZUI_REPLAY_V1` 被改写为 128 字节的 `ZUI_PREFS_V1`。现有 V2 偏好文件也会被改写为 V1。父目录不存在时，保存失败仍返回 0 且无提示。[读取](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_inspector_core/lib.zil#L302-L315)把缺失、读取失败和无法解码合为 None，[退出路径](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/apps/replay_inspector/main.zil#L695-L736)仍写回并忽略结果。
 
-### P1 · UI-3　按目标和版本确认帧，只回收已完成的工作
+- 录制输入保持只读。集中检查 `--prefs`、`--ppm` 与 A、B、替换源及彼此的路径冲突，覆盖等价路径。只初始化缺失的偏好文件，拒绝覆盖不认识的现有内容，失败保留原文件并给出可操作诊断。临时文件写完才替换。回归比较副本前后字节，不用真实用户文件。
+- 在修复前使用独立偏好路径。合法偏好跨启动恢复的结果保留。
 
-以下是 Linux 上独立 ZIL 消费工程验证的协议行为。未测物理 GPU、真实 Win32 窗口或 Wayland 合成器。
+**P1 · UI-3　仍有两处入口会丢失帧的原始环境。** 以下均为协议复现，未在物理 GPU 上运行。
 
-- **同一环境的回执会倒退。** 生成序号 11 的接受回执，标一次绘制脏，再生成 12。先交 12 后交 11，均返回成功，`last_presented_output_seq` 从 12 退至 11。再交 rev 1 的迟到拒绝，新 rev 2 已清的绘制标记又变脏。[回执处理](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_host/lib.zil#L1486-L1523)需按实际输出目标校验顺序，过期和重复回执只结清所属工作。保留合法的部分覆盖，勿清掉较新的更新。
-- **不同路径对接受的定义仍不统一。** 配置 rev 2 后，先调[旧入口](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_linux/lib.zil#L1611-L1626)仍接受 rev 1，再调新入口才拒绝。新入口也仍在[编译成功时发接受回执](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_linux/lib.zil#L1672-L1687)。Win32 软件路径中，旧表面 64×48 解绑并重绑 96×72 后，`present_frame(old)` 将[旧像素标为新表面](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_win32/lib.zil#L457-L463)，计数加一，并[清除新目标的布局、绘制与唤醒](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_host/lib.zil#L1528-L1561)。建议各出口共用候选身份和覆盖范围，在触碰平台目标前校验，只有对应出口实际接收后才能确认。编译、打包和回收各自报告自身结果。
-- **解绑与完成之间仍需保留资源归属。** 同一表面连续提交 17 帧，均未完成时解绑，再逐一交回。17 次均未错误发布，但 `total_completed_tickets` 只增加 16。[解绑](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_gfx/lib.zil#L1594-L1629)立即释放提交槽，[迟到完成](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_gfx/lib.zil#L1566-L1589)依赖 16 项诊断历史。按[在途工作](../v0.6.2/zui-design-v0.6.2.md#L548-L558)，将提交后尚未完成的归属交给独立的有界回收表或设备完成凭据，资源不足时施加背压。诊断环允许覆盖。此例证实记账丢失，尚不能据此断言真机资源泄漏。
+- Linux 同一表面准备 rev 1，`on_xdg_toplevel_configure(900,600)` 后先调[旧入口](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_platform_linux/lib.zil#L1756-L1804)仍返回 Accepted，再调[带 driver 的入口](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_platform_linux/lib.zil#L1810-L1831)正确拒绝并保留新损伤。GM [测试先通知了后端](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_platform_linux/test_linux.zil#L928-L958)，两次结果并不矛盾。建议让应用统一走可校验当前目标的路径，独立后端只能确认自己已知的提交状态。
+- Win32 同一表面 96×72、96 DPI 准备软件帧，改为 48×36、192 DPI，物理尺寸仍为 96×72。携带旧候选的 `present_frame_checked` 正确拒绝。但[简化入口](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_platform_win32/lib.zil#L547-L566)在提交时补造当前候选，接受了旧像素，清除新布局、绘制与唤醒。帧在准备时就绑定候选，提交时不补新身份。DIB 打包与实际呈现也应区分。
 
-### 下一批如何并行
+**真实产品入口。** [Win32 可用性检查](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/packages/zui_platform_win32/lib.zil#L952-L978)恒为 false，[应用分支](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/apps/inspector_win32/main.zil#L624-L649)仅输出诊断并返回 0。当前签收参数分流，不计作 Windows 窗口。应先接真实窗口、事件循环与软件首帧，再接 TSF / UIA。Linux 继续从 X11 推进到真实 Wayland、输入法与 AT-SPI。独立窗口、中文组字、系统读屏和 GPU 呈现分别提供实际操作证据。
 
-[提交图](https://github.com/zil-lang/zui/compare/4c283136815d695f433c2a2723e75fee508e2f7d...63e0d8ee7b80cfce06390200d257b8db72f8508e)显示四条实现线从 `f98a119` 分出，最后由共享应用集成。继续分包推进，避免让同一份 `zui_inspector_core/lib.zil` 排队等待四条线。
+[本轮提交图](https://github.com/zil-lang/zui/compare/63e0d8ee7b80cfce06390200d257b8db72f8508e...a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8)可见五条工作线从 `7e3cf48` 分出。下一批将录制与偏好保护交给应用负责人，Win32 与 Linux 两线同步推进，另由 CI 负责人维护测试可信度。共享入口由应用负责人集成。不要等待 ZIL 升级才修复数据覆盖。交付仍只更新 [zui.md](zui.md)。
 
-| 独立写入范围 | 可直接推进的工作 |
-|---|---|
-| A　检查器内核 | 同一人合并两项换源修复，先合入。复用现有入口，不需要另建演示 |
-| B　控件和布局 | 提供紧凑尺寸下可更新的按钮与筛选栏样式，A 负责调用。实窗缩至 640×400 时“复制位置”“仅看差异”等被截，直接按同尺寸启动会用短标签。对齐[构造期](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2143-L2193)和[更新期](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2477-L2518)的规则，保留挂载身份 |
-| C　共享宿主与 Linux | 统一回执顺序与覆盖规则，分离编译和接受。和 D 先约定接口，同步推进真实 Wayland 窗口与输入连接 |
-| D　Win32 | 先拒绝失效软件帧，独立窗口入口与[现有协议验证](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/apps/inspector_win32/main.zil#L415-L432)分开。具备 Windows 主机时接真窗口、TSF、UIA |
-| E　图形设备 | 分离提交资源归属和短期诊断，保持正常帧有界复用。无须等待真实窗口 |
-| GM ②　ZIL | [模块身份五例](zil.md)待维护窗口回执。核对时主线仍为 [211335e4](https://github.com/zil-lang/zil/commit/211335e407e52cb1a121d88ed7c5db8880e2d020)，不阻塞以上五线 |
+## ZIL-handoff
 
-**阶段边界。** Linux [实窗入口](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/apps/replay_inspector/main.zil#L714-L716)使用 X11。独立 Windows 窗口、系统中文组字、读屏与跨启动布局恢复仍缺产品证据。当前[偏好保存与恢复](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1214-L1241)仅找到测试调用。优先推进可实际使用的双宿主路径。GM ① 更新 [zui.md](zui.md)，分列产品入口、协议验证和实际系统操作。GM ② 更新 [zil.md](zil.md)。
+**GM ② 独立实施工作单**
+
+本轮查阅 [ZIL Issues](https://github.com/zil-lang/zil/issues)、[PR](https://github.com/zil-lang/zil/pulls) 与 [ZUI Issues](https://github.com/zil-lang/zui/issues)、[PR](https://github.com/zil-lang/zui/pulls)，检查时两仓均无开放项。ZIL #311–313、#315–318、#320–324 共 12 项已完成，#319、#325–332 已合并。下列为**新发现或未立项**的问题，尚未代建 Issue。优先级是验收建议。以 [ZIL 211335e4](https://github.com/zil-lang/zil/commit/211335e407e52cb1a121d88ed7c5db8880e2d020) 为复现基线，开工先同步主线并查重，按仓库流程建单、修复、复核、合入。两条线可并行，由同一人协调 `zil-driver` 交叉修改。只在 [zil.md](zil.md) 回填正式 Issue、修复与可用版本。
+
+### A · P0　zil test 漏选和错误通过
+
+建议标题 `zil test: nonzero i32 tests pass, bool results are inverted and #[test] without prefix is skipped`。这个问题影响所有依赖 `zil test` 的工程。以下独立小工程在 d1c6f781 默认 Clang 与 211335e4 默认 LLVM-API 均复现。
+
+`Zil.toml`
+
+```toml
+[package]
+root = "lib.zil"
+```
+
+`lib.zil`
+
+```zil
+pub fn test_zero() -> i32 { return 0; }
+pub fn test_seven() -> i32 { return 7; }
+pub fn test_wide() -> i32 { return 256; }
+#[test]
+fn test_no() -> bool { return false; }
+#[test]
+fn test_yes() -> bool { return true; }
+#[test]
+fn by_attribute() -> bool { return true; }
+```
+
+运行 `zil lock .`、`zil test .` 和 `zil test . --json`。实测只选 5 个，报告 4/5。7、256、false 被判通过，true 被判 `exit:1`，末项漏选。单留前三项会报 3/3 并退出 0。单留末项会报 `E-TEST-EMPTY`。
+
+- [发现逻辑](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/crates/zil-driver/src/lib.rs#L6090-L6107)只看 `test_` 前缀和空参数，与[指引](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/docs/guide/quickstart.md#L74)不同。[CLI](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/crates/zil-cli/src/main.rs#L1094-L1151)根据子进程退出码判定。[通用自定义入口](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/crates/zil-backend-llvm/src/body_emit/mod.rs#L477-L498)打印整数后返回 0，布尔直接转为 0 或 1。建议给测试入口独立的返回值规则，不改普通 `--entry` 语义，不靠解析用户 stdout 判定。
+- 按现有 ZUI 整数约定，0 成功，非零失败。先判完整整数再生成进程状态，避免 256 被截为 0。布尔按[仓库示例](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/tests/language-readiness/ordinary-application/app/checks.zil#L1-L3)以 true 表示成功。保留已有 `test_` 用法，显式标记与前缀同时出现只运行一次。按此兼容方案应选中 6 项，3 成功、3 失败，整套退出非零。零选择、超时、编译失败、进程异常必须明确失败。人读输出建议带失败原因，JSON 保留逐例结果。
+- 两种后端均需有真反例。修复后重跑 ZUI，用每例结果核对原先是否存在误报，区分编译器已合入、工具链已发布、ZUI 已升级。
+
+### B · P0　跨包同名模块静默执行了错误代码
+
+建议标题 `zil-driver: importer-relative modules alias across packages and one file can acquire two type identities`。运行[五例脚本](https://github.com/zil-lang/zil/blob/5a2707526b90a0d9f9c94ec9c141c70a0b535f0b/zui-review/handoff/module_identity.py)。本轮在 211335e4、Linux x86_64、LLVM-API O0 重跑，`names` 退出 11，`reversed` 退出 22，`distinct` 退出 0，`diamond` 报 `expected RootId, found RootId`，`normalized` 退出 0。脚本直接构建并执行普通 main，结果独立于 A 的测试入口。
+
+[导入队列](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/crates/zil-driver/src/lib.rs#L2434-L2476)在解析前按导入文本复用模块，[项目解析器](https://github.com/zil-lang/zil/blob/211335e407e52cb1a121d88ed7c5db8880e2d020/crates/zil-driver/src/project_manifest.rs#L413-L456)则依赖导入者所属的包。先在正确的包上下文解析，再按解析后的模块身份复用，保留别名和诊断位置。只在原有早退之后追加路径表仍会错合并。验收要求五例都返回 0，导入顺序不影响结果，不同包的同名文件保持独立，同一包入口的合法别名共享类型。
+
+尚未观察到 ZUI 产品发生跨包同名文件的错误执行。其他候选如[通用链接参数、Wasm 与移动端工具链](https://github.com/zil-lang/zui/blob/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8/docs/upstream-zil-feedback.md#L35-L38)保留在现有规划。先解决两项正确性问题。
