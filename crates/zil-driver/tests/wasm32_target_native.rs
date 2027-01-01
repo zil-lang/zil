@@ -1357,6 +1357,7 @@ fn wasm32_verified_entry_and_deployment_cross_program_isolation() {
             extra_c_sources: Vec::new(),
             emit_c_main: true,
             entry: Some("pick".into()),
+            test_harness: false,
             codegen_units: 1,
             codegen_jobs: 1,
             object_cache: None,

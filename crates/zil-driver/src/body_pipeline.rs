@@ -409,6 +409,7 @@ pub fn build_body_source_native(
             extra_c_sources,
             emit_c_main: true,
             entry: None,
+            test_harness: false,
             codegen_units: 1,
             codegen_jobs: 1,
             object_cache: None,

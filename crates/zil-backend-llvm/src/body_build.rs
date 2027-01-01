@@ -1,9 +1,9 @@
 //! Native & Wasm32 build driver for `zil_check::VerifiedModule` using LLVM 23.
 
 #[cfg(feature = "llvm-api")]
-use crate::body_emit::prepare_verified_body_units_with_no_heap;
+use crate::body_emit::prepare_verified_body_units_with_options;
 use crate::body_emit::{
-    BodyEmitError, emit_verified_body_units_with_no_heap_for_target,
+    BodyEmitError, emit_verified_body_units_with_options_for_target,
     prepare_verified_body_units_for_wasm32,
 };
 use crate::wasm_validate::{
@@ -155,6 +155,9 @@ pub struct BodyBuildOptions {
     pub extra_c_sources: Vec<PathBuf>,
     pub emit_c_main: bool,
     pub entry: Option<String>,
+    /// When `true`, the generated C `main()` wrapper converts the entry return value
+    /// using `zil test` pass/fail exit-code semantics instead of ordinary `--entry` printing.
+    pub test_harness: bool,
     pub codegen_units: usize,
     pub codegen_jobs: usize,
     pub object_cache: Option<PathBuf>,
@@ -1380,13 +1383,14 @@ pub fn build_verified_body(
             {
                 let requested = options.codegen_units.max(1);
                 let emit_started = std::time::Instant::now();
-                let plan = prepare_verified_body_units_with_no_heap(
+                let plan = prepare_verified_body_units_with_options(
                     verified,
                     options.emit_c_main,
                     requested,
                     entry,
                     triple,
                     options.no_heap_async_storage,
+                    options.test_harness,
                 )?;
                 let actual_units = plan.actual_units();
                 let pre_emitted_irs: Option<Vec<String>> = if options.emit_ir_file {
@@ -1918,13 +1922,14 @@ pub fn build_verified_body(
         }
         NativeBackend::Clang => {
             let emit_started = std::time::Instant::now();
-            let ir = emit_verified_body_units_with_no_heap_for_target(
+            let ir = emit_verified_body_units_with_options_for_target(
                 verified,
                 options.emit_c_main,
                 1,
                 entry,
                 triple,
                 options.no_heap_async_storage,
+                options.test_harness,
             )?
             .pop()
             .unwrap_or_default();

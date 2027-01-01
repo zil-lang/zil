@@ -96,6 +96,7 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
         wasm_entry: Some(entry),
         emit_c_main: false,
         custom_entry: false,
+        test_harness: false,
         actual_units: 1,
         single_exe: true,
         header,
@@ -125,6 +126,26 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     entry_name: Option<&str>,
     target_triple: &str,
     no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
+    prepare_verified_body_units_with_options(
+        verified,
+        emit_c_main,
+        requested_units,
+        entry_name,
+        target_triple,
+        no_heap,
+        false,
+    )
+}
+
+pub fn prepare_verified_body_units_with_options<'a>(
+    verified: &'a VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    entry_name: Option<&str>,
+    target_triple: &str,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+    test_harness: bool,
 ) -> Result<PreparedBodyUnits<'a>, BodyEmitError> {
     let module = verified.module();
     let target = zil_base::ResolvedTarget::parse_cli(target_triple).unwrap_or_else(|_| {
@@ -201,14 +222,34 @@ pub fn prepare_verified_body_units_with_no_heap<'a>(
     let syms = compute_stable_fn_symbols(module);
     let static_syms = compute_stable_static_symbols(module);
     let mut main_fn: Option<(FnId, String, TyId)> = None;
+    let entry_suffix = format!(".{target_entry}");
     for (idx, func) in module.functions.iter().enumerate() {
         let fn_id = FnId::from_index(idx);
-        if (func.name == target_entry || func.name.ends_with(&format!(".{target_entry}")))
+        if func.name == target_entry
             && func.sig.params.is_empty()
             && func.sig.role == FnRole::Normal
         {
             main_fn = Some((fn_id, syms[idx].clone(), func.sig.result));
         }
+    }
+    if main_fn.is_none() {
+        for (idx, func) in module.functions.iter().enumerate() {
+            let fn_id = FnId::from_index(idx);
+            if func.name.ends_with(&entry_suffix)
+                && func.sig.params.is_empty()
+                && func.sig.role == FnRole::Normal
+            {
+                main_fn = Some((fn_id, syms[idx].clone(), func.sig.result));
+            }
+        }
+    }
+    if test_harness && emit_c_main {
+        let Some((_, _, res_ty)) = main_fn else {
+            return Err(BodyEmitError::new(format!(
+                "test entry `{target_entry}` not found"
+            )));
+        };
+        validate_test_harness_return_type(module, target_entry, res_ty)?;
     }
 
     let prune_exe = emit_c_main && main_fn.is_some();
@@ -1407,6 +1448,7 @@ done:\n\
         wasm_entry: None,
         emit_c_main,
         custom_entry,
+        test_harness,
         actual_units,
         single_exe,
         header,

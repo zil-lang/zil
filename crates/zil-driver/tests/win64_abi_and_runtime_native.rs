@@ -829,6 +829,7 @@ void free(void *p) {
                     extra_c_sources: vec![alloc_c.clone()],
                     emit_c_main: true,
                     entry: None,
+                    test_harness: false,
                     codegen_units: 1,
                     codegen_jobs: 1,
                     object_cache: None,

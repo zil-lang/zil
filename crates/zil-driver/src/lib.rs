@@ -601,6 +601,23 @@ impl CompileReport {
     }
 }
 
+fn is_supported_test_value_type(module: &zil_ir::body::Module, ty: zil_ir::body::TyId) -> bool {
+    match module.tys.get(ty) {
+        Some(zil_ir::body::TyKind::Unit | zil_ir::body::TyKind::Never) => true,
+        Some(zil_ir::body::TyKind::Tuple(items)) if items.is_empty() => true,
+        Some(zil_ir::body::TyKind::Bool | zil_ir::body::TyKind::Int(_)) => true,
+        _ => false,
+    }
+}
+
+fn is_supported_test_return_type(module: &zil_ir::body::Module, ty: zil_ir::body::TyId) -> bool {
+    let ok_ty = match module.tys.get(ty) {
+        Some(zil_ir::body::TyKind::ErrorUnion { ok, .. }) => *ok,
+        _ => ty,
+    };
+    is_supported_test_value_type(module, ok_ty)
+}
+
 fn apply_deployment_check(
     verified: &VerifiedModule,
     entries: &VerifiedEntryTable,
@@ -657,6 +674,57 @@ fn apply_deployment_check(
                 ));
                 return Err(());
             }
+        }
+    }
+
+    if options.test_harness {
+        let wanted = options.entry.as_deref().unwrap_or("main");
+        let candidate = entries
+            .candidates()
+            .iter()
+            .find(|c| c.is_root && c.name == wanted && !c.is_generic)
+            .or_else(|| {
+                entries
+                    .candidates()
+                    .iter()
+                    .find(|c| c.name == wanted && !c.is_generic)
+            });
+        let Some(candidate) = candidate else {
+            report.phase = Phase::Driver;
+            report.status = ResultCategory::SafeReject;
+            report.diagnostics.push(Diagnostic::error(
+                Phase::Driver,
+                "E-TEST-SIGNATURE",
+                None,
+                format!("test function `{wanted}` was not found in compiled module"),
+            ));
+            return Err(());
+        };
+        let module = verified.module();
+        let sig = &module.functions[candidate.fn_id.index()].sig;
+        if !sig.params.is_empty() {
+            report.phase = Phase::Types;
+            report.status = ResultCategory::SafeReject;
+            report.diagnostics.push(Diagnostic::error(
+                Phase::Types,
+                "E-TEST-SIGNATURE",
+                Some(candidate.decl_span),
+                format!("`#[test]` function `{wanted}` must take no parameters"),
+            ));
+            return Err(());
+        }
+        if !is_supported_test_return_type(module, sig.result) {
+            report.phase = Phase::Types;
+            report.status = ResultCategory::SafeReject;
+            report.diagnostics.push(Diagnostic::error(
+                Phase::Types,
+                "E-TEST-SIGNATURE",
+                Some(candidate.decl_span),
+                format!(
+                    "test function `{wanted}` has unsupported return type; `#[test]` functions must return `()`, `bool`, an integer, or `T!E` where `T` is `()`, `bool`, or an integer"
+                ),
+            ));
+            return Err(());
         }
     }
 
@@ -4362,6 +4430,9 @@ impl CompilationSession {
                 apply_deployment_check(&verified, &entries, resolved_target, options, &mut report)
             else {
                 self.mark_observed_graph_unavailable();
+                report.attach_diagnostic_snapshots(
+                    loaded.iter().map(|m| (FileId(m.file_id), m.text.as_str())),
+                );
                 report.seconds = start.elapsed().as_secs_f64();
                 return FrontendResult::Stopped(report);
             };
@@ -4591,6 +4662,7 @@ fn build_verified_module(
             extra_c_sources: options.extra_c_sources.clone(),
             emit_c_main: true,
             entry: options.entry.clone(),
+            test_harness: options.test_harness,
             codegen_units: options.codegen.units,
             codegen_jobs: options.codegen.jobs,
             object_cache: options.object_cache.clone(),
@@ -6030,13 +6102,18 @@ fn compile_project_inner(project: &ProjectSources, options: &CompileOptions) -> 
     report
 }
 
-/// Discovers zero-argument `test_*` functions in `path`.
+/// Discovers `#[test]` functions and legacy zero-argument non-generic `test_*` functions in `path`.
 pub fn discover_tests(path: &Path, options: &CompileOptions) -> CompileResult<Vec<String>> {
     discover_tests_report(path, options).map_err(|report| report.diagnostics)
 }
 
-/// Discovers zero-argument `test_*` functions in `path`, returning a full `CompileReport`
-/// with file identity and immutable source snapshots when reading or parsing fails.
+fn has_test_attr(attrs: &[zil_syntax::ast::Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.path.as_slice() == ["test"])
+}
+
+/// Discovers `#[test]` functions and legacy zero-argument non-generic `test_*` functions in
+/// `path`, returning a full `CompileReport` with file identity and immutable source snapshots
+/// when reading, parsing, or `#[test]` signature validation fails.
 pub fn discover_tests_report(
     path: &Path,
     options: &CompileOptions,
@@ -6090,13 +6167,115 @@ pub fn discover_tests_report(
         }
     };
     let mut names = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut signature_errors = Vec::new();
     for item in &ast.items {
-        if let zil_syntax::ast::ItemKind::Function(f) = &item.kind
-            && f.name.starts_with("test_")
-            && f.params.is_empty()
-        {
-            names.push(f.name.clone());
+        match &item.kind {
+            zil_syntax::ast::ItemKind::Function(f) => {
+                if has_test_attr(&item.attributes) {
+                    let mut invalid = false;
+                    if matches!(f.body, zil_syntax::ast::FunctionBody::Declaration) {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(f.span),
+                            format!("`#[test]` function `{}` must have a body", f.name),
+                        ));
+                        invalid = true;
+                    }
+                    if !f.params.is_empty() {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(f.span),
+                            format!("`#[test]` function `{}` must take no parameters", f.name),
+                        ));
+                        invalid = true;
+                    }
+                    if !f.generics.is_empty() {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(f.span),
+                            format!(
+                                "`#[test]` function `{}` cannot have generic parameters",
+                                f.name
+                            ),
+                        ));
+                        invalid = true;
+                    }
+                    if !invalid && seen.insert(f.name.clone()) {
+                        names.push(f.name.clone());
+                    }
+                } else if f.name.starts_with("test_")
+                    && f.params.is_empty()
+                    && f.generics.is_empty()
+                    && !matches!(f.body, zil_syntax::ast::FunctionBody::Declaration)
+                    && seen.insert(f.name.clone())
+                {
+                    names.push(f.name.clone());
+                }
+            }
+            zil_syntax::ast::ItemKind::Extern { function, .. } => {
+                if has_test_attr(&item.attributes) {
+                    signature_errors.push(Diagnostic::error(
+                        Phase::Driver,
+                        "E-TEST-SIGNATURE",
+                        Some(function.span),
+                        format!(
+                            "`#[test]` cannot be applied to extern function `{}`",
+                            function.name
+                        ),
+                    ));
+                }
+            }
+            zil_syntax::ast::ItemKind::Aggregate(a) => {
+                for method in &a.methods {
+                    if has_test_attr(&method.attributes) {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(method.span),
+                            "`#[test]` is only supported on top-level functions",
+                        ));
+                    }
+                }
+            }
+            zil_syntax::ast::ItemKind::Impl(imp) => {
+                for member in &imp.members {
+                    if has_test_attr(&member.attributes) {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(member.span),
+                            "`#[test]` is only supported on top-level functions",
+                        ));
+                    }
+                }
+            }
+            zil_syntax::ast::ItemKind::Trait(tr) => {
+                for member in &tr.members {
+                    if has_test_attr(&member.attributes) {
+                        signature_errors.push(Diagnostic::error(
+                            Phase::Driver,
+                            "E-TEST-SIGNATURE",
+                            Some(member.span),
+                            "`#[test]` is only supported on top-level functions",
+                        ));
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+    if !signature_errors.is_empty() {
+        let mut report = CompileReport::new(&source);
+        report.phase = Phase::Driver;
+        report.status = highest_category(&signature_errors);
+        report.diagnostics = signature_errors;
+        report.attach_diagnostic_snapshots([(source.file_id, source.text.as_str())]);
+        report.seconds = start.elapsed().as_secs_f64();
+        return Err(report);
     }
     Ok(names)
 }

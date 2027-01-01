@@ -27,10 +27,94 @@ mod tbaa;
 
 pub use runtime::{
     prepare_verified_body_units, prepare_verified_body_units_for_wasm32,
-    prepare_verified_body_units_with_no_heap,
+    prepare_verified_body_units_with_no_heap, prepare_verified_body_units_with_options,
 };
 use stackless::*;
 use tbaa::*;
+
+/// Semantic return classification for `zil test` harness exit-code conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestExitKind {
+    Void,
+    Bool,
+    Int(&'static str),
+}
+
+pub(crate) fn classify_test_value_exit(module: &Module, ty: TyId) -> Option<TestExitKind> {
+    let kind = module.tys.get(ty)?;
+    match kind {
+        TyKind::Unit | TyKind::Never => Some(TestExitKind::Void),
+        TyKind::Tuple(items) if items.is_empty() => Some(TestExitKind::Void),
+        TyKind::Bool => Some(TestExitKind::Bool),
+        TyKind::Int(int_ty) => Some(TestExitKind::Int(llvm_int_ty(
+            *int_ty,
+            module.target.pointer_width.bits(),
+        ))),
+        TyKind::Float(_)
+        | TyKind::Adt { .. }
+        | TyKind::Tuple(_)
+        | TyKind::Array { .. }
+        | TyKind::Slice(_)
+        | TyKind::Ref { .. }
+        | TyKind::ScopePtr { .. }
+        | TyKind::RawPtr { .. }
+        | TyKind::ErrorUnion { .. }
+        | TyKind::FnPtr { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Dyn { .. }
+        | TyKind::BoxDyn { .. }
+        | TyKind::Param(_)
+        | TyKind::Opaque(_) => None,
+    }
+}
+
+pub(crate) fn validate_test_harness_return_type(
+    module: &Module,
+    entry_name: &str,
+    res_ty: TyId,
+) -> Result<(), BodyEmitError> {
+    let ok_ty = if let Some(TyKind::ErrorUnion { ok, .. }) = module.tys.get(res_ty) {
+        *ok
+    } else {
+        res_ty
+    };
+    if classify_test_value_exit(module, ok_ty).is_some() {
+        Ok(())
+    } else {
+        Err(BodyEmitError::new(format!(
+            "unsupported test return type for `{entry_name}`: `#[test]` functions must return `()`, `bool`, an integer, or `T!E` where `T` is `()`, `bool`, or an integer"
+        )))
+    }
+}
+
+fn emit_test_int_exit(out: &mut String, val_reg: &str, int_llvm: &str) {
+    let _ = writeln!(out, "  %__test_is_zero = icmp eq {int_llvm} {val_reg}, 0");
+    let _ = writeln!(
+        out,
+        "  %__test_in_small = icmp ule {int_llvm} {val_reg}, 125"
+    );
+    match int_llvm {
+        "i8" | "i16" => {
+            let _ = writeln!(out, "  %__test_val32 = zext {int_llvm} {val_reg} to i32");
+            out.push_str("  %__test_nz = select i1 %__test_in_small, i32 %__test_val32, i32 1\n");
+        }
+        "i32" => {
+            let _ = writeln!(
+                out,
+                "  %__test_nz = select i1 %__test_in_small, i32 {val_reg}, i32 1"
+            );
+        }
+        "i64" => {
+            let _ = writeln!(out, "  %__test_val32 = trunc i64 {val_reg} to i32");
+            out.push_str("  %__test_nz = select i1 %__test_in_small, i32 %__test_val32, i32 1\n");
+        }
+        _ => {
+            out.push_str("  %__test_nz = add i32 0, 1\n");
+        }
+    }
+    out.push_str("  %__test_exit = select i1 %__test_is_zero, i32 0, i32 %__test_nz\n");
+    out.push_str("  ret i32 %__test_exit\n");
+}
 
 /// Explicit Wasm32 freestanding entry-point wrapper specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +222,7 @@ pub struct PreparedBodyUnits<'a> {
     pub(crate) wasm_entry: Option<WasmEntryEmitSpec>,
     pub(crate) emit_c_main: bool,
     pub(crate) custom_entry: bool,
+    pub(crate) test_harness: bool,
     pub(crate) actual_units: usize,
     pub(crate) single_exe: bool,
     pub(crate) header: String,
@@ -190,13 +275,34 @@ pub fn emit_verified_body_units_with_no_heap_for_target(
     target_triple: &str,
     no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
 ) -> Result<Vec<String>, BodyEmitError> {
-    let plan = runtime::prepare_verified_body_units_with_no_heap(
+    emit_verified_body_units_with_options_for_target(
         verified,
         emit_c_main,
         requested_units,
         entry_name,
         target_triple,
         no_heap,
+        false,
+    )
+}
+
+pub fn emit_verified_body_units_with_options_for_target(
+    verified: &VerifiedModule,
+    emit_c_main: bool,
+    requested_units: usize,
+    entry_name: Option<&str>,
+    target_triple: &str,
+    no_heap: Option<zil_base::NoHeapAsyncStoragePlan>,
+    test_harness: bool,
+) -> Result<Vec<String>, BodyEmitError> {
+    let plan = runtime::prepare_verified_body_units_with_options(
+        verified,
+        emit_c_main,
+        requested_units,
+        entry_name,
+        target_triple,
+        no_heap,
+        test_harness,
     )?;
     plan.emit_all_units_ir()
 }
@@ -356,7 +462,27 @@ impl<'a> PreparedBodyUnits<'a> {
                 let _ = writeln!(defs_buf, "  %tag = extractvalue {ret} %r, 0");
                 defs_buf.push_str("  br i1 %tag, label %ok_bb, label %err_bb\n");
                 defs_buf.push_str("ok_bb:\n");
-                if ok_llvm == "void" {
+                if self.test_harness {
+                    match classify_test_value_exit(module, ok_ty) {
+                        Some(TestExitKind::Void) => {
+                            defs_buf.push_str("  ret i32 0\n");
+                        }
+                        Some(TestExitKind::Bool) => {
+                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                            defs_buf.push_str("  %__test_exit = select i1 %v, i32 0, i32 1\n");
+                            defs_buf.push_str("  ret i32 %__test_exit\n");
+                        }
+                        Some(TestExitKind::Int(int_llvm)) => {
+                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                            emit_test_int_exit(&mut defs_buf, "%v", int_llvm);
+                        }
+                        None => {
+                            return Err(BodyEmitError::new(format!(
+                                "unsupported test return type for `{sym}`"
+                            )));
+                        }
+                    }
+                } else if ok_llvm == "void" {
                     defs_buf.push_str("  ret i32 0\n");
                 } else if ok_llvm == "i32" {
                     let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
@@ -474,7 +600,25 @@ impl<'a> PreparedBodyUnits<'a> {
                 } else {
                     let _ = writeln!(defs_buf, "  %r = call {ret} @{sym}()");
                 }
-                if ret == "i32" {
+                if self.test_harness {
+                    match classify_test_value_exit(module, res_ty) {
+                        Some(TestExitKind::Void) => {
+                            defs_buf.push_str("  ret i32 0\n");
+                        }
+                        Some(TestExitKind::Bool) => {
+                            defs_buf.push_str("  %__test_exit = select i1 %r, i32 0, i32 1\n");
+                            defs_buf.push_str("  ret i32 %__test_exit\n");
+                        }
+                        Some(TestExitKind::Int(int_llvm)) => {
+                            emit_test_int_exit(&mut defs_buf, "%r", int_llvm);
+                        }
+                        None => {
+                            return Err(BodyEmitError::new(format!(
+                                "unsupported test return type for `{sym}`"
+                            )));
+                        }
+                    }
+                } else if ret == "i32" {
                     if self.custom_entry {
                         defs_buf.push_str("  %ext = sext i32 %r to i64\n");
                         defs_buf.push_str(
