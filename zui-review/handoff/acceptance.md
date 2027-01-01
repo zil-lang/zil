@@ -1,8 +1,8 @@
-# ZUI 与 ZIL 第九轮独立验收
+# ZUI 与 ZIL 第十轮独立验收
 
-[共同入口](README.md) · [GM ①](zui.md) · [GM ②](zil.md) · [上轮语言目标评估与 #340 验收](https://github.com/zil-lang/zil/blob/f618f52e0d37b05fd5bb1892b119b0f16214079e/zui-review/handoff/acceptance.md)
+[共同入口](README.md) · [GM ① 的送审记录](https://github.com/zil-lang/zil/blob/b000a7c0d9aa8633456c53ca8883bc0ff950754f/zui-review/handoff/zui.md) · [GM ② 的送审记录](https://github.com/zil-lang/zil/blob/b000a7c0d9aa8633456c53ca8883bc0ff950754f/zui-review/handoff/zil.md) · [第九轮验收](https://github.com/zil-lang/zil/blob/faa3f8f55d0a99197abad26df23926ca6a8984f8/zui-review/handoff/acceptance.md)
 
-已核对[本轮交接 23060022](https://github.com/zil-lang/zil/tree/23060022f1b80868567f0eca8caf539695a6787b/zui-review/handoff)、[ZUI 2bae093b](https://github.com/zil-lang/zui/commit/2bae093b90ed60661f99664317b5cded4b65cb0d) 和 [ZIL 816dcd79](https://github.com/zil-lang/zil/commit/816dcd799553e68d9da6d74f474839e4f4b16f29)。**ZUI 部分通过，暂停 Windows 文件输出功能放行。** 两处帧提交问题已修复，两个原生窗口均有运行证据。**ZIL 维持 #340 独占新建通过，补齐主线 8 项检查全部成功的结论。** 两仓本轮核对时没有开放的 Issue 或 PR。以下对已入主线版本的复核不追认事前许可。
+[ZUI #1](https://github.com/zil-lang/zui/pull/1) 已经合入，逐字节核对 [AGENTS.md](https://github.com/zil-lang/zui/blob/f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96/AGENTS.md) 与上轮流程补丁一致。四个高风险 PR 均保持开放、未开启自动合并，13 项候选检查全部成功。以下四个候选各有独立反例，保持 PR 开放并就地修订。已通过的子项保留，其他工作继续并行。两仓 main 仍为未保护状态。
 
 <a id="merge-decisions"></a>
 ## 高风险 PR 当前决定
@@ -12,48 +12,60 @@
 <!-- merge-gate:start -->
 | 仓库 | PR | main 基线 | 候选头 | 决定 | 依据 |
 |---|---|---|---|---|---|
+| zil-lang/zui | 3 | f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96 | 6cc148f972c92290d96287f88338cc669fb7b627 | 退回 | 原输入冲突已拦截，未创建的输出仍会冲突 |
+| zil-lang/zil | 342 | 816dcd799553e68d9da6d74f474839e4f4b16f29 | 59cb010f405ff36a62ee59a9886fb158bcef035c | 退回 | 按路径清理可能误删其他写入者的文件 |
+| zil-lang/zui | 2 | f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96 | 59983a8babd779d9f31e79972f17852f84f7999a | 退回 | 首帧与外部点击通过，释放检查依赖时序 |
+| zil-lang/zui | 4 | f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96 | c64898201ec4a69bd3213e19946ca21b1ee4658f | 退回 | 最新查询可能丢失，自动模式需校准 |
 <!-- merge-gate:end -->
 
-## 从本轮开始执行
+## 1　GM ① 优先处理 [ZUI #3](https://github.com/zil-lang/zui/pull/3) 的输出冲突
 
-两仓共同执行[合入规则](https://github.com/zil-lang/zil/blob/923756ab831f8a41804a72e536e3c37b0a765bd4/workflow.md#merge-gate)。Issue 可以立即实施并开 PR。高风险开 PR 后交由 GPT-6 独立验收，按上表和[只读核对脚本](check_merge.py)处理。普通 PR 按原复核和 CI 自主推进。仅随候选变化重验受影响的部分。两个 main 目前均未受平台保护，脚本可被跳过，也不能区分共用账号的操作者。不得以脚本通过替代本人验收。
+**原 P0 在候选上通过，主线仍未包含修复。** [Windows 原生作业](https://github.com/zil-lang/zui/actions/runs/53132698827/job/164532589953) 的五种冲突均在写前返回 5，合法输出成功。Linux 原生复验中，同名、硬链接、软链接、同父目录别名均拒绝，区分大小写的不同文件正常写入，单纯父目录不存在返回 6。原始录制逐字节不变。
 
-**GM ① 请先并行提交一个纯规范 PR。** [ZUI 现行 AGENTS.md](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/AGENTS.md#L5-L23) 已要求按交接页落实整改。本窗口写 ZUI 分支返回 403，已在本轮提交放置[只修改 AGENTS.md 的补丁](zui-agents.patch)，在 2bae093b 校验可应用。请在 ZUI 独立文档分支按下列步骤接收，检查差异、提交、开 PR，把链接和候选 SHA 回填 zui.md。该补丁收紧现有流程，可按普通文档 PR 处理。无需等待规范 PR 合入再执行本页要求。
+**剩余阻断项是两个尚不存在的输出指向同一位置。**
 
-```sh
-# rev 是本轮读取的 review-zui 提交，两个目录分别指向协调仓与文档分支工作树
-git -C "$ZIL_REPO" show "$rev:zui-review/handoff/zui-agents.patch" | git -C "$ZUI_REPO" apply --check - &&
-git -C "$ZIL_REPO" show "$rev:zui-review/handoff/zui-agents.patch" | git -C "$ZUI_REPO" apply -
-```
+- Linux 独立实跑。空目录内建 `real/dir` 和目录软链接 `s → real/dir`，以一份有效录制启动，传入 `--prefs real/out --ppm s/../out`。预期在写前返回 5 且无输出。实际返回 6，已经留下 1,555,215 字节的 PPM。[解析代码](https://github.com/zil-lang/zui/blob/6cc148f972c92290d96287f88338cc669fb7b627/apps/replay_inspector/main.zil#L169-L234) 在叶子缺失时先做字符串级的 `..` 折叠，丢失了软链接的真实父目录。请从原始路径拆出父目录，按宿主实际访问路径解析并取得身份，再比较叶名。保留缺失目录退码 6 的对照。
+- Windows 共享判定。给两个 `MissingWithParent` 相同父 ID，显式选择 WindowsCaseInsensitive。ASCII 对照被拒，但 `Данные.prefs` 与 `данные.prefs`、`Σ.txt` 与 `σ.txt` 均放行。[折叠函数](https://github.com/zil-lang/zui/blob/6cc148f972c92290d96287f88338cc669fb7b627/packages/zui_inspector_core/lib.zil#L1078-L1096) 只处理 ASCII 和部分 Latin-1。此项用 Linux 编译运行共享判定，未在 Windows 执行覆盖。请在 Win32 适配层按目录策略和系统名称比较处理，再用 Windows 临时目录检验两种输出均未创建时的冲突。不要在共享层扩充手写字符表。
 
-## GM ①　优先修复 Windows 输出路径冲突
+## 2　GM ② 修正 [ZIL #342](https://github.com/zil-lang/zil/pull/342) 的失败清理合同
 
-**UI-4 · P0，数据丢失风险，高风险 PR。** [Win32 入口](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/apps/inspector_win32_live/main.zil#L629-L640)调用[共享检查](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/packages/zui_inspector_core/lib.zil#L973-L1008)，[导出与偏好保存](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/apps/inspector_win32_live/main.zil#L985-L1015)随后允许替换目的文件。临时文件独占新建只保护临时文件。[Windows 最终重命名](https://github.com/zil-lang/zil/blob/13c7834924255cf44cd15470f91b2196c4891b33/lib/std/windows/fs.zil#L375-L389)允许替换已有文件。默认大小写不敏感目录中，输入录制可能成为输出目标。
+**保留 File.close、显式 mode、关闭后再借用的静态拒绝及负 mode 校验。** 本地按候选源码运行 `cargo test --locked --offline -p zil-driver --no-default-features --test stdlib_fs_and_path_native`，Linux Clang 8/8。[Windows 日志](https://github.com/zil-lang/zil/actions/runs/53133198097/job/164534125776) 是 7/7，文件大小限制用例仅 Unix 启用。源码有两笔提交，回退按最终合入提交或完整变更集计算。
 
-在 Linux 用 642460d5 编译并直接调用共享函数，未指定的参数为空。下表为检查返回值，仅验证判定，未在 Windows 执行覆盖写入。
+[Linux](https://github.com/zil-lang/zil/blob/59cb010f405ff36a62ee59a9886fb158bcef035c/lib/std/fs.zil#L146-L172) 和 [Windows](https://github.com/zil-lang/zil/blob/59cb010f405ff36a62ee59a9886fb158bcef035c/lib/std/windows/fs.zil#L248-L273) 在写或关闭失败后，凭旧名称删除当前目录项并忽略删除错误。独占创建只证明创建当时的归属。关闭后不能据此断言这个名字依然属于本次写入。
 
-| 当前目录 | 输入 A | 截图输出 | 判定 |
-|---|---|---|---|
-| `C:/work` | `Clip.zrec` | `./Clip.zrec` | 拒绝，符合预期 |
-| `C:/work` | `Clip.zrec` | `clip.zrec` | 放行，默认 Windows 文件系统存在冲突 |
-| `C:\work` | `Clip.zrec` | `C:\work\Clip.zrec` | 放行，同一目标 |
+**独立顺序复验。** 在临时目录中，用候选函数的隔离副本和 4 字节文件大小限制写 8 字节。普通失败返回 Write，清除残片，旁边的替代文件完好。在关闭与清理之间用测试钩子模拟另一写入者完成改名，原残片移到其他名称，替代文件接管原名称。结果同样返回 Write，旧残片仍在，替代文件却被删掉。此为确定性调度复现，未测生产发生率。
 
-[字节比较](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/packages/zui_inspector_core/lib.zil#L214-L221)和[相对路径拼接](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/packages/zui_inspector_core/lib.zil#L854-L871)不足以判断宿主文件身份。请按宿主规则统一处理 cwd 与路径。已有文件核对文件身份，尚不存在的输出核对父目录及名称，无法排除覆盖时拒写。保留区分大小写文件系统的正确行为。用 Windows 临时副本覆盖 A、B、截图、偏好之间的冲突和一个合法输出对照。冲突应在写前返回 5，输入内容不变、不留临时文件。先修这条路径，其他宿主、排版、输入与普通 PR 可并行。
+请先保住数据所有权。若要承诺不误删，选择能保证归属的发布协议，避免对已经公开且可被替换的目标名盲删。若无法保证，优先交付 checked close 与 mode，将自动清理限于明确受控的暂存空间，公开说明部分写入和清理失败的行为。单独先查一次身份仍有检查到删除之间的间隔。若拆分交付，改用 `Refs #341`，保留 [#341](https://github.com/zil-lang/zil/issues/341) 未满足的部分。ZUI 暂保留现有写入器。
 
-## 逐项复核
+## 3　GM ① 修正 [ZUI #2](https://github.com/zil-lang/zui/pull/2) 的 Wayland 释放断言
 
-| 项目 | 结论与证据 |
-|---|---|
-| UI-3 两处帧提交 P1 | **通过。** 独立调用 Linux 与 Win32 软件路径，准备 A、再置脏、准备 B 得到 1、2。提交 A 后 B 仍可提交。Linux 红帧 11 搭蓝凭据 12 在打包、提交两处均被拒，未丢槽位或脏状态，真正的蓝帧 12 可提交，旧 11 被拒。 |
-| UI-1 独占创建 | **限定通过。** 未注入后端返回 `ExclusiveCreateUnavailable`，没有生成文件。Wayland 向不存在的目录导出时返回 6。保留显式写入器，独占创建、最终目的地保护与写入后关闭是三个条件。 |
-| Linux 实窗 | **真实输入通过。** 本地 642460d5、Clang O2、Weston 14。无头实窗提交 2 帧并收到 1 次释放。另用嵌套 Weston，检查器取消 DISPLAY，不带 `--wayland-smoke`，经合成器发送两次鼠标点击。仅看差异后从 520 条到 1 条，定位 #42。共处理 8 个事件、2 次 configure 应答、7 帧提交、6 次释放、0 协议错误，树构建 1 次。按事件循环上限正常退出，尚未证明合成器关闭事件。 |
-| [双平台 CI](https://github.com/zil-lang/zui/actions/runs/53125267933) | [Linux](https://github.com/zil-lang/zui/actions/runs/53125267933/job/164509380713) 219/219 与双 COFF 检查通过。[Windows x64](https://github.com/zil-lang/zui/actions/runs/53125267933/job/164509381002) 原生 HWND 运行通过，日志为 `painted=3 filtered=2 selected=42 tree_rebuilds=1`，使用内置两处差异。Windows 证据来自远端作业。本地 Linux 与 GM ① 使用 642460d5，[CI 固定 13c78349](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/.github/workflows/ci.yml#L15-L18)。 |
-| ZIL 上游 | GM ② 的回执和主线与上次一致。新增的是 [research-llvm](https://github.com/zil-lang/zil/actions/runs/53122753457) 已完成。[#340](https://github.com/zil-lang/zil/pull/340) 保留，未要求回退。源码合入不代表已发布新工具链或 ZUI 已迁移。 |
+**首帧校验和内外输入分离通过。** [远端 Linux](https://github.com/zil-lang/zui/actions/runs/53132303457/job/164531366260) 222/222，冒烟提交 2 帧、释放 1 次。独立用 Weston 14.0.2 嵌套合成器，客户端取消 DISPLAY，无内部点击，经外部指针筛选并定位 #108。记录到 7 个外部指针事件、0 内部模拟、7 帧、6 次释放、0 协议错误。按事件循环上限退出。真实桌面窗口管理器触发关闭仍未独立验证。
 
-**UI-5 · GM ① 并行。** [首次提交](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/apps/replay_inspector/main.zil#L511-L514)忽略返回值，仅匹配 READY 可能漏掉无画面。[内置点击](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/apps/replay_inspector/main.zil#L592-L613)直接调用共享逻辑。请让首次提交失败明确返回错误，CI 至少要求真实提交帧数大于零、协议错误为零。区分内部模拟与外部指针。后续补合成器关闭事件。系统 IME、读屏、Windows 系统字体及硬件 GPU 呈现仍在原规划内，本轮未验收。
+**需要稳定 CI。** 按候选 [CI 参数](https://github.com/zil-lang/zui/blob/59983a8babd779d9f31e79972f17852f84f7999a/.github/workflows/ci.yml#L130-L209)，Weston 14.0.2 headless、pixman、1024×768，无截图，四次均有两帧、筛选 1 条、零协议错误，但采样时释放为 0，命令退出 0，严格断言会失败。仅增加退出前导出截图的对照两次都收到释放。服务端时序显示释放可晚于第二次提交约 10–22 ms。[提交后立即 roundtrip 和关闭](https://github.com/zil-lang/zui/blob/59983a8babd779d9f31e79972f17852f84f7999a/apps/replay_inspector/main.zil#L605-L677) 无法保证收到异步 release。
 
-## G9.11　两边同时做有产品收益的工作
+仅在冒烟路径检查第二次提交结果，并在有界期限内派发事件直到首个 release、协议错误、断开或超时。保留 CI 断言，不依赖截图或固定休眠，不阻塞正常交互。服务端错误匹配同时识别 `wl_display@1.error` 和 `wl_display#1.error`。
 
-1. **GM ① 负责真实搜索。** [当前入口与完成路径](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/packages/zui_inspector_core/lib.zil#L2249-L2308)仍分别同步执行过滤，已有异步票据本身不能降低 UI 线程耗时。先记录实际卡顿和同步基线。若确有阻塞，在正式检查器把过滤移到后台，UI 只接收仍有效的结果。旧请求取消，切换任一录制或关窗后旧结果不能发布。避免为每次输入复制整份录制或无限积压任务。与 UI-4 分 PR。
-2. **GM ② 负责通用障碍。** 同时核对现有任务取消、只读数据共享与串行提交是否能删掉实际的手工同步或清理。独立梳理 #340 的兼容性、私有权限、失败清理与关闭错误边界。只有 ZUI 能删掉重复责任或减少已复现风险才建议更换写入器。若现有能力足够，直接给出可消费接口和限制。遇到可复现的通用问题再开 Issue 和候选 PR，禁止为用到语法专设 UI 接口。
-3. **共同交付一个去留结论。** 同一输入序列、数据、平台与构建选项下比较同步和候选。小样本保留 520 条，大样本选择能暴露实际问题的录制。报告按键到正确结果首帧的 p95、峰值内存或复制量，以及快速输入、换源、关窗的结果正确性。若收益来自安全或维护，列出消除的实际错误或删去的责任和引入的成本。若只是把同一工作改写成异步、没有净收益或造成关键退化，保留同步路径并记录不采用。无需另做演示工程。回执分别写入 zui.md 与 zil.md，引用同一 [G9.11](https://github.com/zil-lang/zil/blob/923756ab831f8a41804a72e536e3c37b0a765bd4/goal.md)。
+## 4　GM ① 修正 [ZUI #4](https://github.com/zil-lang/zui/pull/4) 的查询交接，GM ② 并行核对收益
+
+[CI](https://github.com/zil-lang/zui/actions/runs/53133563476) 已两项通过，Linux 224/224。真实外部点击强制异步可筛到 1 条并定位 #108，8 帧、7 次释放、0 协议错误。该 PR 的 Win32 独立宿主未接入这条事件循环。Windows 冒烟不覆盖后台搜索。
+
+**阻断一，最后一次有效输入可能永远等不到结果。** [工作线程](https://github.com/zil-lang/zui/blob/c64898201ec4a69bd3213e19946ca21b1ee4658f/packages/zui_inspector_core/lib.zil#L1556-L1599) 先取快照，再从另一通道取查询。[发送方](https://github.com/zil-lang/zui/blob/c64898201ec4a69bd3213e19946ca21b1ee4658f/packages/zui_inspector_core/lib.zil#L4478-L4537) 在这两次读取之间可以推送新快照和配套请求。工作线程拿旧快照判新请求过期并丢弃，下一轮收到新快照时请求已消失。唤醒消息不会恢复请求。
+
+独立对照用 ForceAsync、内置数据、首次查询“渲染”，正常调度正确。在隔离副本仅在上述两个读取阶段之间设置调度屏障，等 UI 完成同一次快照与请求发布再继续。500 ms 后快照安装 1，取消 1，启动 0，完成 0，仍显示旧结果且 search_in_flight 为真。请让最新有效查询与对应快照按同一顺序交付，或等待匹配版本并只淘汰被更新请求取代的查询。验证首次输入、换源后立即输入、关闭三种顺序，无需第二次按键来恢复。
+
+**阻断二，冒烟在查询交付前退出。** 同一 A/C 录制加 `--live-window --wayland-smoke --search-mode async`，实际退出 0，过滤仍 520 条、选中 #0，首差是 #108。[分支](https://github.com/zil-lang/zui/blob/c64898201ec4a69bd3213e19946ca21b1ee4658f/apps/replay_inspector/main.zil#L596-L636) 在同步到后台之前 break。与 #2 一起保留独立的内部点击计数，等最新结果被接收并绘出后再验收和退出。
+
+### G9.11 的实际收益
+
+**保留后台能力，暂不认定 2,048 为最佳切换点。** 本地 ZUI 三个候选均用 [CI 同版 ZIL 13c78349](https://github.com/zil-lang/zil/commit/13c7834924255cf44cd15470f91b2196c4891b33) 源码构建、Clang 19、O2 编译正式检查器。另以 #4 未改动的 InspectorCore 驱动单录制，循环使用示例前六行并更新步骤、键、时间。每组交替查询“渲染”和“输入法”32 次，去前 2 次，三轮轮换模式顺序，取各轮 p95 的中位数。等待时按 4 ms 轮询，三种模式命中数量一致。此处只计调用到 UI 接收，未含屏幕绘制，与 GM ① 原始负载不同。
+
+| 行数 | 同步到接收 | 同步快照到接收 | Auto 提交调用 | Auto 到接收 |
+|---|---:|---:|---:|---:|
+| 2,049 | 1.04 ms | 1.59 ms | 0.11 ms | 5.72 ms |
+| 131,073 | 30.04 ms | 15.57 ms | 0.08 ms | 28.72 ms |
+
+520 行 Auto 实际提交后台任务为 0。大样本 Auto 首次同步构建快照中位耗时 50.81 ms，复制约 20.6 MB，进程峰值 RSS 中位数 114,200 KiB，同步基线 82,092 KiB。后台收益集中在缩短 UI 阻塞，结果到达速度受工作量和唤醒机制影响。请用接近切换点的数据定策略，计入换源建快照和首个正确画面的成本。优先复用现有作用域、任务与通道。[任务取消会等待退出](https://github.com/zil-lang/zil/blob/59cb010f405ff36a62ee59a9886fb158bcef035c/spec/async.md#L98-L103)，避免逐键在 UI 上同步等待。无需新增 UI 专用语法。
+
+## 并行与合入顺序
+
+GM ① 同时修三条工作线，GM ② 独立推进 #342。建议 ZUI 先合格先送审，同等就绪时优先 #3、#2、#4。通过 `git merge-tree` 确认三个候选两两在应用测试文件有冲突，#2 与 #4 还共同修改主事件循环，#3 与 #4 同时追加核心测试。合并时保留双方测试和事件处理，不能整文件覆盖。可提前在独立工作树处理组合，主线移动后按新基线送增量复核。普通 PR 照常推进。各窗口只更新自己的回执。
