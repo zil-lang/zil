@@ -140,7 +140,7 @@ fn main() -> i32!io.Error {
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8];
             let _ = fs.remove_file(bin_path.as_slice());
-            fs.write_bytes_new(bin_path.as_slice(), raw[0..8]^)!;
+            fs.write_bytes_new_mode(bin_path.as_slice(), raw[0..8]^, 384)!;
             io.create_new(bin_path.as_slice(), 420) match {
                 .ok(_) => { return 60; }
                 .err(e) => {
@@ -167,6 +167,15 @@ fn main() -> i32!io.Error {
             fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
                 .err(_) => { return 57; }
+            };
+            let explicit_f = io.create_new(bin_path.as_slice(), 384)!;
+            io.write_all(explicit_f^, raw[0..8]^)!;
+            explicit_f.close()!;
+            let back3 = fs.read_to_bytes(bin_path.as_slice())!;
+            if !bytes_eq(back3.as_slice(), raw[0..8]^) { return 65; }
+            fs.remove_file(bin_path.as_slice()) match {
+                .ok(_) => {}
+                .err(_) => { return 66; }
             }
         }
     };

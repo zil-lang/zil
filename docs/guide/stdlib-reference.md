@@ -10,7 +10,7 @@
 - Windows 平台适配模块：**7** 个（`lib/std/windows/*.zil`）
 - 公开类型（`struct` / `package` / `resource` / `enum`）：**120** 个
 - 公开 Trait：**10** 个
-- 公开函数与方法：**630** 个
+- 公开函数与方法：**634** 个
 
 ## 模块索引
 
@@ -36,9 +36,9 @@
 | 集合、存储与图 | [`std.owning_hash_set`](#std-owning_hash_set) | 1 | 0 | 10 | 拥有型哈希集合 |
 | 集合、存储与图 | [`std.graph`](#std-graph) | 7 | 0 | 19 | 运行时尺寸拥有资源图（逻辑删除、回收与 ticket 复用） |
 | 迭代与算法 | [`std.iter`](#std-iter) | 6 | 3 | 21 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
-| I/O、文件系统、网络与环境 | [`std.io`](#std-io) | 3 | 0 | 18 | 基础文件句柄与标准 I/O 错误类型 |
+| I/O、文件系统、网络与环境 | [`std.io`](#std-io) | 3 | 0 | 19 | 基础文件句柄与标准 I/O 错误类型 |
 | I/O、文件系统、网络与环境 | [`std.buffered_io`](#std-buffered_io) | 4 | 1 | 17 | 固定容量缓冲读写器（`BufReader` / `BufWriter`） |
-| I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 14 | 文件读写、目录遍历、元数据与重命名 |
+| I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 15 | 文件读写、目录遍历、元数据与重命名 |
 | I/O、文件系统、网络与环境 | [`std.path`](#std-path) | 0 | 0 | 5 | 路径拼接、分割与扩展名操作 |
 | I/O、文件系统、网络与环境 | [`std.env`](#std-env) | 0 | 0 | 6 | 命令行参数与进程环境访问 |
 | I/O、文件系统、网络与环境 | [`std.time`](#std-time) | 0 | 0 | 2 | 单调时钟与墙上时间查询 |
@@ -57,8 +57,8 @@
 | --- | ---: | ---: | ---: | --- |
 | [`std.windows.env`](#std-windows-env) | 0 | 0 | 6 | Windows 平台命令行与环境适配 |
 | [`std.windows.float`](#std-windows-float) | 2 | 0 | 4 | Windows 平台浮点文本解析与格式化适配 |
-| [`std.windows.fs`](#std-windows-fs) | 2 | 0 | 14 | Windows Win32 Unicode (`*W`) 文件系统适配 |
-| [`std.windows.io`](#std-windows-io) | 3 | 0 | 18 | Windows 平台基础 I/O 与错误适配 |
+| [`std.windows.fs`](#std-windows-fs) | 2 | 0 | 15 | Windows Win32 Unicode (`*W`) 文件系统适配 |
+| [`std.windows.io`](#std-windows-io) | 3 | 0 | 19 | Windows 平台基础 I/O 与错误适配 |
 | [`std.windows.net`](#std-windows-net) | 6 | 0 | 23 | Windows Winsock2 TCP 网络适配 |
 | [`std.windows.path`](#std-windows-path) | 0 | 0 | 5 | Windows 路径分隔符与前缀处理 |
 | [`std.windows.time`](#std-windows-time) | 0 | 0 | 2 | Windows 高精度时钟适配 |
@@ -651,26 +651,30 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 - [`L13`](../../lib/std/io.zil#L13) `pub struct ReadResult { pub count: i64, pub eof: bool, }`
 - [`L14`](../../lib/std/io.zil#L14) `pub struct File { fd: i32, }`
 
+**方法（`impl File`，[`L23`](../../lib/std/io.zil#L23)）**
+
+- [`L26`](../../lib/std/io.zil#L26) `pub fn close(self: Self) -> ()!Error`
+
 **公开函数**
 
-- [`L19`](../../lib/std/io.zil#L19) `pub fn duplicate(fd: i32) -> File!Error`
-- [`L25`](../../lib/std/io.zil#L25) `pub fn stdin() -> File!Error`
-- [`L26`](../../lib/std/io.zil#L26) `pub fn stdout() -> File!Error`
-- [`L27`](../../lib/std/io.zil#L27) `pub fn stderr() -> File!Error`
-- [`L56`](../../lib/std/io.zil#L56) `pub fn open_read(path: [u8]^) -> File!Error`
-- [`L64`](../../lib/std/io.zil#L64) `pub fn create_write(path: [u8]^, mode: i32) -> File!Error`
-- [`L76`](../../lib/std/io.zil#L76) `pub fn create_new(path: [u8]^, mode: i32) -> File!Error`
-- [`L101`](../../lib/std/io.zil#L101) `pub fn empty_buffer() -> [u8; 64]`
-- [`L115`](../../lib/std/io.zil#L115) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
-- [`L137`](../../lib/std/io.zil#L137) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
-- [`L205`](../../lib/std/io.zil#L205) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
-- [`L209`](../../lib/std/io.zil#L209) `pub fn print(bytes: [u8]^) -> ()!Error`
-- [`L213`](../../lib/std/io.zil#L213) `pub fn println(bytes: [u8]^) -> ()!Error`
-- [`L218`](../../lib/std/io.zil#L218) `pub fn eprint(bytes: [u8]^) -> ()!Error`
-- [`L222`](../../lib/std/io.zil#L222) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
-- [`L227`](../../lib/std/io.zil#L227) `pub fn print_i64(value: i64) -> ()!Error`
-- [`L248`](../../lib/std/io.zil#L248) `pub fn println_i64(value: i64) -> ()!Error`
-- [`L256`](../../lib/std/io.zil#L256) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
+- [`L41`](../../lib/std/io.zil#L41) `pub fn duplicate(fd: i32) -> File!Error`
+- [`L47`](../../lib/std/io.zil#L47) `pub fn stdin() -> File!Error`
+- [`L48`](../../lib/std/io.zil#L48) `pub fn stdout() -> File!Error`
+- [`L49`](../../lib/std/io.zil#L49) `pub fn stderr() -> File!Error`
+- [`L78`](../../lib/std/io.zil#L78) `pub fn open_read(path: [u8]^) -> File!Error`
+- [`L86`](../../lib/std/io.zil#L86) `pub fn create_write(path: [u8]^, mode: i32) -> File!Error`
+- [`L98`](../../lib/std/io.zil#L98) `pub fn create_new(path: [u8]^, mode: i32) -> File!Error`
+- [`L123`](../../lib/std/io.zil#L123) `pub fn empty_buffer() -> [u8; 64]`
+- [`L137`](../../lib/std/io.zil#L137) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
+- [`L159`](../../lib/std/io.zil#L159) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
+- [`L227`](../../lib/std/io.zil#L227) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
+- [`L231`](../../lib/std/io.zil#L231) `pub fn print(bytes: [u8]^) -> ()!Error`
+- [`L235`](../../lib/std/io.zil#L235) `pub fn println(bytes: [u8]^) -> ()!Error`
+- [`L240`](../../lib/std/io.zil#L240) `pub fn eprint(bytes: [u8]^) -> ()!Error`
+- [`L244`](../../lib/std/io.zil#L244) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
+- [`L249`](../../lib/std/io.zil#L249) `pub fn print_i64(value: i64) -> ()!Error`
+- [`L270`](../../lib/std/io.zil#L270) `pub fn println_i64(value: i64) -> ()!Error`
+- [`L278`](../../lib/std/io.zil#L278) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
 
@@ -733,18 +737,19 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 - [`L134`](../../lib/std/fs.zil#L134) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
 - [`L140`](../../lib/std/fs.zil#L140) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L147`](../../lib/std/fs.zil#L147) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L153`](../../lib/std/fs.zil#L153) `pub fn exists(path: [u8]^) -> bool`
-- [`L166`](../../lib/std/fs.zil#L166) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
-- [`L177`](../../lib/std/fs.zil#L177) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L195`](../../lib/std/fs.zil#L195) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L203`](../../lib/std/fs.zil#L203) `pub fn is_file(path: [u8]^) -> bool`
-- [`L211`](../../lib/std/fs.zil#L211) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L217`](../../lib/std/fs.zil#L217) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
-- [`L229`](../../lib/std/fs.zil#L229) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
-- [`L265`](../../lib/std/fs.zil#L265) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
-- [`L275`](../../lib/std/fs.zil#L275) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
-- [`L288`](../../lib/std/fs.zil#L288) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
+- [`L149`](../../lib/std/fs.zil#L149) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
+- [`L171`](../../lib/std/fs.zil#L171) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L176`](../../lib/std/fs.zil#L176) `pub fn exists(path: [u8]^) -> bool`
+- [`L189`](../../lib/std/fs.zil#L189) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
+- [`L200`](../../lib/std/fs.zil#L200) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L218`](../../lib/std/fs.zil#L218) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L226`](../../lib/std/fs.zil#L226) `pub fn is_file(path: [u8]^) -> bool`
+- [`L234`](../../lib/std/fs.zil#L234) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L240`](../../lib/std/fs.zil#L240) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L252`](../../lib/std/fs.zil#L252) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L288`](../../lib/std/fs.zil#L288) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L298`](../../lib/std/fs.zil#L298) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
+- [`L311`](../../lib/std/fs.zil#L311) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
@@ -1367,18 +1372,19 @@ Windows Win32 Unicode (`*W`) 文件系统适配。源码：[`lib/std/windows/fs.
 
 - [`L236`](../../lib/std/windows/fs.zil#L236) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
 - [`L242`](../../lib/std/windows/fs.zil#L242) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L249`](../../lib/std/windows/fs.zil#L249) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L255`](../../lib/std/windows/fs.zil#L255) `pub fn exists(path: [u8]^) -> bool`
-- [`L269`](../../lib/std/windows/fs.zil#L269) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
-- [`L279`](../../lib/std/windows/fs.zil#L279) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L305`](../../lib/std/windows/fs.zil#L305) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L313`](../../lib/std/windows/fs.zil#L313) `pub fn is_file(path: [u8]^) -> bool`
-- [`L321`](../../lib/std/windows/fs.zil#L321) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L327`](../../lib/std/windows/fs.zil#L327) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
-- [`L338`](../../lib/std/windows/fs.zil#L338) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
-- [`L373`](../../lib/std/windows/fs.zil#L373) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
-- [`L383`](../../lib/std/windows/fs.zil#L383) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
-- [`L396`](../../lib/std/windows/fs.zil#L396) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
+- [`L252`](../../lib/std/windows/fs.zil#L252) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
+- [`L274`](../../lib/std/windows/fs.zil#L274) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L279`](../../lib/std/windows/fs.zil#L279) `pub fn exists(path: [u8]^) -> bool`
+- [`L293`](../../lib/std/windows/fs.zil#L293) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
+- [`L303`](../../lib/std/windows/fs.zil#L303) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L329`](../../lib/std/windows/fs.zil#L329) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L337`](../../lib/std/windows/fs.zil#L337) `pub fn is_file(path: [u8]^) -> bool`
+- [`L345`](../../lib/std/windows/fs.zil#L345) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L351`](../../lib/std/windows/fs.zil#L351) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L362`](../../lib/std/windows/fs.zil#L362) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L397`](../../lib/std/windows/fs.zil#L397) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L407`](../../lib/std/windows/fs.zil#L407) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
+- [`L420`](../../lib/std/windows/fs.zil#L420) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
@@ -1395,26 +1401,30 @@ Windows 平台基础 I/O 与错误适配。源码：[`lib/std/windows/io.zil`](.
 - [`L17`](../../lib/std/windows/io.zil#L17) `pub struct ReadResult { pub count: i64, pub eof: bool, }`
 - [`L18`](../../lib/std/windows/io.zil#L18) `pub struct File { fd: i32, }`
 
+**方法（`impl File`，[`L27`](../../lib/std/windows/io.zil#L27)）**
+
+- [`L30`](../../lib/std/windows/io.zil#L30) `pub fn close(self: Self) -> ()!Error`
+
 **公开函数**
 
-- [`L23`](../../lib/std/windows/io.zil#L23) `pub fn duplicate(fd: i32) -> File!Error`
-- [`L31`](../../lib/std/windows/io.zil#L31) `pub fn stdin() -> File!Error`
-- [`L32`](../../lib/std/windows/io.zil#L32) `pub fn stdout() -> File!Error`
-- [`L33`](../../lib/std/windows/io.zil#L33) `pub fn stderr() -> File!Error`
-- [`L71`](../../lib/std/windows/io.zil#L71) `pub fn open_read(path: [u8]^) -> File!Error`
-- [`L83`](../../lib/std/windows/io.zil#L83) `pub fn create_write(path: [u8]^, _mode: i32) -> File!Error`
-- [`L98`](../../lib/std/windows/io.zil#L98) `pub fn create_new(path: [u8]^, _mode: i32) -> File!Error`
-- [`L120`](../../lib/std/windows/io.zil#L120) `pub fn empty_buffer() -> [u8; 64]`
-- [`L133`](../../lib/std/windows/io.zil#L133) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
-- [`L153`](../../lib/std/windows/io.zil#L153) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
-- [`L223`](../../lib/std/windows/io.zil#L223) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
-- [`L227`](../../lib/std/windows/io.zil#L227) `pub fn print(bytes: [u8]^) -> ()!Error`
-- [`L231`](../../lib/std/windows/io.zil#L231) `pub fn println(bytes: [u8]^) -> ()!Error`
-- [`L236`](../../lib/std/windows/io.zil#L236) `pub fn eprint(bytes: [u8]^) -> ()!Error`
-- [`L240`](../../lib/std/windows/io.zil#L240) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
-- [`L245`](../../lib/std/windows/io.zil#L245) `pub fn print_i64(value: i64) -> ()!Error`
-- [`L266`](../../lib/std/windows/io.zil#L266) `pub fn println_i64(value: i64) -> ()!Error`
-- [`L271`](../../lib/std/windows/io.zil#L271) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
+- [`L44`](../../lib/std/windows/io.zil#L44) `pub fn duplicate(fd: i32) -> File!Error`
+- [`L52`](../../lib/std/windows/io.zil#L52) `pub fn stdin() -> File!Error`
+- [`L53`](../../lib/std/windows/io.zil#L53) `pub fn stdout() -> File!Error`
+- [`L54`](../../lib/std/windows/io.zil#L54) `pub fn stderr() -> File!Error`
+- [`L92`](../../lib/std/windows/io.zil#L92) `pub fn open_read(path: [u8]^) -> File!Error`
+- [`L104`](../../lib/std/windows/io.zil#L104) `pub fn create_write(path: [u8]^, _mode: i32) -> File!Error`
+- [`L119`](../../lib/std/windows/io.zil#L119) `pub fn create_new(path: [u8]^, _mode: i32) -> File!Error`
+- [`L141`](../../lib/std/windows/io.zil#L141) `pub fn empty_buffer() -> [u8; 64]`
+- [`L154`](../../lib/std/windows/io.zil#L154) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
+- [`L174`](../../lib/std/windows/io.zil#L174) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
+- [`L244`](../../lib/std/windows/io.zil#L244) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
+- [`L248`](../../lib/std/windows/io.zil#L248) `pub fn print(bytes: [u8]^) -> ()!Error`
+- [`L252`](../../lib/std/windows/io.zil#L252) `pub fn println(bytes: [u8]^) -> ()!Error`
+- [`L257`](../../lib/std/windows/io.zil#L257) `pub fn eprint(bytes: [u8]^) -> ()!Error`
+- [`L261`](../../lib/std/windows/io.zil#L261) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
+- [`L266`](../../lib/std/windows/io.zil#L266) `pub fn print_i64(value: i64) -> ()!Error`
+- [`L287`](../../lib/std/windows/io.zil#L287) `pub fn println_i64(value: i64) -> ()!Error`
+- [`L292`](../../lib/std/windows/io.zil#L292) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
 
