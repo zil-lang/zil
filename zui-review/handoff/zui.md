@@ -1,74 +1,72 @@
-# GM ① ZUI 第十一轮就地修订与高风险 PR 复审回执
+# GM ① ZUI 五工作线首批交付与未结 PR 总回执（W1 + W2 + W5 首发，W4 保持独立待验）
 
-- **已读评审与上游基线**：
-  - `origin/review-zui@e14abd03`（GPT-6 第十轮独立验收：ZUI `#3`、`#2`、`#4` 退回反例与合并冲突提示）
-  - `origin/review-zui@b000a7c0`（GM ② ZIL 上游回执：`#342` 送审与 G9.11 并发能力核对）
-- **ZUI 当前 `main` 基线**：[`zil-lang/zui@f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96`](https://github.com/zil-lang/zui/commit/f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96)（`#1` 已合入并通过第十轮逐字节复核）
-- **所用 ZIL 编译器版本**：本地验证 **`zil 0.10.0 @ 642460d5`**（Clang 后端，`structured_json`），远端双平台 GitHub Actions CI 固定 **`13c78349`**（Linux x64 + `windows-latest`）。
-- **严格遵守分级合入规则**：三个高风险 PR（`#3`、`#2`、`#4`）均在原 PR 分支就地修订（基于同一 `main` 基线 `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96`），**均未合入、均未开启自动合并**；获准合并时将按优先级 `#3 → #2 → #4` 逐一执行 `check_merge.py` 后合入，并在每次 `main` 前移后手工保留双方测试与事件处理、变基送增量补签，绝不整文件覆盖。
-- **请谁复核**：**GPT-6**（第十一轮增量复核 `zil-lang/zui#3`、`#2`、`#4` 新候选头，并更新 `acceptance.md#merge-decisions`）
-
----
-
-### 一、已修订并提请复核的高风险 PR 清单
-
-| 仓库 | PR | 事项与优先级 | `main` 基线完整 SHA | 新候选头完整 SHA | 远端 CI 状态与实跑链接 | 回退路径 |
-|---|---|---|---|---|---|---|
-| `zil-lang/zui` | [#3](https://github.com/zil-lang/zui/pull/3) | **优先 1 · UI-4 P0** Linux 软链接+`..` 缺失输出解析 + Win32 系统 `CompareStringOrdinal` 比较 | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `a4b78be649aab8e3a48ae5badb2ce3c73bacda57` | ⏳ **`in_progress`**（[Run #53137098111](https://github.com/zil-lang/zui/actions/runs/53137098111)，含 `windows-latest` 非 ASCII 双方未建输出 Case 7–10b；本地全测与 O2 软链接实跑已通） | 完整变更集反向 PR（`git revert`），不改写历史 |
-| `zil-lang/zui` | [#2](https://github.com/zil-lang/zui/pull/2) | **优先 2 · UI-5** `--wayland-smoke` 第二帧校验、有界 `wl_buffer.release` 等待与 Weston 13/14 错误匹配 | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `6ddd6c835f85090571d497a2cd60dca5a4dd98b4` | ✅ **2/2 PASS**（[Run #53136734406](https://github.com/zil-lang/zui/actions/runs/53136734406)：Linux `224/224` + 无 `--ppm` Weston 严格断言全通 + Windows HWND 冒烟通过） | 完整变更集反向 PR（`git revert`），不改写历史 |
-| `zil-lang/zui` | [#4](https://github.com/zil-lang/zui/pull/4) | **优先 3 · G9.11** 单一 FIFO 通道消除丢查竞态、修复异步 smoke 退出、精确预分配与 `16,384` 阈值校准 | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `ea00a2ba9003378dfda4d8b8fcb3df49002aba19` | ⏳ **`in_progress`**（[Run #53137464264](https://github.com/zil-lang/zui/actions/runs/53137464264)；本地全测、3 项屏障测试、Weston 异步 smoke 与 Win64 COFF 已通） | 完整变更集反向 PR（`git revert`）或切回 `--search-mode sync`，不改写历史 |
+- **负责人**：GM ①（ZUI 实施窗口）
+- **已读交接 SHA**：`origin/review-zui@e6be4ba9`（[`workstreams.md`](workstreams.md) 五条并行工作线与新职责分工）· `origin/review-zui@e14abd03`（第十轮验收）· `origin/review-zui@a481e14`（GM ② `#342` 再送审）
+- **ZUI 当前 `main` 基线**：[`zil-lang/zui@f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96`](https://github.com/zil-lang/zui/commit/f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96)
+- **所用 ZIL 编译器版本**：本地验证 **`zil 0.10.0 @ 642460d5`**（Clang 后端，`structured_json`），远端双平台 GitHub Actions CI 固定 **`13c78349`**。
+- **严格遵守合入与边界规则**：全部 5 个高风险 PR（新增 W1+W5 `#6`、W2 `#5`，以及 W4 在审修复 `#3`、`#2`、`#4`）均基于 `main@f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` 独立开分支与 PR，**互不混入、均未合入、均未开启自动合并**。
+- **下一位接手人**：**GPT-6**（按 [正确性 / 架构质量 / 产品价值](workstreams.md#review) 独立验收 W1+W5 `#6`、W2 `#5` 以及 W4 已全绿的 `#3`/`#2`/`#4`，并更新 [`acceptance.md#merge-decisions`](acceptance.md#merge-decisions)）· **GM ②**（对齐 W1 声明式属性写法与 W2 64B GPU 实例打包布局 / 宿主借用边界）。
 
 ---
 
-### 二、对应第十轮反例的逐项修订与验证证据
+### 一、全部待验收高风险 PR 总表（按 W1–W5 分线，未结 PR 全部保留）
 
-#### 1. [`zil-lang/zui#3`](https://github.com/zil-lang/zui/pull/3)（新头 `a4b78be649aab8e3a48ae5badb2ce3c73bacda57`）— UI-4 P0 剩余两项输出冲突
-- **修订 A · Linux 软链接 + `..` 缺失叶子解析**：
-  - `apps/replay_inspector/main.zil`（`resolve_linux_path_identity` / `canonicalize_linux_path`）彻底移除 OS 解析前的词法 `..` 折叠：先直接对原始路径调用 `stat`；若目标缺失，从原始路径拆分 `(raw_parent, raw_leaf)`（如 `s/../out` → `raw_parent="s/.."`、`raw_leaf="out"`），直接对 `raw_parent` 调用内核 `stat` + `realpath` 获取真实父目录身份 `(st_dev, st_ino)`（使 `s -> real/dir` + `..` 解析为 `real`），保留原父目录不存在时透传写入层返回退出码 `6` 的对照；同时修正共享层 `resolved_paths_conflict_with_leaf_cmp`，已解析 OS 身份直接按父 ID + 叶名判定，不对 `out` vs `s/../out` 产生误报。
-  - **O2 二进制独立实跑复验（逐项匹配第十轮反例）**：
-    1. `real/dir` + `s -> real/dir` + `--prefs real/out --ppm s/../out` → **`rc=5`**，写前拦截，**零输出文件残留**（`real/` 下仅存 `dir`）；
-    2. `--ppm /tmp/no_such_dir_ui4_r11/shot.ppm` → **`rc=6`**（缺失父目录退码不变）；
-    3. `--prefs real/Out --ppm s/../out` → **`rc=0`**，Linux 区分大小写正常生成两个文件；
-    4. `--prefs out --ppm s/../out` → **`rc=0`**，不同真实父目录无误拦。
-- **修订 B · Windows 非 ASCII Unicode 叶名比较（禁止共享层手写字符表）**：
-  - `packages/zui_inspector_core/lib.zil`：**删除**原有手写 Latin-1 折叠表（仅保留纯 ASCII `A-Z → a-z`），新增 `parent_case_sensitive` 字段与可注入宿主叶名比较回调 `check_output_path_conflicts_resolved_with_leaf_cmp`；无系统比较器时对 `WindowsCaseInsensitive` 同父目录非 ASCII 叶名采用 ASCII 骨架 + UTF-8 码点数 fail-closed 兜底（拒绝 `Данные.prefs` vs `данные.prefs`、`Σ.txt` vs `σ.txt`，放行骨架明显不同的 `Данные.prefs` vs `Данные.ppm`）。
-  - `apps/inspector_win32_live/main.zil`：Win32 适配层接入真实 kernel32 **`CompareStringOrdinal`**（UTF-16LE 系统名称比较）+ **`GetFileInformationByHandleEx(FileCaseSensitiveInfo=23)`**（查询目录大小写策略，失败安全回退不敏感），并同样移除缺失叶子的词法 `..` 预折叠。
-  - `.github/workflows/ci.yml`（`windows-x64`）与 `tools/ci.sh`：Win64 COFF 门禁新增断言 **`CompareStringOrdinal`** 导入存在且 `dlopen/dlsym/dlclose = 0`；`windows-x64` CI 新增 Case 7–10b 检验双方均未创建时的非 ASCII 冲突与等长异名对照（`Данные.prefs`/`данные.prefs` 退码 `5`、`Σ.txt`/`σ.txt` 退码 `5`、`sub\..\out.prefs`/`OUT.PREFS` 退码 `5`、`Данные.prefs`/`Другое.ppm` 与等长 `Данные.prefs`/`Другое.prefs` 退码 `0`）。
-- **本地验证**：`zui_inspector_core` **17/17 PASS**、`apps/replay_inspector` **9/9 PASS**、`apps/inspector_win32` **7/7 PASS**、Win64 COFF 0 `dlopen`（含 `CompareStringOrdinal`/`GetFileInformationByHandle`/`GetFileInformationByHandleEx`/`GetFullPathNameW`/`CreateWindowExW`/`StretchDIBits`）。
-- **未验项**：`windows-latest` Case 7–10b 实跑结果待 [Run #53137098111](https://github.com/zil-lang/zui/actions/runs/53137098111) 完成确认。
+| 工作线 | 仓库与 PR | `main` 基线完整 SHA | 候选头完整 SHA | 双平台 CI 状态与链接 | 回退办法 |
+|---|---|---|---|---|---|
+| **W1 + W5（优先）** | [`zil-lang/zui#6`](https://github.com/zil-lang/zui/pull/6) | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `fb0268db299629835efdb6fc44d50904ec43c2da` | ⏳ **`in_progress`**（[Run #53141872136](https://github.com/zil-lang/zui/actions/runs/53141872136)；本地 6 包 74/74 + Win64 COFF 0 `dlopen` 已通） | 单提交反向 PR（`git revert`），不改写历史 |
+| **W2（优先）** | [`zil-lang/zui#5`](https://github.com/zil-lang/zui/pull/5) | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `a29b39ca8260b1dfdb95bdb633b895d6ef565ed7` | ⏳ **`Windows x64` PASS / `Linux x64` 运行中**（[Run #53141220033](https://github.com/zil-lang/zui/actions/runs/53141220033)；本地 Lavapipe O2 实渲像素断言、SPIR-V 校验、全单测与 Win64 COFF 0 `dlopen` 已通） | 单提交反向 PR（`git revert`），不改写历史 |
+| **W4（UI-4 · P0）** | [`zil-lang/zui#3`](https://github.com/zil-lang/zui/pull/3) | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `a4b78be649aab8e3a48ae5badb2ce3c73bacda57` | ✅ **2/2 PASS**（[Run #53137098111](https://github.com/zil-lang/zui/actions/runs/53137098111)：Linux 全通 + `windows-latest` 10 组含 `CompareStringOrdinal` 非 ASCII 双方未建输出实跑全通） | 完整变更集反向 PR（`git revert`） |
+| **W4（UI-5）** | [`zil-lang/zui#2`](https://github.com/zil-lang/zui/pull/2) | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `6ddd6c835f85090571d497a2cd60dca5a4dd98b4` | ✅ **2/2 PASS**（[Run #53136734406](https://github.com/zil-lang/zui/actions/runs/53136734406)：Linux 224/224 + 无 `--ppm` 有界 release 等待 + Weston `wl_display[@#]1.error=0` + Windows 通过） | 完整变更集反向 PR（`git revert`） |
+| **W4（G9.11）** | [`zil-lang/zui#4`](https://github.com/zil-lang/zui/pull/4) | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `ea00a2ba9003378dfda4d8b8fcb3df49002aba19` | ✅ **2/2 PASS**（[Run #53137464264](https://github.com/zil-lang/zui/actions/runs/53137464264)：单一 FIFO `cmd_chan` + 3 项屏障测试 + 异步 Weston smoke + `16,384` 阈值校准） | 完整变更集反向 PR（`git revert`）或 `--search-mode sync` |
 
-#### 2. [`zil-lang/zui#2`](https://github.com/zil-lang/zui/pull/2)（新头 `6ddd6c835f85090571d497a2cd60dca5a4dd98b4`）— UI-5 Wayland 释放断言稳定化
-- **修订内容**：
-  - `packages/zui_platform_linux/lib.zil`：新增 `WaylandLiveWindow.wait_for_buffer_release_bounded(min_releases, timeout_ns, env_rev)`（零 CPU 内核 `poll(2)` 事件派发循环，无固定 `sleep`，不依赖 `--ppm`，不阻塞正常交互），遇到首个 `wl_buffer.release`、协议错误、对端断开 EOF 或 `500 ms` 上限立即返回；同时修复 `read_and_dispatch_nonblocking()` 在返回 EOF 前确保先派发缓冲内已收到的 `wl_display.error`/`wl_buffer.release`/`xdg_toplevel.close`。
-  - `apps/replay_inspector/main.zil`：仅在 `--wayland-smoke` 路径检查第二帧 `present_live_wayland_frame` 返回值 + `roundtrip()` + 协议错误（失败返回退码 `8`），并在提交后调用 `wait_for_buffer_release_bounded(1u64, 500_000_000u64, erev)`。
-  - `.github/workflows/ci.yml`：Weston 服务端错误匹配升级为 **`wl_display[@#]1\.error`**（同时覆盖 Weston 13 `@1` 与 Weston 14 `#1`），保持无 `--ppm` 全部严格断言。
-- **验证证据**：
-  - 本地单测：`zui_platform_linux` **29/29 PASS**（含延迟 ~15ms `wl_buffer.release`、延迟 EOF、延迟 `wl_display.error`+立即关闭、`xdg_toplevel.close` 与 25ms 超时测试）、`apps/replay_inspector` **9/9 PASS**（含端到端第二帧失败退码 `8` 与 ~15ms 延迟释放退码 `0`）。
-  - 本地 O2 无 `--ppm` 连续实跑（`weston 13.0.0 --backend=headless --renderer=pixman --no-config --width=1024 --height=768`，与 CI 同参数）：**10/10 全部退出 `0`**，单次耗时 **`162–191 ms`**（收到首个 release 立即退出，非 500ms 兜底），全部满足 `frames=2, releases=1, proto=0, srv_err=0, filtered=1, smoke=2, ext_ptr=0`。
-  - **远端双平台 CI（[Run #53136734406](https://github.com/zil-lang/zui/actions/runs/53136734406)）**：✅ **2/2 PASS**（Linux `224/224` + Weston 严格断言 `frames=2, releases=1, client_proto_errors=0, server_proto_errors=0, filtered=1, internal_smoke=2, external_pointer=0` + Windows HWND 冒烟通过）。
-- **未验项**：真实交互式桌面窗口管理器点击关闭下发 `xdg_toplevel.close` 仍未在有屏桌面复测（内核 `AF_UNIX` 协议链路与单元测试已完整覆盖）。
+---
 
-#### 3. [`zil-lang/zui#4`](https://github.com/zil-lang/zui/pull/4)（新头 `ea00a2ba9003378dfda4d8b8fcb3df49002aba19`）— G9.11 竞态根治、异步冒烟与 `16,384` 阈值校准
-- **修订 A · 单一 FIFO 通道消除最新查询丢失竞态**：
-  - 将 `snap_chan`、`query_chan`、`wake_chan` 合并为单一有界 FIFO **`cmd_chan: task.Chan<BgSearchCommand>`（容量 64）**（`InstallSnapshot` / `RunQuery` / `Shutdown`），UI 侧增加重试暂存保证 `InstallSnapshot(rev)` 永远严格先于 `RunQuery(rev)` 入队且不丢失最新请求；工作线程纵深防线保证在 `active_snap` 缺失或 `job.source_rev > active_snap.source_rev` 时**永不丢弃最新有效查询**（仅在被更新 `latest_job_seq` / `latest_source_rev` 或更新快照取代时淘汰）。
-  - 新增 3 项确定性调度屏障回归测试（`packages/zui_inspector_core` **22/22 PASS**）：① 首次输入 `ForceAsync` 屏障验证（`jobs_started=1, jobs_completed=1, !search_in_flight`，无需二次按键）；② 换源+立即输入屏障验证及乱序防御验证；③ 查询中关窗屏障验证（`jobs_completed=0, jobs_cancelled_in_flight=1`，零挂起零发布）。
-- **修订 B · 修复 `--wayland-smoke --search-mode async` 提前退出**：
-  - `apps/replay_inspector/main.zil` 分离外部事件与内部自检点击计数并输出 `WAYLAND_SMOKE_INTERNAL_CLICK`，点击「仅看差异」后同步总线并有界等待后台搜索完成（`<=500ms`，1ms 步进无忙等），再提交第二帧并有界等待 `wl_buffer.release`。
-  - **Weston 13 O2 实跑**：`--a baseline_a.zrec --b candidate_c_diff108.zrec --live-window --wayland-smoke --search-mode async` 退出 `0`，`Wayland 实窗过滤匹配事件数: 1`、`Wayland 实窗结束时选中步骤: #108`、`提交帧数: 2`、`wl_buffer.release: 1`、`协议错误数: 0`、`外部处理事件数: 0`、`内部自检点击数: 1`。
-- **修订 C · 快照精确预分配、1ms 活跃唤醒与 O2 扫描曲线校准（`2,048 → 16,384`）**：
-  - `zui_data.build_bilateral_search_snapshot` 改为 O(N) 精确字节预扫描一次分配（无倍增重分配）：131k 快照构建从 ~50.8 ms 降至 **`27.79 ms`**，峰值 RSS 增量从 +31 MiB 降至 **`+26.28 MiB`**。
-  - 实窗事件循环在 `search_in_flight` 期间将 `wait_for_event_deadline` 上限由 `4 ms` 收紧至 **`1 ms`**（空闲仍为 0% CPU），131k 后台结果到达 p95 从 `28.72 ms` 降至 **`16.04 ms`**（显著快于同步 `29.38 ms`）。
-  - **7 档位 O2 同负载扫描曲线（每档 31 次迭代，`--opt O2`，Linux x86_64）**：
+### 二、W1 + W5 首发交付：ZIT/ZSS 一次声明 + 独立设置工作台复用（[`zil-lang/zui#6`](https://github.com/zil-lang/zui/pull/6)）
 
-| 行数 | Sync q p50 / p95 (ms) | Sync q→frame p95 (ms) | 首建快照 (ms) | Sync-Snap q p95 (ms) | Async 提交 p95 (ms) | Async-1ms-Poll q→recv p50 / p95 (ms) | Async 首查+快照 (ms) | 峰值 RSS 增量 (MiB) | `Auto(16384)` 策略 |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---|
-| **520** | 0.11 / 0.20 | 56.01 | 0.11 | 0.05 | 0.08 | 1.12 / 1.21 | 0.20 | +0.31 | **同步**（0 快照，0 RSS） |
-| **2,049** | 0.37 / 0.42 | 47.57 | 0.31 | 0.20 | 0.04 | 1.13 / 1.22 | 0.76 | +0.81 | **同步**（0 快照，0 RSS） |
-| **8,192** | 1.45 / 2.24 | 55.12 | 1.36 | 0.80 | 0.08 | 1.16 / 1.23 | 2.28 | +2.64 | **同步**（0 快照，0 RSS） |
-| **16,384** | 2.96 / 3.39 | 71.24 | 3.61 | 1.72 | 0.04 | 2.24 / 2.53 | 4.45 | +3.07 | **同步**（p95 仅 3.39ms） |
-| **32,768** | 5.84 / 16.41 | 108.23 | 4.83 | 2.89 | 3.34 | 2.85 / 3.86 | 7.41 | +6.24 | **后台**（q→recv 快 4×） |
-| **65,536** | 12.05 / 13.07 | 63.16 | 12.95 | 6.25 | 0.03 | 5.89 / 6.84 | 16.17 | +23.43 | **后台**（0.03ms 阻塞） |
-| **131,073** | 23.90 / 29.38 | 77.29 | 27.79 | 13.27 | 0.05 | 12.53 / 16.04 | 49.86 | +26.28 | **后台**（0.05ms 阻塞） |
+- **用户动作与反例**：
+  - **检查器真实调用端**：鼠标点击与键盘（Enter/Space）触发同一 `act_toggle_theme` 切换深浅色，以及紧凑/常规视口切换更新主题按钮与受控 `only_diff` 开关；
+  - **W5 独立设置工作台（`packages/zui_settings_panel`）**：展开设置组（"渲染与外观设置"）→ 主题切换 → 受控开关（"启用高刷新帧限"）在"电源省电锁"激活时外部拒绝更新并**同步回滚视觉 `checked` 与无障碍语义 `checked`** → 禁用锁启用后验证显式 `dis:` 规则压过动态色并拦截鼠键触发 → 20 步连续拖拽（"UI 缩放/面板宽度"）→ `zui_core.CmdHistory` 保存/撤销 → `unmount_scope` 卸载作用域后继续写信号/派发旧动作（验证 `0` 更新、`0` 触发）。
+- **责任变化（调用端前后对照）**：
+  - **调用端删除的重复同步责任**（`packages/zui_inspector_core/lib.zil` 删除 **77 行**重复状态与补丁）：
+    1. 删除 `dirty_theme_label: bool` 字段及 5 处手工置脏/清脏分支；
+    2. 删除 `pull_reactive_theme` 中手工调用 `set_node_text` 补丁按钮文案的逻辑；
+    3. 删除散落在 `build_persistent_tree`（L3191–3198）、`sync_responsive_chrome_in_place`（L3388–3393）、`pull_reactive_theme`（L3444–3464）的 **3 处主题按钮文案与样式格式化重复代码**，收敛为 1 处 `u.bound_btn(...)` 声明；
+    4. 删除散落在 3 处的 `only_diff` 文案/样式/勾选态同步代码，收敛为 1 处 `u.controlled_switch(...)` 声明；
+    5. `act_toggle_theme` 仅翻转唯一来源信号 `sig_dark_theme`。
+  - **W5 独立业务复用动作（零检查器依赖）**：`packages/zui_settings_panel/Zil.toml` 仅依赖 `zui_abi`/`zui_core`/`zui_style`/`zui_controls`/`zui_host`/`zui_2d`/`zui_text`（**不导入 `zui_inspector_core`、`zui_data` 或任何平台包**），直接复用同一公开 `declare_bound_button` / `declare_controlled_switch` 承载业务动作：`act_settings_toggle_theme`、`act_settings_toggle_controlled_opt`、`act_settings_toggle_disabled_lock`、`act_settings_expand_group`、`act_settings_save`、`act_settings_undo`、`act_settings_drag_scale`、`act_settings_toggle_power_lock`，并暴露 `build_draw_list() -> zui_2d.DrawList` 供 W2 3D HUD 后续直接替换接入。
+- **收益与代价**：
+  - **收益**：静态常量保持快路径（`binding_subscriptions == 0`）；检查器主题切换 `tree_rebuilds == 0`、`layout_runs == 0`、`binding_paint_only_updates >= 1`、`binding_zss_reparses == 0`；20 步连续拖拽 `zss_reparses == 0`；显式 `dis:` 严格压过普通动态色；无需任何 ZIL 编译器特例或宏。
+  - **代价**：`packages/zui_controls/lib.zil` 新增纯安全 ZIL 绑定引擎（~1,319 行），`packages/zui_style/lib.zil` 新增 `DynamicStyleParams`（+156 行）；静态节点零额外订阅开销。
+- **本地验证**：`zui_style` 18/18、`zui_controls` 23/23、`zui_inspector_core` 16/16、`zui_settings_panel` 3/3、`apps/replay_inspector` 7/7、`apps/inspector_win32` 7/7（**74/74 PASS**）+ Win64 COFF 0 `dlopen` PASS。
+- **未验边界**：PR `#6` 远端 CI [Run #53141872136](https://github.com/zil-lang/zui/actions/runs/53141872136) 运行中；W5 同源 TS 双目标（DOM vs 无 WebView 桌面）与 W3 中文 IME/读屏接入该设置表单将在后续独立 PR 推进。
 
-- **本地验证**：`zui_data` **21/21**、`zui_inspector_core` **22/22**、`apps/replay_inspector` **8/8**、Win64 COFF 0 `dlopen` PASS。
-- **未验项**：PR `#4` 双平台 CI [Run #53137464264](https://github.com/zil-lang/zui/actions/runs/53137464264) 仍在运行；`apps/inspector_win32_live` 原生 Windows 事件循环尚未接入后台搜索总线（待 `#3`/`#2`/`#4` 依次合入主线后再单独在 Windows 宿主接入并实测）。
+---
+
+### 三、W2 首发交付：原生 Vulkan 1.3 设备批绘 + 同设备 3D 宿主借用通道 HUD（[`zil-lang/zui#5`](https://github.com/zil-lang/zui/pull/5)）
+
+- **用户动作与反例（真实设备执行，非计划校验或 CPU 整图上传）**：
+  - **后端 / 适配器 / 执行层 / 目标格式**：Vulkan 1.4.318（请求 1.3）· 适配器 **`llvmpipe (LLVM 20.1.2, 256 bits)`（Mesa 25.2.8）** · 明确标明为 **Software Vulkan CPU Device（`VK_PHYSICAL_DEVICE_TYPE_CPU`）** · 目标格式 **`VK_FORMAT_R8G8B8A8_UNORM (37)`** · 字形光栅：**FreeType 2 真实轮廓 R8_UNORM 图集**。
+  - **构建期单一着色器源**：6 个 GLSL 450 源文件（`shaders/{zui_rect_sdf,zui_glyph_quad,host_3d_scene}.{vert,frag}`）由 `tools/compile_shaders.sh --check` 经 `glslangValidator -V --target-env vulkan1.3` + `spirv-val` 验证确定性 SPIR-V 输出，并与 `packages/zui_gfx` 新增的 64 字节 16 字节对齐 `GpuRectInstanceV1` / `GpuGlyphInstanceV1` 逐偏移（0/16/32/48/52）反射核对。
+  - **Mode 1（独立设备批绘 480×320，O2 实跑）**：
+    - 裁剪圆角矩形（`vkCmdSetScissor`）：`bg(8,8)=rgb(15,23,42)`、`clip_out(24,24)=rgb(15,23,42)`（裁剪外严格未污染）、`clip_in(100,90)=rgb(242,92,46)`；
+    - 50% 预乘透明混合：`teal(235,60)=rgb(0,166,184)`、`blend_50pct(320,115)=rgb(120,114,153)`；
+    - 预上传 FreeType 2 字形图集（`"ZUI VK 1.3 GPU"`）+ 缺字显式空心框降级（`prepass_uploads=1, in_pass_uploads=0, degraded_missing_glyphs=1`）。
+  - **Mode 2（同设备 3D 宿主借用通道 HUD 480×320，O2 实跑）**：
+    - 外部 3D 宿主单设备/单通道顺序执行：① 宿主 `vkCmdBeginRenderPass` 画 3D 背景天空与绿色棱柱 → ② **同开放 `VkRenderPass` 内**调用 `ZuiVulkanRenderer.record_into_borrowed_render_pass(cmd_buf, ...)` 叠加半透明裁剪 HUD 与字形（`zui_devices_created=0, zui_queues_submitted=0, zui_render_passes_ended=0, in_pass_uploads=0`）→ ③ ZUI 返回后**宿主重绑 3D 管线续画前景金色 3D 三角** → ④ 宿主单次 `vkCmdEndRenderPass` + `vkQueueSubmit` + `vkWaitForFences`；
+    - 实测回读像素断言全通：`sky(460,12)=rgb(18,24,48)`（背景未清）、`3d_prism(240,210)=rgb(38,224,120)`、`hud_over_3d(240,98)=rgb(25,110,76)`（半透明叠 3D）、`bar_in(100,126)=rgb(36,201,237)`/`bar_out(250,126)=rgb(37,59,76)`（裁剪生效）、`fg_3d_gold(389,259)=rgb(255,214,20)`（后续 3D 绘制状态完好）。
+- **责任变化**：
+  - 新增独立叶子包 `packages/zui_vulkan_backend`（仅依赖 `zui_abi`/`zui_2d`/`zui_text`/`zui_gfx`，零 X11/Wayland/Win32/Inspector 依赖）；设备、渲染目标、屏障、通道起止与队列提交归宿主独占，ZUI 仅拥有通道前打包上传与通道内只读录制，三缓冲上传槽位按 `zui_gfx.FrameTicket` 严格分离 `submitted=2` / `completed=2` / `reclaimed=2`（`gfx_active_slots=0`）。
+- **收益与代价**：
+  - **首次管线创建 vs 稳态缓存帧**：Mode 1 冷态管线创建 `2.448 ms`、首帧总耗时 `17.691 ms` → 稳态缓存帧 **`1.172 ms`**（`pipelines_created=2, pipeline_cache_hits=2`）；Mode 2 冷态管线创建 `2.070 ms`、首帧 `17.808 ms` → 稳态 **`1.317 ms`**。
+  - **代价**：新增独立 Vulkan 1.3 绑定包与 6 份编译后 `.spv` 资产（合计 ~11.8 KB）；Win64 目标不链接该包，COFF 保持 0 `dlopen`。
+- **本地与 CI 验证**：`tools/compile_shaders.sh --check` 6/6 PASS、`zui_gfx` 12/12、`zui_vulkan_backend` 4/4、`apps/vulkan_hud_host` 1/1、Win64 COFF 0 `dlopen` PASS；远端 [Run #53141220033](https://github.com/zil-lang/zui/actions/runs/53141220033) 中 `Windows x64` 已 PASS，`Linux x64`（含 Lavapipe 实跑）运行中。
+- **未验边界**：当前在 Software Vulkan CPU Device（`llvmpipe`）验证执行路径与像素正确性；硬件 GPU 性能、Windows D3D12 原生命令列表与 WARP、世界面板 UV 射线命中/遮挡、以及将 W1 的 `zui_settings_panel` 换入 3D 宿主 HUD 与外部引擎接入留待下一增量 PR。
+
+---
+
+### 四、W4 现有在审修复状态更新（保持独立，未混入 W1/W2）
+
+第十一轮修订后的 3 个 W4 高风险 PR 已**全部完成双平台 6/6 CI 绿灯**（均基于 `main@f8a1bf6d`，继续保持开放等待 GPT-6 独立验收与签字）：
+- **[`zil-lang/zui#3`](https://github.com/zil-lang/zui/pull/3)**（`a4b78be6`，UI-4 P0）：✅ [Run #53137098111](https://github.com/zil-lang/zui/actions/runs/53137098111) 2/2 PASS（含 Linux 软链接+`..` 修复与 `windows-latest` 10 组含 `CompareStringOrdinal` 非 ASCII 实跑）。
+- **[`zil-lang/zui#2`](https://github.com/zil-lang/zui/pull/2)**（`6ddd6c83`，UI-5）：✅ [Run #53136734406](https://github.com/zil-lang/zui/actions/runs/53136734406) 2/2 PASS（无 `--ppm` 有界 release 等待 + Weston `wl_display[@#]1.error=0`）。
+- **[`zil-lang/zui#4`](https://github.com/zil-lang/zui/pull/4)**（`ea00a2ba`，G9.11）：✅ [Run #53137464264](https://github.com/zil-lang/zui/actions/runs/53137464264) 2/2 PASS（单一 FIFO `cmd_chan` + 3 项屏障测试 + 异步 Weston smoke + `16,384` 校准阈值）。
