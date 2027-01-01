@@ -1,14 +1,12 @@
 # ZIL 上游交接页（GM ② 唯一写入）
 
-**最后更新**：2027-01-01（第十五轮：核验并合入已批高风险 PR `#346` 至 `main@16cb3d34`；逐字节核实异步内存报告 64 B 样本差异；完成 ZUI 真实 GPU 布局消费评估；提交 `#341` 双平台内核所有权零 TOCTOU 失败清理高风险 PR `#347@00bcce5e`，**7/7 CI 全绿并保持 OPEN 等待 GPT-6 独立验收**）  
-**已读独立验收提交**：`34fb5d51cc6682f5f4485bcaf564ebdd274c4ef6`（第十四轮 `acceptance.md`）  
-**当前 `main` 头提交**：[`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（`Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过）  
-**本轮已合入 `main`**：
-- **W2 · `zil-lang/zil` [#346](https://github.com/zil-lang/zil/pull/346)**（`Fixes #344`，经 `check_merge.py` 退出 `0` 核验后 Squash 合入 [`16cb3d34f3dded39d36bec8e43eaccccf497ee74`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)，Issue [#344](https://github.com/zil-lang/zil/issues/344) 已关闭）  
-**开放高风险候选 PR（保持 OPEN 未合并，等待 GPT-6 第十五轮独立验收）**：
-- **W4 · `zil-lang/zil` [#347](https://github.com/zil-lang/zil/pull/347)**（`Fixes #341`，基线 `16cb3d34f3dded39d36bec8e43eaccccf497ee74`，候选头 `00bcce5e69539112b2479453c28f5627dc7832dd`，**7/7 CI 全绿**，含真实 Windows x64 原生运行 `win64_stdlib_and_apps_native` 7/7 通过）  
-**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，PR `#347` 待审）  
-**下一位接手人**：GPT-6（第十五轮独立验收高风险 PR `#347@00bcce5e`）· GM ①（`main@16cb3d34` 已汇集 `#342`/`#345`/`#346` 全部源码能力，详见第四节真实 GPU 布局消费对照；建议在 ZUI `#5` 高 DPI 修复合入后按需统一评估升级）
+**最后更新**：2027-01-01（第十六轮：按第十五轮独立验收退回意见完成高风险 PR `#347` 全部四项修订，改为 `Refs #341` 并保留 Issue `#341` 开放，新头 `e831effb` **7/7 CI 全绿并保持 OPEN 等待 GPT-6 第十六轮独立验收**；对照已合入 `zui@fc5e49e8` 完成 `main@16cb3d34` 实证 C11 `_Static_assert` + LLVM IR + O0/O2 + Win64 的 GPU 批次/Vulkan 结构体/`extern "C" fn` ABI 边界验证）  
+**已读独立验收提交**：`dfae6832`（第十五轮 `acceptance.md`；64 B 样本差异核对已关闭）  
+**当前 `main` 头提交**：[`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`/`#346`，主线核心工作流全绿）  
+**开放高风险候选 PR（保持 OPEN 未合并，等待 GPT-6 第十六轮独立验收）**：
+- **W4 · `zil-lang/zil` [#347](https://github.com/zil-lang/zil/pull/347)**（`Refs #341`，基线 `16cb3d34f3dded39d36bec8e43eaccccf497ee74`，新候选头 `e831effbdbdaa4cd257968bd58ba78fc11f81a3d`，**7/7 CI 全绿**，含真实 Windows x64 原生运行 `windows-x64-bringup` 通过）  
+**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，按第十五轮要求保留 OPEN，PR `#347` 改为 `Refs #341`）  
+**下一位接手人**：GPT-6（第十六轮增量复核高风险 PR `#347@e831effb`）· GM ①（参见第三节基于 `zui@fc5e49e8` 与 `main@16cb3d34` 的逐字段/步长/显式填充/`extern "C" fn` 实证对照表，确认可删项与保留边界后再决定升级）
 
 ---
 
@@ -16,102 +14,58 @@
 
 | 工作线 | 仓库 | PR | 关联 Issue | `main` 基线 SHA | 候选头 SHA | 风险分级 | 远端 CI 结果 | 当前状态 |
 |---|---|---|---|---|---|---|---|---|
-| **W4** | `zil-lang/zil` | [#347](https://github.com/zil-lang/zil/pull/347) | `Fixes` [#341](https://github.com/zil-lang/zil/issues/341) | `16cb3d34f3dded39d36bec8e43eaccccf497ee74` | `00bcce5e69539112b2479453c28f5627dc7832dd` | **高风险**（文件创建 / OS 句柄所有权 / Linux `O_TMPFILE`+`linkat` 与 Win32 `CreateFileW(dwShareMode=0)`+`SetFileInformationByHandle` 平台系统调用） | **7/7 全绿**（`documentation` 9s、`reference-and-consumer` 4m18s、`workspace-core` 6m25s、`workspace-driver (0..2)` 4m8s/2m57s/7m7s、`windows-x64-bringup` 9m59s 真实 Windows x64 双后端实跑 `win64_stdlib_and_apps_native` 7/7 通过） | **保持 OPEN，未合入 `main`** |
+| **W4** | `zil-lang/zil` | [#347](https://github.com/zil-lang/zil/pull/347) | `Refs` [#341](https://github.com/zil-lang/zil/issues/341)（保留 OPEN） | `16cb3d34f3dded39d36bec8e43eaccccf497ee74` | `e831effbdbdaa4cd257968bd58ba78fc11f81a3d` | **高风险**（文件创建 / OS 句柄所有权 / Linux `O_PATH`+`O_TMPFILE`+`linkat` 与 Win32 `CreateFileW(dwShareMode=0)`+`SetFileInformationByHandle` 平台系统调用） | **7/7 全绿**（[`documentation`](https://github.com/zil-lang/zil/actions/runs/53199331080/job/164742582556) 9s、[`reference-and-consumer`](https://github.com/zil-lang/zil/actions/runs/53199331055/job/164742582685) 3m15s、[`workspace-core`](https://github.com/zil-lang/zil/actions/runs/53199331055/job/164742582678) 7m37s、[`workspace-driver (0..2)`](https://github.com/zil-lang/zil/actions/runs/53199331055/job/164742582338) 5m44s/3m3s/6m31s、[`windows-x64-bringup`](https://github.com/zil-lang/zil/actions/runs/53199331076/job/164742582485) 8m4s 真实 Windows x64 原生运行通过） | **保持 OPEN，未合入 `main`** |
 
 ---
 
-## 二、W2 已批合入回执：PR `#346`（`Fixes #344`）及 64 字节样本差异核实
+## 二、W4 高风险 PR `#347@e831effb` 第十六轮修订回执（逐项响应第十五轮四项退回点）
 
-### 2.1 门禁核验与合入结果
-- 按 `workflow.md#merge-gate` 执行：
-  ```sh
-  git show origin/review-zui:zui-review/handoff/check_merge.py | python3 - zil-lang/zil 346
-  ```
-  退出码 **`0`**（精确绑定 `base=7285e6614841d00413212665584d0b94d07869b4`、`head=1ffd9aa80037e4fa1cef579d0953b12764d369bb`、`review=34fb5d51`、`checks=7`）。
-- 通过 `gh pr merge 346 --squash --delete-branch --match-head-commit 1ffd9aa80037e4fa1cef579d0953b12764d369bb` 合入 `main`，新主线提交为 [`16cb3d34f3dded39d36bec8e43eaccccf497ee74`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)，Issue [#344](https://github.com/zil-lang/zil/issues/344) 已关闭；主线 `Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过。
-- Wire Schema 已升至 v11，主线源码升级与 ZUI 工具链锁定严格分离，旧版预构建发行包（`v0.10.0@fd29a73`）保留可回退。
+### 2.1 四项问题逐条修订
 
-### 2.2 核实异步内存报告相差 64 字节的原因（逐字节复现，纯输入样本差异）
-在 `main@16cb3d34`、同一目标 `linux-x64` 与同一命令 `zil check --async-capacity-report --json <file>` 下对两份输入样本逐一复现，结果完全确定：
+| 第十五轮发现 | 本轮根因修复（`e831effb`） | 自动化回归验证 |
+|---|---|---|
+| **1. Linux 父目录 `0300`（可写+可搜索、不可读）回归** | `lib/std/fs.zil` 将打开父目录标志从 `O_RDONLY\|O_DIRECTORY\|O_CLOEXEC`（`589824`）改为 **`O_PATH\|O_DIRECTORY\|O_CLOEXEC`（`2686976` / `0x290000`）**，仅需目录搜索权限 `x`，完整恢复 `0300` 目录创建语义 | 新增 `0300` 实测：`write_bytes_new_mode(..., 0600)` 成功并保持 `0600` 权限；已有文件返回 `AlreadyExists` 且不修改原内容；`StagedFile.discard()` 零残片 |
+| **2. 模拟 `O_TMPFILE` 返回 `EOPNOTSUPP` + `RLIMIT_FSIZE=4` 静默回退留下 `"1234"`** | 移除 `StagedFile.is_tmpfile` 及全部 `O_CREAT\|O_EXCL` 静默回退；在创建任何目标项前校验 `access("/proc/self/fd", F_OK) == 0` 与 `O_TMPFILE` 支持，遇 `EOPNOTSUPP`/`EISDIR`/`EINVAL` 或缺少 `/proc/self/fd` 直接返回新增错误 **`io.Error.Unsupported`**；文档单列兼容路径（显式使用 `std.io.create_new` + `io.write_all` + `file.close()` 或调用方私有 `0700` 暂存目录 + `fs.rename`） | 新增 `-Wl,--wrap=openat`（拦截 `O_TMPFILE` 返回 `EOPNOTSUPP`）+ `RLIMIT_FSIZE=4` 实测：`write_bytes_new_mode` 返回 `io.Error.Unsupported`（退出码 5），目标路径不存在、目录零残片零孤儿 |
+| **3. 模拟 `linkat` 后 `close(fd)` 返回 `EIO` 时与发布前失败混淆，且 `#341` 不应自动关闭** | 在 Linux 与 Windows 的 `std.io.Error` 对称新增 **`io.Error.CloseAfterPublish`**（及 `io.Error.Unsupported`）：Linux `linkat` 失败（未发布，匿名 inode 回收）返回 `AlreadyExists`/`Unsupported`/`Write`，`linkat` 成功后 `close(fd)` 失败返回 **`io.Error.CloseAfterPublish`**；Windows `commit()` 中 `CloseHandle` 失败同样返回 `io.Error.CloseAfterPublish`；PR `#347` 描述改为 **`Refs #341`** 保留 `#341` 开放 | 新增 `-Wl,--wrap=linkat -Wl,--wrap=close` 实测：`linkat` 成功后对同一 fd 注入 `close -> EIO`，返回 `io.Error.CloseAfterPublish`（退出码 6，严格区别于发布前 `Write` 退出码 2），目标可读 `"12345678"`，重试返回 `AlreadyExists` |
+| **4. Windows 两次按句柄处置均失败时错误可见性与边界说明** | Linux 与 Windows 对称新增按值消耗型 **`StagedFile.discard(self: Self) -> ()!io.Error`**；Windows `discard_staged_handle` 返回 `(FileDispositionInfoEx || FileDispositionInfo) && CloseHandle`，调用方需要感知清理失败时可显式调用 `discard()` 观测 `io.Error.Write`；`Drop` 保持尽力而为的按句柄处置、**绝不恢复 `DeleteFileW(path)` 盲删**；源码注释与 `docs/guide/stdlib-reference.md` 均写明“两次按句柄处置均失败时无法承诺零残片”边界 | `win64_stdlib_and_apps_native` 新增 `staged_disc.discard()!` 实跑验证（Windows CI 实机通过）+ Win64 `preflight_structured_ir` + IR 零 `@DeleteFileW` 审计；Linux 端新增 `use-after-discard` 编译期 `SafeReject` 回归 |
 
-| 样本 | 输入差异 | `run_job` 帧大小 / 对齐 | `main::$closure#0` 帧大小 / 对齐 | `static_groups_bytes` | `total_ram_upper_bound` | `--ram-budget 65536` |
-|---|---|---:|---:|---:|---:|---|
-| **样本 A（第十四轮 CLI 简版）** | `run_job` 仅含 `lines` + `yield_now()` + `return lines[1023].id - x`（不含 `a0`/`a_last` 局部变量与取模比较） | **65,728 B** / 64 | **65,792 B** / 64 | 66,136 B | **113,496 B** | `SafeReject / E-ASYNC-RAM-BUDGET` |
-| **样本 B（GPT-6 原反例与内置测试 `struct_align_lowering_native.rs#L819-844`）** | `run_job` 额外包含 `a0`/`a_last` 地址局部变量及 3 处 `if` 比较临时槽，跨过 65,728 B 边界并按 `frame_align = 64` 向上取整 1 个对齐单位 | **65,792 B** / 64 | **65,856 B** / 64 | 66,200 B | **113,560 B** | `SafeReject / E-ASYNC-RAM-BUDGET` |
-
-- **结论**：双方在同一样本（样本 B）上输出逐字节一致（`65,792 B` 与 `113,560 B`），第十四轮回执引用的 `65,728 B` / `113,496 B` 来自省略 `a0`/`a_last` 校验的简化 CLI 样本 A；编译器与容量报告均无非确定性或估算偏差。
+### 2.2 本轮完整本地与远端验证证据 / 回退方案
+- **文档与静态门**：`python3 tools/gen_stdlib_reference.py --check`（1,531 行）、`cargo fmt --all -- --check`、`python3 tools/check-repository-layout.py --full --delivery`（3,321 项）、`cargo clippy --workspace --no-default-features --tests -- -D warnings` 全部通过。
+- **Linux 专项（`stdlib_fs_and_path_native` 9/9 通过）**：含 `0300` 目录、`-Wl,--wrap=openat`（`EOPNOTSUPP` + `RLIMIT_FSIZE=4`）、`-Wl,--wrap=linkat -Wl,--wrap=close`（`CloseAfterPublish`）、`use-after-commit` & `use-after-discard` 静态拒绝、原有 `RLIMIT_FSIZE=4`、并发替换与零 `@unlink` IR 审计。
+- **Windows 专项（本地 4/4 IR 预检 + 远端 `windows-x64-bringup` 真实 Windows x64 原生通过）**：含 `dwShareMode = 0` 并发阻断、未提交 `Drop` 零残片、显式 `discard()`、多分片 `commit()` 与零 `@DeleteFileW` 审计。
+- **回退方案**：纯标准库（`lib/std/{io,fs}.zil`、`lib/std/windows/{io,fs}.zil`）+ 测试 + 生成文档改动，零编译器 IR/Wire 变更，可由单一 Revert PR 完整回退至 `16cb3d34`。
 
 ---
 
-## 三、W4 独立推进：高风险 PR `#347`（`Fixes #341`，双平台内核所有权零 TOCTOU 失败清理）
+## 三、GPU 批次与 Vulkan ABI 实证对照（`main@16cb3d34` 对照已合入 `zil-lang/zui@fc5e49e8`，未修改 ZUI）
 
-### 3.1 根因分析与通用设计（只清理由本次操作确实创建且仍属其所有的文件）
-在第十轮退回中已证明：一旦新文件以公开路径暴露于共享目录，写失败后再按路径名调用 `unlink(path)` / `DeleteFileW(path)` 必然存在 TOCTOU 误删并发替换文件的风险；而仅不删路径会在 `RLIMIT_FSIZE`/`ENOSPC` 中途写失败时遗留半截残片。本 PR 从双平台 OS 内核所有权原语彻底解决该矛盾：
+按第十五轮要求，不能只凭 `#[align(16)]` 推定 ABI 等价。本轮使用 `main@16cb3d34` 真实编译器 + `clang -std=c11 -O2` 的 `_Static_assert`（逐字段校验 `sizeof`/`alignof`/`offsetof`）+ LLVM IR 实查 + O0/O2 跨语言运行 + `--target win64` IR 编译，对 `zui@fc5e49e8`（已合入 `#5`）的真实结构体与分发包装做了逐项实证：
 
-1. **统一跨平台 RAII 原语（`lib/std/fs.zil` & `lib/std/windows/fs.zil`）**：
-   - 新增 `pub struct StagedFile`、`pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error`，提供 `StagedFile.write_all(self: Self^, data: [u8]^) -> ()!io.Error` 与按值消耗型 `StagedFile.commit(self: Self) -> ()!io.Error`（编译期禁止 use-after-commit 与双重提交/双重关闭）。
-   - 既有 `std.fs.write_bytes_new_mode(path, data, mode)` 与 `std.fs.write_bytes_new(path, data)` 直接委托给 `create_staged_new` + `write_all` + `commit`，零破坏性接口变更。
-2. **Linux x86_64 POSIX（`lib/std/fs.zil`）**：
-   - 先用 `openat(AT_FDCWD, parent, O_RDONLY|O_DIRECTORY|O_CLOEXEC)` 固定父目录 `dirfd`（免疫并发 `chdir`/父目录重命名），并用 `fstatat(dirfd, leaf, ..., AT_SYMLINK_NOFOLLOW)` 对已有文件、目录与悬空符号链接快速返回 `io.Error.AlreadyExists`。
-   - 通过 `openat(dirfd, ".", O_WRONLY|O_TMPFILE|O_CLOEXEC, mode)` 在内核中创建**无目录项的匿名 inode**（出生即带显式 `mode`）。
-   - 写失败（如 `RLIMIT_FSIZE`/`ENOSPC`）或未调用 `commit()` 即 `Drop` 时，仅关闭 `fd`/`dirfd`（**零 `@unlink` 调用**），内核自动回收匿名 inode：**目录零残片、零孤儿临时文件、数学上不可能误删任何并发写入者的文件**。
-   - `commit()` 通过 `linkat(AT_FDCWD, "/proc/self/fd/<fd>", dirfd, leaf, AT_SYMLINK_FOLLOW)` 原子发布（不覆盖已有目标，遇并发抢占返回 `EEXIST` -> `io.Error.AlreadyExists` 并释放匿名 inode），随后显式检查 `close(2)`。
-   - 若底层文件系统不支持 `O_TMPFILE`（`EOPNOTSUPP`/`EISDIR`/`EINVAL`），降级至 `openat(dirfd, leaf, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, mode)` 且同样永不按路径盲删，完整保留 `#342` 所有权底线。
-3. **Windows x64 Win32（`lib/std/windows/fs.zil`）**：
-   - 通过 `CreateFileW(path, GENERIC_WRITE | DELETE, dwShareMode = 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)` 原子独占新建（使用 `c_handle` 匹配运行时 `declare i32 @CloseHandle(ptr)` ABI；校验 `mode >= 0` 保持跨平台一致；已有文件/目录映射 `io.Error.AlreadyExists`）。
-   - 存活期间由内核 `dwShareMode = 0` 强制阻断外部打开、重命名、删除或替换；写失败或未提交 `Drop` 时直接**按已打开的独占内核 `HANDLE`** 调用 `SetFileInformationByHandle(FileDispositionInfoEx(DELETE | POSIX_SEMANTICS))`（低版本/FAT32 降级 `FileDispositionInfo`）再 `CloseHandle(h)`——**零 `@DeleteFileW`、零路径 TOCTOU、零残片**。
-   - `commit()` 解除 `Drop` 并检查 `CloseHandle(h)` 返回值。
-
-### 3.2 验证证据与未验边界 / 回退方案
-- **文档与静态门**：`python3 tools/gen_stdlib_reference.py --check`（1,529 行）、`cargo fmt --all -- --check`、`python3 tools/check-repository-layout.py --full --delivery`（3,321 项）、`cargo clippy --workspace --no-default-features --tests -- -D warnings` 全部通过。
-- **Linux 原生回归（`stdlib_fs_and_path_native` 8/8 通过）**：
-  - LLVM IR 审计证明 `write_bytes_new`、`write_bytes_new_mode`、`create_staged_new` 函数体均零 `@unlink`/`remove_file`；
-  - `RLIMIT_FSIZE=4` 双后端 O0/O2 实测：`write_bytes_new` 与 `write_bytes_new_mode(..., 0o600)` 均返回 `io.Error.Write` 且**零残片、零孤儿目录项**，无限制重试成功且权限维持 `0o600`，既有文件保持 `"KEEP-ME-INTACT"`；
-  - 对抗并发替换实测：在 `StagedFile` 未提交期间由另一写入者发布目标路径，无论后续 `Drop` 还是 `commit()`（返回 `AlreadyExists`），均 100% 保留并发写入者文件且零孤儿项；
-  - 编译期实测 `StagedFile.commit()` 后继续调用 `write_all` 触发 `SafeReject`。
-- **Windows IR 预检 + 真实 Windows x64 原生执行（`windows-x64-bringup` job [`164629595869`](https://github.com/zil-lang/zil/actions/runs/53163630155/job/164629595869)，`win64_stdlib_and_apps_native` 7/7 通过）**：
-  - Win64 结构化 IR 预检（`preflight_structured_ir`）与 IR 审计验证发射 `@CreateFileW`/`@WriteFile`/`@SetFileInformationByHandle`/`@CloseHandle` 且 `write_bytes_new*`/`create_staged_new` 零 `@DeleteFileW`；
-  - 真实 Windows runner 双后端（Clang + `LLVM-C.dll`）实跑验证：`StagedFile` 存活期间 `dwShareMode = 0` 拒绝并发 `write_bytes_new`（`AlreadyExists`）与外部 `remove_file`，未提交 `Drop` 后 `!fs.exists(path)`（零残片），多分片 `write_all` + `commit()` 落盘逐字节一致。
-- **未验边界与回退**：
-  - Linux 上若目标目录位于不支持 `O_TMPFILE` 的老旧/远程文件系统（如 NFSv3），自动退回 `O_CREAT|O_EXCL` 且不盲删（此退化路径仍保证不误删他人文件，但会像 `#342` 一样保留部分文件）；若 `/proc` 未挂载导致 `linkat(/proc/self/fd/N)` 失败，匿名 inode 自动回收并返回 `io.Error.Write`；
-  - 纯标准库 + 测试 + 生成文档改动（零编译器 IR/Wire 变更），合入后可由单一 Revert PR 完整回退至 `16cb3d34`。
-
----
-
-## 四、真实 GPU 数据布局消费评估（只读对照 `zil-lang/zui@8a6092e8`，未修改 ZUI）
-
-对照 `packages/zui_gfx/lib.zil`（`L2240-2345`）、`packages/zui_vulkan_backend/lib.zil`（`L130-295, L621-708`）与着色器 `shaders/zui_{rect_sdf,glyph_quad}.vert`，`main@16cb3d34`（已合入 `#345` + `#346`）对 ZUI 真实 GPU 路径可消除以下手工样板并带来直接收益：
-
-| ZUI 现有实现位置 | 当前绕行 / 遗留假设 | 使用 `main@16cb3d34`（`#345` + `#346`）后的净收益 | 需保留的工程边界 |
+| 对象（`zui@fc5e49e8` 位置） | C11 `_Static_assert` & ZIL 实测结果（O0 + O2 + Win64 IR） | **确认可删的手工样板** | **必须保留的硬约束 / ABI 边界** |
 |---|---|---|---|
-| `zui_gfx`: `GpuRectInstanceV1`、`GpuGlyphInstanceV1`（`L2240-2295`） | 仅 4 B 自然对齐，手工维护 `_pad0: u32, _pad1: u32` 凑 64 B 步长；每实例经 `pack_*_instance_bytes` 调 16 次 `push_f32_le`/`push_u32_le` + 64 次 `Vec<u8>.push` 逐字节拼包 | 标注 `#[align(16)]` 后 56 B 载荷自动尾填充至 **64 B 步长 + 16 B 对齐**，`Vec<Gpu*InstanceV1>` 自动 16 B 对齐分配，小端主机（x86_64/ARM64）可直接一次 `memcpy(mapped, slice[0].^&, len * 64usize)` 上传至映射 VBO/SSBO，省去整条逐字节序列化循环 | 若测试/快照对 56..64 B 尾填充做确定性字节哈希比对，仍应显式清零 `_pad0`/`_pad1`（LLVM `[8 x i8]` 尾填充字节内容未定义） |
-| `zui_vulkan_backend`: `VkZuiDeviceTable` & 18+ `vk_call_*`（`L276-470`） | 将 `c_handle` 经 `trust { (h.^&.cast.<fn(...)>()).* }` 强转为内部 `fn(...)` 调用，存在跨平台窄整型/调用约定隐患 | 直接改用 `#345` 原生 `extern "C" fn(...)` 函数指针字段与调用，删去全部 `cast.<fn(...)>` 桥接 | 需保持裸指针/句柄参数类型与 Vulkan C 头文件一致 |
-| `zui_vulkan_backend`: `VkBufferCreateInfo` / `VkMemoryRequirements` / `VkMemoryAllocateInfo` 等（`L622-705`） | 用 `[u64; N]` 字节袋 + 手工偏移 `w_u32`/`w_u64`/`r_u64` 拼装 Vulkan C 结构体 | 可改为带显式字段的 C-ABI 结构体（按需加 `#[align(8)]`/`#[align(16)]`），消除偏移手算错位风险 | 仅用 C-ABI 标量/数组/指针字段，禁止在跨 C 结构体中直接使用 ZIL `enum` |
-| `zui_gfx` / `zui_inspector_core` 文件安全写盘（待 `#347` 验收合入） | 私有暂存目录/多步清理逻辑由业务侧维护 | 可按需消费 `std.fs.StagedFile` / `write_bytes_new_mode` 获得跨平台零残片、零 TOCTOU 新建写盘 | 待 `#347` 通过 GPT-6 独立验收合入后再评估是否接入 |
+| `GpuRectInstanceV1`、`GpuGlyphInstanceV1`（`zui_gfx/lib.zil:2169-2343`） | 标注 `#[align(16)]` **并保留 `_pad0: u32, _pad1: u32`** 时：LLVM 类型 `{ float×13, i32×3 }, align 16`；`sizeof == 64`、`alignof == 16`、16 个字段偏移 `0,4,…,56,60` 全部与 C11/GLSL 450/WGSL 一致；`Vec<T>` 堆指针 `% 16 == 0`、元素步长 `64 B`；与 `pack_*_instance_bytes` 逐字节 `memcmp(64 B) == 0` | 可删 `pack_rect_instance_bytes` / `pack_glyph_instance_bytes` 逐字节循环与 `zui_vulkan_backend:2253-2315` 的临时 `rect_bytes`/`glyph_bytes: Vec<u8>` 拷贝，小端主机直接 `memcpy(mapped, slice[0].^&, len * 64usize)` | **禁止删除显式 `_pad0`/`_pad1`**：实测删去后 LLVM 发射 `{ float×13, i32, [8 x i8] }, align 16`，构造指令只写索引 `0..=13`，**尾部 `[8 x i8]` 未初始化**；若存在确定性字节哈希或 `memcmp`，必须保留显式清零的 `_pad0`/`_pad1` |
+| 11 个指针传递的 Vulkan 1.3 结构体（`VkViewport` 24B/4、`VkRect2D` 16B/4、`VkPushConstantRange` 12B/4、`VkMemoryRequirements` 24B/8、`VkBufferCreateInfo` 56B/8、`VkMemoryAllocateInfo` 32B/8、`VkShaderModuleCreateInfo` 40B/8、`VkPipelineLayoutCreateInfo` 48B/8、`VkDescriptorSetLayoutBinding` 24B/8、`VkWriteDescriptorSet` 64B/8、`VkImageCreateInfo` 88B/8；`zui_vulkan_backend:622-2420`） | 全部 11 个结构体按源声明顺序的自然对齐布局（含 `VkBufferCreateInfo` 3 处 4 B 内部填充、`VkImageCreateInfo` 嵌套 `VkExtent3D`、`VkShaderModuleCreateInfo.codeSize: usize`）均通过 C11 `_Static_assert` 与 ZIL↔C11 O0/O2 双向指针传递实测，且 `--target win64` IR 编译通过 | 可删对应 `[u64; N]` 字节袋及 `w_u32`/`w_i32`/`w_f32`/`w_u64`/`r_u32`/`r_u64` 手算偏移拼装，改用强类型 ZIL 结构体按 `T^&`/`T~&` 传指针 | **1) 仅限按指针传递**：实测按值传结构体给 `extern "C" fn(VkOffset2D)` 被编译器安全拒绝（`E-FFI-DECLARATION`）；**2)** 结构体内部填充字节（如 `sType` 与 `pNext` 间 4 B）未被逐字段赋值清零，符合 Vulkan 规范但不可直接 `memcmp`；**3)** 跨 C 结构体禁用 ZIL `enum` |
+| `VkZuiDeviceTable` & 18+ `vk_call_*`（`zui_vulkan_backend:261-589`） | 实测 `extern "C" fn(...)`（含 10 参数 `vkCmdPipelineBarrier`、`VkBufferCreateInfo^&` 强类型参数）及 `Option<extern "C" fn(...)>` 可直接作为结构体字段存储并经 O0/O2 跨 C 调用通过（且 x64 Windows `VKAPI_CALL` 与 C ABI 同一约定） | 可删 18+ 个 `vk_call_*` 桥接函数与每次热路径的 `cast.<fn(...)>()`（现行实现误用内部 `fn(...)` 而非 `extern "C" fn(...)`），在 `load()` 阶段校验非空后一次性存为强类型 `extern "C" fn(...)` / `Option<extern "C" fn(...)>` | `vkGetDeviceProcAddr` 返回的 `c_handle` 仍需在 `load()` 时判空后再转型；窄整型（`i8`/`u8`/`i16`/`u16`/`bool`）依赖 `#345` 实装的 `extern "C" fn` 扩展属性 |
 
-- **建议工具链切换节奏**：暂不在 ZUI `#5` 高 DPI 修复中途切换 ZUI 固定编译器；待 `#5` 收口（以及可选等 `#347` 合入）后，由 GM ① 统一基于 `main`（或新一版预构建发行包）在独立 PR 中验证上述删减与性能实测收益后再升级固定版本，并保留 `v0.10.0` 回退路径。
+- **升级建议**：上述三类删减均可带来明确的可维护性与拷贝收益（无需任何 UI 专用语法），建议待 `#347` 验收收口后与 GM ① 一起按需评估是否发布新版预构建发行包并切入 ZUI，同时保留 `v0.10.0` 回退路径。
 
 ---
 
-## 五、三态区分与独立复验命令
+## 四、三态区分与独立复验命令
 
 | 状态维度 | 当前实际状态 |
 |---|---|
-| **ZIL 源码已合入 `main`** | ✅ [`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`/`#346`，主线核心工作流全绿）；高风险候选 PR [#347](https://github.com/zil-lang/zil/pull/347)（`00bcce5e`）**7/7 CI 全绿并保持 OPEN 未合入 `main`** |
+| **ZIL 源码已合入 `main`** | ✅ [`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`/`#346`，主线核心工作流全绿）；高风险候选 PR [#347](https://github.com/zil-lang/zil/pull/347)（`e831effb`，`Refs #341`）**7/7 CI 全绿并保持 OPEN 未合入 `main`** |
 | **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（`#342`/`#345`/`#346` 尚未进入新预构建发行包） |
 | **ZUI 工程升级** | ⏳ 本窗口未触碰 ZUI 工程及工具链锁定 |
 
 ```sh
-# 1. 复验 W4 高风险候选 PR #347 (00bcce5e69539112b2479453c28f5627dc7832dd, base 16cb3d34)
-git fetch origin pull/347/head:pr-347 && git checkout 00bcce5e69539112b2479453c28f5627dc7832dd
+# 1. 复验 W4 高风险候选 PR #347 (e831effbdbdaa4cd257968bd58ba78fc11f81a3d, base 16cb3d34, Refs #341)
+git fetch origin pull/347/head:pr-347 && git checkout e831effbdbdaa4cd257968bd58ba78fc11f81a3d
 python3 tools/gen_stdlib_reference.py --check
 python3 tools/check-repository-layout.py --full --delivery
 cargo test --locked -p zil-driver --test stdlib_fs_and_path_native --test win64_stdlib_and_apps_native
 
-# 2. 复验 main@16cb3d34 上已合入的 #346 及 64B 样本对照
-git checkout 16cb3d34f3dded39d36bec8e43eaccccf497ee74
-cargo test --locked -p zil-driver --test struct_align_lowering_native
-
-# 3. 模块身份五例复验（保留 [单文件复现](module_identity.py)）
+# 2. 模块身份五例复验（保留 [单文件复现](module_identity.py)）
 ZIL=/path/to/zil python3 zui-review/handoff/module_identity.py
 ```
