@@ -1261,8 +1261,34 @@ done:\n\
             ]);
         }
     }
+    if !is_windows
+        && module
+            .foreigns
+            .iter()
+            .any(|f| f.symbol == "zil_posix_openat_mode")
+    {
+        emitted_foreigns.insert("openat");
+        let _ = writeln!(
+            foreign_header,
+            "declare i32 @openat(i32, ptr, i32, ...) nonlazybind"
+        );
+    }
     for f in &module.foreigns {
         if !emitted_foreigns.insert(f.symbol.as_str()) {
+            continue;
+        }
+        if !is_windows && f.symbol == "zil_posix_openat_mode" {
+            let _ = writeln!(
+                foreign_header,
+                "define internal i32 @zil_posix_openat_mode(i32 %dirfd, ptr %path, i32 %flags, i32 %mode) {{"
+            );
+            let _ = writeln!(foreign_header, "entry:");
+            let _ = writeln!(
+                foreign_header,
+                "  %fd = call i32 (i32, ptr, i32, ...) @openat(i32 %dirfd, ptr %path, i32 %flags, i32 %mode)"
+            );
+            let _ = writeln!(foreign_header, "  ret i32 %fd");
+            let _ = writeln!(foreign_header, "}}");
             continue;
         }
         if f.symbol == "zil_glibc_errno_exchange" {

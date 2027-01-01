@@ -134,14 +134,36 @@ fn main() -> i32!io.Error {
         }
     };
 
-    // Binary file fidelity: LF, CRLF, NUL (0x00), Ctrl-Z (0x1A), high bytes (0xFF).
+    // Binary file fidelity & exclusive creation: LF, CRLF, NUL (0x00), Ctrl-Z (0x1A), high bytes (0xFF).
     env.arg(1) match {
         Option.None() => { return 55; }
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8];
-            fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!;
+            let _ = fs.remove_file(bin_path.as_slice());
+            fs.write_bytes_new(bin_path.as_slice(), raw[0..8]^)!;
+            io.create_new(bin_path.as_slice(), 420) match {
+                .ok(_) => { return 60; }
+                .err(e) => {
+                    e match {
+                        io.Error.AlreadyExists => {}
+                        _ => { return 61; }
+                    };
+                }
+            };
+            fs.write_bytes_new(bin_path.as_slice(), "CLOBBER") match {
+                .ok(_) => { return 62; }
+                .err(e) => {
+                    e match {
+                        io.Error.AlreadyExists => {}
+                        _ => { return 63; }
+                    };
+                }
+            };
             let back = fs.read_to_bytes(bin_path.as_slice())!;
             if !bytes_eq(back.as_slice(), raw[0..8]^) { return 56; }
+            fs.write_bytes(bin_path.as_slice(), raw[0..8]^)!;
+            let back2 = fs.read_to_bytes(bin_path.as_slice())!;
+            if !bytes_eq(back2.as_slice(), raw[0..8]^) { return 64; }
             fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
                 .err(_) => { return 57; }
@@ -280,6 +302,8 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             "@_getcwd",
             "@getenv",
             "@mkdirat",
+            "@openat",
+            "@zil_posix_openat_mode",
             "@renameat",
             "@opendir",
             "@readdir",

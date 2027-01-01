@@ -6,9 +6,10 @@ extern "C" fn dup(fd: i32) -> i32;
 extern "C" fn close(fd: i32) -> i32;
 extern "C" fn open(path: u8^&, flags: i32) -> i32;
 extern "C" fn creat(path: u8^&, mode: i32) -> i32;
+extern "C" fn zil_posix_openat_mode(dirfd: i32, path: u8^&, flags: i32, mode: u32) -> i32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
-pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }
+pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
 impl Drop for File { fn drop(self: Self~) { trust { close(self.fd); } } }
@@ -66,6 +67,34 @@ pub fn create_write(path: [u8]^, mode: i32) -> File!Error {
     var fd: i32 = -1;
     trust { fd = creat(view[0]^, mode); }
     if fd < 0 { return .err(Error.Open); }
+    return File { fd: fd };
+}
+
+// Atomically creates a brand-new write-only file via openat(O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC).
+// Fails with Error.AlreadyExists if path already exists (including symlinks and directories)
+// without modifying or truncating any existing file.
+pub fn create_new(path: [u8]^, mode: i32) -> File!Error {
+    let name = c_path(path)!;
+    let view = name.as_slice();
+    if mode < 0 { return .err(Error.Open); }
+    var fd: i32 = -1;
+    var err: i32 = 0;
+    // AT_FDCWD = -100; O_WRONLY(1) | O_CREAT(64) | O_EXCL(128) | O_CLOEXEC(524288) = 524481.
+    loop {
+        trust {
+            zil_glibc_errno_exchange(0);
+            fd = zil_posix_openat_mode(-100, view[0]^, 524481, u32(mode));
+            if fd < 0 { err = zil_glibc_errno_exchange(0); }
+        }
+        if fd < 0 {
+            // EINTR = 4 on Linux x86_64.
+            if err == 4 { continue; }
+            // EEXIST = 17 on Linux x86_64.
+            if err == 17 { return .err(Error.AlreadyExists); }
+            return .err(Error.Open);
+        }
+        break;
+    }
     return File { fd: fd };
 }
 

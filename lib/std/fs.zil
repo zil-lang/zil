@@ -142,6 +142,13 @@ pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error {
     return io.write_all(file^, data);
 }
 
+// Atomically creates a brand-new file (mode 0644), writes all bytes, and closes cleanly.
+// Fails with io.Error.AlreadyExists if path already exists without modifying it.
+pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error {
+    let file = io.create_new(path, 420)!;
+    return io.write_all(file^, data);
+}
+
 // Returns true iff path exists (F_OK = 0); returns false on empty path or embedded NUL.
 pub fn exists(path: [u8]^) -> bool {
     c_path(path) match {

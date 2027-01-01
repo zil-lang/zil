@@ -10,9 +10,10 @@ extern "C" fn _dup(fd: i32) -> i32;
 extern "C" fn _close(fd: i32) -> i32;
 extern "C" fn _setmode(fd: i32, mode: i32) -> i32;
 extern "C" fn _wsopen_s(pfd: i32~&, path: u8^&, oflag: i32, shflag: i32, pmode: i32) -> i32;
+extern "C" fn GetFileAttributesW(path: u8^&) -> u32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
-pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, }
+pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
 impl Drop for File { fn drop(self: Self~) { trust { _close(self.fd); } } }
@@ -87,6 +88,31 @@ pub fn create_write(path: [u8]^, _mode: i32) -> File!Error {
     // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_TRUNC (0x0200) | _O_BINARY (0x8000) = 33537
     // _SH_DENYNO = 0x40 (64), _S_IREAD (0x0100) | _S_IWRITE (0x0080) = 384
     trust { rc = _wsopen_s(fd~, view[0]^, 33537, 64, 384); }
+    if rc != 0 || fd < 0 { return .err(Error.Open); }
+    return File { fd: fd };
+}
+
+// Atomically creates a brand-new write-only binary file via UCRT _wsopen_s(_O_CREAT | _O_EXCL).
+// Fails with Error.AlreadyExists if path already exists (including existing directories)
+// without modifying or truncating any existing file.
+pub fn create_new(path: [u8]^, _mode: i32) -> File!Error {
+    let wpath = utf8_path_to_utf16(path)!;
+    let view = wpath.as_slice();
+    var fd: i32 = -1;
+    var rc: i32 = -1;
+    // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_EXCL (0x0400) | _O_BINARY (0x8000) = 34049
+    // _SH_DENYNO = 0x40 (64), _S_IREAD (0x0100) | _S_IWRITE (0x0080) = 384
+    trust { rc = _wsopen_s(fd~, view[0]^, 34049, 64, 384); }
+    // EEXIST = 17 on Windows UCRT.
+    if rc == 17 { return .err(Error.AlreadyExists); }
+    // EACCES = 13 can be returned by CreateFileW(CREATE_NEW) when path is an existing directory.
+    if rc == 13 {
+        var attrs: u32 = 4294967295u32;
+        trust { attrs = GetFileAttributesW(view[0]^); }
+        if attrs != 4294967295u32 && ((attrs / 16u32) % 2u32) != 0u32 {
+            return .err(Error.AlreadyExists);
+        }
+    }
     if rc != 0 || fd < 0 { return .err(Error.Open); }
     return File { fd: fd };
 }
