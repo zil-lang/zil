@@ -97,15 +97,19 @@ fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
 fn main() -> i32 {
     var s16: i64 = 0;
     var cb_res: i64 = 0;
+    var indirect_cb_res: i64 = 0;
     trust {
         s16 = win64_sum16(
             1, 2, 3, 4, 5, 6, 7, 8,
             1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64, 7.0f64, 8.0f64,
         );
-        cb_res = win64_invoke_cb10(c_callback(zil_cb10));
+        let cb10 = c_callback(zil_cb10);
+        cb_res = win64_invoke_cb10(cb10);
+        indirect_cb_res = cb10(1, 2, 3, 4, 5, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64);
     }
     if s16 != 36 { return 1; }
     if cb_res != 15 { return 2; }
+    if indirect_cb_res != 15 { return 5; }
 
     // 64 KiB stack probe check: 10 + 11 + 12 + 13 + 14 + 15 = 75
     if touch_large_stack_frame(10) != 75 { return 3; }

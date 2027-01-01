@@ -1278,7 +1278,7 @@ pub(super) fn contract_has_sync(with_contract: Option<&ast::Contract>) -> bool {
     })
 }
 
-pub(super) fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
+pub(crate) fn is_c_abi_param(ty: Ty, types: &Types) -> bool {
     if matches!(
         types.data(ty),
         TyData::Int(_)
