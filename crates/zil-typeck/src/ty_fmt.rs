@@ -68,7 +68,18 @@ pub(crate) fn format_ty(
     ty: Ty,
     generics: &[crate::items::GenericInfo],
 ) -> String {
-    format_ty_depth(items, types, ty, generics, None, None, 0)
+    format_ty_depth(items, types, ty, generics, None, None, false, 0)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn format_ty_qualified(
+    items: &Items<'_>,
+    types: &Types,
+    ty: Ty,
+    generics: &[crate::items::GenericInfo],
+) -> String {
+    format_ty_depth(items, types, ty, generics, None, None, true, 0)
 }
 
 #[cold]
@@ -80,7 +91,7 @@ pub(crate) fn format_ty_with_regions(
     generics: &[crate::items::GenericInfo],
     region_ctx: &RegionFmtCtx<'_>,
 ) -> String {
-    format_ty_depth(items, types, ty, generics, None, Some(region_ctx), 0)
+    format_ty_depth(items, types, ty, generics, None, Some(region_ctx), false, 0)
 }
 
 #[cfg(feature = "ide")]
@@ -98,9 +109,10 @@ pub(crate) fn format_ty_with_subst(
     {
         return format_ty(items, types, concrete, caller_generics);
     }
-    format_ty_depth(items, types, resolved, decl_generics, subst, None, 0)
+    format_ty_depth(items, types, resolved, decl_generics, subst, None, false, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_ty_depth(
     items: &Items<'_>,
     types: &Types,
@@ -108,6 +120,7 @@ fn format_ty_depth(
     generics: &[crate::items::GenericInfo],
     subst: Option<(&[Ty], &[crate::items::GenericInfo])>,
     region_ctx: Option<&RegionFmtCtx<'_>>,
+    qualified: bool,
     depth: usize,
 ) -> String {
     if depth > 24 {
@@ -115,7 +128,14 @@ fn format_ty_depth(
     }
     let resolved = resolve_best_effort(types, ty);
     let d = depth + 1;
-    let fmt = |t: Ty| format_ty_depth(items, types, t, generics, subst, region_ctx, d);
+    let fmt = |t: Ty| format_ty_depth(items, types, t, generics, subst, region_ctx, qualified, d);
+    let fmt_nom = |q: &str| {
+        if qualified {
+            q.to_owned()
+        } else {
+            bare_name(q).to_owned()
+        }
+    };
     match types.data(resolved) {
         TyData::Unit => "()".to_owned(),
         TyData::Bool => "bool".to_owned(),
@@ -147,8 +167,8 @@ fn format_ty_depth(
             let name = items
                 .adt_names
                 .get(adt.0 as usize)
-                .map(|s| bare_name(s))
-                .unwrap_or("<adt>");
+                .map(|s| fmt_nom(s))
+                .unwrap_or_else(|| "<adt>".to_owned());
             if let Some(rcx) = region_ctx {
                 let decl_regions = items
                     .adts
@@ -270,7 +290,7 @@ fn format_ty_depth(
             if let Some(b) = &fdecl.opaque_return_bounds
                 && let Some(first) = b.traits.first()
             {
-                format!("#{}", bare_name(&items.trait_decl(first.trait_ref).name))
+                format!("#{}", fmt_nom(&items.trait_decl(first.trait_ref).name))
             } else {
                 "#impl".to_owned()
             }
@@ -282,7 +302,7 @@ fn format_ty_depth(
             ..
         } => {
             let tr_decl = items.trait_decl(*trait_ref);
-            let name = bare_name(&tr_decl.name);
+            let name = fmt_nom(&tr_decl.name);
             if let Some(rcx) = region_ctx {
                 let n_regions = tr_decl.region_params.len().max(trait_regions.len());
                 if n_regions == 0 && trait_args.is_empty() {
@@ -322,7 +342,7 @@ fn format_ty_depth(
             ..
         } => {
             let tr_decl = items.trait_decl(*trait_ref);
-            let name = bare_name(&tr_decl.name);
+            let name = fmt_nom(&tr_decl.name);
             if let Some(rcx) = region_ctx {
                 let n_regions = tr_decl.region_params.len().max(trait_regions.len());
                 if n_regions == 0 && trait_args.is_empty() {
@@ -424,6 +444,7 @@ fn format_ty_depth(
                     caller_generics,
                     None,
                     region_ctx,
+                    qualified,
                     d,
                 );
             }

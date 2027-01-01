@@ -216,11 +216,10 @@ impl CoherenceIndex {
                             .alias
                             .as_deref()
                             .or_else(|| imp.path.last().map(String::as_str));
-                        if let Some(a) = alias {
-                            let full = imp.path.join(".");
-                            if let Some(&tgt) = path_to_mod.get(full.as_str()) {
-                                info.import_aliases.insert(a, tgt);
-                            }
+                        if let Some(a) = alias
+                            && let Some(tgt) = m.resolve_import_target(imp, &path_to_mod)
+                        {
+                            info.import_aliases.insert(a, tgt);
                         }
                     }
                     ast::ItemKind::Aggregate(agg) => {
@@ -293,6 +292,8 @@ impl CoherenceIndex {
                     let mut hi = FingerprintBuilder::new();
                     hi.update(b"zil-coherence-impl-v3\0");
                     hash_str(&mut hi, &m.path);
+                    let mod_imports_fp = crate::incremental::resolved_imports_fp(m, modules);
+                    hi.update(&mod_imports_fp.0);
                     hash_impl_entry(&mut hi, imp, &item.attributes, src, susp, pcal);
                     hi.digest()
                 };

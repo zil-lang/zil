@@ -44,6 +44,7 @@ pub struct SemanticModuleInput<'a> {
     pub text: &'a str,
     pub ast: &'a ast::Module,
     pub name_spans: &'a zil_syntax::SyntaxNameSpans,
+    pub resolved_imports: Option<&'a [crate::ResolvedImportEdge]>,
 }
 
 /// Kind of symbol represented by a [`SymbolId`].
@@ -3050,6 +3051,7 @@ pub fn build_semantic_index_with_prev_candidates(
             .map(|(m, stripped)| ModuleInput {
                 path: m.path.clone(),
                 ast: stripped.as_ref().unwrap_or(m.ast),
+                resolved_imports: m.resolved_imports,
             })
             .collect()
     } else {
@@ -3059,6 +3061,7 @@ pub fn build_semantic_index_with_prev_candidates(
             .map(|m| ModuleInput {
                 path: m.path.clone(),
                 ast: m.ast,
+                resolved_imports: m.resolved_imports,
             })
             .collect()
     };
@@ -3073,6 +3076,7 @@ pub fn build_semantic_index_with_prev_candidates(
                 text: m.text,
                 ast: stripped.as_ref().unwrap_or(m.ast),
                 name_spans: m.name_spans,
+                resolved_imports: m.resolved_imports,
             })
             .collect()
     } else {
@@ -3084,6 +3088,7 @@ pub fn build_semantic_index_with_prev_candidates(
                 text: m.text,
                 ast: m.ast,
                 name_spans: m.name_spans,
+                resolved_imports: m.resolved_imports,
             })
             .collect()
     };
@@ -6822,14 +6827,19 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                     .as_deref()
                     .or_else(|| imp.path.last().map(String::as_str))
                     .unwrap_or("");
-                let target_mod = self
-                    .items
-                    .modules
-                    .get(midx.0 as usize)
-                    .and_then(|ms| ms.imports.get(alias).copied())
+                let ms = self.items.modules.get(midx.0 as usize);
+                let joined = imp.path.join(".");
+                let target_mod = ms
+                    .and_then(|m| {
+                        m.imports
+                            .get(alias)
+                            .copied()
+                            .or_else(|| m.import_paths.get(&joined).copied())
+                    })
                     .or_else(|| {
-                        let joined = imp.path.join(".");
-                        self.items.mod_by_path.get(&joined).copied()
+                        (!ms.is_some_and(|m| m.strict_imports))
+                            .then(|| self.items.mod_by_path.get(&joined).copied())
+                            .flatten()
                     });
                 if let Some(target_midx) = target_mod
                     && let Some(target_sym) = self.mod_symbols.get(target_midx.0 as usize).cloned()
@@ -10064,10 +10074,18 @@ impl<'a, 'm> IndexBuilder<'a, 'm> {
                         if alias.is_empty() {
                             continue;
                         }
-                        let target_mod =
-                            ms.and_then(|m| m.imports.get(alias).copied()).or_else(|| {
-                                let joined = imp.path.join(".");
-                                self.items.mod_by_path.get(&joined).copied()
+                        let joined = imp.path.join(".");
+                        let target_mod = ms
+                            .and_then(|m| {
+                                m.imports
+                                    .get(alias)
+                                    .copied()
+                                    .or_else(|| m.import_paths.get(&joined).copied())
+                            })
+                            .or_else(|| {
+                                (!ms.is_some_and(|m| m.strict_imports))
+                                    .then(|| self.items.mod_by_path.get(&joined).copied())
+                                    .flatten()
                             });
                         if let Some(target_midx) = target_mod {
                             let target_path = self.mod_path(target_midx);
@@ -12634,6 +12652,7 @@ mod rich_query_tests {
                 text,
                 ast,
                 name_spans: ns,
+                resolved_imports: None,
             })
             .collect();
         let index = build_semantic_index(&inputs, limits, None).expect("build semantic index");

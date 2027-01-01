@@ -2565,6 +2565,25 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             region_diag::analyze_region_mismatch(self, got, exp, &got_plain, &exp_plain);
         let (got_str, exp_str) = match &region_info {
             Some(info) => (info.got_str.clone(), info.exp_str.clone()),
+            None if got_plain == exp_plain => {
+                let got_q = crate::ty_fmt::format_ty_qualified(
+                    self.items,
+                    self.types,
+                    got,
+                    &self.decl.generics,
+                );
+                let exp_q = crate::ty_fmt::format_ty_qualified(
+                    self.items,
+                    self.types,
+                    exp,
+                    &self.decl.generics,
+                );
+                if got_q != exp_q {
+                    (got_q, exp_q)
+                } else {
+                    (got_plain, exp_plain)
+                }
+            }
             None => (got_plain, exp_plain),
         };
         let is_placeholder = |s: &str| s.len() == 1 && s.starts_with('?');

@@ -484,8 +484,11 @@ impl<'a> ProgramIndex<'a> {
                             .as_deref()
                             .or_else(|| imp.path.last().map(String::as_str));
                         if let Some(a) = alias {
-                            let full = imp.path.join(".");
-                            let target = path_to_mod.get(full.as_str()).copied();
+                            let target = m.resolve_import_target(imp, &path_to_mod);
+                            let full = target
+                                .and_then(|t| modules.get(t))
+                                .map(|tm| tm.path.clone())
+                                .unwrap_or_else(|| imp.path.join("."));
                             import_aliases[i].insert(a, target);
                             import_full_paths[i].insert(a, full);
                         }
@@ -3139,6 +3142,7 @@ pub(crate) fn compute_module_suspend_summary(
     let single = [ModuleInput {
         path: String::new(),
         ast: ast_mod,
+        resolved_imports: None,
     }];
     compute_program_suspend_summaries(&single)
         .into_iter()

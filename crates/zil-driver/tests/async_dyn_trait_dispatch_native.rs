@@ -645,6 +645,7 @@ fn main() -> i32 {
         let mods = [ModuleInput {
             path: "iface".to_string(),
             ast: &parsed.module,
+            resolved_imports: None,
         }];
         extract_effective_signature(&mods, 0, src).expect("extract_effective_signature")
     };

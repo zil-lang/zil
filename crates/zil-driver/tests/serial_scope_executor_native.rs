@@ -824,6 +824,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -928,6 +929,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed_ns.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1532,6 +1534,7 @@ fn main() -> i64 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1591,6 +1594,7 @@ fn effective_fn_sig_conditional_domain_borrow_deps_and_compat() {
             &[ModuleInput {
                 path: "lib".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -1851,6 +1855,7 @@ fn enter_serial(b: Boxed~) -> i64 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1960,6 +1965,7 @@ fn main() -> i64 {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -2058,6 +2064,7 @@ fn effective_fn_sig_thir_domain_borrow_deps_parity_and_liveness_precision() {
             &[ModuleInput {
                 path: "lib".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -2435,6 +2442,7 @@ fn serial_verify_unbounded_65_params_and_65_captures_solve_and_check() {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -2552,6 +2560,7 @@ fn effective_fn_sig_and_serial_verify_unwind_defer_break_continue_try_task_scope
             &[zil_typeck::ModuleInput {
                 path: "mod_u".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -2583,6 +2592,7 @@ fn effective_fn_sig_and_serial_verify_unwind_defer_break_continue_try_task_scope
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -2928,6 +2938,7 @@ pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
         &[zil_typeck::ModuleInput {
             path: "mod_try_err".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         0,
         lib_src,
@@ -3006,6 +3017,7 @@ pub fn try_err_borrow<@w>(s: State@w, out: Out@w) -> i64!Err with @w~ {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &neg_parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,

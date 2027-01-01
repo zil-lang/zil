@@ -437,6 +437,7 @@ pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
         &[ModuleInput {
             path: "pkg".to_string(),
             ast: &m1,
+            resolved_imports: None,
         }],
         0,
         src_v1,
@@ -446,6 +447,7 @@ pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
         &[ModuleInput {
             path: "pkg".to_string(),
             ast: &m2,
+            resolved_imports: None,
         }],
         0,
         src_v2_changed,
@@ -455,6 +457,7 @@ pub fn compare_all<T>(s: SortedSet<T>^, a: T^, b: T^) -> i32 {
         &[ModuleInput {
             path: "pkg".to_string(),
             ast: &m3,
+            resolved_imports: None,
         }],
         0,
         src_v3_weakened,
@@ -1131,14 +1134,17 @@ fn main() -> i32 {
         zil_typeck::ModuleInput {
             path: "mod_a".to_string(),
             ast: &pa.module,
+            resolved_imports: None,
         },
         zil_typeck::ModuleInput {
             path: "mod_b".to_string(),
             ast: &pb.module,
+            resolved_imports: None,
         },
         zil_typeck::ModuleInput {
             path: "main".to_string(),
             ast: &pm.module,
+            resolved_imports: None,
         },
     ];
     let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
@@ -1575,6 +1581,7 @@ fn main() -> i32 {
     let inputs = [zil_typeck::ModuleInput {
         path: "main".to_string(),
         ast: &parsed.module,
+        resolved_imports: None,
     }];
     let lowered = zil_typeck::lower_program(&inputs, zil_typeck::Limits::default(), None)
         .expect("lower generic inst dyn default program");
@@ -1678,6 +1685,7 @@ fn effective_sig_public_method_callable_bound_changes_fingerprint() {
             &[ModuleInput {
                 path: "pkg".to_string(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -2103,6 +2111,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "arr_main".to_string(),
             ast: &p_arr.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -2218,6 +2227,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "tr_main".to_string(),
             ast: &p_tr.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -2341,6 +2351,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "ok".to_string(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -2395,7 +2406,7 @@ fn main() -> i32 {
                 let raw = std::fs::read(&p).expect("read zbase");
                 assert!(raw.len() >= 12);
                 assert_eq!(&raw[0..4], b"ZBAS");
-                assert_eq!(&raw[4..8], &27u32.to_le_bytes());
+                assert_eq!(&raw[4..8], &28u32.to_le_bytes());
                 assert_eq!(&raw[8..12], &10u32.to_le_bytes());
                 checked_zbase += 1;
             }
@@ -2411,6 +2422,6 @@ fn main() -> i32 {
     assert_eq!(after_stale.status, ResultCategory::Success);
     assert!(
         !after_stale.cache_hit,
-        "stale v9 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=10 / ABI=27"
+        "stale v9 `.zsem` snapshot must never produce a cache hit under WIRE_VERSION=10 / ABI=28"
     );
 }

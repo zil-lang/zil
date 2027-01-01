@@ -3719,6 +3719,7 @@ mod domain_borrow_bench {
             .map(|(path, ast)| ModuleInput {
                 path: path.clone(),
                 ast,
+                resolved_imports: None,
             })
             .collect();
         let target_src = &graph.sources[target_idx];

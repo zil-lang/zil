@@ -241,6 +241,7 @@ pub(crate) fn verify_body_program_for_target_counted(
         .map(|(path, ast)| ModuleInput {
             path: (*path).to_string(),
             ast,
+            resolved_imports: None,
         })
         .collect();
     let ast_refs: Vec<&zil_syntax::ast::Module> = parsed.iter().map(|(_, ast)| ast).collect();

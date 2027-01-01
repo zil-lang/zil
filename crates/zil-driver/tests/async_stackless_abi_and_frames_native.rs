@@ -132,6 +132,7 @@ fn extract_sig_from_source(name: &str, src: &str) -> EffectiveModuleSignature {
     let inputs = [ModuleInput {
         path: name.to_owned(),
         ast: &parsed.module,
+        resolved_imports: None,
     }];
     extract_effective_signature(&inputs, 0, src).unwrap_or_else(|d| panic!("extract {name}: {d:?}"))
 }

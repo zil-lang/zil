@@ -41,10 +41,12 @@ use crate::input_view::{
 };
 use crate::semantic_cache::semantic_config_fingerprint;
 use crate::{
-    CompilationSession, CompileOptions, DiagnosticOutcome, FrontendResult, InputError, InputView,
-    ResolvedImportSource, SourceIdentity, SourceOrigin, Stage, compute_diagnosis_snapshot_fp,
-    highest_category, normalize_input_path, resolve_import_target,
+    CanonicalModuleKey, CompilationSession, CompileOptions, DiagnosticOutcome, FrontendResult,
+    InputError, InputView, ResolvedImportSource, SourceIdentity, SourceOrigin, Stage,
+    canonical_file_module_path, compute_diagnosis_snapshot_fp, highest_category,
+    normalize_input_path, resolve_import_target,
 };
+use zil_typeck::ResolvedImportEdge;
 
 /// Verification / completeness classification of a [`SemanticQuerySnapshot`].
 ///
@@ -454,6 +456,7 @@ struct LoadedSemanticModule {
     text: Arc<str>,
     ast: Arc<zil_syntax::ast::Module>,
     name_spans: Arc<SyntaxNameSpans>,
+    resolved_imports: Vec<ResolvedImportEdge>,
 }
 
 /// Classifies non-committable diagnostic categories (`Cancelled`, `ResourceLimit`,
@@ -961,7 +964,7 @@ impl CompilationSession {
                 .unwrap_or_else(|| PathBuf::from("."));
 
             let mut loaded: Vec<LoadedSemanticModule> = Vec::new();
-            let mut by_logical: HashMap<String, usize> = HashMap::new();
+            let mut by_canonical: HashMap<CanonicalModuleKey, usize> = HashMap::new();
             let mut next_id = 1u32;
 
             if let Some((ast, name_spans)) = entry_parsed {
@@ -972,8 +975,9 @@ impl CompilationSession {
                     text: Arc::clone(&entry_src.text),
                     ast,
                     name_spans,
+                    resolved_imports: Vec::new(),
                 });
-                by_logical.insert(String::new(), 0);
+                by_canonical.insert(CanonicalModuleKey::File(canon_entry.clone()), 0);
             }
 
             let mut cursor = 0usize;
@@ -982,21 +986,28 @@ impl CompilationSession {
                 if options.compile.cancellation.is_cancelled() {
                     return SemanticQueryOutcome::Cancelled;
                 }
-                let raw_imports: Vec<(Vec<String>, zil_base::Span)> = loaded[cursor]
+                let owner_idx = cursor;
+                let raw_imports: Vec<(Vec<String>, String, zil_base::Span)> = loaded[owner_idx]
                     .ast
                     .items
                     .iter()
                     .filter_map(|item| match &item.kind {
                         zil_syntax::ast::ItemKind::Import(imp) => {
-                            Some((imp.path.clone(), item.span))
+                            let alias = imp
+                                .alias
+                                .clone()
+                                .or_else(|| imp.path.last().cloned())
+                                .unwrap_or_default();
+                            Some((imp.path.clone(), alias, item.span))
                         }
                         _ => None,
                     })
                     .collect();
-                let importer_fs = loaded[cursor].fs_path.clone();
+                let importer_fs = loaded[owner_idx].fs_path.clone();
                 cursor += 1;
 
-                for (imp_path, imp_span) in raw_imports {
+                let mut resolved_edges = Vec::with_capacity(raw_imports.len());
+                for (imp_path, alias, imp_span) in raw_imports {
                     if options.compile.cancellation.is_cancelled() {
                         return SemanticQueryOutcome::Cancelled;
                     }
@@ -1006,17 +1017,10 @@ impl CompilationSession {
                     {
                         continue;
                     }
-                    let logical = imp_path.join(".");
-                    if by_logical.contains_key(&logical) {
-                        continue;
-                    }
-
-                    let (file_id, mod_id) = (FileId(next_id), ModuleId(next_id));
+                    let written_path = imp_path.join(".");
                     let resolved = match resolve_import_target(
                         &imp_path,
                         imp_span,
-                        file_id,
-                        mod_id,
                         importer_fs.as_deref(),
                         Some(&entry_dir),
                         &options.compile,
@@ -1038,14 +1042,49 @@ impl CompilationSession {
                         return SemanticQueryOutcome::Cancelled;
                     }
 
-                    let (unit, fs_path, origin, version, fp, text_arc) = match resolved {
-                        ResolvedImportSource::Embedded(u) => {
-                            let fp = u.fingerprint();
-                            let t_arc: Arc<str> = Arc::from(u.text.as_str());
-                            (u, None, SourceOrigin::EmbeddedStd, None, fp, t_arc)
+                    let key = match &resolved {
+                        ResolvedImportSource::Embedded { canonical_path, .. } => {
+                            CanonicalModuleKey::Embedded(canonical_path.clone())
                         }
                         ResolvedImportSource::File(mod_file) => {
-                            let canon = recorded.canonicalize(&mod_file);
+                            CanonicalModuleKey::File(recorded.canonicalize(mod_file))
+                        }
+                    };
+                    if let Some(&existing_idx) = by_canonical.get(&key) {
+                        resolved_edges.push(ResolvedImportEdge {
+                            alias,
+                            written_path,
+                            target: existing_idx,
+                        });
+                        continue;
+                    }
+
+                    let (file_id, mod_id) = (FileId(next_id), ModuleId(next_id));
+                    let (logical, unit, fs_path, origin, version, fp, text_arc) = match resolved {
+                        ResolvedImportSource::Embedded {
+                            canonical_path,
+                            virtual_path,
+                            text,
+                        } => {
+                            let u =
+                                SourceUnit::new(file_id, mod_id, virtual_path, text.to_string());
+                            let fp = u.fingerprint();
+                            let t_arc: Arc<str> = Arc::from(u.text.as_str());
+                            (
+                                canonical_path,
+                                u,
+                                None,
+                                SourceOrigin::EmbeddedStd,
+                                None,
+                                fp,
+                                t_arc,
+                            )
+                        }
+                        ResolvedImportSource::File(mod_file) => {
+                            let canon = match &key {
+                                CanonicalModuleKey::File(p) => p.clone(),
+                                CanonicalModuleKey::Embedded(_) => recorded.canonicalize(&mod_file),
+                            };
                             let src_data = match recorded
                                 .read_file(&canon, options.compile.limits.max_source_bytes)
                             {
@@ -1078,6 +1117,14 @@ impl CompilationSession {
                                     continue;
                                 }
                             };
+                            let logical = canonical_file_module_path(
+                                &canon,
+                                Some(&canon_entry),
+                                Some(&entry_dir),
+                                options.compile.project.as_deref(),
+                                &imp_path,
+                                &recorded,
+                            );
                             let display = canon.to_string_lossy().into_owned();
                             let u = SourceUnit::new(
                                 file_id,
@@ -1086,6 +1133,7 @@ impl CompilationSession {
                                 src_data.text.as_ref().to_owned(),
                             );
                             (
+                                logical,
                                 u,
                                 Some(canon),
                                 src_data.origin,
@@ -1126,7 +1174,7 @@ impl CompilationSession {
                                 fe_stats.parse_name_span_runs += 1;
                             }
                             let idx = loaded.len();
-                            by_logical.insert(logical.clone(), idx);
+                            by_canonical.insert(key, idx);
                             loaded.push(LoadedSemanticModule {
                                 logical_path: logical,
                                 fs_path,
@@ -1134,6 +1182,12 @@ impl CompilationSession {
                                 text: text_arc,
                                 ast,
                                 name_spans,
+                                resolved_imports: Vec::new(),
+                            });
+                            resolved_edges.push(ResolvedImportEdge {
+                                alias,
+                                written_path,
+                                target: idx,
                             });
                         }
                         Err((diags, executed)) => {
@@ -1157,7 +1211,7 @@ impl CompilationSession {
                             stats.parse_runs += 1;
                             fe_stats.parse_name_span_runs += 1;
                             let idx = loaded.len();
-                            by_logical.insert(logical.clone(), idx);
+                            by_canonical.insert(key, idx);
                             loaded.push(LoadedSemanticModule {
                                 logical_path: logical,
                                 fs_path,
@@ -1165,10 +1219,17 @@ impl CompilationSession {
                                 text: text_arc,
                                 ast: Arc::new(raw.module),
                                 name_spans: Arc::new(recovered_spans),
+                                resolved_imports: Vec::new(),
+                            });
+                            resolved_edges.push(ResolvedImportEdge {
+                                alias,
+                                written_path,
+                                target: idx,
                             });
                         }
                     }
                 }
+                loaded[owner_idx].resolved_imports = resolved_edges;
                 if non_committable.is_some() {
                     break;
                 }
@@ -1205,6 +1266,7 @@ impl CompilationSession {
                     text: m.text.as_ref(),
                     ast: m.ast.as_ref(),
                     name_spans: m.name_spans.as_ref(),
+                    resolved_imports: Some(m.resolved_imports.as_slice()),
                 })
                 .collect();
 

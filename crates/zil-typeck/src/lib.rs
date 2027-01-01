@@ -144,12 +144,62 @@ pub struct Lowered {
     pub observed_baseline: Option<ObservedBaseline>,
 }
 
+/// One explicit driver-resolved import edge for a [`ModuleInput`] or
+/// [`semantic_index::SemanticModuleInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedImportEdge {
+    /// Local binding alias in the importing module (`imp.alias` or `imp.path.last()`).
+    pub alias: String,
+    /// Exact written import path joined by `.` (e.g. `"detail"`, `"base.lib"`).
+    pub written_path: String,
+    /// Target module index inside the `modules` slice.
+    pub target: usize,
+}
+
 /// One parsed source module in a multi-module program.
 pub struct ModuleInput<'a> {
-    /// Canonical dot-separated module path (e.g. `"main"`, `"io"`, `"std.store"`).
-    /// Empty string for a standalone single-file module.
+    /// Canonical dot-separated module path (e.g. `"a.detail"`, `"base"`, `"std.store"`).
+    /// Empty string for the compilation root module.
     pub path: String,
     pub ast: &'a ast::Module,
+    /// Explicit driver-resolved imports for this module.
+    /// When `Some(edges)`, `zil-typeck` resolves AST `import` declarations strictly
+    /// through `edges` (never guessing via global `mod_by_path`).
+    /// When `None`, falls back to `imp.path.join(".")` lookup in `mod_by_path`
+    /// for standalone unit tests that construct `ModuleInput` directly.
+    pub resolved_imports: Option<&'a [ResolvedImportEdge]>,
+}
+
+impl<'a> ModuleInput<'a> {
+    pub fn new(path: impl Into<String>, ast: &'a ast::Module) -> Self {
+        Self {
+            path: path.into(),
+            ast,
+            resolved_imports: None,
+        }
+    }
+
+    /// Resolves an AST `import` item to its target module index in `modules`.
+    pub(crate) fn resolve_import_target(
+        &self,
+        imp: &ast::Import,
+        path_to_mod: &std::collections::HashMap<&str, usize>,
+    ) -> Option<usize> {
+        let alias = imp
+            .alias
+            .as_deref()
+            .or_else(|| imp.path.last().map(String::as_str))
+            .unwrap_or("");
+        let written = imp.path.join(".");
+        if let Some(edges) = self.resolved_imports {
+            edges
+                .iter()
+                .find(|e| e.alias == alias && e.written_path == written)
+                .map(|e| e.target)
+        } else {
+            path_to_mod.get(written.as_str()).copied()
+        }
+    }
 }
 
 /// Lowers one parsed module without a compile-time evaluator.
@@ -167,6 +217,7 @@ pub fn lower_module_with_ct(
         &[ModuleInput {
             path: String::new(),
             ast: module,
+            resolved_imports: None,
         }],
         limits,
         ct,
@@ -277,6 +328,7 @@ fn capture_semantic_index<'a>(
             text: cm.text,
             ast: m.ast,
             name_spans: cm.name_spans,
+            resolved_imports: m.resolved_imports,
         })
         .collect();
     let validate_budget = capture.on_early_index.is_some();
@@ -334,6 +386,7 @@ fn capture_partial_semantic_index<'a>(
             text: cm.text,
             ast: m.ast,
             name_spans: cm.name_spans,
+            resolved_imports: m.resolved_imports,
         })
         .collect();
     match semantic_index::build_partial_semantic_index_from_parts(
@@ -480,6 +533,7 @@ fn run_pre_phase_a_for_semantic_capture_cold<'a>(
                 text: cm.text,
                 ast: m.ast,
                 name_spans: cm.name_spans,
+                resolved_imports: m.resolved_imports,
             })
             .collect();
         let (matched, fp) =
@@ -696,6 +750,7 @@ fn lower_program_inner(
             .map(|(m, ast)| ModuleInput {
                 path: m.path.clone(),
                 ast: ast.as_ref().unwrap_or(m.ast),
+                resolved_imports: m.resolved_imports,
             })
             .collect();
         &stripped_inputs
@@ -2472,6 +2527,7 @@ pub fn lower_sources(
         .map(|(path, ast)| ModuleInput {
             path: (*path).to_string(),
             ast,
+            resolved_imports: None,
         })
         .collect();
     lower_program(&inputs, Limits::default(), ct)

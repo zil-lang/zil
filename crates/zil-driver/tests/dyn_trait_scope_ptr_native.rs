@@ -628,6 +628,7 @@ pub fn pure_sync(x: i32) -> i32 {
         &[zil_typeck::ModuleInput {
             path: "eff".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         0,
         eff_src,
@@ -1285,6 +1286,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1454,6 +1456,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1628,6 +1631,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -1686,6 +1690,7 @@ fn effective_trait_sig_captures_scope_permissions_and_field_paths() {
             &[ModuleInput {
                 path: "lib".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -1824,6 +1829,7 @@ pub fn check_holder_tag<@p>(h: Holder<@p>^) -> i32 {
         &[ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         0,
         src,
@@ -2308,6 +2314,7 @@ fn effective_sig_preserves_read_field_scope_contracts_for_fns_and_traits() {
             &[ModuleInput {
                 path: "api".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -2410,6 +2417,7 @@ pub fn call_len_unannotated<@p>(cb: (dyn Fn^(i32) -> i32)@p) -> i32 {
         &[ModuleInput {
             path: "ui".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         0,
         sig_src,
@@ -2593,6 +2601,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -2781,6 +2790,7 @@ fn main() -> i32 {
             &[ModuleInput {
                 path: "api".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             0,
             src,

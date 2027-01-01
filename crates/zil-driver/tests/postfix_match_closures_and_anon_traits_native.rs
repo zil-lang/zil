@@ -1273,6 +1273,7 @@ pub fn call_async_via_pipe(x: i32) -> i32 {
     let mods = vec![ModuleInput {
         path: "pipe_susp".to_string(),
         ast: &parsed.module,
+        resolved_imports: None,
     }];
     let sig = extract_effective_signature(&mods, 0, src).expect("extract effective sig");
 
@@ -1589,6 +1590,7 @@ fn effective_sig_tracks_anonymous_generic_and_opaque_return_bounds() {
         let mods = vec![ModuleInput {
             path: "pkg".to_string(),
             ast: &parsed.module,
+            resolved_imports: None,
         }];
         extract_effective_signature(&mods, 0, src).expect("extract effective sig")
     }

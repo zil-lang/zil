@@ -921,6 +921,7 @@ fn main() -> i32 {
         &[zil_typeck::ModuleInput {
             path: "main".into(),
             ast: &parsed.module,
+            resolved_imports: None,
         }],
         zil_typeck::Limits::default(),
         None,
@@ -1144,6 +1145,7 @@ fn main() -> i32 {
             &[ModuleInput {
                 path: "pkg".into(),
                 ast: &p.module,
+                resolved_imports: None,
             }],
             0,
             src,
@@ -1457,6 +1459,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1531,6 +1534,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,
@@ -1625,6 +1629,7 @@ fn main() -> i32 {
             &[zil_typeck::ModuleInput {
                 path: "main".into(),
                 ast: &parsed.module,
+                resolved_imports: None,
             }],
             zil_typeck::Limits::default(),
             None,

@@ -2316,10 +2316,16 @@ pub(super) fn eval_const_u32(
             }
         }
         segs.reverse();
+        let scope = &modules[from.0 as usize];
         let target_mod = if segs.len() == 1 {
-            modules[from.0 as usize].imports.get(&segs[0]).copied()
+            scope.imports.get(&segs[0]).copied()
         } else {
-            mod_by_path.get(&segs.join(".")).copied()
+            let joined = segs.join(".");
+            scope.import_paths.get(&joined).copied().or_else(|| {
+                (!scope.strict_imports)
+                    .then(|| mod_by_path.get(&joined).copied())
+                    .flatten()
+            })
         }?;
         if target_mod != from && !modules[target_mod.0 as usize].publics.contains(name) {
             return None;
