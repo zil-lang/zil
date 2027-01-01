@@ -258,6 +258,7 @@ fn mk_domain_verified(include_host_writer: bool) -> VerifiedModule {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let ty_cat = tys.intern(TyKind::Adt {
         adt: cat_adt,
@@ -491,6 +492,7 @@ fn mk_dyn_verified(include_second_impl: bool) -> VerifiedModule {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let ty_impl_a = tys.intern(TyKind::Adt {
         adt: impl_a_adt,
@@ -633,6 +635,7 @@ fn mk_dyn_verified(include_second_impl: bool) -> VerifiedModule {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         let ty_impl_b = tys.intern(TyKind::Adt {
             adt: impl_b_adt,
@@ -2938,6 +2941,7 @@ fn audit4_five_dependency_slice_edges_and_effect_preserving_cutoff() {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         let ty_pair = tys.intern(TyKind::Adt {
             adt: pair_adt,

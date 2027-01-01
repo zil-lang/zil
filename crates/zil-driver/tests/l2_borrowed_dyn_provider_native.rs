@@ -469,6 +469,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
         not_send: false,
         not_share: false,
         scope_addr: None,
+        min_align: None,
     });
     let empty_args = tys.intern_args(GenericArgs {
         tys: vec![],
@@ -517,6 +518,7 @@ fn raw_wire_forged_owned_dyn_context_bypass_is_rejected_by_checker() {
         not_send: false,
         not_share: false,
         scope_addr: None,
+        min_align: None,
     });
     let r0_args = tys.intern_args(GenericArgs {
         tys: vec![],
@@ -890,6 +892,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
                 self_pool_field: None,
             }],
         }],
+        min_align: None,
     });
     let ctx_adt = tys.add_adt(AdtDef {
         name: "SharedCtx".into(),
@@ -909,6 +912,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
                 self_pool_field: None,
             }],
         }],
+        min_align: None,
     });
     let err_adt = tys.add_adt(AdtDef {
         name: "DynCreateError".into(),
@@ -924,6 +928,7 @@ fn raw_wire_valid_cert_forged_exclusive_provider_in_shared_context_rejected() {
             name: "OutOfMemory".into(),
             fields: vec![],
         }],
+        min_align: None,
     });
     let reg_args = tys.intern_args(GenericArgs {
         tys: vec![],
@@ -1411,6 +1416,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
                     self_pool_field: None,
                 }],
             }],
+            min_align: None,
         });
         let ctx_adt = tys.add_adt(AdtDef {
             name: "Context".into(),
@@ -1430,6 +1436,7 @@ fn raw_wire_forged_dyn_lifetime_return_attacks_rejected() {
                     self_pool_field: None,
                 }],
             }],
+            min_align: None,
         });
         let empty_args = tys.intern_args(GenericArgs {
             tys: vec![],

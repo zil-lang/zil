@@ -99,6 +99,8 @@ fn fn_uses_serial_exec(func: &Function) -> bool {
 
 pub(super) struct FnInlineFrameLayout {
     pub(super) frame_ty: String,
+    pub(super) frame_align: u64,
+    pub(super) local_fields: Vec<usize>,
     pub(super) uses_wait_node: bool,
     pub(super) dyn_call_slot_field: Option<usize>,
     pub(super) serial_slot_field: Option<usize>,
@@ -399,7 +401,13 @@ pub(super) fn build_unit_inline_frame_plan(
                         .unwrap_or(0)
                 })
                 .unwrap_or(0);
-            inlineable.insert(u, d <= MAX_INLINE_FRAME_DEPTH);
+            let default_al = heap_default_align(module.target.target.layout());
+            let has_over_aligned_local = module.functions[u].body.locals.iter().any(|loc| {
+                type_storage_size_align(module, loc.ty)
+                    .map(|(_, al)| al > default_al)
+                    .unwrap_or(false)
+            });
+            inlineable.insert(u, d <= MAX_INLINE_FRAME_DEPTH && !has_over_aligned_local);
             depth.insert(u, d);
             ordered_fns.push(u);
         }
@@ -407,6 +415,16 @@ pub(super) fn build_unit_inline_frame_plan(
 
     // 4. Build %__zil_frame_<sym> definitions in topological order (every embedded
     //    child frame %__zil_frame_<v> is guaranteed to be defined before %__zil_frame_<u>).
+    let tlayout = module.target.target.layout();
+    let ptr_sz = u64::from(tlayout.pointer_bytes());
+    let ptr_al = u64::from(tlayout.pointer_abi_align);
+    let wait_node_al = ptr_al.max(8);
+    let wait_node_sz = {
+        let mut o = 16u64; // 4 x i32
+        o = align_up_u64(o, ptr_al) + 5 * ptr_sz; // 5 x ptr
+        o = align_up_u64(o, 8) + 8; // i64
+        align_up_u64(o, wait_node_al)
+    };
     let mut plan = UnitInlineFramePlan {
         type_defs: String::with_capacity(ordered_fns.len() * 128),
         layouts: HashMap::with_capacity(ordered_fns.len()),
@@ -415,17 +433,36 @@ pub(super) fn build_unit_inline_frame_plan(
         let func = &module.functions[u];
         let sym = &syms[u];
         let uses_wait_node = fn_uses_wait_node(func);
-        let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len() + 2);
+        let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len() + 4);
         frame_fields.push("i32".to_string());
         frame_fields.push("ptr".to_string());
         frame_fields.push("ptr".to_string());
-        frame_fields.push(if uses_wait_node {
-            "%__zil_wait_node".to_string()
+        let mut off = align_up_u64(4, ptr_al) + 2 * ptr_sz;
+        let mut frame_align = ptr_al;
+        if uses_wait_node {
+            frame_fields.push("%__zil_wait_node".to_string());
+            off = align_up_u64(off, wait_node_al) + wait_node_sz;
+            frame_align = frame_align.max(wait_node_al);
         } else {
-            "i8".to_string()
-        });
+            frame_fields.push("i8".to_string());
+            off += 1;
+        }
+        let mut local_fields = Vec::with_capacity(func.body.locals.len());
         for local in &func.body.locals {
+            let (f_sz, f_al) = type_storage_size_align(module, local.ty)?;
+            let f_llvm_al = target_llvm_abi_align(&module.tys, tlayout, local.ty, &mut Vec::new());
+            let llvm_off = align_up_u64(off, f_llvm_al);
+            let sem_off = align_up_u64(off, f_al);
+            if sem_off > llvm_off {
+                let pad = sem_off - off;
+                frame_fields.push(format!("[{pad} x i8]"));
+            }
+            local_fields.push(frame_fields.len());
             frame_fields.push(llvm_storage_ty(module, local.ty)?);
+            off = sem_off
+                .checked_add(f_sz)
+                .ok_or_else(|| BodyEmitError::new("async frame layout size overflow"))?;
+            frame_align = frame_align.max(f_al);
         }
 
         let mut call_child_field = HashMap::new();
@@ -527,6 +564,8 @@ pub(super) fn build_unit_inline_frame_plan(
             u,
             FnInlineFrameLayout {
                 frame_ty,
+                frame_align,
+                local_fields,
                 uses_wait_node,
                 dyn_call_slot_field,
                 serial_slot_field,
@@ -802,7 +841,7 @@ pub(super) fn emit_stackless_function(
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(module, pt)?;
         if lt != "void" {
-            let field_idx = 4 + i;
+            let field_idx = layout.local_fields[i];
             let _ = writeln!(
                 out,
                 "  %l{i}_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
@@ -861,6 +900,8 @@ pub(super) fn emit_stackless_function(
     out.push_str("  ret void\n");
     out.push_str("}\n\n");
 
+    let over_aligned_frame = layout.frame_align > heap_default_align(module.target.target.layout());
+
     // 3. `@__zil_frame_new_<sym>` (heap/TLS-cached wrapper over `@__zil_frame_init_<sym>`)
     let _ = writeln!(
         out,
@@ -870,7 +911,21 @@ pub(super) fn emit_stackless_function(
     out.push_str("entry:\n");
     let _ = writeln!(out, "  %sz_ptr = getelementptr {frame_ty}, ptr null, i32 1");
     out.push_str("  %sz = ptrtoint ptr %sz_ptr to i64\n");
-    out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
+    if over_aligned_frame {
+        let _ = writeln!(
+            out,
+            "  %frame = call ptr @__zil_aligned_alloc(i64 %sz, i64 {})",
+            layout.frame_align
+        );
+        out.push_str("  %ok = icmp ne ptr %frame, null\n");
+        out.push_str("  br i1 %ok, label %init_ok, label %oom\n");
+        out.push_str("oom:\n");
+        out.push_str("  call void @abort()\n");
+        out.push_str("  unreachable\n");
+        out.push_str("init_ok:\n");
+    } else {
+        out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
+    }
     let mut call_init_args = Vec::with_capacity(1 + forward_args.len());
     call_init_args.push("ptr %frame".to_string());
     call_init_args.extend(forward_args.iter().cloned());
@@ -894,9 +949,13 @@ pub(super) fn emit_stackless_function(
     if layout.needs_deinit() {
         let _ = writeln!(out, "  call void @__zil_frame_deinit_{sym}(ptr %__frame)");
     }
-    let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
-    out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
-    out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
+    if over_aligned_frame {
+        out.push_str("  call void @__zil_aligned_free(ptr %__frame)\n");
+    } else {
+        let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
+        out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
+        out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
+    }
     out.push_str("  br label %done\n");
     out.push_str("done:\n");
     out.push_str("  ret void\n");
@@ -958,8 +1017,7 @@ pub(super) fn emit_stackless_function(
         );
         out.push_str("  %__env = load ptr, ptr %__env_p\n");
     }
-    for i in 0..func.body.locals.len() {
-        let field_idx = 4 + i;
+    for (i, &field_idx) in layout.local_fields.iter().enumerate() {
         let _ = writeln!(
             out,
             "  %l{i} = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
@@ -1919,9 +1977,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  {rp} = load ptr, ptr {rp_p}");
                 let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {rp}");
+                let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                 let _ = writeln!(
                     self.out,
-                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                 );
                 let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
             }

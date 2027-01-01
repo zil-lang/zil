@@ -3290,6 +3290,7 @@ mod tests {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         let ty_cat = tys.intern(TyKind::Adt {
             adt: adt_id,

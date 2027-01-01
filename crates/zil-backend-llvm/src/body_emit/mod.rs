@@ -423,20 +423,33 @@ impl<'a> PreparedBodyUnits<'a> {
             defs_buf.push_str(
                 "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  store i32 %argc, ptr @zil_process_argc\n  store ptr %argv, ptr @zil_process_argv\n",
             );
-            let main_stack_frame_ty = if main_is_stackless {
-                inline_frames.layout(main_id).map(|l| l.frame_ty.clone())
+            let main_stack_frame = if main_is_stackless {
+                inline_frames
+                    .layout(main_id)
+                    .map(|l| (l.frame_ty.clone(), l.frame_align))
             } else {
                 None
+            };
+            let frame_align_sfx = |al: u64| {
+                if al > 8 {
+                    format!(", align {al}")
+                } else {
+                    String::new()
+                }
             };
             if let Some(TyKind::ErrorUnion { ok, err }) = module.tys.get(res_ty) {
                 let ok_ty = *ok;
                 let err_ty = *err;
                 let ok_llvm = llvm_ty(module, ok_ty)?;
                 let ret_storage = llvm_storage_ty(module, res_ty)?;
-                let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}");
+                let ret_al_sfx = over_align_suffix(module, res_ty)?;
+                let ok_slot = error_union_arm_llvm_slot(module, ok_ty, err_ty, true)?;
+                let err_slot = error_union_arm_llvm_slot(module, ok_ty, err_ty, false)?;
+                let _ = writeln!(defs_buf, "  %r_slot = alloca {ret_storage}{ret_al_sfx}");
                 if main_is_stackless {
-                    if let Some(ref fty) = main_stack_frame_ty {
-                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                    if let Some((ref fty, fal)) = main_stack_frame {
+                        let fal_sfx = frame_align_sfx(fal);
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}{fal_sfx}");
                         let _ =
                             writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
                         let _ = writeln!(
@@ -468,12 +481,12 @@ impl<'a> PreparedBodyUnits<'a> {
                             defs_buf.push_str("  ret i32 0\n");
                         }
                         Some(TestExitKind::Bool) => {
-                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, {ok_slot}");
                             defs_buf.push_str("  %__test_exit = select i1 %v, i32 0, i32 1\n");
                             defs_buf.push_str("  ret i32 %__test_exit\n");
                         }
                         Some(TestExitKind::Int(int_llvm)) => {
-                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                            let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, {ok_slot}");
                             emit_test_int_exit(&mut defs_buf, "%v", int_llvm);
                         }
                         None => {
@@ -485,7 +498,7 @@ impl<'a> PreparedBodyUnits<'a> {
                 } else if ok_llvm == "void" {
                     defs_buf.push_str("  ret i32 0\n");
                 } else if ok_llvm == "i32" {
-                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, {ok_slot}");
                     if self.custom_entry {
                         defs_buf.push_str("  %ext = sext i32 %v to i64\n");
                         defs_buf.push_str(
@@ -496,7 +509,7 @@ impl<'a> PreparedBodyUnits<'a> {
                         defs_buf.push_str("  ret i32 %v\n");
                     }
                 } else if ok_llvm == "i64" {
-                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, 1");
+                    let _ = writeln!(defs_buf, "  %v = extractvalue {ret} %r, {ok_slot}");
                     if self.custom_entry {
                         defs_buf.push_str(
                             "  call i32 (ptr, ...) @printf(ptr @__zil_fmt_i64, i64 %v)\n",
@@ -511,7 +524,7 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("err_bb:\n");
                 let _ = writeln!(
                     defs_buf,
-                    "  %err_ptr = getelementptr inbounds {ret_storage}, ptr %r_slot, i32 0, i32 2"
+                    "  %err_ptr = getelementptr inbounds {ret_storage}, ptr %r_slot, i32 0, i32 {err_slot}"
                 );
                 let empty_body = Body {
                     locals: Vec::new(),
@@ -550,8 +563,9 @@ impl<'a> PreparedBodyUnits<'a> {
                 defs_buf.push_str("  ret i32 1\n");
             } else if ret == "void" {
                 if main_is_stackless {
-                    if let Some(ref fty) = main_stack_frame_ty {
-                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                    if let Some((ref fty, fal)) = main_stack_frame {
+                        let fal_sfx = frame_align_sfx(fal);
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}{fal_sfx}");
                         let _ =
                             writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
                         let _ = writeln!(
@@ -576,9 +590,14 @@ impl<'a> PreparedBodyUnits<'a> {
             } else {
                 if main_is_stackless {
                     let ret_storage = llvm_storage_ty(module, res_ty)?;
-                    let _ = writeln!(defs_buf, "  %__mret_slot = alloca {ret_storage}");
-                    if let Some(ref fty) = main_stack_frame_ty {
-                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}");
+                    let ret_al_sfx = over_align_suffix(module, res_ty)?;
+                    let _ = writeln!(
+                        defs_buf,
+                        "  %__mret_slot = alloca {ret_storage}{ret_al_sfx}"
+                    );
+                    if let Some((ref fty, fal)) = main_stack_frame {
+                        let fal_sfx = frame_align_sfx(fal);
+                        let _ = writeln!(defs_buf, "  %__mf = alloca {fty}{fal_sfx}");
                         let _ =
                             writeln!(defs_buf, "  call void @__zil_frame_init_{sym}(ptr %__mf)");
                         let _ = writeln!(
@@ -940,14 +959,552 @@ fn niche_zero_option(
 }
 
 fn llvm_ty(module: &Module, id: TyId) -> Result<String, BodyEmitError> {
-    llvm_ty_with_bits(&module.tys, module.target.pointer_width.bits(), id)
+    llvm_ty_with_layout(
+        &module.tys,
+        module.target.target.layout(),
+        id,
+        &mut Vec::new(),
+    )
 }
 
 fn llvm_storage_ty(module: &Module, id: TyId) -> Result<String, BodyEmitError> {
-    llvm_storage_ty_with_bits(&module.tys, module.target.pointer_width.bits(), id)
+    llvm_storage_ty_with_layout(
+        &module.tys,
+        module.target.target.layout(),
+        id,
+        &mut Vec::new(),
+    )
 }
 
-fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<String, BodyEmitError> {
+#[derive(Clone, Debug)]
+pub(super) struct LlvmSeqLayout {
+    pub(super) llvm_ty: String,
+    pub(super) size: u64,
+    pub(super) align: u64,
+    pub(super) llvm_abi_align: u64,
+    pub(super) llvm_indices: Vec<usize>,
+}
+
+pub(super) fn heap_default_align(layout: zil_base::TargetLayout) -> u64 {
+    if layout.pointer_bytes() >= 8 { 16 } else { 8 }
+}
+
+pub(super) fn type_storage_size_align(
+    module: &Module,
+    id: TyId,
+) -> Result<(u64, u64), BodyEmitError> {
+    target_storage_size_align(
+        &module.tys,
+        module.target.target.layout(),
+        id,
+        &mut Vec::new(),
+    )
+}
+
+pub(super) fn type_needs_aligned_heap(module: &Module, id: TyId) -> Result<bool, BodyEmitError> {
+    let (_, al) = type_storage_size_align(module, id)?;
+    Ok(al > heap_default_align(module.target.target.layout()))
+}
+
+pub(super) fn over_align_suffix(module: &Module, id: TyId) -> Result<String, BodyEmitError> {
+    let layout = module.target.target.layout();
+    let (_, sem_al) = target_storage_size_align(&module.tys, layout, id, &mut Vec::new())?;
+    let llvm_al = target_llvm_abi_align(&module.tys, layout, id, &mut Vec::new());
+    if sem_al > llvm_al {
+        Ok(format!(", align {sem_al}"))
+    } else {
+        Ok(String::new())
+    }
+}
+
+fn target_llvm_abi_align(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    id: TyId,
+    seen: &mut Vec<TyId>,
+) -> u64 {
+    let ptr_al = u64::from(layout.pointer_abi_align);
+    if seen.contains(&id) {
+        return ptr_al;
+    }
+    seen.push(id);
+    let res = match tys.get(id) {
+        None | Some(TyKind::Unit | TyKind::Never | TyKind::Bool) => 1,
+        Some(TyKind::Int(i)) => match i {
+            IntTy::I8 | IntTy::U8 => 1,
+            IntTy::I16 | IntTy::U16 => 2,
+            IntTy::I32 | IntTy::U32 => 4,
+            IntTy::I64 | IntTy::U64 => 8,
+            IntTy::Isize | IntTy::Usize => ptr_al,
+        },
+        Some(TyKind::Float(FloatTy::F32)) => 4,
+        Some(TyKind::Float(FloatTy::F64)) => 8,
+        Some(TyKind::Ref { pointee, .. }) => match tys.get(*pointee) {
+            Some(TyKind::Slice(_)) => layout.slice_size_align().1,
+            _ => ptr_al,
+        },
+        Some(TyKind::ScopePtr { addr, pointee, .. }) => {
+            if matches!(tys.get(*pointee), Some(TyKind::Dyn { .. })) {
+                ptr_al
+            } else {
+                match addr {
+                    ScopeAddr::Native => ptr_al,
+                    ScopeAddr::U32 => 4,
+                    ScopeAddr::U16 => 2,
+                }
+            }
+        }
+        Some(
+            TyKind::RawPtr { .. }
+            | TyKind::FnPtr { .. }
+            | TyKind::Param(_)
+            | TyKind::Dyn { .. }
+            | TyKind::BoxDyn { .. },
+        ) => ptr_al,
+        Some(TyKind::Slice(_)) => layout.slice_size_align().1,
+        Some(TyKind::Opaque(op)) => match op {
+            OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. } => layout.vec_size_align().1,
+            OpaqueTy::Cell { inner } => target_llvm_abi_align(tys, layout, *inner, seen),
+            OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. } => 8,
+            OpaqueTy::Mutex { .. }
+            | OpaqueTy::MutexGuard { .. }
+            | OpaqueTy::ForeignHandle
+            | OpaqueTy::CWideString
+            | OpaqueTy::CVoid
+            | OpaqueTy::ForeignCallback { .. }
+            | OpaqueTy::ScopeArena { .. }
+            | OpaqueTy::Pool { .. }
+            | OpaqueTy::AsyncTaskScope { .. }
+            | OpaqueTy::AsyncTask { .. }
+            | OpaqueTy::AsyncTaskGroup
+            | OpaqueTy::AsyncTaskReservation { .. }
+            | OpaqueTy::SerialExec => ptr_al,
+        },
+        Some(TyKind::Array { element, .. }) => target_llvm_abi_align(tys, layout, *element, seen),
+        Some(TyKind::Tuple(elems)) => elems
+            .iter()
+            .map(|&e| target_llvm_abi_align(tys, layout, e, seen))
+            .max()
+            .unwrap_or(1),
+        Some(TyKind::ErrorUnion { ok, err }) => target_llvm_abi_align(tys, layout, *ok, seen)
+            .max(target_llvm_abi_align(tys, layout, *err, seen))
+            .max(1),
+        Some(TyKind::Adt { adt, args }) => {
+            if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
+                match lt {
+                    "ptr" => ptr_al,
+                    "i32" => 4,
+                    "i16" => 2,
+                    _ => ptr_al,
+                }
+            } else if let Some(def) = tys.get_adt(*adt) {
+                match def.kind {
+                    AdtKind::Record => def
+                        .variants
+                        .first()
+                        .map(|v| {
+                            v.fields
+                                .iter()
+                                .map(|f| {
+                                    let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                                    target_llvm_abi_align(tys, layout, fty, seen)
+                                })
+                                .max()
+                                .unwrap_or(1)
+                        })
+                        .unwrap_or(1),
+                    AdtKind::Enum => def
+                        .variants
+                        .iter()
+                        .flat_map(|v| v.fields.iter())
+                        .map(|f| {
+                            let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
+                            target_llvm_abi_align(tys, layout, fty, seen)
+                        })
+                        .max()
+                        .unwrap_or(1)
+                        .max(4),
+                }
+            } else {
+                ptr_al
+            }
+        }
+        Some(TyKind::Closure { def, args }) => tys
+            .closure(*def)
+            .map(|cdef| {
+                cdef.captures
+                    .iter()
+                    .map(|&c| {
+                        let cty = tys.subst_lookup(c, *args).unwrap_or(c);
+                        target_llvm_abi_align(tys, layout, cty, seen)
+                    })
+                    .max()
+                    .unwrap_or(1)
+            })
+            .unwrap_or(ptr_al),
+    };
+    seen.pop();
+    res
+}
+
+fn compute_llvm_seq_layout(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    items: &[TyId],
+    min_align: u64,
+    empty_byte: bool,
+    seen: &mut Vec<TyId>,
+) -> Result<LlvmSeqLayout, BodyEmitError> {
+    let mut parts: Vec<String> = Vec::with_capacity(items.len() + 2);
+    let mut llvm_indices: Vec<usize> = Vec::with_capacity(items.len());
+    let mut off = 0u64;
+    let mut max_al = 1u64;
+    let mut max_llvm_al = 1u64;
+
+    if items.is_empty() && empty_byte {
+        parts.push("i8".into());
+        off = 1;
+    } else {
+        for &ft in items {
+            let (f_sz, f_al) = target_storage_size_align(tys, layout, ft, seen)?;
+            let f_llvm_al = target_llvm_abi_align(tys, layout, ft, seen);
+            let f_llvm_ty = llvm_storage_ty_with_layout(tys, layout, ft, seen)?;
+            let llvm_off = align_up_u64(off, f_llvm_al);
+            let sem_off = align_up_u64(off, f_al);
+            if sem_off > llvm_off {
+                let pad = sem_off - off;
+                parts.push(format!("[{pad} x i8]"));
+            }
+            llvm_indices.push(parts.len());
+            parts.push(f_llvm_ty);
+            off = sem_off
+                .checked_add(f_sz)
+                .ok_or_else(|| BodyEmitError::new("struct layout size overflow"))?;
+            max_al = max_al.max(f_al);
+            max_llvm_al = max_llvm_al.max(f_llvm_al);
+        }
+    }
+
+    let final_al = max_al.max(min_align.max(1));
+    let final_sz = align_up_u64(off, final_al);
+    let llvm_natural_sz = align_up_u64(off, max_llvm_al);
+    if final_sz > llvm_natural_sz {
+        let tail_pad = final_sz - off;
+        parts.push(format!("[{tail_pad} x i8]"));
+    }
+
+    let llvm_ty = if parts.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{ {} }}", parts.join(", "))
+    };
+    Ok(LlvmSeqLayout {
+        llvm_ty,
+        size: final_sz,
+        align: final_al,
+        llvm_abi_align: max_llvm_al,
+        llvm_indices,
+    })
+}
+
+struct EnumLlvmLayout {
+    llvm_ty: String,
+    variant_slots: Vec<usize>,
+    variant_layouts: Vec<Option<LlvmSeqLayout>>,
+}
+
+fn compute_enum_llvm_layout(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    def: &zil_ir::body::AdtDef,
+    args: zil_ir::body::ArgsId,
+    seen: &mut Vec<TyId>,
+) -> Result<EnumLlvmLayout, BodyEmitError> {
+    let mut parts: Vec<String> = vec!["i32".to_string()];
+    let mut variant_slots: Vec<usize> = Vec::with_capacity(def.variants.len());
+    let mut variant_layouts: Vec<Option<LlvmSeqLayout>> = Vec::with_capacity(def.variants.len());
+    let mut off = 4u64;
+    let mut max_al = 4u64;
+    let mut max_llvm_al = 4u64;
+
+    for v in &def.variants {
+        if v.fields.is_empty() {
+            variant_slots.push(parts.len());
+            parts.push("i8".into());
+            variant_layouts.push(None);
+            off = off
+                .checked_add(1)
+                .ok_or_else(|| BodyEmitError::new("enum layout overflow"))?;
+        } else {
+            let ftys: Vec<TyId> = v
+                .fields
+                .iter()
+                .map(|f| tys.subst_lookup(f.ty, args).unwrap_or(f.ty))
+                .collect();
+            let vlay = compute_llvm_seq_layout(tys, layout, &ftys, 1, true, seen)?;
+            let llvm_off = align_up_u64(off, vlay.llvm_abi_align);
+            let sem_off = align_up_u64(off, vlay.align);
+            if sem_off > llvm_off {
+                let pad = sem_off - off;
+                parts.push(format!("[{pad} x i8]"));
+            }
+            variant_slots.push(parts.len());
+            parts.push(vlay.llvm_ty.clone());
+            off = sem_off
+                .checked_add(vlay.size)
+                .ok_or_else(|| BodyEmitError::new("enum layout overflow"))?;
+            max_al = max_al.max(vlay.align);
+            max_llvm_al = max_llvm_al.max(vlay.llvm_abi_align);
+            variant_layouts.push(Some(vlay));
+        }
+    }
+
+    let final_al = max_al.max(u64::from(def.min_align.unwrap_or(1)));
+    let final_sz = align_up_u64(off, final_al);
+    let llvm_natural_sz = align_up_u64(off, max_llvm_al);
+    if final_sz > llvm_natural_sz {
+        let tail_pad = final_sz - off;
+        parts.push(format!("[{tail_pad} x i8]"));
+    }
+
+    Ok(EnumLlvmLayout {
+        llvm_ty: format!("{{ {} }}", parts.join(", ")),
+        variant_slots,
+        variant_layouts,
+    })
+}
+
+struct ErrorUnionLlvmLayout {
+    llvm_ty: String,
+    ok_slot: usize,
+    err_slot: usize,
+}
+
+fn compute_error_union_llvm_layout(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    ok: TyId,
+    err: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<ErrorUnionLlvmLayout, BodyEmitError> {
+    let (osz, oal) = target_storage_size_align(tys, layout, ok, seen)?;
+    let (esz, eal) = target_storage_size_align(tys, layout, err, seen)?;
+    let o_llvm_al = target_llvm_abi_align(tys, layout, ok, seen);
+    let e_llvm_al = target_llvm_abi_align(tys, layout, err, seen);
+    let ok_t = llvm_storage_ty_with_layout(tys, layout, ok, seen)?;
+    let err_t = llvm_storage_ty_with_layout(tys, layout, err, seen)?;
+
+    let mut parts = vec!["i1".to_string()];
+    let mut off = 1u64;
+    let o_llvm_off = align_up_u64(off, o_llvm_al);
+    let o_sem_off = align_up_u64(off, oal);
+    if o_sem_off > o_llvm_off {
+        parts.push(format!("[{} x i8]", o_sem_off - off));
+    }
+    let ok_slot = parts.len();
+    parts.push(ok_t);
+    off = o_sem_off
+        .checked_add(osz)
+        .ok_or_else(|| BodyEmitError::new("error union layout overflow"))?;
+
+    let e_llvm_off = align_up_u64(off, e_llvm_al);
+    let e_sem_off = align_up_u64(off, eal);
+    if e_sem_off > e_llvm_off {
+        parts.push(format!("[{} x i8]", e_sem_off - off));
+    }
+    let err_slot = parts.len();
+    parts.push(err_t);
+    off = e_sem_off
+        .checked_add(esz)
+        .ok_or_else(|| BodyEmitError::new("error union layout overflow"))?;
+
+    let max_al = 1u64.max(oal).max(eal);
+    let max_llvm_al = 1u64.max(o_llvm_al).max(e_llvm_al);
+    let final_sz = align_up_u64(off, max_al);
+    let llvm_natural_sz = align_up_u64(off, max_llvm_al);
+    if final_sz > llvm_natural_sz {
+        parts.push(format!("[{} x i8]", final_sz - off));
+    }
+
+    Ok(ErrorUnionLlvmLayout {
+        llvm_ty: format!("{{ {} }}", parts.join(", ")),
+        ok_slot,
+        err_slot,
+    })
+}
+
+pub(super) fn record_field_llvm_idx(
+    module: &Module,
+    adt: zil_ir::body::AdtId,
+    args: zil_ir::body::ArgsId,
+    field_idx: usize,
+) -> Result<usize, BodyEmitError> {
+    let def = module
+        .tys
+        .get_adt(adt)
+        .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
+    let fields = def
+        .variants
+        .first()
+        .map(|v| v.fields.as_slice())
+        .unwrap_or(&[]);
+    let ftys: Vec<TyId> = fields
+        .iter()
+        .map(|f| module.tys.subst_lookup(f.ty, args).unwrap_or(f.ty))
+        .collect();
+    let lay = compute_llvm_seq_layout(
+        &module.tys,
+        module.target.target.layout(),
+        &ftys,
+        u64::from(def.min_align.unwrap_or(1)),
+        true,
+        &mut Vec::new(),
+    )?;
+    lay.llvm_indices
+        .get(field_idx)
+        .copied()
+        .ok_or_else(|| BodyEmitError::new("record field index out of bounds"))
+}
+
+pub(super) fn enum_variant_llvm_slot_and_field(
+    module: &Module,
+    adt: zil_ir::body::AdtId,
+    args: zil_ir::body::ArgsId,
+    variant_idx: usize,
+    field_idx: usize,
+) -> Result<(usize, usize), BodyEmitError> {
+    let def = module
+        .tys
+        .get_adt(adt)
+        .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
+    let elay = compute_enum_llvm_layout(
+        &module.tys,
+        module.target.target.layout(),
+        def,
+        args,
+        &mut Vec::new(),
+    )?;
+    let v_slot = elay
+        .variant_slots
+        .get(variant_idx)
+        .copied()
+        .ok_or_else(|| BodyEmitError::new("enum variant index out of bounds"))?;
+    let f_slot = elay
+        .variant_layouts
+        .get(variant_idx)
+        .and_then(|opt| opt.as_ref())
+        .and_then(|vl| vl.llvm_indices.get(field_idx).copied())
+        .ok_or_else(|| BodyEmitError::new("enum variant field index out of bounds"))?;
+    Ok((v_slot, f_slot))
+}
+
+pub(super) fn enum_variant_llvm_layout(
+    module: &Module,
+    adt: zil_ir::body::AdtId,
+    args: zil_ir::body::ArgsId,
+    variant_idx: usize,
+) -> Result<(usize, Option<LlvmSeqLayout>), BodyEmitError> {
+    let def = module
+        .tys
+        .get_adt(adt)
+        .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
+    let elay = compute_enum_llvm_layout(
+        &module.tys,
+        module.target.target.layout(),
+        def,
+        args,
+        &mut Vec::new(),
+    )?;
+    let v_slot = elay
+        .variant_slots
+        .get(variant_idx)
+        .copied()
+        .ok_or_else(|| BodyEmitError::new("enum variant index out of bounds"))?;
+    let v_lay = elay.variant_layouts.into_iter().nth(variant_idx).flatten();
+    Ok((v_slot, v_lay))
+}
+
+pub(super) fn tuple_field_llvm_idx(
+    module: &Module,
+    elems: &[TyId],
+    field_idx: usize,
+) -> Result<usize, BodyEmitError> {
+    let lay = compute_llvm_seq_layout(
+        &module.tys,
+        module.target.target.layout(),
+        elems,
+        1,
+        false,
+        &mut Vec::new(),
+    )?;
+    lay.llvm_indices
+        .get(field_idx)
+        .copied()
+        .ok_or_else(|| BodyEmitError::new("tuple field index out of bounds"))
+}
+
+pub(super) fn error_union_arm_llvm_slot(
+    module: &Module,
+    ok: TyId,
+    err: TyId,
+    is_ok: bool,
+) -> Result<usize, BodyEmitError> {
+    let lay = compute_error_union_llvm_layout(
+        &module.tys,
+        module.target.target.layout(),
+        ok,
+        err,
+        &mut Vec::new(),
+    )?;
+    Ok(if is_ok { lay.ok_slot } else { lay.err_slot })
+}
+
+pub(super) fn error_union_arm_llvm_slot_from_ty(
+    module: &Module,
+    eu_ty: TyId,
+    is_ok: bool,
+) -> Result<usize, BodyEmitError> {
+    let Some(TyKind::ErrorUnion { ok, err }) = module.tys.get(eu_ty) else {
+        return Err(BodyEmitError::new(
+            "expected ErrorUnion type for arm slot lookup",
+        ));
+    };
+    error_union_arm_llvm_slot(module, *ok, *err, is_ok)
+}
+
+pub(super) fn option_some_llvm_slot(
+    module: &Module,
+    opt_ty: TyId,
+) -> Result<(usize, usize), BodyEmitError> {
+    let Some(TyKind::Adt { adt, args }) = module.tys.get(opt_ty) else {
+        return Err(BodyEmitError::new(
+            "expected Option ADT for Some slot lookup",
+        ));
+    };
+    enum_variant_llvm_slot_and_field(module, *adt, *args, 1, 0)
+}
+
+pub(super) fn closure_capture_llvm_layout(
+    module: &Module,
+    captures: &[TyId],
+) -> Result<LlvmSeqLayout, BodyEmitError> {
+    compute_llvm_seq_layout(
+        &module.tys,
+        module.target.target.layout(),
+        captures,
+        1,
+        true,
+        &mut Vec::new(),
+    )
+}
+
+fn llvm_ty_with_layout(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    id: TyId,
+    seen: &mut Vec<TyId>,
+) -> Result<String, BodyEmitError> {
+    let pointer_bits = layout.pointer_width.bits();
     let kind = tys
         .get(id)
         .ok_or_else(|| BodyEmitError::new(format!("missing type {id:?}")))?;
@@ -981,7 +1538,7 @@ fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<Strin
         TyKind::Dyn { .. } | TyKind::BoxDyn { .. } => "{ ptr, ptr }".into(),
         TyKind::Opaque(OpaqueTy::SyncCell(_) | OpaqueTy::PoolKey { .. }) => "i64".into(),
         TyKind::Opaque(OpaqueTy::Cell { inner }) => {
-            llvm_storage_ty_with_bits(tys, pointer_bits, *inner)?
+            llvm_storage_ty_with_layout(tys, layout, *inner, seen)?
         }
         TyKind::Opaque(OpaqueTy::Vec { .. } | OpaqueTy::VecIntoIter { .. }) => {
             "{ ptr, i64, i64 }".into()
@@ -989,24 +1546,18 @@ fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<Strin
         TyKind::FnPtr { .. } | TyKind::Opaque(_) => "ptr".into(),
         TyKind::Slice(_) => "{ ptr, i64 }".into(),
         TyKind::Array { element, length } => {
-            let elem = llvm_storage_ty_with_bits(tys, pointer_bits, *element)?;
+            let elem = llvm_storage_ty_with_layout(tys, layout, *element, seen)?;
             format!("[{length} x {elem}]")
         }
         TyKind::Tuple(items) => {
             if items.is_empty() {
                 "void".into()
             } else {
-                let mut fields = Vec::with_capacity(items.len());
-                for &item in items {
-                    fields.push(llvm_storage_ty_with_bits(tys, pointer_bits, item)?);
-                }
-                format!("{{ {} }}", fields.join(", "))
+                compute_llvm_seq_layout(tys, layout, items, 1, false, seen)?.llvm_ty
             }
         }
         TyKind::ErrorUnion { ok, err } => {
-            let ok_t = llvm_storage_ty_with_bits(tys, pointer_bits, *ok)?;
-            let err_t = llvm_storage_ty_with_bits(tys, pointer_bits, *err)?;
-            format!("{{ i1, {ok_t}, {err_t} }}")
+            compute_error_union_llvm_layout(tys, layout, *ok, *err, seen)?.llvm_ty
         }
         TyKind::Adt { adt, args } => {
             if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
@@ -1022,51 +1573,33 @@ fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<Strin
                         .first()
                         .map(|v| &v.fields)
                         .ok_or_else(|| BodyEmitError::new("ADT has no variant"))?;
-                    if fields.is_empty() {
-                        "{ i8 }".into()
-                    } else {
-                        let mut parts = Vec::with_capacity(fields.len());
-                        for f in fields {
-                            let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                            parts.push(llvm_storage_ty_with_bits(tys, pointer_bits, fty)?);
-                        }
-                        format!("{{ {} }}", parts.join(", "))
-                    }
+                    let ftys: Vec<TyId> = fields
+                        .iter()
+                        .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                        .collect();
+                    compute_llvm_seq_layout(
+                        tys,
+                        layout,
+                        &ftys,
+                        u64::from(def.min_align.unwrap_or(1)),
+                        true,
+                        seen,
+                    )?
+                    .llvm_ty
                 }
-                AdtKind::Enum => {
-                    // Tagged layout: `{ i32, <v0>, <v1>, ... }` so every variant
-                    // payload has a statically typed GEP slot without bitcast UB.
-                    let mut parts = vec!["i32".to_string()];
-                    for v in &def.variants {
-                        if v.fields.is_empty() {
-                            parts.push("i8".into());
-                        } else {
-                            let mut vfields = Vec::with_capacity(v.fields.len());
-                            for f in &v.fields {
-                                let fty = tys.subst_lookup(f.ty, *args).unwrap_or(f.ty);
-                                vfields.push(llvm_storage_ty_with_bits(tys, pointer_bits, fty)?);
-                            }
-                            parts.push(format!("{{ {} }}", vfields.join(", ")));
-                        }
-                    }
-                    format!("{{ {} }}", parts.join(", "))
-                }
+                AdtKind::Enum => compute_enum_llvm_layout(tys, layout, def, *args, seen)?.llvm_ty,
             }
         }
         TyKind::Closure { def, args } => {
             let cdef = tys
                 .closure(*def)
                 .ok_or_else(|| BodyEmitError::new(format!("missing closure {def:?}")))?;
-            if cdef.captures.is_empty() {
-                "{ i8 }".into()
-            } else {
-                let mut parts = Vec::with_capacity(cdef.captures.len());
-                for &cap in &cdef.captures {
-                    let cty = tys.subst_lookup(cap, *args).unwrap_or(cap);
-                    parts.push(llvm_storage_ty_with_bits(tys, pointer_bits, cty)?);
-                }
-                format!("{{ {} }}", parts.join(", "))
-            }
+            let ctys: Vec<TyId> = cdef
+                .captures
+                .iter()
+                .map(|&cap| tys.subst_lookup(cap, *args).unwrap_or(cap))
+                .collect();
+            compute_llvm_seq_layout(tys, layout, &ctys, 1, true, seen)?.llvm_ty
         }
         TyKind::Param(_) => {
             return Err(BodyEmitError::new(
@@ -1076,12 +1609,13 @@ fn llvm_ty_with_bits(tys: &TyTable, pointer_bits: u32, id: TyId) -> Result<Strin
     })
 }
 
-fn llvm_storage_ty_with_bits(
+fn llvm_storage_ty_with_layout(
     tys: &TyTable,
-    pointer_bits: u32,
+    layout: zil_base::TargetLayout,
     id: TyId,
+    seen: &mut Vec<TyId>,
 ) -> Result<String, BodyEmitError> {
-    let t = llvm_ty_with_bits(tys, pointer_bits, id)?;
+    let t = llvm_ty_with_layout(tys, layout, id, seen)?;
     if t == "void" { Ok("i8".into()) } else { Ok(t) }
 }
 
@@ -1093,8 +1627,12 @@ fn target_storage_size_align(
     id: TyId,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), BodyEmitError> {
-    let (sz, al) = target_ty_size_align(tys, layout, id, seen)?;
-    if sz == 0 { Ok((1, 1)) } else { Ok((sz, al)) }
+    if matches!(tys.get(id), None | Some(TyKind::Unit | TyKind::Never))
+        || matches!(tys.get(id), Some(TyKind::Tuple(v)) if v.is_empty())
+    {
+        return Ok((1, 1));
+    }
+    target_ty_size_align(tys, layout, id, seen)
 }
 
 fn target_ty_size_align(
@@ -1113,9 +1651,12 @@ fn target_ty_size_align(
         return Ok((ptr_sz, ptr_al));
     }
     seen.push(id);
-    let layout_seq = |items: &[TyId], seen: &mut Vec<TyId>| -> Result<(u64, u64), BodyEmitError> {
+    let layout_seq = |items: &[TyId],
+                      min_align: u64,
+                      seen: &mut Vec<TyId>|
+     -> Result<(u64, u64), BodyEmitError> {
         let mut off = 0u64;
-        let mut max_al = 1u64;
+        let mut max_al = min_align.max(1);
         for &ft in items {
             let (sz, al) = target_storage_size_align(tys, layout, ft, seen)?;
             max_al = max_al.max(al);
@@ -1190,7 +1731,7 @@ fn target_ty_size_align(
             if elems.is_empty() {
                 Ok((0, 1))
             } else {
-                layout_seq(elems, seen)
+                layout_seq(elems, 1, seen)
             }
         }
         Some(TyKind::ErrorUnion { ok, err }) => {
@@ -1211,70 +1752,72 @@ fn target_ty_size_align(
         }
         Some(TyKind::Adt { adt, args }) => {
             if let Some((_, lt, _)) = niche_zero_option(tys, *adt, *args) {
-                return Ok(match lt {
+                Ok(match lt {
                     "ptr" => (ptr_sz, ptr_al),
                     "i32" => (4, 4),
                     "i16" => (2, 2),
                     _ => (ptr_sz, ptr_al),
-                });
-            }
-            let Some(def) = tys.get_adt(*adt) else {
-                return Ok((ptr_sz, ptr_al));
-            };
-            match def.kind {
-                AdtKind::Record => {
-                    let fields = def
-                        .variants
-                        .first()
-                        .map(|v| v.fields.as_slice())
-                        .unwrap_or(&[]);
-                    if fields.is_empty() {
-                        Ok((1, 1))
-                    } else {
-                        let ftys: Vec<TyId> = fields
-                            .iter()
-                            .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
-                            .collect();
-                        layout_seq(&ftys, seen)
-                    }
-                }
-                AdtKind::Enum => {
-                    let mut off = 4u64;
-                    let mut max_al = 4u64;
-                    for v in &def.variants {
-                        let (vsz, val) = if v.fields.is_empty() {
-                            (1, 1)
+                })
+            } else if let Some(def) = tys.get_adt(*adt) {
+                let min_al = u64::from(def.min_align.unwrap_or(1));
+                match def.kind {
+                    AdtKind::Record => {
+                        let fields = def
+                            .variants
+                            .first()
+                            .map(|v| v.fields.as_slice())
+                            .unwrap_or(&[]);
+                        if fields.is_empty() {
+                            Ok((align_up_u64(1, min_al), min_al))
                         } else {
-                            let ftys: Vec<TyId> = v
-                                .fields
+                            let ftys: Vec<TyId> = fields
                                 .iter()
                                 .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
                                 .collect();
-                            layout_seq(&ftys, seen)?
-                        };
-                        max_al = max_al.max(val);
-                        off = align_up_u64(off, val);
-                        off = off
-                            .checked_add(vsz)
-                            .ok_or_else(|| BodyEmitError::new("enum layout overflow"))?;
+                            layout_seq(&ftys, min_al, seen)
+                        }
                     }
-                    Ok((align_up_u64(off, max_al), max_al))
+                    AdtKind::Enum => {
+                        let mut off = 4u64;
+                        let mut max_al = 4u64.max(min_al);
+                        for v in &def.variants {
+                            let (vsz, val) = if v.fields.is_empty() {
+                                (1, 1)
+                            } else {
+                                let ftys: Vec<TyId> = v
+                                    .fields
+                                    .iter()
+                                    .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                                    .collect();
+                                layout_seq(&ftys, 1, seen)?
+                            };
+                            max_al = max_al.max(val);
+                            off = align_up_u64(off, val);
+                            off = off
+                                .checked_add(vsz)
+                                .ok_or_else(|| BodyEmitError::new("enum layout overflow"))?;
+                        }
+                        Ok((align_up_u64(off, max_al), max_al))
+                    }
                 }
+            } else {
+                Ok((ptr_sz, ptr_al))
             }
         }
         Some(TyKind::Closure { def, args }) => {
-            let Some(cdef) = tys.closure(*def) else {
-                return Ok((ptr_sz, ptr_al));
-            };
-            if cdef.captures.is_empty() {
-                Ok((1, 1))
+            if let Some(cdef) = tys.closure(*def) {
+                if cdef.captures.is_empty() {
+                    Ok((1, 1))
+                } else {
+                    let ctys: Vec<TyId> = cdef
+                        .captures
+                        .iter()
+                        .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
+                        .collect();
+                    layout_seq(&ctys, 1, seen)
+                }
             } else {
-                let ctys: Vec<TyId> = cdef
-                    .captures
-                    .iter()
-                    .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
-                    .collect();
-                layout_seq(&ctys, seen)
+                Ok((ptr_sz, ptr_al))
             }
         }
     };
@@ -1419,7 +1962,8 @@ fn emit_function(
     out.push_str("entry:\n");
     for (i, local) in func.body.locals.iter().enumerate() {
         let st = llvm_storage_ty(module, local.ty)?;
-        let _ = writeln!(out, "  %l{i} = alloca {st}");
+        let al_sfx = over_align_suffix(module, local.ty)?;
+        let _ = writeln!(out, "  %l{i} = alloca {st}{al_sfx}");
     }
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(module, pt)?;
@@ -1613,7 +2157,12 @@ fn emit_dyn_vtables(
             emitter.emit_drop_ptr("%data", dimpl.concrete_ty)?;
             emitter.extra_defs
         };
-        let _ = writeln!(out, "  call void @free(ptr %data)");
+        let free_fn = if type_needs_aligned_heap(module, dimpl.concrete_ty)? {
+            "__zil_aligned_free"
+        } else {
+            "free"
+        };
+        let _ = writeln!(out, "  call void @{free_fn}(ptr %data)");
         let _ = writeln!(out, "  ret void");
         let _ = writeln!(out, "}}\n");
         if !extra_defs.is_empty() {
@@ -1643,7 +2192,7 @@ fn emit_dyn_vtables(
                     let _ = writeln!(body_prefix, "  %self_val = load {concrete_llvm}, ptr %data");
                     call_args.push(format!("{concrete_llvm} %self_val"));
                 }
-                let _ = writeln!(body_prefix, "  call void @free(ptr %data)");
+                let _ = writeln!(body_prefix, "  call void @{free_fn}(ptr %data)");
             }
             for (pi, &pty) in slot.params.iter().enumerate() {
                 let plt = llvm_ty(module, pty)?;
@@ -1827,6 +2376,18 @@ pub(crate) struct CodegenReachability {
     pub(crate) uses_stackless_async: bool,
     pub(crate) uses_bounded_async: bool,
     pub(crate) uses_async_io: bool,
+    pub(crate) uses_aligned_heap: bool,
+}
+
+fn module_has_over_aligned_adt(module: &Module) -> bool {
+    let default_al = heap_default_align(module.target.target.layout());
+    (0..module.tys.adt_count()).any(|i| {
+        module
+            .tys
+            .adt(zil_ir::body::AdtId::from_index(i))
+            .min_align
+            .is_some_and(|a| u64::from(a) > default_al)
+    })
 }
 
 impl CodegenReachability {
@@ -1962,6 +2523,7 @@ impl CodegenReachability {
             uses_stackless_async,
             uses_bounded_async,
             uses_async_io,
+            uses_aligned_heap: module_has_over_aligned_adt(module),
         }
     }
 }
@@ -1987,6 +2549,7 @@ fn compute_codegen_reachability(module: &Module, root: Option<FnId>) -> CodegenR
         uses_stackless_async: false,
         uses_bounded_async: false,
         uses_async_io: false,
+        uses_aligned_heap: module_has_over_aligned_adt(module),
     };
     let mut visited_tys = std::collections::HashSet::<TyId>::new();
     let mut fn_queue = std::collections::VecDeque::<FnId>::new();

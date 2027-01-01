@@ -2683,6 +2683,7 @@ fn hash_typeck_ty(
             h.update(b"TADT");
             let decl = items.adt(*adt);
             hash_bytes(h, &decl.name);
+            h.update(&decl.min_align.unwrap_or(0).to_le_bytes());
             match &decl.must_use {
                 None => h.update(b"MU0"),
                 Some(None) => h.update(b"MU1"),

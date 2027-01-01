@@ -89,6 +89,7 @@ impl ModuleBuilder {
             not_send: false,
             not_share: false,
             scope_addr: None,
+            min_align: None,
         });
         let ty = self.tys.intern(TyKind::Adt {
             adt: id,

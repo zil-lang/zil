@@ -3124,6 +3124,7 @@ mod tests {
             not_send: false,
             not_share: false,
             user_drop: false,
+            min_align: None,
         });
         let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
             tys: Vec::new(),

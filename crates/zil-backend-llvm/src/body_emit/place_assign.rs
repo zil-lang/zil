@@ -32,6 +32,18 @@ impl<'a> FnEmitter<'a> {
         slot
     }
 
+    pub(super) fn alloc_entry_ty(&mut self, ty: TyId) -> Result<String, BodyEmitError> {
+        let storage_ty = llvm_storage_ty(self.module, ty)?;
+        let al_sfx = over_align_suffix(self.module, ty)?;
+        let slot = self.fresh();
+        if let Some(entry) = &mut self.entry_allocas {
+            let _ = writeln!(entry, "  {slot} = alloca {storage_ty}{al_sfx}");
+        } else {
+            let _ = writeln!(self.out, "  {slot} = alloca {storage_ty}{al_sfx}");
+        }
+        Ok(slot)
+    }
+
     pub(super) fn tys(&self) -> &'a TyTable {
         &self.module.tys
     }
@@ -116,7 +128,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {h} = load ptr, ptr {aref}");
                     h
                 }
-                Some(TyKind::Adt { adt, .. }) => {
+                Some(TyKind::Adt { adt, args }) => {
                     let def = self
                         .tys()
                         .get_adt(adt)
@@ -126,13 +138,14 @@ impl<'a> FnEmitter<'a> {
                         .first()
                         .and_then(|v| v.fields.len().checked_sub(1))
                         .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                    let arena_llvm_fi = record_field_llvm_idx(self.module, adt, args, arena_fi)?;
                     let st_llvm = llvm_storage_ty(self.module, pointee)?;
                     let sptr = self.fresh();
                     let _ = writeln!(self.out, "  {sptr} = load ptr, ptr {local_ptr}");
                     let fptr = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {fptr} = getelementptr inbounds {st_llvm}, ptr {sptr}, i32 0, i32 {arena_fi}"
+                        "  {fptr} = getelementptr inbounds {st_llvm}, ptr {sptr}, i32 0, i32 {arena_llvm_fi}"
                     );
                     let h = self.fresh();
                     let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
@@ -140,7 +153,7 @@ impl<'a> FnEmitter<'a> {
                 }
                 _ => return Err(BodyEmitError::new("invalid compact arena ref local")),
             },
-            Some(TyKind::Adt { adt, .. }) => {
+            Some(TyKind::Adt { adt, args }) => {
                 let def = self
                     .tys()
                     .get_adt(adt)
@@ -150,11 +163,12 @@ impl<'a> FnEmitter<'a> {
                     .first()
                     .and_then(|v| v.fields.len().checked_sub(1))
                     .ok_or_else(|| BodyEmitError::new("compact struct has no arena field"))?;
+                let arena_llvm_fi = record_field_llvm_idx(self.module, adt, args, arena_fi)?;
                 let st_llvm = llvm_storage_ty(self.module, local_ty)?;
                 let fptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {fptr} = getelementptr inbounds {st_llvm}, ptr {local_ptr}, i32 0, i32 {arena_fi}"
+                    "  {fptr} = getelementptr inbounds {st_llvm}, ptr {local_ptr}, i32 0, i32 {arena_llvm_fi}"
                 );
                 let h = self.fresh();
                 let _ = writeln!(self.out, "  {h} = load ptr, ptr {fptr}");
@@ -190,19 +204,17 @@ impl<'a> FnEmitter<'a> {
                     .tys()
                     .closure(cid)
                     .ok_or_else(|| BodyEmitError::new("missing closure def"))?;
-                let mut fields = Vec::with_capacity(cdef.captures.len());
-                for &ct in &cdef.captures {
-                    fields.push(llvm_storage_ty(self.module, ct)?);
-                }
-                let env_ty = if fields.is_empty() {
-                    "{ i8 }".to_string()
-                } else {
-                    format!("{{ {} }}", fields.join(", "))
-                };
+                let clay = closure_capture_llvm_layout(self.module, &cdef.captures)?;
+                let llvm_i = clay
+                    .llvm_indices
+                    .get(i as usize)
+                    .copied()
+                    .ok_or_else(|| BodyEmitError::new("closure capture index out of bounds"))?;
+                let env_ty = clay.llvm_ty;
                 let gep = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {gep} = getelementptr inbounds {env_ty}, ptr %__env, i32 0, i32 {i}"
+                    "  {gep} = getelementptr inbounds {env_ty}, ptr %__env, i32 0, i32 {llvm_i}"
                 );
                 gep
             }
@@ -277,21 +289,27 @@ impl<'a> FnEmitter<'a> {
                         .ok_or_else(|| BodyEmitError::new("missing ADT"))?;
                     match def.kind {
                         AdtKind::Record => {
+                            let llvm_fi =
+                                record_field_llvm_idx(self.module, adt, args, field.0 as usize)?;
                             let gep = self.fresh();
                             let _ = writeln!(
                                 self.out,
-                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {}",
-                                field.0
+                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {llvm_fi}"
                             );
                             ptr = gep;
                         }
                         AdtKind::Enum => {
-                            let v_slot = variant.0 + 1;
+                            let (v_slot, f_slot) = enum_variant_llvm_slot_and_field(
+                                self.module,
+                                adt,
+                                args,
+                                variant.0 as usize,
+                                field.0 as usize,
+                            )?;
                             let gep = self.fresh();
                             let _ = writeln!(
                                 self.out,
-                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {v_slot}, i32 {}",
-                                field.0
+                                "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {v_slot}, i32 {f_slot}"
                             );
                             ptr = gep;
                         }
@@ -299,16 +317,34 @@ impl<'a> FnEmitter<'a> {
                     ty = self.step_ty(ty, *step)?;
                 }
                 Projection::TupleField(i) => {
+                    let llvm_i = match self.tys().get(ty) {
+                        Some(TyKind::Tuple(elems)) => {
+                            tuple_field_llvm_idx(self.module, elems, i as usize)?
+                        }
+                        _ => i as usize,
+                    };
                     let gep = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {llvm_i}"
                     );
                     ptr = gep;
                     ty = self.step_ty(ty, *step)?;
                 }
                 Projection::ErrorArm(ok) => {
-                    let slot = if ok { 1 } else { 2 };
+                    let slot = match self.tys().get(ty) {
+                        Some(TyKind::ErrorUnion {
+                            ok: ok_ty,
+                            err: err_ty,
+                        }) => error_union_arm_llvm_slot(self.module, *ok_ty, *err_ty, ok)?,
+                        _ => {
+                            if ok {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                    };
                     let gep = self.fresh();
                     let _ = writeln!(
                         self.out,
@@ -768,10 +804,11 @@ impl<'a> FnEmitter<'a> {
                         if let Some(v) = def.variants.first() {
                             for (fi, f) in v.fields.iter().enumerate() {
                                 let fty = self.tys().subst_lookup(f.ty, args).unwrap_or(f.ty);
+                                let llvm_fi = record_field_llvm_idx(self.module, adt, args, fi)?;
                                 let gep = self.fresh();
                                 let _ = writeln!(
                                     self.out,
-                                    "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {fi}"
+                                    "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {llvm_fi}"
                                 );
                                 self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
                             }
@@ -796,15 +833,17 @@ impl<'a> FnEmitter<'a> {
                             .collect();
                         let mut variant_drops: Vec<(usize, String)> = Vec::new();
                         for (vi, ftys) in variants {
-                            let mut v_parts = Vec::with_capacity(ftys.len());
-                            for &fty in &ftys {
-                                v_parts.push(llvm_storage_ty(self.module, fty)?);
-                            }
-                            let v_llvm = format!("{{ {} }}", v_parts.join(", "));
+                            let (v_slot, v_lay_opt) =
+                                enum_variant_llvm_layout(self.module, adt, args, vi)?;
+                            let v_lay = v_lay_opt.ok_or_else(|| {
+                                BodyEmitError::new("non-empty enum variant missing layout")
+                            })?;
+                            let v_llvm = v_lay.llvm_ty;
                             let vp = self.fresh();
                             let saved_len = self.out.len();
                             let mut any_drop = false;
                             for (fi, fty) in ftys.into_iter().enumerate() {
+                                let f_llvm_i = v_lay.llvm_indices[fi];
                                 let fgep = self.fresh();
                                 let f_saved = self.out.len();
                                 let res = self.emit_cleanup_ptr(&fgep, fty, abandon_mode);
@@ -814,7 +853,7 @@ impl<'a> FnEmitter<'a> {
                                     any_drop = true;
                                     let _ = writeln!(
                                         self.out,
-                                        "  {fgep} = getelementptr inbounds {v_llvm}, ptr {vp}, i32 0, i32 {fi}"
+                                        "  {fgep} = getelementptr inbounds {v_llvm}, ptr {vp}, i32 0, i32 {f_llvm_i}"
                                     );
                                     self.out.push_str(&f_ir);
                                 }
@@ -824,8 +863,7 @@ impl<'a> FnEmitter<'a> {
                                 let mut full_v_ir = String::new();
                                 let _ = writeln!(
                                     full_v_ir,
-                                    "  {vp} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {}",
-                                    1 + vi
+                                    "  {vp} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {v_slot}"
                                 );
                                 full_v_ir.push_str(&v_ir);
                                 variant_drops.push((vi, full_v_ir));
@@ -865,11 +903,12 @@ impl<'a> FnEmitter<'a> {
             }
             TyKind::Tuple(elems) => {
                 let base_llvm = llvm_storage_ty(self.module, ty)?;
-                for (i, ety) in elems.into_iter().enumerate().rev() {
+                for (i, &ety) in elems.iter().enumerate().rev() {
+                    let llvm_i = tuple_field_llvm_idx(self.module, &elems, i)?;
                     let gep = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {llvm_i}"
                     );
                     self.emit_cleanup_ptr(&gep, ety, abandon_mode)?;
                 }
@@ -910,13 +949,19 @@ impl<'a> FnEmitter<'a> {
                 let Some(cdef) = self.tys().closure(def).cloned() else {
                     return Ok(());
                 };
-                let base_llvm = llvm_storage_ty(self.module, ty)?;
-                for (i, &cty) in cdef.captures.iter().enumerate() {
-                    let fty = self.tys().subst_lookup(cty, args).unwrap_or(cty);
+                let ctys: Vec<TyId> = cdef
+                    .captures
+                    .iter()
+                    .map(|&cty| self.tys().subst_lookup(cty, args).unwrap_or(cty))
+                    .collect();
+                let clay = closure_capture_llvm_layout(self.module, &ctys)?;
+                let base_llvm = clay.llvm_ty;
+                for (i, fty) in ctys.into_iter().enumerate() {
+                    let llvm_i = clay.llvm_indices[i];
                     let gep = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {i}"
+                        "  {gep} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {llvm_i}"
                     );
                     self.emit_cleanup_ptr(&gep, fty, abandon_mode)?;
                 }
@@ -924,6 +969,8 @@ impl<'a> FnEmitter<'a> {
             }
             TyKind::ErrorUnion { ok, err } => {
                 let base_llvm = llvm_storage_ty(self.module, ty)?;
+                let ok_slot = error_union_arm_llvm_slot(self.module, ok, err, true)?;
+                let err_slot = error_union_arm_llvm_slot(self.module, ok, err, false)?;
                 let tag_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -940,7 +987,7 @@ impl<'a> FnEmitter<'a> {
                 let ok_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {ok_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 1"
+                    "  {ok_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {ok_slot}"
                 );
                 self.emit_cleanup_ptr(&ok_ptr, ok, abandon_mode)?;
                 let _ = writeln!(self.out, "  br label %{dl}");
@@ -948,7 +995,7 @@ impl<'a> FnEmitter<'a> {
                 let err_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {err_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 2"
+                    "  {err_ptr} = getelementptr inbounds {base_llvm}, ptr {ptr}, i32 0, i32 {err_slot}"
                 );
                 self.emit_cleanup_ptr(&err_ptr, err, abandon_mode)?;
                 let _ = writeln!(self.out, "  br label %{dl}");
@@ -976,13 +1023,19 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  unreachable");
                     let _ = writeln!(self.out, "{l_ok}:");
                 }
+                let (_, elem_al) = type_storage_size_align(self.module, elem)?;
+                let payload_off = align_up_u64(64, elem_al);
                 let pay_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 64"
+                    "  {pay_ptr} = getelementptr inbounds i8, ptr {handle}, i64 {payload_off}"
                 );
                 self.emit_cleanup_ptr(&pay_ptr, elem, abandon_mode)?;
-                let _ = writeln!(self.out, "  call void @free(ptr {handle})");
+                if type_needs_aligned_heap(self.module, elem)? {
+                    let _ = writeln!(self.out, "  call void @__zil_aligned_free(ptr {handle})");
+                } else {
+                    let _ = writeln!(self.out, "  call void @free(ptr {handle})");
+                }
                 Ok(())
             }
             TyKind::Opaque(OpaqueTy::MutexGuard { .. }) => {
@@ -1081,7 +1134,11 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  br label %{hl}");
                     let _ = writeln!(self.out, "{dl}:");
                 }
-                let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                if type_needs_aligned_heap(self.module, element)? {
+                    let _ = writeln!(self.out, "  call void @__zil_aligned_free(ptr {data})");
+                } else {
+                    let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                }
                 Ok(())
             }
             TyKind::Opaque(OpaqueTy::VecIntoIter { element }) => {
@@ -1134,7 +1191,11 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  br label %{hl}");
                     let _ = writeln!(self.out, "{dl}:");
                 }
-                let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                if type_needs_aligned_heap(self.module, element)? {
+                    let _ = writeln!(self.out, "  call void @__zil_aligned_free(ptr {data})");
+                } else {
+                    let _ = writeln!(self.out, "  call void @free(ptr {data})");
+                }
                 Ok(())
             }
             TyKind::Opaque(OpaqueTy::Cell { inner }) => {
@@ -1551,13 +1612,50 @@ impl<'a> FnEmitter<'a> {
                     return Ok(());
                 }
                 match kind {
-                    AggregateKind::Tuple | AggregateKind::Closure { .. } => {
+                    AggregateKind::Tuple => {
+                        let elems = match self.tys().get(d_ty) {
+                            Some(TyKind::Tuple(elems)) => elems.clone(),
+                            _ => Vec::new(),
+                        };
                         for (i, op) in operands.iter().enumerate() {
                             let (v, lt, _) = self.emit_operand(op)?;
+                            let llvm_i = if elems.is_empty() {
+                                i
+                            } else {
+                                tuple_field_llvm_idx(self.module, &elems, i)?
+                            };
                             let gep = self.fresh();
                             let _ = writeln!(
                                 self.out,
-                                "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {i}"
+                                "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {llvm_i}"
+                            );
+                            if lt == "void" {
+                                let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
+                            } else {
+                                let _ = writeln!(self.out, "  store {lt} {v}, ptr {gep}");
+                            }
+                        }
+                        Ok(())
+                    }
+                    AggregateKind::Closure { def, args } => {
+                        let ctys: Vec<TyId> = self
+                            .tys()
+                            .closure(*def)
+                            .map(|cdef| {
+                                cdef.captures
+                                    .iter()
+                                    .map(|&c| self.tys().subst_lookup(c, *args).unwrap_or(c))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let clay = closure_capture_llvm_layout(self.module, &ctys)?;
+                        for (i, op) in operands.iter().enumerate() {
+                            let (v, lt, _) = self.emit_operand(op)?;
+                            let llvm_i = clay.llvm_indices.get(i).copied().unwrap_or(i);
+                            let gep = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {llvm_i}"
                             );
                             if lt == "void" {
                                 let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
@@ -1601,10 +1699,12 @@ impl<'a> FnEmitter<'a> {
                             AdtKind::Record => {
                                 for (i, op) in operands.iter().enumerate() {
                                     let (v, lt, _) = self.emit_operand(op)?;
+                                    let llvm_i =
+                                        record_field_llvm_idx(self.module, *adt, *args, i)?;
                                     let gep = self.fresh();
                                     let _ = writeln!(
                                         self.out,
-                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {i}"
+                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {llvm_i}"
                                     );
                                     if lt == "void" {
                                         let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
@@ -1621,13 +1721,19 @@ impl<'a> FnEmitter<'a> {
                                 );
                                 let _ =
                                     writeln!(self.out, "  store i32 {}, ptr {tag_ptr}", variant.0);
-                                let v_slot = variant.0 + 1;
                                 for (i, op) in operands.iter().enumerate() {
                                     let (v, lt, _) = self.emit_operand(op)?;
+                                    let (v_slot, f_slot) = enum_variant_llvm_slot_and_field(
+                                        self.module,
+                                        *adt,
+                                        *args,
+                                        variant.0 as usize,
+                                        i,
+                                    )?;
                                     let gep = self.fresh();
                                     let _ = writeln!(
                                         self.out,
-                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {v_slot}, i32 {i}"
+                                        "  {gep} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {v_slot}, i32 {f_slot}"
                                     );
                                     if lt == "void" {
                                         let _ = writeln!(self.out, "  store i8 0, ptr {gep}");
@@ -1653,7 +1759,19 @@ impl<'a> FnEmitter<'a> {
                     if *ok { 1 } else { 0 }
                 );
                 let (v, lt, _) = self.emit_operand(value)?;
-                let slot = if *ok { 1 } else { 2 };
+                let slot = match self.tys().get(d_ty) {
+                    Some(TyKind::ErrorUnion {
+                        ok: ok_ty,
+                        err: err_ty,
+                    }) => error_union_arm_llvm_slot(self.module, *ok_ty, *err_ty, *ok)?,
+                    _ => {
+                        if *ok {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                };
                 let val_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,

@@ -53,6 +53,7 @@ fn fixture() -> Fixture {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let pair_ty = tys.intern(TyKind::Adt {
         adt: pair,
@@ -76,6 +77,7 @@ fn fixture() -> Fixture {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let file_ty = tys.intern(TyKind::Adt {
         adt: file_adt,
@@ -111,6 +113,7 @@ fn fixture() -> Fixture {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let owner_ty = tys.intern(TyKind::Adt {
         adt: owner,
@@ -395,6 +398,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let inner_args = tys.intern_args(GenericArgs {
         tys: vec![p0],
@@ -422,6 +426,7 @@ fn generic_field_types_substitute_through_nested_arguments() {
         is_linear: false,
         not_send: false,
         not_share: false,
+        min_align: None,
     });
     let args = tys.intern_args(GenericArgs {
         tys: vec![i32],

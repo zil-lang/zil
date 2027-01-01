@@ -20,14 +20,14 @@ pub(super) fn parse_align_attr(
                 .arguments
                 .first()
                 .and_then(|e| eval_const_u32(e, mid, modules, mod_by_path))
-                .filter(|&n| n > 0 && n.is_power_of_two());
+                .filter(|&n| n > 0 && n.is_power_of_two() && n <= (1 << 29));
             if let Some(n) = valid {
                 out = Some(out.map_or(n, |prev: u32| prev.max(n)));
             } else {
                 diags.push(diag::error(
                     "E-ATTR-ALIGN",
                     attr.span,
-                    "`#[align(N)]` requires a positive power-of-two byte alignment",
+                    "`#[align(N)]` requires a positive power-of-two byte alignment <= 536870912",
                 ));
             }
         }

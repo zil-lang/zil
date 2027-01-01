@@ -479,6 +479,7 @@ fn build_raw_pair_field_overwrite_module(mutate_y: bool) -> Module {
         not_send: false,
         not_share: false,
         scope_addr: None,
+        min_align: None,
     });
     let empty_args = tys.intern_args(GenericArgs {
         tys: Vec::new(),
@@ -1054,6 +1055,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
                 self_pool_field: None,
             }],
         }],
+        min_align: None,
     });
     let tok_ty = tys.intern(TyKind::Adt {
         adt: tok_adt,
@@ -1077,6 +1079,7 @@ fn raw_wire_valid_cert_forged_fnmut_uninit_capture_rejected() {
                 self_pool_field: None,
             }],
         }],
+        min_align: None,
     });
     let holder_ty = tys.intern(TyKind::Adt {
         adt: holder_adt,

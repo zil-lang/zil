@@ -86,7 +86,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
 
     fn hash_unit(&mut self) {
         let is_unit0 = self.unit_idx == 0;
-        self.tag(b"zil-cgu-body-fp-v3\0");
+        self.tag(b"zil-cgu-body-fp-v5\0");
         self.tag(&self.plan.target.wire_id().to_le_bytes());
         self.tag(&[
             u8::from(is_unit0),
@@ -97,6 +97,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             u8::from(self.plan.reach.uses_pool),
             u8::from(self.plan.reach.uses_stackless_async),
             u8::from(self.plan.reach.uses_bounded_async),
+            u8::from(self.plan.reach.uses_aligned_heap),
         ]);
         self.h.update(&self.plan.header_fp.0);
         if is_unit0 {
@@ -305,6 +306,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         ]);
         self.u32(def.type_params);
         self.u32(def.region_params);
+        self.u32(def.min_align.unwrap_or(0));
         self.u64(def.variants.len() as u64);
         for v in &def.variants {
             self.str(&v.name);

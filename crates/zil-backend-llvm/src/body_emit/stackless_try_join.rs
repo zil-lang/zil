@@ -6,7 +6,10 @@
 //! completes, cancels and drains the sibling to quiescence on the first observed `.err(e)`
 //! or parent cancellation, and drops unstarted closures / undelivered results exactly once.
 
-use super::{BackendPlaceCx, BodyEmitError, FnEmitter, llvm_storage_ty, llvm_ty};
+use super::{
+    BackendPlaceCx, BodyEmitError, FnEmitter, error_union_arm_llvm_slot,
+    error_union_arm_llvm_slot_from_ty, llvm_storage_ty, llvm_ty, tuple_field_llvm_idx,
+};
 use std::fmt::Write as _;
 use zil_ir::body::{BlockId, FnId, Operand, ParamEnv, Place, TyId, TyKind, type_place};
 
@@ -754,7 +757,19 @@ impl<'a> FnEmitter<'a> {
         }
         self.emit_stackless_cancel_jump(cancel);
 
-        // Both-ok exit: dest = { i1 1, { arm0.res.1, arm1.res.1 }, undef }.
+        // Both-ok exit: dest = { i1 1, ..., { arm0.res.ok, arm1.res.ok }, ... }.
+        let dest_ok_slot = error_union_arm_llvm_slot(self.module, pair_ty, err_ty, true)?;
+        let dest_err_slot = error_union_arm_llvm_slot(self.module, pair_ty, err_ty, false)?;
+        let arm0_ok_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[0].res_ty, true)?;
+        let arm1_ok_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[1].res_ty, true)?;
+        let arm0_err_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[0].res_ty, false)?;
+        let arm1_err_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[1].res_ty, false)?;
+        let tup_idx0 = tuple_field_llvm_idx(self.module, &elems, 0)?;
+        let tup_idx1 = tuple_field_llvm_idx(self.module, &elems, 1)?;
         let _ = writeln!(self.out, "__zil_tj_fok_{state_id}:");
         let (d_ptr_ok, _) = self.emit_place_ptr(dest)?;
         let tag_ok_p = self.fresh();
@@ -771,11 +786,11 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  store i1 1, ptr {tag_ok_p}");
         let _ = writeln!(
             self.out,
-            "  {a_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 1"
+            "  {a_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 {arm0_ok_slot}"
         );
         let _ = writeln!(
             self.out,
-            "  {b_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 1"
+            "  {b_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 {arm1_ok_slot}"
         );
         let _ = writeln!(
             self.out,
@@ -789,11 +804,11 @@ impl<'a> FnEmitter<'a> {
         );
         let _ = writeln!(
             self.out,
-            "  {a_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 1, i32 0"
+            "  {a_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 {dest_ok_slot}, i32 {tup_idx0}"
         );
         let _ = writeln!(
             self.out,
-            "  {b_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 1, i32 1"
+            "  {b_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 {dest_ok_slot}, i32 {tup_idx1}"
         );
         let _ = writeln!(
             self.out,
@@ -811,7 +826,7 @@ impl<'a> FnEmitter<'a> {
         }
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
-        // First-error exit: dest = { i1 0, undef, arm[err_arm].res.2 }.
+        // First-error exit: dest = { i1 0, ..., arm[err_arm].res.err }.
         let _ = writeln!(self.out, "__zil_tj_ferr_{state_id}:");
         let (d_ptr_err, _) = self.emit_place_ptr(dest)?;
         let tag_err_p = self.fresh();
@@ -831,11 +846,11 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {is_e0} = icmp eq i32 {err_arm_v}, 0");
         let _ = writeln!(
             self.out,
-            "  {e0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 2"
+            "  {e0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 {arm0_err_slot}"
         );
         let _ = writeln!(
             self.out,
-            "  {e1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 2"
+            "  {e1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 {arm1_err_slot}"
         );
         let _ = writeln!(
             self.out,
@@ -844,7 +859,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {e_val} = load {err_stor}, ptr {e_src_p}");
         let _ = writeln!(
             self.out,
-            "  {e_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_err}, i32 0, i32 2"
+            "  {e_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_err}, i32 0, i32 {dest_err_slot}"
         );
         let _ = writeln!(self.out, "  store {err_stor} {e_val}, ptr {e_dst_p}");
         if inline_tj.is_none() {

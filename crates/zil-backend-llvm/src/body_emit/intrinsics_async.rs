@@ -38,37 +38,29 @@ impl<'a> FnEmitter<'a> {
                         ))
                     })?;
                 let d_llvm = llvm_ty(self.module, d_ty)?;
-                let c_stor = llvm_storage_ty(self.module, concrete_ty)?;
-                let tmp_slot = self.alloc_entry(&c_stor);
+                let tmp_slot = self.alloc_entry_ty(concrete_ty)?;
                 if lt0 != "void" {
                     let _ = writeln!(self.out, "  store {lt0} {v0}, ptr {tmp_slot}");
                 }
-                let sz = if lt0 == "void" {
-                    "1".to_string()
-                } else {
-                    let gep = self.fresh();
-                    let sz_raw = self.fresh();
-                    let is_zero = self.fresh();
-                    let sz_nz = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {gep} = getelementptr {c_stor}, ptr null, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {sz_raw} = ptrtoint ptr {gep} to i64");
-                    let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {sz_raw}, 0");
-                    let _ = writeln!(
-                        self.out,
-                        "  {sz_nz} = select i1 {is_zero}, i64 1, i64 {sz_raw}"
-                    );
-                    sz_nz
-                };
+                let (c_sz, c_al) = type_storage_size_align(self.module, concrete_ty)?;
+                let alloc_sz = if lt0 == "void" { 1 } else { c_sz.max(1) };
                 let mem = self.fresh();
                 let is_null = self.fresh();
                 let l_fail = format!("od_fail_{}", self.tmp);
                 let l_ok = format!("od_ok_{}", self.tmp);
                 let l_done = format!("od_done_{}", self.tmp);
                 self.tmp += 1;
-                let _ = writeln!(self.out, "  {mem} = call ptr @calloc(i64 1, i64 {sz})");
+                if type_needs_aligned_heap(self.module, concrete_ty)? {
+                    let _ = writeln!(
+                        self.out,
+                        "  {mem} = call ptr @__zil_aligned_alloc(i64 {alloc_sz}, i64 {c_al})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {mem} = call ptr @calloc(i64 1, i64 {alloc_sz})"
+                    );
+                }
                 let _ = writeln!(self.out, "  {is_null} = icmp eq ptr {mem}, null");
                 let _ = writeln!(
                     self.out,
@@ -665,9 +657,10 @@ run:\n\
                         "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                     );
                     let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                    let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                     let _ = writeln!(
                         self.out,
-                        "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                        "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                     );
                     let _ = writeln!(self.out, "  store ptr {res_h}, ptr {pay1}");
                     let _ = writeln!(self.out, "  br label %{l_done}");
