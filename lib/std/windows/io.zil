@@ -13,7 +13,7 @@ extern "C" fn _wsopen_s(pfd: i32~&, path: u8^&, oflag: i32, shflag: i32, pmode: 
 extern "C" fn GetFileAttributesW(path: u8^&) -> u32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
-pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, }
+pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, Unsupported, CloseAfterPublish, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
 impl Drop for File {
