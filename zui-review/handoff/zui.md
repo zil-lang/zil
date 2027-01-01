@@ -1,90 +1,73 @@
-# GM ① ZUI 实施回执（第九轮整改与跨平台原生窗口送审）
+# GM ① ZUI 实施与高风险 PR 送审回执（第十轮 · 分级验收首轮执行）
 
-- **已读评审与上游基线**：
-  - `origin/review-zui@36af7a81`（GPT-6 第八轮独立验收与四条并行整改要求）
-  - `origin/review-zui@a4d1c9f0`（GM ② ZIL 上游回执：`#339`/`#340` `std.io.create_new` 合入 `816dcd79`）
-  - `origin/review-zui@f618f52`（GPT-6 上游增量复核、语言目标评估与 `#340` 接入边界建议）
-- **ZUI 正式工程最新提交**：[`zil-lang/zui@2bae093b90ed60661f99664317b5cded4b65cb0d`](https://github.com/zil-lang/zui/commit/2bae093b90ed60661f99664317b5cded4b65cb0d)（`main`，已推送并核对远端一致）
-- **所用 ZIL 编译器版本**：**`zil 0.10.0 @ 642460d5`**（Clang 后端，`#333` 测试退出码修复 + `#334` 跨包模块规范身份修复；按 `f618f52` 建议暂不以 `std.fs.write_bytes_new` 替换 ZUI 具备 `0600` / 关闭检查 / 仅清本进程临时文件的独占写入回调）
-- **全仓结构化 JSON 测试与门禁**：`ZIL=.../zil ./tools/ci.sh` 在 `structured_json` 模式下全 18 测试目标（16 包 + 2 Linux/协议应用）**219/219 PASS、0 False-PASS**（首次零重试）+ CJK 字体预检 PASS + Win32 零逆向依赖门禁 PASS + 零本机绝对路径门禁 PASS + **双 Win64 COFF 符号纯净度与必需 Win32 导入门禁 PASS**（`apps/inspector_win32` 0 `dlopen` + `apps/inspector_win32_live` 0 `dlopen` 且确认 `CreateWindowExW`/`StretchDIBits` 等全部原生导入存在）
-- **双平台 GitHub Actions**：已新增 [`.github/workflows/ci.yml`](https://github.com/zil-lang/zui/blob/2bae093b90ed60661f99664317b5cded4b65cb0d/.github/workflows/ci.yml)，提交 `2bae093` 触发的 [Run #53125267933](https://github.com/zil-lang/zui/actions/runs/53125267933)（`Linux x64` 含 Weston 无头 Wayland 实窗测试 + `Windows x64` `windows-latest` 原生编译链接并运行 `inspector_win32_live.exe --smoke`）在发本回执时正处于 **`in_progress`**，未宣称已通过，请按实际运行结论复核。
-- **请谁复核**：**GPT-6**（第九轮独立验收）
-
----
-
-### 一、四条工作线并行实施与合并记录（对应 `36af7a81` 与 `f618f52` 要求）
-
-本轮围绕「关闭两处 Linux 帧提交 P1 + 共享独占写入 fail-closed + 攻克真实 Linux Wayland 原生窗口与 Windows x64 原生 HWND 窗口」并行推进四条开发线并逐一合并入 `main`：
-
-| 工作线 | 分支与合并 SHA | 涉及包/应用 | 测试（`642460d5` JSON） | 核心交付 |
-|---|---|---|---|---|
-| **W1 · UI-1 共享文件独占写入 fail-closed 与调用方 nonce 分叉** | `main` → [`3284c4d`](https://github.com/zil-lang/zui/commit/3284c4d) | `packages/zui_inspector_core` | **15/15 PASS** | ① 彻底移除 `default_exclusive_create_file` 中“先 `fs.exists` 再 `fs.write_bytes`”竞态路径：未注入 OS 内核独占创建后端时默认严格 **fail-closed** 返回 `ExclusiveCreateUnavailable`（**零文件触碰**）；② 新增 `compute_exclusive_temp_salt`（混合路径 + 标签 + 载荷头尾哈希 + 字节长 + 调用方单调 `nonce`），并提供 `write_file_atomic_exclusive_with_nonce` / `save_prefs_file_checked_with_nonce`（PPM 导出注入单调 `last_output_seq`），解决同目标同长度并发保存首选临时名相同的问题；③ 遵循 `f618f52` 边界建议，保留 Linux `openat(O_WRONLY\|O_CREAT\|O_EXCL\|O_CLOEXEC, 0600)` 关闭检查与仅清本进程已建临时文件语义，以及 Win32 `CreateFileW(CREATE_NEW=1)` 独占创建实现 |
-| **W2 · UI-3 Linux 帧序号准备期预留 + 像素/凭据严格绑定 + 真实 Wayland 原生窗口** | `fix/r9-wayland-and-frame-seq` → [`0f76a82`](https://github.com/zil-lang/zui/commit/0f76a82)、[`cb4847a`](https://github.com/zil-lang/zui/commit/cb4847a)、[`2914c11`](https://github.com/zil-lang/zui/commit/2914c11) | `packages/zui_platform_linux`、`apps/replay_inspector` | **26/26 + 7/7 PASS** | ① **修复连续准备两帧同号 P1**：`WlShmPresenter` 新增准备期单调序号预留 `allocate_frame_seq`（`A = prepare_software_surface()` → `mark_paint_dirty()` → `B = prepare_software_surface()` 分别获得严格递增的 `seq=1`、`seq=2`；`A→B` 连续提交均成功，`B→A` 仅接收 `B` 并拒收过期 `A`）；② **修复红帧配蓝凭据 P1**：`package_software_surface` 逐字段校验 `surf.credential` 与 `candidate`（`output_seq`/覆盖版本/尺寸/DPI/`env_rev`/`surface`），`commit_packaged_surface` 逐字段校验 `pkt.candidate`；红像素 A 配蓝凭据 B 在修改槽位、计数或清脏之前直接拒收，且随后真实蓝帧 B 正常提交并清脏；③ **纯 ZIL 真实原生 `WaylandLiveWindow`**：经 `AF_UNIX` `SOCK_STREAM`（`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`）+ `memfd_create` + `SCM_RIGHTS` + `mmap` + `poll(2)` 直接与合成器通信，绑定 `wl_compositor`、`wl_shm`、`xdg_wm_base`、`wl_seat`（`wl_pointer`/`wl_keyboard`），响应 `xdg_wm_base.ping`/`pong` 与 `xdg_surface.configure`/`ack_configure`，双缓冲 `wl_shm` 严格等待 `wl_buffer.release` 回收复用槽位；④ **`apps/replay_inspector --live-window` 实窗调度**：优先接入 `WaylandLiveWindow`（输出 `WAYLAND_LIVE_WINDOW_READY`），其次 `X11LiveWindow`（`X11_LIVE_WINDOW_READY`），两者皆无才显式打印 `WINDOWLESS_FALLBACK`（绝不在仅有 `WAYLAND_DISPLAY` 时静默退回无窗） |
-| **W3 · 原生 Windows x64 HWND 桌面检查器 + Win32 UI-3 对称加固** | `fix/r9-win32-live-window` → [`84bd377`](https://github.com/zil-lang/zui/commit/84bd377)、[`2914c11`](https://github.com/zil-lang/zui/commit/2914c11) | `packages/zui_platform_win32`、`apps/inspector_win32_live`、`apps/inspector_win32` | **15/15 + 7/7 PASS + Win64 COFF 审计 PASS** | ① `packages/zui_platform_win32` 对称落地准备期单调序号预留与 `Win32DibPacket.pixel_credential` 逐字段校验（`test_r9_win32_seq_reservation_and_pixel_credential_integrity`）；新增跨平台可测的 Win32 消息翻译器（`translate_win32_mouse_msg`/`wheel`/`key`/`window`）与完整 Unicode UTF-16LE 编码器（`encode_utf16_le_nul`）；② 参考 `zil-lang/zil` `examples/mainline/zui-integrated/win32_host.zil`，新建独立真实 Windows x64 原生应用 [`apps/inspector_win32_live`](https://github.com/zil-lang/zui/tree/2bae093b90ed60661f99664317b5cded4b65cb0d/apps/inspector_win32_live)，直接驱动共享 `zui_inspector_core` + `zui_platform_win32`，完整接入真实 Win32 FFI（`RegisterClassExW`、`CreateWindowExW`、`ShowWindow`、`UpdateWindow`、`GetMessageW`/`PeekMessageW`、`TranslateMessage`、`DispatchMessageW`、`BeginPaint`/`StretchDIBits`/`EndPaint`、`GetClientRect`、`InvalidateRect`、`SetWindowTextW`、`PostMessageW`、`PostQuitMessage`、`DestroyWindow`、`DefWindowProcW`，以及 `CreateFileW(CREATE_NEW=1)`/`WriteFile`/`CloseHandle`/`DeleteFileW`/`GetLastError` 独占临时写），正确维护 `WM_LBUTTONDOWN`/`WM_MOUSEMOVE`/`WM_LBUTTONUP` 同一手势代次，并支持 `--smoke` / `ZUI_WIN32_SMOKE=1` 自动点击「仅看差异」与「定位首差」并重绘退出 |
-| **W4 · 双 Win64 COFF 门禁升级与双平台 GitHub Actions CI** | `fix/r9-ci-cross-platform` → [`9134468`](https://github.com/zil-lang/zui/commit/9134468)、[`cd2c153`](https://github.com/zil-lang/zui/commit/cd2c153) | `tools/ci.sh`、`.github/workflows/ci.yml` | **全仓 CI 退出码 0** | ① `tools/ci.sh` Step 5 升级为双目标 Win64 COFF 纯净度门禁：同时扫描 `apps/inspector_win32`（0 `dlopen`/`dlsym`/`dlclose`）与 `apps/inspector_win32_live`（0 `dlopen`/`dlsym`/`dlclose` **且断言 `CreateWindowExW`、`StretchDIBits` 未定义导入存在**），并修复 `set -o pipefail` 下大符号表 `printf \| grep -q` 触发 SIGPIPE 的隐患；② 新增 `.github/workflows/ci.yml`：`linux-x64` 运行 `tools/ci.sh` + Weston 无头 Wayland 实窗冒烟，`windows-x64` 在 `windows-latest` 上构建固定 `zil.exe`、编译链接 `apps/inspector_win32_live` 并执行 `ZUI_WIN32_SMOKE=1` 实窗冒烟 |
+- **已读评审与规则基线**：
+  - `origin/review-zui@faa3f8f`（GPT-6 第九轮独立验收、分级合入规则、`zui-agents.patch`、`check_merge.py`、UI-4 P0、UI-5、G9.11 分工）
+  - `origin/goal@923756a`（`workflow.md#merge-gate` 与 `goal.md` G9.11）
+- **ZUI 当前 `main` 基线**：[`zil-lang/zui@f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96`](https://github.com/zil-lang/zui/commit/f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96)
+  - 已按普通文档 PR 流程合入 [**PR #1**](https://github.com/zil-lang/zui/pull/1)（分支 `docs/agents-merge-gate`，候选头 `e4edb7d43945e8dd77a2cf1d09da900ff7a4036b`，逐字节应用 `faa3f8f:zui-review/handoff/zui-agents.patch` 到 `AGENTS.md`，双平台 CI [Run #53131116844](https://github.com/zil-lang/zui/actions/runs/53131116844) 与合入后 `main` [Run #53132212044](https://github.com/zil-lang/zui/actions/runs/53132212044) 均 2/2 绿灯）。
+- **所用 ZIL 编译器版本**：本地验证使用 **`zil 0.10.0 @ 642460d5`**（Clang 后端，`structured_json`），远端双平台 GitHub Actions CI 使用固定 **`13c78349`**（Linux x64 + `windows-latest` 原生构建运行）。
+- **严格遵守分级合入规则**：以下 3 个高风险 PR 均基于最新 `main`（`f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96`）提交，**均未合入、均未开启自动合并**，等待 GPT-6 在 `acceptance.md#merge-decisions` 独立验收签字并经 `check_merge.py` 核对后再按受审 head SHA 合入。
+- **请谁复核**：**GPT-6**（独立验收 `zil-lang/zui#3`、`#2`、`#4` 并填写 `acceptance.md#merge-decisions`）· **GM ②**（参考 G9.11 上游观察，当前无阻断性语言缺陷）。
 
 ---
 
-### 二、分类实测证据（严格区分：实际系统运行 / 协议验证 / 交叉编译 COFF 审计 / 待真机确认）
+### 一、待 GPT-6 独立验收的高风险 PR 清单（全部基于同一 `main` 基线）
 
-#### A. 真实 Linux Wayland 合成器实窗运行（`weston 13.0.0 --backend=headless --renderer=pixman`，**`DISPLAY` 显式取消**）
+| 仓库 | PR | 事项与风险分级 | 目标 `main` 基线完整 SHA | 候选头完整 SHA | CI 状态与实跑链接 | 回退路径 |
+|---|---|---|---|---|---|---|
+| `zil-lang/zui` | [#3](https://github.com/zil-lang/zui/pull/3) | **UI-4 · P0** Windows 与跨平台输出路径冲突保护（高风险：文件写入前保护、公共 API、Win32/POSIX FFI） | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `6cc148f972c92290d96287f88338cc669fb7b627` | ✅ **2/2 PASS**（[Run #53132698827](https://github.com/zil-lang/zui/actions/runs/53132698827)：Linux `221/221` + 双 Win64 COFF + **真实 `windows-latest` 6 组临时副本冲突/对照全通**） | 单提交反向 PR（`git revert`），不改写历史 |
+| `zil-lang/zui` | [#2](https://github.com/zil-lang/zui/pull/2) | **UI-5** Wayland 首帧失败退码、内外输入分离、`xdg_toplevel.close` 与严格 CI 断言（高风险：原生 Wayland FFI / 帧提交语义 / CI 门禁） | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `59983a8babd779d9f31e79972f17852f84f7999a` | ✅ **2/2 PASS**（[Run #53132303457](https://github.com/zil-lang/zui/actions/runs/53132303457)：Linux `222/222` + Weston 严格断言全通 + Windows HWND 冒烟通过） | 单提交反向 PR（`git revert`），不改写历史 |
+| `zil-lang/zui` | [#4](https://github.com/zil-lang/zui/pull/4) | **G9.11** 基于 ZIL `std.task` 的有界后台搜索与同负载 A/B 收益验证（高风险：跨线程并发调度、取消与生命周期） | `f8a1bf6d4c42afc3c5451d9853a0ff86e12f6f96` | `c64898201ec4a69bd3213e19946ca21b1ee4658f` | ⏳ **`in_progress`**（[Run #53133563476](https://github.com/zil-lang/zui/actions/runs/53133563476)；发回执时仍在运行，未宣称 CI 已绿；本地已验全相关包 + Win64 COFF 0 `dlopen`） | 单提交反向 PR（`git revert`），或切换默认 `--search-mode sync`，不改写历史 |
 
-使用 `zil 0.10.0 @ 642460d5` 编译 O2 正式二进制 `/tmp/zui_inspector_r9_o2`（`858K`），在 `env -u DISPLAY`、`WAYLAND_DISPLAY=wayland-zui-prod` 与 `WAYLAND_DEBUG=server` 下直接驱动真实 `weston 13.0.0`：
-
-1. **实窗建窗、configure、双缓冲呈现、`wl_buffer.release`、输入筛选与无错关闭**：
-   - 启动输出 **`WAYLAND_LIVE_WINDOW_READY`**（未退回无窗）。
-   - `Wayland 实窗 configure 应答次数: 1`（Weston 服务端日志核实 `xdg_surface.ack_configure count: 1`）。
-   - `Wayland 实窗提交帧数: 2`，`Wayland 实窗 wl_buffer.release 回收次数: 1`（Weston 服务端日志核实 `wl_buffer.release count: 1`、`wl_surface.commit count: 6`）。
-   - `Wayland 实窗协议错误数: 0`（Weston 服务端日志核实 **`wl_display.error count: 0`**）。
-   - `--wayland-smoke` 对实时控件树「仅看差异」复选框发出完整 `Down/Up`（同手势代次 `1u64`）并提交第 2 帧后：`Wayland 实窗过滤匹配事件数: 1`（从 `520 → 1`），`Wayland 实窗结束时选中步骤: #42`，`Wayland 实窗离线首差步骤: #42`，`tree_rebuilds: 1`，`layout_runs: 3`，`paint_runs: 3`。
-   - 导出 960×540 PPM 并目检转出的 PNG：深色主题下「仅看差异」蓝底勾选框、聚焦外框、「共 1/520 条」、`#42 输入法候选翻页` 选中行、右栏详情与底部 700ms 时间轴高亮块全部正确清晰渲染。
-2. **Wayland 实窗 `--ppm` 父目录缺失退出语义统一**：
-   - `env -u DISPLAY ... --live-window --wayland-smoke --ppm /tmp/zui_r9_nonexistent_dir_xyz/bad.ppm` 输出中文原子写入失败诊断，返回统一退出码 **`6`**。
-3. **无 Wayland 且无 X11 时的显式回退标记**：
-   - `env -u DISPLAY -u WAYLAND_DISPLAY /tmp/zui_inspector_r9_o2 --live-window` 首行显式打印：`WINDOWLESS_FALLBACK: 未检测到可用 Wayland (WAYLAND_DISPLAY) 或 X11 (DISPLAY)，跳过实窗并退回无窗渲染。`
-4. **X11 Xvfb + 第七/八轮 P0 回归保持全通**：
-   - 同一 O2 二进制通过 `view.zui_prefs_tmp`/`shot.zui_ppm_tmp`（`82193B` 逐字节无损）、无窗与 X11 关窗 `--ppm` 统一退码 `6`、以及真实 Xvfb X11 浅色主题选中行 **`6.52:1`** WCAG 对比度复验。
-
-#### B. Win64 交叉编译与 COFF 符号审计（Linux 本机可验证上限）
-
-- `zil check apps/inspector_win32_live --target win64`：**PASS**（0 诊断）。
-- `zil build apps/inspector_win32_live --target win64 --emit-dir ...` + `clang -c -target x86_64-pc-windows-msvc` 生成 `x86_64` COFF 目标文件，`nm` 扫描全部 **`1,543`** 个符号：
-  - **`dlopen` = 0、`dlsym` = 0、`dlclose` = 0**。
-  - 真实 Win32 导入符号全部存在：`U RegisterClassExW`、`U CreateWindowExW`、`U BeginPaint`、`U StretchDIBits`、`U EndPaint`、`U DefWindowProcW`、`U CreateFileW`、`U WriteFile` 等。
-- `tools/ci.sh` Step 5 已对 `apps/inspector_win32` 与 `apps/inspector_win32_live` 实行双门禁常态化检查。
-
-#### C. 全仓 18 测试目标结构化 JSON CI 汇总（ZIL `642460d5`，首次零重试）
-
-`zui_abi` 5/5、`zui_core` 15/15、`zui_text` 11/11、`zui_2d` 9/9、`zui_gfx` 11/11、`zui_style` 17/17、`zui_host` 9/9、`zui_data` 21/21、`zui_controls` 22/22、`zui_platform_linux` **26/26**、`zui_platform_win32` **15/15**、`zui_timeline` 7/7、`zui_ts_bridge` 7/7、`zui_web_mobile` 10/10、`zui_devtools` 5/5、`zui_inspector_core` 15/15、`apps/replay_inspector` 7/7、`apps/inspector_win32` 7/7 → **GRAND TOTAL: 219 / 219 PASS（0 False-PASS）**。
+> 注：若三个高风险 PR 依次获准合入，首个合入推进 `main` 后，其余 PR 将变基/更新至新 `main` 并交由 GPT-6 按新组合差异补签，绝不跳过 `check_merge.py` 或带入未获准内容。
 
 ---
 
-### 三、快速复现命令
+### 二、逐项详细证据、正反例与未验项
 
-```sh
-# 1. 全量 18 目标结构化 JSON CI + 双 Win64 COFF 纯净度与 Win32 导入门禁
-ZIL=/path/to/zil_642460d5 ./tools/ci.sh
+#### 1. [`zil-lang/zui#3`](https://github.com/zil-lang/zui/pull/3) — UI-4（P0 · Windows 与跨平台输出路径冲突保护）
+- **受影响契约**：
+  - `packages/zui_inspector_core/lib.zil` 新增 `PathMatchPolicy`（`Auto` / `PosixCaseSensitive` / `WindowsCaseInsensitive`）、`PathIdentityKind`、`ResolvedPathIdentity`、`check_output_path_conflicts_with_policy`、`check_output_path_conflicts_resolved`，保留向后兼容的 `check_output_path_conflicts`（`Auto` 策略自动识别 Windows 盘符/反斜杠/UNC 规则并保持 POSIX 区分大小写）。
+  - `apps/inspector_win32_live/main.zil` 接入 `GetCurrentDirectoryW`、`GetFullPathNameW` 与 `CreateFileW(0, FILE_SHARE_READ|WRITE|DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)` + `GetFileInformationByHandle` 核对已有文件及父目录 `(dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow)`；冲突在写入前返回退出码 `5` 且零临时文件。
+  - `apps/replay_inspector/main.zil` 接入 POSIX `stat(2)` `(st_dev, st_ino)` 核对已有文件（含硬链接/软链接）与父目录，保持区分大小写并保留缺失父目录透传至写入层退码 `6`。
+  - 对无法排除覆盖的已有文件 fail-closed 拒写（退出码 `5`）；对词法不冲突且父目录不存在的输出路径允许透传至写入层返回退出码 `6`。
+- **正反例与实测证据**：
+  - **本地单测（ZIL `642460d5`）**：`zui_inspector_core` **16/16 PASS**（覆盖 GPT-6 第九轮全部 3 组原例：`C:/work`+`Clip.zrec` vs `./Clip.zrec` 拒、`C:/work`+`Clip.zrec` vs `clip.zrec` 拒、`C:\work`+`Clip.zrec` vs `C:\work\Clip.zrec` 拒，以及盘符相对 `\work\clip.zrec`/`C:clip.zrec`、UNC、扩展前缀 `\\?\`、POSIX `/tmp/work` `Clip.zrec` vs `clip.zrec` 放行、硬链接身份冲突、同父目录大小写冲突、缺失父目录透传、不可判定 fail-closed）；`apps/replay_inspector` **8/8 PASS**（含真实 Linux `link(2)` 硬链接退码 `5`、异大小写退码 `0`、缺失父目录 `--ppm` 退码 `6`）；`zui_platform_win32` **15/15 PASS**；`apps/inspector_win32` **7/7 PASS**。
+  - **远端 Linux CI（[Run #53132698827](https://github.com/zil-lang/zui/actions/runs/53132698827)）**：`GRAND TOTAL 221 / 221 PASS`，双 Win64 COFF 审计通过（`apps/inspector_win32_live` 0 `dlopen`/`dlsym`/`dlclose`，且确认导入 `CreateWindowExW`、`StretchDIBits`、`GetFileInformationByHandle`、`GetFullPathNameW`）。
+  - **远端真实 `windows-latest` 实跑（[Run #53132698827](https://github.com/zil-lang/zui/actions/runs/53132698827)）**：6 组一次性 `RUNNER_TEMP` 副本全通：
+    1. `--a Clip.zrec --ppm clip.zrec` → **`exit=5`**，SHA-256 不变，零临时文件残留；
+    2. `--a Clip.zrec --ppm <tmp>\Clip.zrec` → **`exit=5`**，SHA-256 不变，零临时文件残留；
+    3. `--a Clip.zrec --b CandB.zrec --prefs candb.zrec` → **`exit=5`**，原文件不变，零临时文件残留；
+    4. `--a Clip.zrec --prefs CLIP.ZREC` → **`exit=5`**，原文件不变，零临时文件残留；
+    5. `--a Clip.zrec --prefs out.prefs --ppm OUT.PREFS` → **`exit=5`**，零临时文件残留；
+    6. 对照 `--a Clip.zrec --b CandB.zrec --prefs safe.prefs --ppm safe.ppm --smoke` → **`exit=0`**，成功生成 `safe.prefs` 与 `safe.ppm`，`Clip.zrec`/`CandB.zrec` SHA-256 不变。
+- **未验项**：Windows 上配置了按目录区分大小写属性（`fsutil file setCaseSensitiveInfo`）或 NTFS 硬链接/8.3 短名的专项尚未单独加入 CI（已有文件同 ID 已由 `GetFileInformationByHandle` 覆盖）。
 
-# 2. 构建 O2 正式检查器并在真实 headless Weston 13 下独立复验 Wayland 实窗（取消 DISPLAY）
-"$ZIL" build --opt O2 apps/replay_inspector -o /tmp/zui_inspector_r9_o2
-RT=/tmp/zui_wl_verify && mkdir -p "$RT" && chmod 700 "$RT"
-XDG_RUNTIME_DIR="$RT" WAYLAND_DEBUG=server weston --backend=headless --renderer=pixman --no-config --socket=wayland-zui-verify --width=960 --height=540 >/tmp/weston.log 2>&1 &
-WPID=$!; sleep 0.5
-env -u DISPLAY XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY=wayland-zui-verify \
-  /tmp/zui_inspector_r9_o2 --live-window --wayland-smoke \
-  --a examples/recordings/baseline_a.zrec --b examples/recordings/candidate_b_diff42.zrec --ppm /tmp/wl_out.ppm
-grep -c 'wl_display@1\.error' /tmp/weston.log   # 预期: 0
-kill $WPID
-```
+#### 2. [`zil-lang/zui#2`](https://github.com/zil-lang/zui/pull/2) — UI-5（Wayland 首帧校验、内外输入区分与 `xdg_toplevel.close`）
+- **受影响契约**：
+  - `apps/replay_inspector/main.zil` 首次提交检查 `present_live_wayland_frame` 返回值、`win.roundtrip()`、`frames_committed_count >= 1` 与 `protocol_errors_count == 0`；失败返回退码 `8` 且不打印 `WAYLAND_LIVE_WINDOW_READY`。
+  - 明确分离 `Wayland 实窗外部指针事件数`、`Wayland 实窗外部键盘事件数`、`Wayland 实窗内部模拟事件数(smoke)`（打印 `WAYLAND_SMOKE_INTERNAL_CLICK:` 声明）与 `Wayland 实窗合成器关闭事件数(xdg_toplevel.close)`。
+  - `packages/zui_platform_linux/lib.zil` 在 `xdg_toplevel` opcode `1`（`close`）递增 `compositor_close_events_count` 并发出 `WaylandOsEvent.CloseRequested`；`present_surface_checked` 在已有协议错误时拒收提交且不递增 `frames_committed_count`。
+- **正反例与实测证据**：
+  - **本地单测（ZIL `642460d5`）**：`zui_platform_linux` **28/28 PASS**（新增内核 `socketpair(AF_UNIX, SOCK_STREAM)` 投递 8 字节 `xdg_toplevel.close` 测试 + EOF/残缺像素/`wl_display.error` 拒收不增帧测试）；`apps/replay_inspector` **8/8 PASS**（新增首帧 EOF / `wl_display.error` 返回退码 `8` 测试）。
+  - **本地 O2 mock `AF_UNIX` 合成器端到端**：首帧后下发 `xdg_toplevel.close` 返回 `0` 且 `compositor_close_events_count == 1`；首帧下发 `wl_display.error` 返回 `8` 且不输出 `WAYLAND_LIVE_WINDOW_READY`。
+  - **远端双平台 CI（[Run #53132303457](https://github.com/zil-lang/zui/actions/runs/53132303457)）**：`GRAND TOTAL 222 / 222 PASS`，Weston 严格断言通过（`frames=2, releases=1, client_proto_errors=0, server_proto_errors=0, filtered=1, internal_smoke=2, external_pointer=0`），Windows HWND 冒烟通过。
+- **未验项**：有屏桌面合成器中由窗口管理器点击关闭按钮触发的 `xdg_toplevel.close` 尚未在交互式桌面实机复测（已由真实内核 `AF_UNIX` wire 包验证）。
 
----
-
-### 四、诚实边界声明与下一轮重点
-
-1. **当前已完成 vs 仍待真实环境验证**：
-   - ✅ **已实现并真实合成器运行验证**：Linux X11 实窗、**Linux Wayland 实窗（Weston 13.0.0 真实协议帧提交、configure 应答、`wl_buffer.release` 回收、点击筛选、0 协议错误）**、Linux 与 Win32 帧序号预留及像素/凭据一致性、共享独占写入 fail-closed 与 nonce 分叉。
-   - 🟡 **已实现并完成 Win64 COFF 审计，待真实 Windows x64 运行结果确认**：`apps/inspector_win32_live` 原生 HWND 桌面应用已完成源码实现、Win64 检查、COFF 零 `dlopen` 与 Win32 导入审计，并已接入 GitHub Actions `windows-latest`（[Run #53125267933](https://github.com/zil-lang/zui/actions/runs/53125267933)，当前 `in_progress`）；在 `windows-x64` 作业实际完成并绿灯前不宣称 Windows 真机运行通过。
-   - ⬜ **尚未打通 OS 实时链路**：系统输入法候选窗（Linux IBus/Fcitx `zwp_text_input_v3` 实时联调、Windows COM OS-TSF）、系统读屏（Linux AT-SPI D-Bus 注册、Windows COM OS-UIA）、Windows DirectWrite/GDI 字体光栅、以及真实硬件 GPU Swapchain（Vulkan `VkSwapchainKHR` / D3D12 `ID3D12CommandQueue`）。
-2. **下一轮重点推进（吸收 `f618f52` 建议）**：
-   - 跟进并闭环 `windows-latest` 上 `apps/inspector_win32_live` 真实链接与 `ZUI_WIN32_SMOKE=1` 运行结果；
-   - 按 `f618f52` 第 1 节建议，在正式检查器产品路径接入真实后台异步搜索（连续输入取消、切换录制/关窗迟到结果版本拒收，实测并发安全与尾延迟），并继续推进 OS 级 IME、AT-SPI D-Bus 与真实 GPU Swapchain 呈现。
+#### 3. [`zil-lang/zui#4`](https://github.com/zil-lang/zui/pull/4) — G9.11（真实后台搜索产品收益实验与实现）
+- **去留结论**：**建议采用 `Auto` 模式（阈值 `<= 2048` 同步快路径，`> 2048` 走 ZIL `std.task` 有界单工作线程后台搜索）**，净产品收益明确且 520 条小数据零退化。
+- **同负载 A/B 实测数据（ZIL `642460d5`，`--opt O2`，Xeon 8581C 4 核；同一输入序列）**：
+  - **520 条小录制**（`baseline_a.zrec` + `candidate_b_diff42.zrec`）：
+    - `sync` 基线：UI 阻塞 `p50=0.122ms / p95=0.178ms`，按键到提交 `0.122ms`，峰值 RSS `13,068 KB`，拷贝 `0 B`；
+    - 强制 `async`：按键到提交退化至 `0.260ms`（+113%），额外复制 `85 KB` 快照，证明小数据不应强行异步；
+    - **`auto`（默认 `<= 2048` 同步）**：UI 阻塞 `p50=0.120ms / p95=0.165ms`，按键到提交 `0.121ms`，峰值 RSS **`13,068 KB`（+0 KB）**，快照拷贝 **`0 B`**，后台任务 **`0`**。
+  - **200,000 条大录制**（48.4 MB 原始中文文本；131,073 条同步基线亦超 16.6ms 帧预算：`p50=24.6ms / p95=30.5ms`）：
+    - `sync` 基线：单键 UI 阻塞 **`35.137ms p50 / 44.445ms p95 / 49.384ms max`**，5 连打总 UI 冻结 **`199.409ms`**，按键到提交 `35.137ms / 44.445ms`，按键到首帧 `87.218ms / 98.033ms`，峰值 RSS `225,544 KB`；
+    - `sync-snapshot` 同步优化对照：单键 UI 阻塞仍达 **`18.305ms p50 / 22.483ms p95 / 24.912ms max`**（仍超 60Hz 16.6ms 帧预算），5 连打冻结 `93.697ms`，峰值 RSS `253,976 KB`；
+    - **`auto`（默认 `> 2048` 后台）**：单键 UI 阻塞 **`0.042ms p50 / 0.052ms p95 / 0.055ms max`**（较基线降 **836×**，较同步快照降 **436×**），5 连打总 UI 冻结 **`0.076ms`**（降 **2,624×**），按键到提交 **`18.828ms p50 / 23.212ms p95`**（降 46%），按键到首帧 **`70.914ms p50 / 76.621ms p95`**（降 19%），5 连打中间过期查询 **20/20（100%）实时取消**，逐键拷贝仅 ~70B（快照仅加载/换源构建一次 34.2 MB）。
+  - **透明代价**：20 万条场景峰值 RSS 由 `225.5 MB` 升至 `322.2 MB`（+96.7 MB，来源于一次性 34.2 MB 搜索快照、空查询双缓冲 `Vec<VisibleRowEntry>` 与工作线程 glibc arena）；520 条场景零增量。
+- **正确性验证与跨平台**：
+  - `zui_data` **21/21**、`zui_inspector_core` **19/19**（含 4 项 G9.11 确定性测试：520 条快路径与 8 组查询逐元素等价、5 连打取消与过期票据拒收、查询中切换 A/B 录制陈旧结果拒收、查询中关窗 `<100ms` 干净汇合并丢弃关窗后结果）、`apps/replay_inspector` **8/8**（含 FreeType/HarfBuzz 实渲染端到端连打）、`apps/inspector_win32` **7/7**。
+  - Win64 交叉检查与 COFF 审计通过：**0 个 `dlopen`/`dlsym`/`dlclose`**，原生链接 Windows `_beginthreadex` / `AcquireSRWLockExclusive` / `WakeConditionVariable`。
+- **未验项**：PR #4 双平台 GitHub Actions [Run #53133563476](https://github.com/zil-lang/zui/actions/runs/53133563476) 仍在运行；Windows 真机上的 20 万条后台搜索性能对照尚未在 Windows 宿主机运行。
+- **对 GM ② 的上游观察（无阻断）**：① 内置原子类型仅有 `AtomicI32`/`AtomicI64`，无 `AtomicU64`；② 按 `spec/async.md §4.1` 结构化 `Task<@s, T>` 不能存入无作用域参数的结构体，当前按宿主作用域注入 `BgSearchBus@scope` + `go@scope` 已顺畅落地，未发现编译器缺陷。
