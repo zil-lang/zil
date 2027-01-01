@@ -255,21 +255,33 @@ pub fn host_multi_scope_slabs_upper_bound(
 }
 
 /// Storage layout `(size, align)` matching `zil-backend-llvm`'s `llvm_storage_ty`:
-/// `void` (`Unit` / `Never` / empty tuple) lowers to `i8` `(1, 1)` when stored in composites.
+/// `void` (`Unit` / `Never` / empty tuple) lowers to `i8` `(1, 1)` when stored in composites,
+/// while zero-length arrays `[T; 0]` retain size `0` and element alignment `ea`.
 fn storage_size_align(
     tys: &TyTable,
     layout: zil_base::TargetLayout,
     ty: TyId,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), &'static str> {
-    let (sz, al) = ty_size_align_for_layout(tys, layout, ty, seen)?;
-    if sz == 0 { Ok((1, 1)) } else { Ok((sz, al)) }
+    if matches!(tys.get(ty), None | Some(TyKind::Unit | TyKind::Never))
+        || matches!(tys.get(ty), Some(TyKind::Tuple(v)) if v.is_empty())
+    {
+        return Ok((1, 1));
+    }
+    ty_size_align_for_layout(tys, layout, ty, seen)
 }
 
 /// Sequential C/LLVM struct layout for pre-computed `(size, align)` field descriptors.
 fn layout_pairs(pairs: &[(u64, u64)]) -> Result<(u64, u64), &'static str> {
+    layout_pairs_with_min_align(pairs, 1)
+}
+
+fn layout_pairs_with_min_align(
+    pairs: &[(u64, u64)],
+    min_align: u64,
+) -> Result<(u64, u64), &'static str> {
     let mut offset = 0u64;
-    let mut max_align = 1u64;
+    let mut max_align = min_align.max(1);
     for &(sz, al) in pairs {
         let a = al.max(1);
         max_align = max_align.max(a);
@@ -290,8 +302,8 @@ fn ty_size_align(
 }
 
 /// Checked-widening `(size, align)` calculation for Body IR types (`spec/async.md §10.4.1`),
-/// matching `zil-backend-llvm`'s concrete LLVM struct layouts so static RAM budgets never
-/// underestimate emitted frame storage.
+/// matching `zil-backend-llvm`'s concrete LLVM struct layouts (including `#[align(N)]`)
+/// so static RAM budgets never underestimate emitted frame storage.
 fn ty_size_align_for_layout(
     tys: &TyTable,
     layout: zil_base::TargetLayout,
@@ -393,63 +405,74 @@ fn ty_size_align_for_layout(
             layout_pairs(&[(1, 1), ok_lay, err_lay])
         }
         Some(TyKind::Adt { adt, args }) => {
-            let Some(def) = tys.get_adt(*adt) else {
-                return Ok((ptr_sz, ptr_al));
-            };
-            match def.kind {
-                AdtKind::Record => {
-                    let fields = def
-                        .variants
-                        .first()
-                        .map(|v| v.fields.as_slice())
-                        .unwrap_or(&[]);
-                    if fields.is_empty() {
-                        // Matches `body_emit::llvm_ty`: `{ i8 }`.
-                        Ok((1, 1))
-                    } else {
-                        let field_tys: Vec<TyId> = fields
-                            .iter()
-                            .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
-                            .collect();
-                        layout_seq(tys, layout, field_tys.into_iter(), seen)
-                    }
-                }
-                AdtKind::Enum => {
-                    // Matches `body_emit::llvm_ty`: `{ i32, <v0>, <v1>, ... }` where each empty
-                    // variant is `i8` and each non-empty variant is `{ <f0>, <f1>, ... }`.
-                    // (Niche-optimized `Option` is strictly smaller, so this is a sound upper bound.)
-                    let mut parts: Vec<(u64, u64)> = Vec::with_capacity(def.variants.len() + 1);
-                    parts.push((4, 4));
-                    for variant in &def.variants {
-                        if variant.fields.is_empty() {
-                            parts.push((1, 1));
+            if let Some(def) = tys.get_adt(*adt) {
+                let min_al = u64::from(def.min_align.unwrap_or(1));
+                match def.kind {
+                    AdtKind::Record => {
+                        let fields = def
+                            .variants
+                            .first()
+                            .map(|v| v.fields.as_slice())
+                            .unwrap_or(&[]);
+                        if fields.is_empty() {
+                            // Matches `body_emit::llvm_ty`: `{ i8 }` (plus tail padding if `min_al > 1`).
+                            align_up(1, min_al)
+                                .map(|sz| (sz, min_al))
+                                .ok_or("struct tail padding overflow")
                         } else {
-                            let field_tys: Vec<TyId> = variant
-                                .fields
+                            let field_tys: Vec<TyId> = fields
                                 .iter()
                                 .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
                                 .collect();
-                            parts.push(layout_seq(tys, layout, field_tys.into_iter(), seen)?);
+                            layout_seq_with_min_align(
+                                tys,
+                                layout,
+                                field_tys.into_iter(),
+                                min_al,
+                                seen,
+                            )
                         }
                     }
-                    layout_pairs(&parts)
+                    AdtKind::Enum => {
+                        // Matches `body_emit::llvm_ty`: `{ i32, <v0>, <v1>, ... }` where each empty
+                        // variant is `i8` and each non-empty variant is `{ <f0>, <f1>, ... }`.
+                        // (Niche-optimized `Option` is strictly smaller, so this is a sound upper bound.)
+                        let mut parts: Vec<(u64, u64)> = Vec::with_capacity(def.variants.len() + 1);
+                        parts.push((4, 4));
+                        for variant in &def.variants {
+                            if variant.fields.is_empty() {
+                                parts.push((1, 1));
+                            } else {
+                                let field_tys: Vec<TyId> = variant
+                                    .fields
+                                    .iter()
+                                    .map(|f| tys.subst_lookup(f.ty, *args).unwrap_or(f.ty))
+                                    .collect();
+                                parts.push(layout_seq(tys, layout, field_tys.into_iter(), seen)?);
+                            }
+                        }
+                        layout_pairs_with_min_align(&parts, min_al)
+                    }
                 }
+            } else {
+                Ok((ptr_sz, ptr_al))
             }
         }
         Some(TyKind::Closure { def, args }) => {
-            let Some(cdef) = tys.closure(*def) else {
-                return Ok((ptr_sz, ptr_al));
-            };
-            if cdef.captures.is_empty() {
-                // Matches `body_emit::llvm_ty`: `{ i8 }`.
-                Ok((1, 1))
+            if let Some(cdef) = tys.closure(*def) {
+                if cdef.captures.is_empty() {
+                    // Matches `body_emit::llvm_ty`: `{ i8 }`.
+                    Ok((1, 1))
+                } else {
+                    let cap_tys: Vec<TyId> = cdef
+                        .captures
+                        .iter()
+                        .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
+                        .collect();
+                    layout_seq(tys, layout, cap_tys.into_iter(), seen)
+                }
             } else {
-                let cap_tys: Vec<TyId> = cdef
-                    .captures
-                    .iter()
-                    .map(|c| tys.subst_lookup(*c, *args).unwrap_or(*c))
-                    .collect();
-                layout_seq(tys, layout, cap_tys.into_iter(), seen)
+                Ok((ptr_sz, ptr_al))
             }
         }
     };
@@ -463,8 +486,18 @@ fn layout_seq(
     items: impl Iterator<Item = TyId>,
     seen: &mut Vec<TyId>,
 ) -> Result<(u64, u64), &'static str> {
+    layout_seq_with_min_align(tys, layout, items, 1, seen)
+}
+
+fn layout_seq_with_min_align(
+    tys: &TyTable,
+    layout: zil_base::TargetLayout,
+    items: impl Iterator<Item = TyId>,
+    min_align: u64,
+    seen: &mut Vec<TyId>,
+) -> Result<(u64, u64), &'static str> {
     let mut offset = 0u64;
-    let mut max_align = 1u64;
+    let mut max_align = min_align.max(1);
     for ty in items {
         let (sz, al) = storage_size_align(tys, layout, ty, seen)?;
         max_align = max_align.max(al);
@@ -2705,13 +2738,15 @@ pub fn verify_async_deployment_for_entry(
         });
     }
 
-    // Exact maximum contiguous task block size across all reachable spawn sites.
+    // Exact maximum contiguous task block size across all reachable spawn sites
+    // (mirrors `intrinsics_async.rs` `GoSpawn` / `TaskReserveStart` byte-for-byte,
+    // including runtime alignment slack for over-aligned closure envs, results, or inline frames).
     let mut max_task_block_bytes = 0u64;
     let mut distinct_block_sizes: HashSet<u64> = HashSet::new();
     let layout = module.target.target.layout();
     for &(cl_ty, res_ty, c_fn) in &spawn_sites {
         let mut seen = Vec::new();
-        let (cl_sz, _) =
+        let (cl_sz, cl_align) =
             storage_size_align(&module.tys, layout, cl_ty, &mut seen).map_err(|msg| {
                 AsyncDeploymentViolation {
                     function: c_fn,
@@ -2719,42 +2754,54 @@ pub fn verify_async_deployment_for_entry(
                     message: format!("spawn closure env layout error: {msg}"),
                 }
             })?;
-        let cl_al = align_up(cl_sz, 16).ok_or(AsyncDeploymentViolation {
+        let (res_sz, res_align) = match module.tys.get(res_ty) {
+            None | Some(TyKind::Unit | TyKind::Never) => (0u64, 1u64),
+            _ => {
+                seen.clear();
+                storage_size_align(&module.tys, layout, res_ty, &mut seen).map_err(|msg| {
+                    AsyncDeploymentViolation {
+                        function: c_fn,
+                        code: "E-ASYNC-RAM-BUDGET",
+                        message: format!("spawn result layout error: {msg}"),
+                    }
+                })?
+            }
+        };
+        let (frame_sz, frame_align) = if c_fn.index() < n && suspends[c_fn.index()] {
+            (
+                total_frame_bytes[c_fn.index()],
+                total_frame_align[c_fn.index()],
+            )
+        } else {
+            (0u64, 1u64)
+        };
+        let payload_align = 16u64.max(cl_align).max(res_align).max(frame_align);
+        let payload_slack = payload_align.saturating_sub(16);
+        let res_rel = align_up(cl_sz, res_align.max(16)).ok_or(AsyncDeploymentViolation {
             function: c_fn,
             code: "E-ASYNC-RAM-BUDGET",
             message: "spawn closure env size overflow".into(),
         })?;
-        let res_al =
-            match module.tys.get(res_ty) {
-                None | Some(TyKind::Unit | TyKind::Never) => 0u64,
-                _ => {
-                    seen.clear();
-                    let (rsz, _) = storage_size_align(&module.tys, layout, res_ty, &mut seen)
-                        .map_err(|msg| AsyncDeploymentViolation {
-                            function: c_fn,
-                            code: "E-ASYNC-RAM-BUDGET",
-                            message: format!("spawn result layout error: {msg}"),
-                        })?;
-                    align_up(rsz, 16).ok_or(AsyncDeploymentViolation {
-                        function: c_fn,
-                        code: "E-ASYNC-RAM-BUDGET",
-                        message: "spawn result size overflow".into(),
-                    })?
-                }
-            };
-        let frame_al = if c_fn.index() < n && suspends[c_fn.index()] {
-            align_up(total_frame_bytes[c_fn.index()], 16).ok_or(AsyncDeploymentViolation {
+        let frame_rel = res_rel
+            .checked_add(res_sz)
+            .and_then(|v| align_up(v, frame_align.max(16)))
+            .ok_or(AsyncDeploymentViolation {
+                function: c_fn,
+                code: "E-ASYNC-RAM-BUDGET",
+                message: "spawn result size overflow".into(),
+            })?;
+        let payload_sz = frame_rel
+            .checked_add(frame_sz)
+            .and_then(|v| align_up(v, 16))
+            .ok_or(AsyncDeploymentViolation {
                 function: c_fn,
                 code: "E-ASYNC-RAM-BUDGET",
                 message: "spawn frame size overflow".into(),
-            })?
-        } else {
-            0u64
-        };
+            })?;
         let block_sz = task_hdr_aligned
-            .checked_add(cl_al)
-            .and_then(|v| v.checked_add(res_al))
-            .and_then(|v| v.checked_add(frame_al))
+            .checked_add(payload_slack)
+            .and_then(|v| v.checked_add(payload_sz))
+            .and_then(|v| align_up(v, 16))
             .ok_or(AsyncDeploymentViolation {
                 function: c_fn,
                 code: "E-ASYNC-RAM-BUDGET",
@@ -3337,5 +3384,128 @@ mod tests {
                 "PRNG case {case} (mode={mode}, len={len}, max_blk={max_blk}): bound {bound} < actual {actual}, seq={seq:?}"
             );
         }
+    }
+
+    #[test]
+    fn min_align_record_and_array_size_align() {
+        let mut tys = TyTable::new();
+        let u8_ty = tys.intern(TyKind::Int(IntTy::U8));
+        let i32_ty = tys.intern(TyKind::Int(IntTy::I32));
+        let empty_args = tys.intern_args(zil_ir::body::GenericArgs {
+            tys: Vec::new(),
+            regions: Vec::new(),
+        });
+
+        let payload_adt = tys.add_adt(AdtDef {
+            name: "Payload".into(),
+            kind: AdtKind::Record,
+            variants: vec![VariantDef {
+                name: "Payload".into(),
+                fields: vec![FieldDef {
+                    name: "id".into(),
+                    ty: i32_ty,
+                    self_pool_field: None,
+                }],
+            }],
+            type_params: 0,
+            region_params: 0,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            user_drop: false,
+            min_align: Some(64),
+        });
+        let payload_ty = tys.intern(TyKind::Adt {
+            adt: payload_adt,
+            args: empty_args,
+        });
+        let arr_1024_ty = tys.intern(TyKind::Array {
+            element: payload_ty,
+            length: 1024,
+        });
+        let arr_0_ty = tys.intern(TyKind::Array {
+            element: payload_ty,
+            length: 0,
+        });
+        let outer_adt = tys.add_adt(AdtDef {
+            name: "Outer".into(),
+            kind: AdtKind::Record,
+            variants: vec![VariantDef {
+                name: "Outer".into(),
+                fields: vec![
+                    FieldDef {
+                        name: "lead".into(),
+                        ty: u8_ty,
+                        self_pool_field: None,
+                    },
+                    FieldDef {
+                        name: "line".into(),
+                        ty: payload_ty,
+                        self_pool_field: None,
+                    },
+                    FieldDef {
+                        name: "tail".into(),
+                        ty: u8_ty,
+                        self_pool_field: None,
+                    },
+                ],
+            }],
+            type_params: 0,
+            region_params: 0,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            user_drop: false,
+            min_align: None,
+        });
+        let outer_ty = tys.intern(TyKind::Adt {
+            adt: outer_adt,
+            args: empty_args,
+        });
+        let empty_wide_adt = tys.add_adt(AdtDef {
+            name: "EmptyWide".into(),
+            kind: AdtKind::Record,
+            variants: vec![VariantDef {
+                name: "EmptyWide".into(),
+                fields: vec![],
+            }],
+            type_params: 0,
+            region_params: 0,
+            scope_addr: None,
+            is_linear: false,
+            not_send: false,
+            not_share: false,
+            user_drop: false,
+            min_align: Some(128),
+        });
+        let empty_wide_ty = tys.intern(TyKind::Adt {
+            adt: empty_wide_adt,
+            args: empty_args,
+        });
+
+        let layout = zil_base::ResolvedTarget::LinuxX64.layout();
+        let mut seen = Vec::new();
+        assert_eq!(
+            storage_size_align(&tys, layout, payload_ty, &mut seen),
+            Ok((64, 64))
+        );
+        assert_eq!(
+            storage_size_align(&tys, layout, arr_1024_ty, &mut seen),
+            Ok((65_536, 64))
+        );
+        assert_eq!(
+            storage_size_align(&tys, layout, arr_0_ty, &mut seen),
+            Ok((0, 64))
+        );
+        assert_eq!(
+            storage_size_align(&tys, layout, outer_ty, &mut seen),
+            Ok((192, 64))
+        );
+        assert_eq!(
+            storage_size_align(&tys, layout, empty_wide_ty, &mut seen),
+            Ok((128, 128))
+        );
     }
 }

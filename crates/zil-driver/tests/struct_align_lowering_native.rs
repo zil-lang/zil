@@ -815,3 +815,514 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn struct_align_async_ram_budget_and_capacity_report() {
+    let dir = temp_dir("async_ram_budget");
+    let aligned_src = r#"
+import std.task;
+
+#[align(64)]
+struct Payload {
+    id: i32,
+}
+
+fn run_job(x: i32) -> i32 {
+    let lines: [Payload; 1024] = [Payload { id: x }; 1024];
+    yield_now();
+    let a0 = lines[0].^&.addr();
+    let a_last = lines[1023].^&.addr();
+    if a0 % 64usize != 0usize { return 1; }
+    if a_last % 64usize != 0usize { return 2; }
+    if a_last - a0 != 65472usize { return 3; }
+    return lines[1023].id - x;
+}
+
+fn main() -> i32 {
+    let h = go { run_job(123) };
+    return h.wait();
+}
+"#;
+    let aligned_entry = dir.join("aligned_ram_budget.zil");
+    std::fs::write(&aligned_entry, aligned_src).expect("write aligned_ram_budget.zil");
+
+    // 1. `--ram-budget 65536` MUST reject: `[Payload; 1024]` alone is 65,536 bytes.
+    let mut session = CompilationSession::new();
+    let tight_reject = session.compile_path(
+        &aligned_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: zil_driver::AsyncDeploymentPolicy {
+                ram_budget_bytes: Some(65_536),
+                emit_capacity_report: true,
+                ..zil_driver::AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        tight_reject.status,
+        ResultCategory::SafeReject,
+        "aligned [Payload; 1024] must reject --ram-budget 65536, got {:?}: {:?}",
+        tight_reject.status,
+        tight_reject.diagnostics
+    );
+    let diag_text = tight_reject
+        .diagnostics
+        .iter()
+        .map(|d| format!("{}: {}", d.code, d.message))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        diag_text.contains("E-ASYNC-RAM-BUDGET"),
+        "expected E-ASYNC-RAM-BUDGET, got: {diag_text}"
+    );
+
+    // 2. Inspect unconstrained capacity report: `run_job` must report `frame_align == 64`
+    //    and `frame_bytes >= 65536`, and `total_ram_upper_bound > 65536`.
+    let report_only = session.compile_path(
+        &aligned_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: zil_driver::AsyncDeploymentPolicy {
+                emit_capacity_report: true,
+                ..zil_driver::AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report_only.status,
+        ResultCategory::Success,
+        "unconstrained verify failed: {:?}",
+        report_only.diagnostics
+    );
+    let cap = report_only
+        .async_capacity_report
+        .as_ref()
+        .expect("async capacity report");
+    let run_job_entry = cap
+        .entries
+        .iter()
+        .find(|e| e.name.ends_with("run_job"))
+        .expect("run_job entry in capacity report");
+    assert_eq!(
+        run_job_entry.frame_align, 64,
+        "run_job frame_align must reflect #[align(64)], got {:?}",
+        run_job_entry
+    );
+    assert!(
+        run_job_entry.frame_bytes >= 65_536,
+        "run_job frame_bytes must cover 65,536-byte aligned array, got {:?}",
+        run_job_entry
+    );
+    assert!(
+        cap.total_ram_upper_bound > 65_536,
+        "total_ram_upper_bound ({}) must exceed 65,536 bytes",
+        cap.total_ram_upper_bound
+    );
+
+    // 3. Exact boundary: `exact_ram - 1` rejects; `exact_ram` builds & executes natively.
+    let exact_ram = cap.total_ram_upper_bound;
+    let below_exact = session.compile_path(
+        &aligned_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            async_policy: zil_driver::AsyncDeploymentPolicy {
+                ram_budget_bytes: Some(exact_ram - 1),
+                emit_capacity_report: true,
+                ..zil_driver::AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        below_exact.status,
+        ResultCategory::SafeReject,
+        "budget exact_ram - 1 ({}) must reject",
+        exact_ram - 1
+    );
+
+    for (cfg_label, backend, opt) in backend_configs()
+        .into_iter()
+        .filter(|(_, _, opt)| *opt == Optimization::O0)
+    {
+        let exe = dir.join(format!(
+            "aligned_ram_ok_{cfg_label}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let mut s = CompilationSession::new();
+        let rep = s.compile_path(
+            &aligned_entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend,
+                output: Some(exe.clone()),
+                async_policy: zil_driver::AsyncDeploymentPolicy {
+                    ram_budget_bytes: Some(exact_ram),
+                    emit_capacity_report: true,
+                    ..zil_driver::AsyncDeploymentPolicy::default()
+                },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep.status,
+            ResultCategory::Success,
+            "aligned exact_ram build failed ({cfg_label}): {:?}",
+            rep.diagnostics
+        );
+        let out = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run aligned_ram_ok");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "aligned_ram_ok ({cfg_label}) failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Normal-aligned control: `[PlainPayload; 1024]` is 4,096 B and still fits `--ram-budget 65536`.
+    let plain_src = r#"
+import std.task;
+
+struct PlainPayload {
+    id: i32,
+}
+
+fn run_job(x: i32) -> i32 {
+    let lines: [PlainPayload; 1024] = [PlainPayload { id: x }; 1024];
+    yield_now();
+    return lines[1023].id - x;
+}
+
+fn main() -> i32 {
+    let h = go { run_job(123) };
+    return h.wait();
+}
+"#;
+    let plain_entry = dir.join("plain_ram_budget.zil");
+    std::fs::write(&plain_entry, plain_src).expect("write plain_ram_budget.zil");
+    let plain_exe = dir.join(format!("plain_ram_ok{}", std::env::consts::EXE_SUFFIX));
+    let plain_rep = session.compile_path(
+        &plain_entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(plain_exe.clone()),
+            async_policy: zil_driver::AsyncDeploymentPolicy {
+                ram_budget_bytes: Some(65_536),
+                emit_capacity_report: true,
+                ..zil_driver::AsyncDeploymentPolicy::default()
+            },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        plain_rep.status,
+        ResultCategory::Success,
+        "plain control must fit --ram-budget 65536: {:?}",
+        plain_rep.diagnostics
+    );
+    let plain_cap = plain_rep
+        .async_capacity_report
+        .as_ref()
+        .expect("plain capacity report");
+    assert!(
+        plain_cap.total_ram_upper_bound <= 65_536,
+        "plain control total_ram_upper_bound ({}) should fit 65,536",
+        plain_cap.total_ram_upper_bound
+    );
+    let plain_out = Command::new(&plain_exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run plain_ram_ok");
+    assert_eq!(plain_out.status.code(), Some(0));
+}
+
+#[test]
+fn struct_align_no_heap_async_zero_calloc_dual_native() {
+    let dir = temp_dir("no_heap_zero_calloc");
+
+    // Case A: direct single-task `--no-heap --default-task-capacity 1` with `#[align(64)]`.
+    let single_src = r#"
+import std.task;
+
+#[align(64)]
+struct Payload {
+    id: i32,
+}
+
+fn run_job(x: i32) -> i32 {
+    let line = Payload { id: x };
+    yield_now();
+    if line.^&.addr() % 64usize != 0usize { return 1; }
+    return line.id - x;
+}
+
+fn main() -> i32 {
+    let h = go { run_job(123) };
+    return h.wait();
+}
+"#;
+
+    // Case B: nested inline suspending callee + `try_join` + `select` with `#[align(64)]`
+    // locals and returns, all running inside `--no-heap` with zero heap allocations.
+    let nested_src = r#"
+import std.task;
+
+#[align(64)]
+struct Payload {
+    id: i32,
+    tag: u8,
+}
+
+fn leaf_work(v: i32) -> Payload {
+    let pad: u8 = 7u8;
+    let local = Payload { id: v, tag: pad };
+    yield_now();
+    if local.^&.addr() % 64usize != 0usize {
+        return Payload { id: -1, tag: 0u8 };
+    }
+    return local;
+}
+
+fn leaf_slow(v: i32) -> Payload {
+    yield_now();
+    return leaf_work(v);
+}
+
+fn fallible_arm(v: i32) -> Payload!i32 {
+    let p = leaf_work(v);
+    if p.^&.addr() % 64usize != 0usize { return .err(11); }
+    if p.id < 0 { return .err(12); }
+    return .ok(p);
+}
+
+fn run_nested(base: i32) -> i32 {
+    let outer = Payload { id: base, tag: 1u8 };
+    yield_now();
+    if outer.^&.addr() % 64usize != 0usize { return 1; }
+
+    let joined = task.try_join(
+        () => fallible_arm(base + 1),
+        () => fallible_arm(base + 2),
+    );
+    let pair_sum: i32 = joined match {
+        .ok(pair) => {
+            if pair.0.^&.addr() % 64usize != 0usize { return 2; }
+            if pair.1.^&.addr() % 64usize != 0usize { return 3; }
+            pair.0.id + pair.1.id
+        }
+        .err(code) => { return code; }
+    };
+
+    let sel_id: i32 = select {
+        p = leaf_work(base + 10) => {
+            if p.^&.addr() % 64usize != 0usize { return 4; }
+            p.id
+        }
+        p = leaf_slow(base + 20) => {
+            if p.^&.addr() % 64usize != 0usize { return 5; }
+            p.id
+        }
+    };
+
+    if outer.^&.addr() % 64usize != 0usize { return 6; }
+    if pair_sum != (base + 1) + (base + 2) { return 7; }
+    if sel_id != base + 10 && sel_id != base + 20 { return 8; }
+    return 0;
+}
+
+fn main() -> i32 {
+    let h = go { run_nested(40) };
+    return h.wait();
+}
+"#;
+
+    #[cfg(target_os = "linux")]
+    let wrap_c = {
+        let path = dir.join("noheap_align_wrap.c");
+        std::fs::write(
+            &path,
+            r#"
+#include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
+void *__wrap_calloc(size_t n, size_t sz) {
+    (void)n; (void)sz;
+    const char msg[] = "FORBIDDEN_CALLOC_IN_ALIGN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(97);
+}
+void *__wrap_malloc(size_t sz) {
+    (void)sz;
+    const char msg[] = "FORBIDDEN_MALLOC_IN_ALIGN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(98);
+}
+void *__wrap_realloc(void *p, size_t sz) {
+    (void)p; (void)sz;
+    const char msg[] = "FORBIDDEN_REALLOC_IN_ALIGN_NO_HEAP\n";
+    (void)write(2, msg, sizeof(msg) - 1);
+    _exit(99);
+}
+"#,
+        )
+        .expect("write noheap_align_wrap.c");
+        path
+    };
+
+    for (label, src, task_cap) in [
+        ("single_align64", single_src, 1u32),
+        ("nested_try_join_select_align64", nested_src, 2u32),
+    ] {
+        let entry = dir.join(format!("{label}.zil"));
+        std::fs::write(&entry, src).expect("write source");
+        let policy = zil_driver::AsyncDeploymentPolicy {
+            no_heap: true,
+            default_group_capacity: Some(task_cap),
+            emit_capacity_report: true,
+            ..zil_driver::AsyncDeploymentPolicy::default()
+        };
+
+        let mut last_ll: Option<PathBuf> = None;
+        let mut exact_ram: Option<u64> = None;
+
+        for (cfg_label, backend, opt) in backend_configs() {
+            let exe = dir.join(format!(
+                "{label}_{cfg_label}{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            let emit_dir = dir.join(format!("{label}_{cfg_label}_emit"));
+            let mut session = CompilationSession::new();
+            let report = session.compile_path(
+                &entry,
+                &CompileOptions {
+                    stop_after: Stage::Build,
+                    optimization: opt,
+                    backend,
+                    output: Some(exe.clone()),
+                    emit_dir: Some(emit_dir),
+                    async_policy: policy.clone(),
+                    ..CompileOptions::default()
+                },
+            );
+            assert_eq!(
+                report.status,
+                ResultCategory::Success,
+                "--no-heap build failed for {label} ({cfg_label}): {:?}",
+                report.diagnostics
+            );
+            let cap = report
+                .async_capacity_report
+                .as_ref()
+                .expect("capacity report");
+            assert!(cap.no_heap_storage.is_some(), "no_heap_storage present");
+            exact_ram = Some(cap.total_ram_upper_bound);
+
+            if let Some(ll_path) = report.artifacts.get("llvm") {
+                let ir_text = std::fs::read_to_string(ll_path).expect("read emitted IR");
+                for forbidden in [
+                    "@__zil_aligned_alloc",
+                    "@__zil_aligned_free",
+                    "call ptr @calloc(",
+                    "call ptr @malloc(",
+                    "call ptr @realloc(",
+                    "call void @free(",
+                ] {
+                    assert!(
+                        !ir_text.contains(forbidden),
+                        "--no-heap IR for {label} ({cfg_label}) must not contain `{forbidden}`"
+                    );
+                }
+                last_ll = Some(ll_path.clone());
+            }
+
+            let out = Command::new(&exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("run noheap binary");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "--no-heap binary {label} ({cfg_label}) failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Tight RAM budget boundary check under `--no-heap`.
+        let exact_ram = exact_ram.expect("captured exact_ram");
+        let mut session = CompilationSession::new();
+        let rep_below = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Verify,
+                async_policy: zil_driver::AsyncDeploymentPolicy {
+                    ram_budget_bytes: Some(exact_ram - 1),
+                    ..policy.clone()
+                },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            rep_below.status,
+            ResultCategory::SafeReject,
+            "--no-heap {label} must reject ram_budget exact_ram - 1 ({})",
+            exact_ram - 1
+        );
+
+        // On Linux, re-link the emitted LLVM IR at both -O0 and -O2 with
+        // `-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc` to prove ZERO heap calls at runtime.
+        #[cfg(target_os = "linux")]
+        {
+            let ll_path = last_ll.expect("captured llvm IR path");
+            let clang = zil_backend_llvm::default_clang_path();
+            for opt_flag in ["-O0", "-O2"] {
+                let wrapped_bin = dir.join(format!("{label}_wrapped_{}.bin", &opt_flag[1..]));
+                let link_status = Command::new(clang)
+                    .arg(opt_flag)
+                    .arg("-x")
+                    .arg("ir")
+                    .arg(&ll_path)
+                    .arg("-x")
+                    .arg("c")
+                    .arg(&wrap_c)
+                    .arg("-pthread")
+                    .arg("-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc")
+                    .arg("-o")
+                    .arg(&wrapped_bin)
+                    .status()
+                    .expect("link wrapped --no-heap binary");
+                assert!(
+                    link_status.success(),
+                    "wrapped link failed for {label} ({opt_flag})"
+                );
+                let wrapped_out = Command::new(&wrapped_bin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .expect("run wrapped --no-heap binary");
+                assert_eq!(
+                    wrapped_out.status.code(),
+                    Some(0),
+                    "wrapped --no-heap binary {label} ({opt_flag}) triggered heap call or failed! stderr={}",
+                    String::from_utf8_lossy(&wrapped_out.stderr)
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = last_ll;
+    }
+}

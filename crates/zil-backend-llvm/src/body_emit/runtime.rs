@@ -104,6 +104,7 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
         test_harness: false,
         actual_units: 1,
         single_exe: true,
+        no_heap: false,
         header,
         runtime_defs,
         runtime_decls,
@@ -260,11 +261,14 @@ pub fn prepare_verified_body_units_with_options<'a>(
 
     let prune_exe = emit_c_main && main_fn.is_some();
     let single_exe = actual_units == 1 && prune_exe;
-    let reach = if prune_exe {
+    let mut reach = if prune_exe {
         compute_codegen_reachability(module, main_fn.as_ref().map(|(id, _, _)| *id))
     } else {
         CodegenReachability::all(module)
     };
+    if no_heap.is_some() {
+        reach.uses_aligned_heap = false;
+    }
     header
         .push_str("%__zil_wait_node = type { i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i64 }\n");
     header.push_str("%__zil_waker = type { i32, i32, ptr, ptr, ptr, ptr, i32 }\n");
@@ -1683,6 +1687,7 @@ done:\n\
         test_harness,
         actual_units,
         single_exe,
+        no_heap: no_heap.is_some(),
         header,
         runtime_defs,
         runtime_decls,
