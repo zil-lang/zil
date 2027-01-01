@@ -94,6 +94,22 @@ fn call_twice<F: Fn~(i64) -> i64>(f: F~, x: i64) -> i64 {
     return r1 + r2;
 }
 
+struct Win64NarrowTable {
+    read_i8: extern "C" fn(i8) -> i32,
+    read_u8: extern "C" fn(u8) -> i32,
+    read_i16: extern "C" fn(i16) -> i32,
+    read_u16: extern "C" fn(u16) -> i32,
+    ret_i8: extern "C" fn(i32) -> i8,
+    ret_u16: extern "C" fn(i32) -> u16,
+}
+
+extern "C" fn win64_narrow_table() -> Win64NarrowTable^&;
+extern "C" fn win64_call_cb_i8(cb: extern "C" fn(i8) -> i8, v: i8) -> i32;
+extern "C" fn win64_call_cb_i16(cb: extern "C" fn(i16) -> i16, v: i16) -> i32;
+
+fn zil_win64_echo_i8(x: i8) -> i8 { return x; }
+fn zil_win64_echo_i16(x: i16) -> i16 { return x; }
+
 fn main() -> i32 {
     var s16: i64 = 0;
     var cb_res: i64 = 0;
@@ -106,6 +122,15 @@ fn main() -> i32 {
         let cb10 = c_callback(zil_cb10);
         cb_res = win64_invoke_cb10(cb10);
         indirect_cb_res = cb10(1, 2, 3, 4, 5, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64);
+        let nt = win64_narrow_table().*;
+        if (nt.read_i8)(-1i8) != -1 { return 6; }
+        if (nt.read_u8)(255u8) != 255 { return 7; }
+        if (nt.read_i16)(-32768i16) != -32768 { return 8; }
+        if (nt.read_u16)(65535u16) != 65535 { return 9; }
+        if i32((nt.ret_i8)(-1)) != -1 { return 10; }
+        if i32((nt.ret_u16)(65535)) != 65535 { return 11; }
+        if win64_call_cb_i8(c_callback(zil_win64_echo_i8), -1i8) != -1 { return 12; }
+        if win64_call_cb_i16(c_callback(zil_win64_echo_i16), -1i16) != -1 { return 13; }
     }
     if s16 != 36 { return 1; }
     if cb_res != 15 { return 2; }
@@ -534,6 +559,43 @@ typedef int64_t (*cb10_t)(
 
 int64_t win64_invoke_cb10(cb10_t cb) {
     return cb(1, 2, 3, 4, 5, 1.0, 2.0, 3.0, 4.0, 5.0);
+}
+
+static int32_t w64_read_i8(int8_t x) { return (int32_t)x; }
+static int32_t w64_read_u8(uint8_t x) { return (int32_t)x; }
+static int32_t w64_read_i16(int16_t x) { return (int32_t)x; }
+static int32_t w64_read_u16(uint16_t x) { return (int32_t)x; }
+static int8_t w64_ret_i8(int32_t x) { return (int8_t)x; }
+static uint16_t w64_ret_u16(int32_t x) { return (uint16_t)x; }
+
+typedef struct Win64NarrowTable {
+    int32_t (*read_i8)(int8_t);
+    int32_t (*read_u8)(uint8_t);
+    int32_t (*read_i16)(int16_t);
+    int32_t (*read_u16)(uint16_t);
+    int8_t (*ret_i8)(int32_t);
+    uint16_t (*ret_u16)(int32_t);
+} Win64NarrowTable;
+
+static Win64NarrowTable g_w64_narrow = {
+    w64_read_i8,
+    w64_read_u8,
+    w64_read_i16,
+    w64_read_u16,
+    w64_ret_i8,
+    w64_ret_u16,
+};
+
+const Win64NarrowTable *win64_narrow_table(void) {
+    return &g_w64_narrow;
+}
+
+int32_t win64_call_cb_i8(int8_t (*cb)(int8_t), int8_t v) {
+    return (int32_t)cb(v);
+}
+
+int32_t win64_call_cb_i16(int16_t (*cb)(int16_t), int16_t v) {
+    return (int32_t)cb(v);
 }
 "#,
         )

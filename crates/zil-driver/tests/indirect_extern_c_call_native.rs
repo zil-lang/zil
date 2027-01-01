@@ -462,6 +462,344 @@ fn main() -> i32 {
     .expect("Win64 vtable IR must pass structured LLVM-API preflight");
 }
 
+#[cfg(unix)]
+#[test]
+fn indirect_extern_c_narrow_integers_c_host_and_callbacks_native() {
+    let dir = temp_dir("narrow-int-abi");
+
+    // Independently compiled with `clang -O2 -c`, where SysV x86_64 C ABI assumes
+    // caller sign-extension for int8_t/int16_t, caller zero-extension for uint8_t/uint16_t,
+    // and callee sign/zero-extension on narrow integer return values.
+    let c_src = r#"
+#include <stdint.h>
+
+static int32_t tbl_read_i8(int8_t x) { return (int32_t)x; }
+static int32_t tbl_read_u8(uint8_t x) { return (int32_t)x; }
+static int32_t tbl_read_i16(int16_t x) { return (int32_t)x; }
+static int32_t tbl_read_u16(uint16_t x) { return (int32_t)x; }
+
+static int8_t tbl_ret_i8(int32_t x) { return (int8_t)x; }
+static uint8_t tbl_ret_u8(int32_t x) { return (uint8_t)x; }
+static int16_t tbl_ret_i16(int32_t x) { return (int16_t)x; }
+static uint16_t tbl_ret_u16(int32_t x) { return (uint16_t)x; }
+
+typedef struct NarrowAbiTable {
+    int32_t (*read_i8)(int8_t);
+    int32_t (*read_u8)(uint8_t);
+    int32_t (*read_i16)(int16_t);
+    int32_t (*read_u16)(uint16_t);
+    int8_t (*ret_i8)(int32_t);
+    uint8_t (*ret_u8)(int32_t);
+    int16_t (*ret_i16)(int32_t);
+    uint16_t (*ret_u16)(int32_t);
+} NarrowAbiTable;
+
+static NarrowAbiTable g_narrow = {
+    tbl_read_i8,
+    tbl_read_u8,
+    tbl_read_i16,
+    tbl_read_u16,
+    tbl_ret_i8,
+    tbl_ret_u8,
+    tbl_ret_i16,
+    tbl_ret_u16,
+};
+
+const NarrowAbiTable *c_narrow_table(void) {
+    return &g_narrow;
+}
+
+int32_t c_direct_read_i8(int8_t x) { return (int32_t)x; }
+int32_t c_direct_read_u8(uint8_t x) { return (int32_t)x; }
+int32_t c_direct_read_i16(int16_t x) { return (int32_t)x; }
+int32_t c_direct_read_u16(uint16_t x) { return (int32_t)x; }
+int8_t c_direct_ret_i8(int32_t x) { return (int8_t)x; }
+uint8_t c_direct_ret_u8(int32_t x) { return (uint8_t)x; }
+int16_t c_direct_ret_i16(int32_t x) { return (int16_t)x; }
+uint16_t c_direct_ret_u16(int32_t x) { return (uint16_t)x; }
+
+int32_t c_host_call_cb_i8(int8_t (*cb)(int8_t), int8_t (*again)(int8_t), int8_t v) {
+    if (cb != again) return -99999;
+    return (int32_t)cb(v);
+}
+
+int32_t c_host_call_cb_u8(uint8_t (*cb)(uint8_t), uint8_t v) {
+    return (int32_t)cb(v);
+}
+
+int32_t c_host_call_cb_i16(int16_t (*cb)(int16_t), int16_t (*again)(int16_t), int16_t v) {
+    if (cb != again) return -99999;
+    return (int32_t)cb(v);
+}
+
+int32_t c_host_call_cb_u16(uint16_t (*cb)(uint16_t), uint16_t v) {
+    return (int32_t)cb(v);
+}
+"#;
+    let c_path = write_source(&dir, "narrow_abi.c", c_src);
+    let obj_path = dir.join("narrow_abi_o2.o");
+    let clang_status = Command::new("clang")
+        .args(["-c", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .expect("compile narrow_abi.c with clang -O2");
+    assert!(clang_status.success(), "clang -O2 compile failed");
+
+    let zil_src = r#"
+pub struct NarrowAbiTable {
+    pub read_i8: extern "C" fn(i8) -> i32,
+    pub read_u8: extern "C" fn(u8) -> i32,
+    pub read_i16: extern "C" fn(i16) -> i32,
+    pub read_u16: extern "C" fn(u16) -> i32,
+    pub ret_i8: extern "C" fn(i32) -> i8,
+    pub ret_u8: extern "C" fn(i32) -> u8,
+    pub ret_i16: extern "C" fn(i32) -> i16,
+    pub ret_u16: extern "C" fn(i32) -> u16,
+}
+
+extern "C" fn c_narrow_table() -> NarrowAbiTable^&;
+extern "C" fn c_direct_read_i8(x: i8) -> i32;
+extern "C" fn c_direct_read_u8(x: u8) -> i32;
+extern "C" fn c_direct_read_i16(x: i16) -> i32;
+extern "C" fn c_direct_read_u16(x: u16) -> i32;
+extern "C" fn c_direct_ret_i8(x: i32) -> i8;
+extern "C" fn c_direct_ret_u8(x: i32) -> u8;
+extern "C" fn c_direct_ret_i16(x: i32) -> i16;
+extern "C" fn c_direct_ret_u16(x: i32) -> u16;
+extern "C" fn c_host_call_cb_i8(cb: extern "C" fn(i8) -> i8, again: extern "C" fn(i8) -> i8, v: i8) -> i32;
+extern "C" fn c_host_call_cb_u8(cb: extern "C" fn(u8) -> u8, v: u8) -> i32;
+extern "C" fn c_host_call_cb_i16(cb: extern "C" fn(i16) -> i16, again: extern "C" fn(i16) -> i16, v: i16) -> i32;
+extern "C" fn c_host_call_cb_u16(cb: extern "C" fn(u16) -> u16, v: u16) -> i32;
+
+fn zil_echo_i8(x: i8) -> i8 { return x; }
+fn zil_echo_u8(x: u8) -> u8 { return x; }
+fn zil_echo_i16(x: i16) -> i16 { return x; }
+fn zil_echo_u16(x: u16) -> u16 { return x; }
+
+fn main() -> i32 {
+    var rc: i32 = 0;
+    trust {
+        let tbl = c_narrow_table().*;
+
+        // Indirect calls through C vtable: signed & unsigned narrow integer args
+        if (tbl.read_i8)(-1i8) != -1 { return 1; }
+        if (tbl.read_i8)(-128i8) != -128 { return 2; }
+        if (tbl.read_i8)(127i8) != 127 { return 3; }
+        if (tbl.read_u8)(0u8) != 0 { return 4; }
+        if (tbl.read_u8)(128u8) != 128 { return 5; }
+        if (tbl.read_u8)(255u8) != 255 { return 6; }
+        if (tbl.read_i16)(-1i16) != -1 { return 7; }
+        if (tbl.read_i16)(-32768i16) != -32768 { return 8; }
+        if (tbl.read_i16)(32767i16) != 32767 { return 9; }
+        if (tbl.read_u16)(0u16) != 0 { return 10; }
+        if (tbl.read_u16)(32768u16) != 32768 { return 11; }
+        if (tbl.read_u16)(65535u16) != 65535 { return 12; }
+
+        // Indirect calls through C vtable: narrow integer returns
+        if i32((tbl.ret_i8)(-1)) != -1 { return 13; }
+        if i32((tbl.ret_i8)(-128)) != -128 { return 14; }
+        if i32((tbl.ret_u8)(255)) != 255 { return 15; }
+        if i32((tbl.ret_i16)(-1)) != -1 { return 16; }
+        if i32((tbl.ret_i16)(-32768)) != -32768 { return 17; }
+        if i32((tbl.ret_u16)(65535)) != 65535 { return 18; }
+
+        // Direct extern "C" calls: narrow integer args & returns
+        if c_direct_read_i8(-1i8) != -1 { return 19; }
+        if c_direct_read_u8(255u8) != 255 { return 20; }
+        if c_direct_read_i16(-1i16) != -1 { return 21; }
+        if c_direct_read_u16(65535u16) != 65535 { return 22; }
+        if i32(c_direct_ret_i8(-1)) != -1 { return 23; }
+        if i32(c_direct_ret_u8(255)) != 255 { return 24; }
+        if i32(c_direct_ret_i16(-32768)) != -32768 { return 25; }
+        if i32(c_direct_ret_u16(65535)) != 65535 { return 26; }
+
+        // ZIL c_callback passed to Clang -O2 C host (verifying callee return sign/zero-ext & ptr identity)
+        let cb_i8 = c_callback(zil_echo_i8);
+        let cb_u8 = c_callback(zil_echo_u8);
+        let cb_i16 = c_callback(zil_echo_i16);
+        let cb_u16 = c_callback(zil_echo_u16);
+        if c_host_call_cb_i8(cb_i8, c_callback(zil_echo_i8), -1i8) != -1 { return 27; }
+        if c_host_call_cb_i8(cb_i8, c_callback(zil_echo_i8), -128i8) != -128 { return 28; }
+        if c_host_call_cb_u8(cb_u8, 255u8) != 255 { return 29; }
+        if c_host_call_cb_i16(cb_i16, c_callback(zil_echo_i16), -1i16) != -1 { return 30; }
+        if c_host_call_cb_i16(cb_i16, c_callback(zil_echo_i16), -32768i16) != -32768 { return 31; }
+        if c_host_call_cb_u16(cb_u16, 65535u16) != 65535 { return 32; }
+
+        // ZIL calling its own narrow c_callback indirectly via extern "C" fn
+        if i32(cb_i8(-1i8)) != -1 { return 33; }
+        if i32(cb_u8(255u8)) != 255 { return 34; }
+        if i32(cb_i16(-1i16)) != -1 { return 35; }
+        if i32(cb_u16(65535u16)) != 65535 { return 36; }
+
+        rc = 0;
+    }
+    return rc;
+}
+"#;
+    let entry = write_source(&dir, "narrow_main.zil", zil_src);
+
+    // 1. Dual-backend (Clang O0/O2 + LLVM-API O0/O2 when enabled) via CompilationSession with extra_c_sources.
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("narrow-{label}"));
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend,
+                extra_c_sources: vec![c_path.clone()],
+                output: Some(exe.clone()),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "narrow ABI build failed ({label}): {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.verification_runs, 1);
+
+        let run = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "narrow ABI execution failed ({label}): code={:?}",
+            run.status.code()
+        );
+    }
+
+    // 2. Multi-CGU (units=3) build linked with C host to verify cross-CGU c_callback wrapper decls.
+    {
+        let exe = dir.join("narrow-multi-cgu");
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: Optimization::O2,
+                backend: NativeBackend::Clang,
+                extra_c_sources: vec![c_path.clone()],
+                output: Some(exe.clone()),
+                codegen: CodegenOptions { units: 3, jobs: 2 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "narrow ABI multi-CGU build failed: {:?}",
+            report.diagnostics
+        );
+        let run = Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run multi-CGU narrow ABI binary");
+        assert_eq!(run.status.code(), Some(0));
+    }
+
+    // 3. Independently compiled C object (`clang -O2 -c`) linked against ZIL IR at both O0 and O2,
+    // matching the exact cross-TU C ABI boundary where C assumes caller/callee narrow-int extension.
+    let verified = zil_driver::body_pipeline::verify_body_program(&[("narrow_main.zil", zil_src)])
+        .expect("narrow ABI program must verify");
+
+    let linux_ir = zil_backend_llvm::emit_verified_body_for_target(
+        &verified,
+        true,
+        &TargetProfile::linux_x64_llvm().triple,
+    )
+    .expect("emit Linux x64 IR");
+    let ll_path = write_source(&dir, "narrow_main.ll", &linux_ir);
+    for (opt_tag, opt_flag) in [("o0", "-O0"), ("o2", "-O2")] {
+        let linked_exe = dir.join(format!("narrow-cross-tu-{opt_tag}"));
+        let status = Command::new("clang")
+            .arg(opt_flag)
+            .arg(&ll_path)
+            .arg(&obj_path)
+            .args(["-lpthread", "-lm", "-o"])
+            .arg(&linked_exe)
+            .status()
+            .expect("link ZIL IR with precompiled C -O2 object");
+        assert!(status.success(), "cross-TU link failed ({opt_tag})");
+        let run = Command::new(&linked_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run cross-TU narrow ABI executable");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "cross-TU narrow ABI execution failed ({opt_tag}): code={:?}",
+            run.status.code()
+        );
+    }
+
+    // 4. Target-specific IR attribute & structured preflight assertions (Linux SysV x64 vs Win64 MSVC).
+    zil_backend_llvm::preflight_structured_ir(
+        &linux_ir,
+        &TargetProfile::linux_x64_llvm().triple,
+        "narrow-linux-preflight",
+    )
+    .expect("Linux x64 narrow ABI IR must pass structured preflight");
+    assert!(linux_ir.contains("declare i32 @c_direct_read_i8(i8 signext)"));
+    assert!(linux_ir.contains("declare i32 @c_direct_read_u8(i8 zeroext)"));
+    assert!(linux_ir.contains("declare i32 @c_direct_read_i16(i16 signext)"));
+    assert!(linux_ir.contains("declare i32 @c_direct_read_u16(i16 zeroext)"));
+    assert!(linux_ir.contains("declare signext i8 @c_direct_ret_i8(i32)"));
+    assert!(linux_ir.contains("declare zeroext i8 @c_direct_ret_u8(i32)"));
+    assert!(linux_ir.contains("declare signext i16 @c_direct_ret_i16(i32)"));
+    assert!(linux_ir.contains("declare zeroext i16 @c_direct_ret_u16(i32)"));
+    assert!(linux_ir.contains("(i8 signext -1)"));
+    assert!(linux_ir.contains("(i8 zeroext 255)"));
+    assert!(linux_ir.contains("(i16 signext -1)"));
+    assert!(linux_ir.contains("(i16 zeroext 65535)"));
+    assert!(linux_ir.contains("call signext i8 %"));
+    assert!(linux_ir.contains("call zeroext i8 %"));
+    assert!(linux_ir.contains("call signext i16 %"));
+    assert!(linux_ir.contains("call zeroext i16 %"));
+    assert!(linux_ir.contains("define internal signext i8 @__zil_c_cb_"));
+    assert!(linux_ir.contains("define internal zeroext i8 @__zil_c_cb_"));
+    assert!(linux_ir.contains("define internal signext i16 @__zil_c_cb_"));
+    assert!(linux_ir.contains("define internal zeroext i16 @__zil_c_cb_"));
+
+    let win_ir = zil_backend_llvm::emit_verified_body_for_target(
+        &verified,
+        true,
+        &TargetProfile::windows_x64_llvm().triple,
+    )
+    .expect("emit Win64 IR");
+    zil_backend_llvm::preflight_structured_ir(
+        &win_ir,
+        &TargetProfile::windows_x64_llvm().triple,
+        "narrow-win64-preflight",
+    )
+    .expect("Win64 narrow ABI IR must pass structured preflight");
+    assert!(
+        !win_ir.contains("signext"),
+        "Win64 MSVC C ABI must not emit signext on narrow integers:\n{win_ir}"
+    );
+    assert!(
+        !win_ir.contains("zeroext"),
+        "Win64 MSVC C ABI must not emit zeroext on narrow integers:\n{win_ir}"
+    );
+    assert!(
+        !win_ir.contains("@__zil_c_cb_"),
+        "Win64 MSVC narrow integer callbacks should not synthesize unnecessary extension wrappers"
+    );
+}
+
 #[test]
 fn indirect_extern_c_safety_negatives_reject_cleanly() {
     let cases: &[(&str, &str, &str)] = &[
@@ -506,6 +844,52 @@ fn main() -> i32 { return 0; }
 fn call_bad_ret(f: extern "C" fn(i32) -> Vec<u8>) -> i32 {
     trust { let _ = f(1); }
     return 0;
+}
+fn main() -> i32 { return 0; }
+"#,
+            "E-FFI-DECLARATION",
+        ),
+        (
+            "non_c_abi_bool_param",
+            r#"
+fn call_bad_bool(f: extern "C" fn(bool) -> i32) -> i32 {
+    var r: i32 = 0;
+    trust { r = f(true); }
+    return r;
+}
+fn main() -> i32 { return 0; }
+"#,
+            "E-FFI-DECLARATION",
+        ),
+        (
+            "non_c_abi_bool_return",
+            r#"
+fn call_bad_bool_ret(f: extern "C" fn(i32) -> bool) -> i32 {
+    trust { let _ = f(1); }
+    return 0;
+}
+fn main() -> i32 { return 0; }
+"#,
+            "E-FFI-DECLARATION",
+        ),
+        (
+            "non_c_abi_struct_param",
+            r#"
+struct Pair { a: i32, b: i32, }
+fn call_bad_struct(f: extern "C" fn(Pair) -> i32) -> i32 {
+    var r: i32 = 0;
+    trust { r = f(Pair { a: 1, b: 2 }); }
+    return r;
+}
+fn main() -> i32 { return 0; }
+"#,
+            "E-FFI-DECLARATION",
+        ),
+        (
+            "dynamic_fn_ptr_to_c_callback",
+            r#"
+fn wrap_dynamic(f: fn(i8) -> i8) -> extern "C" fn(i8) -> i8 {
+    return c_callback(f);
 }
 fn main() -> i32 { return 0; }
 "#,

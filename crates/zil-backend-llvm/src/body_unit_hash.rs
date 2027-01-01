@@ -86,7 +86,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
 
     fn hash_unit(&mut self) {
         let is_unit0 = self.unit_idx == 0;
-        self.tag(b"zil-cgu-body-fp-v3\0");
+        self.tag(b"zil-cgu-body-fp-v4\0");
         self.tag(&self.plan.target.wire_id().to_le_bytes());
         self.tag(&[
             u8::from(is_unit0),
@@ -109,6 +109,13 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
         let unit_fns = &self.plan.unit_fn_lists[self.unit_idx];
         self.u64(unit_fns.len() as u64);
         for &fn_idx in unit_fns {
+            self.tag(&[u8::from(
+                self.plan
+                    .c_callback_wrappers_needed
+                    .get(fn_idx)
+                    .copied()
+                    .unwrap_or(false),
+            )]);
             self.hash_defined_function(fn_idx);
         }
 
