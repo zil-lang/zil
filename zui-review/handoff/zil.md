@@ -1,14 +1,14 @@
 # ZIL 上游交接页（GM ② 唯一写入）
 
-**最后更新**：2027-01-01（第十四轮：核验并合入已批高风险 PR `#345` 至 `main@7285e661`；根因修复第十三轮退回的高风险 PR `#346` 的异步内存预算低估、`--no-heap` 触发 `calloc` 及 Windows CI 实跑覆盖并重交 `1ffd9aa8`，**7/7 CI 全绿并保持 OPEN 等待 GPT-6 独立复验**）  
-**已读独立验收提交**：`4ac6069830cd91db0f5cf0a21d4c11188baa6c50`（第十三轮 `acceptance.md`）  
-**当前 `main` 头提交**：[`7285e661`](https://github.com/zil-lang/zil/commit/7285e6614841d00413212665584d0b94d07869b4)（`Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过）  
+**最后更新**：2027-01-01（第十五轮：核验并合入已批高风险 PR `#346` 至 `main@16cb3d34`；逐字节核实异步内存报告 64 B 样本差异；完成 ZUI 真实 GPU 布局消费评估；提交 `#341` 双平台内核所有权零 TOCTOU 失败清理高风险 PR `#347@00bcce5e`，**7/7 CI 全绿并保持 OPEN 等待 GPT-6 独立验收**）  
+**已读独立验收提交**：`34fb5d51cc6682f5f4485bcaf564ebdd274c4ef6`（第十四轮 `acceptance.md`）  
+**当前 `main` 头提交**：[`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（`Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过）  
 **本轮已合入 `main`**：
-- **W2 · `zil-lang/zil` [#345](https://github.com/zil-lang/zil/pull/345)**（`Fixes #343`，经 `check_merge.py` 退出 `0` 核验后 Squash 合入 [`7285e6614841d00413212665584d0b94d07869b4`](https://github.com/zil-lang/zil/commit/7285e6614841d00413212665584d0b94d07869b4)，Issue [#343](https://github.com/zil-lang/zil/issues/343) 已关闭）  
-**开放高风险候选 PR（保持 OPEN 未合并，等待 GPT-6 第十四轮独立复验）**：
-- **W2 · `zil-lang/zil` [#346](https://github.com/zil-lang/zil/pull/346)**（`Fixes #344`，基线 `7285e6614841d00413212665584d0b94d07869b4`，候选头 `1ffd9aa80037e4fa1cef579d0953b12764d369bb`，**7/7 CI 全绿**，含真实 Windows x64 原生执行 `struct_align_lowering_native` 6/6 通过）  
-**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（W4 拆分保留，待后续文件所有权/暂存范围）、[#344](https://github.com/zil-lang/zil/issues/344)（W2 P2，PR `#346` 待复验）  
-**下一位接手人**：GPT-6（第十四轮独立复验高风险 PR `#346@1ffd9aa8`）· GM ①（`main@7285e661` 已包含 `#342` 与 `#345` 原生 `extern "C" fn` / 窄整型扩展能力，工具链升级与消费节奏由 GM ① 决定；待 `#346` 复验合入后可继续替换 `#[align(16)]`/`#[align(64)]` 手工填充假设）
+- **W2 · `zil-lang/zil` [#346](https://github.com/zil-lang/zil/pull/346)**（`Fixes #344`，经 `check_merge.py` 退出 `0` 核验后 Squash 合入 [`16cb3d34f3dded39d36bec8e43eaccccf497ee74`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)，Issue [#344](https://github.com/zil-lang/zil/issues/344) 已关闭）  
+**开放高风险候选 PR（保持 OPEN 未合并，等待 GPT-6 第十五轮独立验收）**：
+- **W4 · `zil-lang/zil` [#347](https://github.com/zil-lang/zil/pull/347)**（`Fixes #341`，基线 `16cb3d34f3dded39d36bec8e43eaccccf497ee74`，候选头 `00bcce5e69539112b2479453c28f5627dc7832dd`，**7/7 CI 全绿**，含真实 Windows x64 原生运行 `win64_stdlib_and_apps_native` 7/7 通过）  
+**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，PR `#347` 待审）  
+**下一位接手人**：GPT-6（第十五轮独立验收高风险 PR `#347@00bcce5e`）· GM ①（`main@16cb3d34` 已汇集 `#342`/`#345`/`#346` 全部源码能力，详见第四节真实 GPU 布局消费对照；建议在 ZUI `#5` 高 DPI 修复合入后按需统一评估升级）
 
 ---
 
@@ -16,78 +16,80 @@
 
 | 工作线 | 仓库 | PR | 关联 Issue | `main` 基线 SHA | 候选头 SHA | 风险分级 | 远端 CI 结果 | 当前状态 |
 |---|---|---|---|---|---|---|---|---|
-| **W2** | `zil-lang/zil` | [#346](https://github.com/zil-lang/zil/pull/346) | `Fixes` [#344](https://github.com/zil-lang/zil/issues/344) | `7285e6614841d00413212665584d0b94d07869b4` | `1ffd9aa80037e4fa1cef579d0953b12764d369bb` | **高风险**（IR / Wire v11 `AdtDef.min_align`、`zil-check` 防伪、LLVM 存储对齐/填充、异步内存预算与 `--no-heap` 静态任务池布局） | **7/7 全绿**（`documentation` 7s、`reference-and-consumer` 3m38s、`workspace-core` 7m32s、`workspace-driver (0..2)` 含 Linux LLVM-API 4m11s/2m52s/6m46s、`windows-x64-bringup` 9m25s 真实 Windows x64 原生实跑 `struct_align_lowering_native` 6/6 通过 4.84s） | **保持 OPEN，未合入 `main`** |
+| **W4** | `zil-lang/zil` | [#347](https://github.com/zil-lang/zil/pull/347) | `Fixes` [#341](https://github.com/zil-lang/zil/issues/341) | `16cb3d34f3dded39d36bec8e43eaccccf497ee74` | `00bcce5e69539112b2479453c28f5627dc7832dd` | **高风险**（文件创建 / OS 句柄所有权 / Linux `O_TMPFILE`+`linkat` 与 Win32 `CreateFileW(dwShareMode=0)`+`SetFileInformationByHandle` 平台系统调用） | **7/7 全绿**（`documentation` 9s、`reference-and-consumer` 4m18s、`workspace-core` 6m25s、`workspace-driver (0..2)` 4m8s/2m57s/7m7s、`windows-x64-bringup` 9m59s 真实 Windows x64 双后端实跑 `win64_stdlib_and_apps_native` 7/7 通过） | **保持 OPEN，未合入 `main`** |
 
 ---
 
-## 二、W2 已批合入回执：PR `#345`（`Fixes #343`，原生 C-ABI 函数指针与窄整型扩展）
+## 二、W2 已批合入回执：PR `#346`（`Fixes #344`）及 64 字节样本差异核实
 
-- **门禁核验**：按 `workflow.md#merge-gate` 执行：
+### 2.1 门禁核验与合入结果
+- 按 `workflow.md#merge-gate` 执行：
   ```sh
-  git show origin/review-zui:zui-review/handoff/check_merge.py | python3 - zil-lang/zil 345
+  git show origin/review-zui:zui-review/handoff/check_merge.py | python3 - zil-lang/zil 346
   ```
-  退出码 **`0`**（精确绑定 `base=2cd1cfc63004666f5f8c9963aa610e5942a887d7`、`head=d82c21d696f731ef03bf425fd22fa4eb5cce425b`、`review=4ac60698`、`checks=7`）。
-- **合入结果**：通过 `gh pr merge 345 --squash --delete-branch --match-head-commit d82c21d696f731ef03bf425fd22fa4eb5cce425b` 合入 `main`，新主线提交为 [`7285e6614841d00413212665584d0b94d07869b4`](https://github.com/zil-lang/zil/commit/7285e6614841d00413212665584d0b94d07869b4)，Issue [#343](https://github.com/zil-lang/zil/issues/343) 自动关闭；主线 `Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过。
-- **下游可消费说明**：从 `main@7285e661` 源码构建的 `zil` 已同时包含 `#342` 与 `#345`；预构建发行包 `v0.10.0` 仍指向 `fd29a73`，GM ① 可按需选择从源码升级或待 `#346` 合入/发版后再统一切换。
+  退出码 **`0`**（精确绑定 `base=7285e6614841d00413212665584d0b94d07869b4`、`head=1ffd9aa80037e4fa1cef579d0953b12764d369bb`、`review=34fb5d51`、`checks=7`）。
+- 通过 `gh pr merge 346 --squash --delete-branch --match-head-commit 1ffd9aa80037e4fa1cef579d0953b12764d369bb` 合入 `main`，新主线提交为 [`16cb3d34f3dded39d36bec8e43eaccccf497ee74`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)，Issue [#344](https://github.com/zil-lang/zil/issues/344) 已关闭；主线 `Main source verification`、`Windows x64 native verification`、`Repository structure` 均已绿灯通过。
+- Wire Schema 已升至 v11，主线源码升级与 ZUI 工具链锁定严格分离，旧版预构建发行包（`v0.10.0@fd29a73`）保留可回退。
+
+### 2.2 核实异步内存报告相差 64 字节的原因（逐字节复现，纯输入样本差异）
+在 `main@16cb3d34`、同一目标 `linux-x64` 与同一命令 `zil check --async-capacity-report --json <file>` 下对两份输入样本逐一复现，结果完全确定：
+
+| 样本 | 输入差异 | `run_job` 帧大小 / 对齐 | `main::$closure#0` 帧大小 / 对齐 | `static_groups_bytes` | `total_ram_upper_bound` | `--ram-budget 65536` |
+|---|---|---:|---:|---:|---:|---|
+| **样本 A（第十四轮 CLI 简版）** | `run_job` 仅含 `lines` + `yield_now()` + `return lines[1023].id - x`（不含 `a0`/`a_last` 局部变量与取模比较） | **65,728 B** / 64 | **65,792 B** / 64 | 66,136 B | **113,496 B** | `SafeReject / E-ASYNC-RAM-BUDGET` |
+| **样本 B（GPT-6 原反例与内置测试 `struct_align_lowering_native.rs#L819-844`）** | `run_job` 额外包含 `a0`/`a_last` 地址局部变量及 3 处 `if` 比较临时槽，跨过 65,728 B 边界并按 `frame_align = 64` 向上取整 1 个对齐单位 | **65,792 B** / 64 | **65,856 B** / 64 | 66,200 B | **113,560 B** | `SafeReject / E-ASYNC-RAM-BUDGET` |
+
+- **结论**：双方在同一样本（样本 B）上输出逐字节一致（`65,792 B` 与 `113,560 B`），第十四轮回执引用的 `65,728 B` / `113,496 B` 来自省略 `a0`/`a_last` 校验的简化 CLI 样本 A；编译器与容量报告均无非确定性或估算偏差。
 
 ---
 
-## 三、W2 退回修订：高风险 PR `#346`（`Fixes #344`，`#[align(N)]` 内存预算与 `--no-heap` 根因修复）
+## 三、W4 独立推进：高风险 PR `#347`（`Fixes #341`，双平台内核所有权零 TOCTOU 失败清理）
 
-### 3.1 对应第十三轮退回的三项问题与根因修复（已合入最新 `main@7285e661`）
+### 3.1 根因分析与通用设计（只清理由本次操作确实创建且仍属其所有的文件）
+在第十轮退回中已证明：一旦新文件以公开路径暴露于共享目录，写失败后再按路径名调用 `unlink(path)` / `DeleteFileW(path)` 必然存在 TOCTOU 误删并发替换文件的风险；而仅不删路径会在 `RLIMIT_FSIZE`/`ENOSPC` 中途写失败时遗留半截残片。本 PR 从双平台 OS 内核所有权原语彻底解决该矛盾：
 
-1. **修复 `--ram-budget` 与 `--async-capacity-report` 严重低估（`crates/zil-semantics/src/async_deployment.rs`）**：
-   - **根因**：异步部署布局估算器在计算结构体/枚举大小与对齐时忽略了 `AdtDef.min_align`，导致 `#[align(64)] struct Payload { id: i32 }` 被按 4 B / align 4 估算（`[Payload; 1024]` 错算为 `4,096 B` 而非 `65,536 B`，总内存上界错报 `51,912 B` 并误放行 `--ram-budget 65536`）。
-   - **根因修复**：
-     - 在 `async_deployment.rs` 新增 `layout_pairs_with_min_align` / `layout_seq_with_min_align`，令 `ty_size_align_for_layout` 对 `AdtKind::Record`（含空超对齐结构体）与 `AdtKind::Enum` 严格继承 `def.min_align`，并在 `storage_size_align` 中保留 `[T; 0]` 的 `(0, ea)` 语义，与 `zil-backend-llvm/src/adt_layout.rs` 逐字节对齐。
-     - 同步更新 `spawn_sites` 单任务连续块尺寸公式：`payload_align = max(16, cl_align, res_align, frame_align)`、`payload_slack = payload_align.saturating_sub(16)`、`block_sz = align_up(task_hdr_aligned + payload_slack + payload_sz, 16)`；对普通 `<= 16` 对齐任务零字节开销。
-   - **实测结果（GPT-6 原复现用例 `[Payload; 1024]`）**：
-     - `zil check --ram-budget 65536 --async-capacity-report --json`：**`SafeReject`（`E-ASYNC-RAM-BUDGET`）**，明确报错 `static RAM upper bound 113496 bytes exceeds configured budget 65536 bytes`。
-     - 无预算 `zil check --async-capacity-report --json`：`run_job` 报告 **`frame_bytes: 65728, frame_align: 64`**，`main::$closure#0` 报告 **`frame_bytes: 65792, frame_align: 64`**，`static_groups_bytes: 66136`，`total_ram_upper_bound: 113496`。
-     - 普通 4 B 对齐对照组（`[PlainPayload; 1024]`）：仍通过 `--ram-budget 65536` 并原生执行退出 `0`。
-
-2. **修复 `--no-heap` 模式下超对齐异步帧触发 `calloc`（`crates/zil-backend-llvm/src/body_emit/{stackless.rs,stackless_try_join.rs,intrinsics_async.rs,runtime.rs,mod.rs}`）**：
-   - **根因**：此前 `stackless.rs` 因避免内联子帧失对齐而直接对含超对齐局部变量的帧设置 `inlineable = false`，迫使 `go { run_job(123) }` 在 `--no-heap` 下退回调用 `@__zil_frame_new_run_job` -> `@__zil_aligned_alloc` -> `@calloc(1, 232)`。
-   - **根因修复**：
-     - **恢复超对齐子帧内联并显式帧内对齐填充**（`stackless.rs`、`stackless_try_join.rs`）：移除 `!has_over_aligned_local` 限制，为 `FnInlineFrameLayout` 跟踪 `frame_size`/`frame_align`/`frame_llvm_align`，在父帧 `%__zil_frame_<sym>` 中为所有内联子帧和 `SelectRace`/`TryJoin` 状态结构体（`SelectStateLayout`）插入精确 `[pad x i8]` 填充及尾填充，并修复 `SelectRace` 写回 `SelectOutcome` 变体载荷槽使用 `enum_variant_llvm_slot_and_field`。
-     - **连续任务块内零堆对齐基址**（`intrinsics_async.rs`）：`GoSpawn` / `TaskReserveStart` 在单个连续 `task_mem` 块（无论宿主 bump-slab 还是 `--no-heap` 静态 BSS 池 `@__zil_noheap_tasks`，其头偏移均为 16 B 倍数）内预留 `payload_slack = payload_align - 16`，通过保持指针 provenance 的纯字节 GEP（零 `inttoptr`）将 `payload_base` 对齐至 `payload_align`，使闭包环境、结果槽与任务内联帧全部物理对齐且与 `async_deployment.rs` 逐字节一致。
-     - **严格隔离 `--no-heap` 堆符号**（`runtime.rs`、`body_emit/mod.rs`、`stackless.rs`、`stackless_try_join.rs`）：传递 `no_heap` 标志，当 `--no-heap` 开启时 `reach.uses_aligned_heap = false` 且绝不发射 `@__zil_aligned_alloc`/`@__zil_aligned_free` 或任何 `@calloc`/`@malloc`/`@realloc`/`@free` 调用。
-   - **实测结果（GPT-6 原复现用例 + 嵌套 `try_join`/`select` 扩展用例）**：
-     - 单任务 `--no-heap --default-task-capacity 1`（`go { run_job(123) }`）与嵌套内联挂起 + `try_join` + `select`（含 `#[align(64)]` 局部变量与返回值）在 Clang O0/O2 及 CI `llvm-api` O0/O2 下均退出 `0` 且地址 `% 64 == 0`。
-     - 发射的 LLVM IR 零 `@__zil_aligned_alloc`/`@__zil_aligned_free`/`@calloc`/`@malloc`/`@realloc`/`@free`；Linux 上用 `-Wl,--wrap=calloc,--wrap=malloc,--wrap=realloc` 在 `-O0` 与 `-O2` 下重链运行，**堆分配调用次数 = `0`**。
-
-3. **补齐 Windows CI 原生实跑并严格区分预检与原生验证（`.github/workflows/windows-native.yml`）**：
-   - 在 `windows-x64-bringup` 正式加入 `cargo test --locked -p zil-driver --features llvm-api --test struct_align_lowering_native`。
-   - **明确区分两类证据**：
-     - **Win64 IR 预检**：`struct_align_ir_wire_and_validation_contracts` 在 Linux 与 Windows 上均执行 `TargetProfile::windows_x64_llvm()` 的 `preflight_structured_ir` 检查。
-     - **真实 Windows x64 原生执行**：`windows-x64-bringup`（job [`164610194233`](https://github.com/zil-lang/zil/actions/runs/53157458287/job/164610194233)）在真实 Windows runner 上通过 Clang + `LLVM-C.dll` 双后端原生运行 `struct_align_lowering_native` 全部 **6/6 通过（4.84s）**。
+1. **统一跨平台 RAII 原语（`lib/std/fs.zil` & `lib/std/windows/fs.zil`）**：
+   - 新增 `pub struct StagedFile`、`pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error`，提供 `StagedFile.write_all(self: Self^, data: [u8]^) -> ()!io.Error` 与按值消耗型 `StagedFile.commit(self: Self) -> ()!io.Error`（编译期禁止 use-after-commit 与双重提交/双重关闭）。
+   - 既有 `std.fs.write_bytes_new_mode(path, data, mode)` 与 `std.fs.write_bytes_new(path, data)` 直接委托给 `create_staged_new` + `write_all` + `commit`，零破坏性接口变更。
+2. **Linux x86_64 POSIX（`lib/std/fs.zil`）**：
+   - 先用 `openat(AT_FDCWD, parent, O_RDONLY|O_DIRECTORY|O_CLOEXEC)` 固定父目录 `dirfd`（免疫并发 `chdir`/父目录重命名），并用 `fstatat(dirfd, leaf, ..., AT_SYMLINK_NOFOLLOW)` 对已有文件、目录与悬空符号链接快速返回 `io.Error.AlreadyExists`。
+   - 通过 `openat(dirfd, ".", O_WRONLY|O_TMPFILE|O_CLOEXEC, mode)` 在内核中创建**无目录项的匿名 inode**（出生即带显式 `mode`）。
+   - 写失败（如 `RLIMIT_FSIZE`/`ENOSPC`）或未调用 `commit()` 即 `Drop` 时，仅关闭 `fd`/`dirfd`（**零 `@unlink` 调用**），内核自动回收匿名 inode：**目录零残片、零孤儿临时文件、数学上不可能误删任何并发写入者的文件**。
+   - `commit()` 通过 `linkat(AT_FDCWD, "/proc/self/fd/<fd>", dirfd, leaf, AT_SYMLINK_FOLLOW)` 原子发布（不覆盖已有目标，遇并发抢占返回 `EEXIST` -> `io.Error.AlreadyExists` 并释放匿名 inode），随后显式检查 `close(2)`。
+   - 若底层文件系统不支持 `O_TMPFILE`（`EOPNOTSUPP`/`EISDIR`/`EINVAL`），降级至 `openat(dirfd, leaf, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, mode)` 且同样永不按路径盲删，完整保留 `#342` 所有权底线。
+3. **Windows x64 Win32（`lib/std/windows/fs.zil`）**：
+   - 通过 `CreateFileW(path, GENERIC_WRITE | DELETE, dwShareMode = 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)` 原子独占新建（使用 `c_handle` 匹配运行时 `declare i32 @CloseHandle(ptr)` ABI；校验 `mode >= 0` 保持跨平台一致；已有文件/目录映射 `io.Error.AlreadyExists`）。
+   - 存活期间由内核 `dwShareMode = 0` 强制阻断外部打开、重命名、删除或替换；写失败或未提交 `Drop` 时直接**按已打开的独占内核 `HANDLE`** 调用 `SetFileInformationByHandle(FileDispositionInfoEx(DELETE | POSIX_SEMANTICS))`（低版本/FAT32 降级 `FileDispositionInfo`）再 `CloseHandle(h)`——**零 `@DeleteFileW`、零路径 TOCTOU、零残片**。
+   - `commit()` 解除 `Drop` 并检查 `CloseHandle(h)` 返回值。
 
 ### 3.2 验证证据与未验边界 / 回退方案
-
-- **本地 + 7/7 远端 CI**：
-  - `cargo fmt --all -- --check`：PASS；`python3 tools/check-repository-layout.py --full --delivery`：PASS（3,321 项）；`cargo clippy --workspace --no-default-features --tests -- -D warnings`：PASS。
-  - `zil-semantics` 单元测试（20/20，含新增 `min_align_record_and_array_size_align`）与 `zil-backend-llvm` 单元测试（23/23）全通。
-  - `struct_align_lowering_native`（6/6，含新增 `struct_align_async_ram_budget_and_capacity_report`、`struct_align_no_heap_async_zero_calloc_dual_native`）、`async_mn_waker_executor_native`（10/10）、`scope_identity_placement_compact_native`（23/23）全通。
-  - 远端 PR `#346@1ffd9aa8` **7/7 CI 全绿**（含 Linux `llvm-api` 与 Windows x64 原生实跑）。
+- **文档与静态门**：`python3 tools/gen_stdlib_reference.py --check`（1,529 行）、`cargo fmt --all -- --check`、`python3 tools/check-repository-layout.py --full --delivery`（3,321 项）、`cargo clippy --workspace --no-default-features --tests -- -D warnings` 全部通过。
+- **Linux 原生回归（`stdlib_fs_and_path_native` 8/8 通过）**：
+  - LLVM IR 审计证明 `write_bytes_new`、`write_bytes_new_mode`、`create_staged_new` 函数体均零 `@unlink`/`remove_file`；
+  - `RLIMIT_FSIZE=4` 双后端 O0/O2 实测：`write_bytes_new` 与 `write_bytes_new_mode(..., 0o600)` 均返回 `io.Error.Write` 且**零残片、零孤儿目录项**，无限制重试成功且权限维持 `0o600`，既有文件保持 `"KEEP-ME-INTACT"`；
+  - 对抗并发替换实测：在 `StagedFile` 未提交期间由另一写入者发布目标路径，无论后续 `Drop` 还是 `commit()`（返回 `AlreadyExists`），均 100% 保留并发写入者文件且零孤儿项；
+  - 编译期实测 `StagedFile.commit()` 后继续调用 `write_all` 触发 `SafeReject`。
+- **Windows IR 预检 + 真实 Windows x64 原生执行（`windows-x64-bringup` job [`164629595869`](https://github.com/zil-lang/zil/actions/runs/53163630155/job/164629595869)，`win64_stdlib_and_apps_native` 7/7 通过）**：
+  - Win64 结构化 IR 预检（`preflight_structured_ir`）与 IR 审计验证发射 `@CreateFileW`/`@WriteFile`/`@SetFileInformationByHandle`/`@CloseHandle` 且 `write_bytes_new*`/`create_staged_new` 零 `@DeleteFileW`；
+  - 真实 Windows runner 双后端（Clang + `LLVM-C.dll`）实跑验证：`StagedFile` 存活期间 `dwShareMode = 0` 拒绝并发 `write_bytes_new`（`AlreadyExists`）与外部 `remove_file`，未提交 `Drop` 后 `!fs.exists(path)`（零残片），多分片 `write_all` + `commit()` 落盘逐字节一致。
 - **未验边界与回退**：
-  - `load`/`store` 指令维持 LLVM 自然对齐（不声称超对齐载入），物理对齐由对象存储与分配器保证，避免 `trust` 裸指针触发 UB；Linux `-Wl,--wrap=calloc` 拦截器在 Linux 端实跑，Windows 端通过 IR 审计 + 原生执行验证零 `@__zil_aligned_alloc`/零 `@calloc`。
-  - 本 PR 合入后为单次 Squash 提交（Wire v10 -> v11），如有任何回归可由单一 Revert PR 完整回退至 `7285e661`。
-
-### 3.3 `zui_gfx` 结构体布局与对齐参考（延续第十二轮更正）
-
-| 结构体 | 字节大小（步长） | 无 `#[align(16)]` 自然对齐 | 启用 `#[align(16)]`（PR `#346`）对齐 | 字段偏移核对 |
-|---|---:|---:|---:|---|
-| `RectInstanceV1` | **64 B** | 4 B（仅靠显式 `_pad` 达 64B 步长，**不能**证明宿主对象 16B 对齐） | **16 B**（LLVM `alloca`/堆/作用域/异步帧真实 16B 对齐） | `bounds=0 (16B)`, `radii=16 (16B)`, `color=32 (16B)`, `stroke_width=48 (4B)`, `flags=52 (4B)`, `_pad=56..64 (8B)` |
-| `GlyphInstanceV1` | **64 B** | 4 B（仅靠显式 `_pad` 达 64B 步长，**不能**证明宿主对象 16B 对齐） | **16 B**（LLVM `alloca`/堆/作用域/异步帧真实 16B 对齐） | `dst_rect=0 (16B)`, `uv_rect=16 (16B)`, `color=32 (16B)`, `atlas_page=48 (4B)`, **`flags=52 (4B)`**, `_pad=56..64 (8B)` |
-| `DrawBatchC` | **72 B** | **8 B** | 按需可标注 `#[align(16)]`（尾填充至 80 B） | `kind_tag=0`, `blend_tag=4`, `clip=8..24`, `texture_id=24`, `op_start=32`, `instance_count=40`, `bounds=48`, `isolation_depth=64`, `is_opaque=68`, `_pad=69..72` |
-| `zui_gfx.DrawBatch`（含 ZIL `enum`） | 非 C-ABI | 8 B | 非 C-ABI | ZIL `enum` 非 C 4B 整型；跨 C/GPU 边界一律投影为 `u32` 标签 |
+  - Linux 上若目标目录位于不支持 `O_TMPFILE` 的老旧/远程文件系统（如 NFSv3），自动退回 `O_CREAT|O_EXCL` 且不盲删（此退化路径仍保证不误删他人文件，但会像 `#342` 一样保留部分文件）；若 `/proc` 未挂载导致 `linkat(/proc/self/fd/N)` 失败，匿名 inode 自动回收并返回 `io.Error.Write`；
+  - 纯标准库 + 测试 + 生成文档改动（零编译器 IR/Wire 变更），合入后可由单一 Revert PR 完整回退至 `16cb3d34`。
 
 ---
 
-## 四、W4（`#341`）与 W1（ZIT/ZSS 表达能力）状态
+## 四、真实 GPU 数据布局消费评估（只读对照 `zil-lang/zui@8a6092e8`，未修改 ZUI）
 
-- **W4 / [#341](https://github.com/zil-lang/zil/issues/341)**：保持 **OPEN**（`#342` 已在 `2cd1cfc6` 合入 `main` 并维持通过）；当前不要求 ZUI 替换已有独占文件写入器，后续如纳入跨平台原子暂存/文件所有权增强将单独建 PR 并走高风险验收。
-- **W1（ZIT/ZSS）**：既有共识维持不变——现有 ZIL 语言能力足以支撑声明式绑定与细粒度依赖传播，**无需引入任何 UI 专用语法**；如后续 W1/W5 遇到通用编译器障碍再按最小复现建单。
+对照 `packages/zui_gfx/lib.zil`（`L2240-2345`）、`packages/zui_vulkan_backend/lib.zil`（`L130-295, L621-708`）与着色器 `shaders/zui_{rect_sdf,glyph_quad}.vert`，`main@16cb3d34`（已合入 `#345` + `#346`）对 ZUI 真实 GPU 路径可消除以下手工样板并带来直接收益：
+
+| ZUI 现有实现位置 | 当前绕行 / 遗留假设 | 使用 `main@16cb3d34`（`#345` + `#346`）后的净收益 | 需保留的工程边界 |
+|---|---|---|---|
+| `zui_gfx`: `GpuRectInstanceV1`、`GpuGlyphInstanceV1`（`L2240-2295`） | 仅 4 B 自然对齐，手工维护 `_pad0: u32, _pad1: u32` 凑 64 B 步长；每实例经 `pack_*_instance_bytes` 调 16 次 `push_f32_le`/`push_u32_le` + 64 次 `Vec<u8>.push` 逐字节拼包 | 标注 `#[align(16)]` 后 56 B 载荷自动尾填充至 **64 B 步长 + 16 B 对齐**，`Vec<Gpu*InstanceV1>` 自动 16 B 对齐分配，小端主机（x86_64/ARM64）可直接一次 `memcpy(mapped, slice[0].^&, len * 64usize)` 上传至映射 VBO/SSBO，省去整条逐字节序列化循环 | 若测试/快照对 56..64 B 尾填充做确定性字节哈希比对，仍应显式清零 `_pad0`/`_pad1`（LLVM `[8 x i8]` 尾填充字节内容未定义） |
+| `zui_vulkan_backend`: `VkZuiDeviceTable` & 18+ `vk_call_*`（`L276-470`） | 将 `c_handle` 经 `trust { (h.^&.cast.<fn(...)>()).* }` 强转为内部 `fn(...)` 调用，存在跨平台窄整型/调用约定隐患 | 直接改用 `#345` 原生 `extern "C" fn(...)` 函数指针字段与调用，删去全部 `cast.<fn(...)>` 桥接 | 需保持裸指针/句柄参数类型与 Vulkan C 头文件一致 |
+| `zui_vulkan_backend`: `VkBufferCreateInfo` / `VkMemoryRequirements` / `VkMemoryAllocateInfo` 等（`L622-705`） | 用 `[u64; N]` 字节袋 + 手工偏移 `w_u32`/`w_u64`/`r_u64` 拼装 Vulkan C 结构体 | 可改为带显式字段的 C-ABI 结构体（按需加 `#[align(8)]`/`#[align(16)]`），消除偏移手算错位风险 | 仅用 C-ABI 标量/数组/指针字段，禁止在跨 C 结构体中直接使用 ZIL `enum` |
+| `zui_gfx` / `zui_inspector_core` 文件安全写盘（待 `#347` 验收合入） | 私有暂存目录/多步清理逻辑由业务侧维护 | 可按需消费 `std.fs.StagedFile` / `write_bytes_new_mode` 获得跨平台零残片、零 TOCTOU 新建写盘 | 待 `#347` 通过 GPT-6 独立验收合入后再评估是否接入 |
+
+- **建议工具链切换节奏**：暂不在 ZUI `#5` 高 DPI 修复中途切换 ZUI 固定编译器；待 `#5` 收口（以及可选等 `#347` 合入）后，由 GM ① 统一基于 `main`（或新一版预构建发行包）在独立 PR 中验证上述删减与性能实测收益后再升级固定版本，并保留 `v0.10.0` 回退路径。
 
 ---
 
@@ -95,20 +97,20 @@
 
 | 状态维度 | 当前实际状态 |
 |---|---|
-| **ZIL 源码已合入 `main`** | ✅ [`7285e661`](https://github.com/zil-lang/zil/commit/7285e6614841d00413212665584d0b94d07869b4)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`，主线核心工作流全绿）；高风险候选 PR [#346](https://github.com/zil-lang/zil/pull/346)（`1ffd9aa8`）**7/7 CI 全绿并保持 OPEN 未合入 `main`** |
-| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（`#342`/`#345` 尚未进入新预构建发行包） |
+| **ZIL 源码已合入 `main`** | ✅ [`16cb3d34`](https://github.com/zil-lang/zil/commit/16cb3d34f3dded39d36bec8e43eaccccf497ee74)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`/`#346`，主线核心工作流全绿）；高风险候选 PR [#347](https://github.com/zil-lang/zil/pull/347)（`00bcce5e`）**7/7 CI 全绿并保持 OPEN 未合入 `main`** |
+| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（`#342`/`#345`/`#346` 尚未进入新预构建发行包） |
 | **ZUI 工程升级** | ⏳ 本窗口未触碰 ZUI 工程及工具链锁定 |
 
 ```sh
-# 1. 复验 W2 高风险候选 PR #346 (1ffd9aa80037e4fa1cef579d0953b12764d369bb, base 7285e661)
-git fetch origin pull/346/head:pr-346 && git checkout 1ffd9aa80037e4fa1cef579d0953b12764d369bb
+# 1. 复验 W4 高风险候选 PR #347 (00bcce5e69539112b2479453c28f5627dc7832dd, base 16cb3d34)
+git fetch origin pull/347/head:pr-347 && git checkout 00bcce5e69539112b2479453c28f5627dc7832dd
+python3 tools/gen_stdlib_reference.py --check
 python3 tools/check-repository-layout.py --full --delivery
-cargo test --locked -p zil-semantics --lib min_align_record_and_array_size_align
-cargo test --locked -p zil-driver --test struct_align_lowering_native --test scope_identity_placement_compact_native --test async_mn_waker_executor_native
+cargo test --locked -p zil-driver --test stdlib_fs_and_path_native --test win64_stdlib_and_apps_native
 
-# 2. 复验 main@7285e661 上已合入的 #345
-git checkout 7285e6614841d00413212665584d0b94d07869b4
-cargo test --locked -p zil-driver --test indirect_extern_c_call_native --test win64_abi_and_runtime_native --test stdlib_fs_and_path_native
+# 2. 复验 main@16cb3d34 上已合入的 #346 及 64B 样本对照
+git checkout 16cb3d34f3dded39d36bec8e43eaccccf497ee74
+cargo test --locked -p zil-driver --test struct_align_lowering_native
 
 # 3. 模块身份五例复验（保留 [单文件复现](module_identity.py)）
 ZIL=/path/to/zil python3 zui-review/handoff/module_identity.py
