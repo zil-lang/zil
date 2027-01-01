@@ -2,7 +2,9 @@
 
 **实施与验收从[共同交接入口](handoff/README.md)开始。** [ZUI 实施](handoff/zui.md) · [ZIL 上游](handoff/zil.md) · [验收意见](handoff/acceptance.md)。各方读取同一提交，分别更新自己的回执。
 
-**当前轮次 v0.6.2 · 跨平台架构评审。** 以长期共用的段落排版、交互、编辑与图形计划约束每一个宿主。各平台按其原生协议管理调度、字体访问、输入法、辅助技术和设备。以下是提案，平台能力以实际交付为准。
+**当前派工**　[五条并行工作线](handoff/workstreams.md#start) · [ZIT 与 ZSS](handoff/workstreams.md#w1) · [GPU 与 3D 引擎](handoff/workstreams.md#w2) · [验收标准](handoff/workstreams.md#review)
+
+**设计基线 v0.6.2 · 跨平台架构评审。** 以长期共用的段落排版、交互、编辑与图形计划约束每一个宿主。各平台按其原生协议管理调度、字体访问、输入法、辅助技术和设备。以下是提案，平台能力以实际交付为准。
 
 | 阅读入口 | 重点 |
 |---|---|
