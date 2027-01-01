@@ -16,7 +16,28 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
-impl Drop for File { fn drop(self: Self~) { trust { _close(self.fd); } } }
+impl Drop for File {
+    fn drop(self: Self~) {
+        if self.fd >= 0 {
+            trust { _close(self.fd); }
+            self.fd = -1;
+        }
+    }
+}
+impl File {
+    // Explicitly closes the UCRT descriptor and surfaces _close errors.
+    // Consumes File by value and disarms Drop to guarantee zero double-close and statically prevent use-after-close.
+    pub fn close(self: Self) -> ()!Error {
+        var owned = self;
+        let fd = owned.fd;
+        owned.fd = -1;
+        if fd < 0 { return (); }
+        var rc: i32 = 0;
+        trust { rc = _close(fd); }
+        if rc != 0 { return .err(Error.Write); }
+        return ();
+    }
+}
 
 // The returned duplicate has independent ownership. Dropping it closes only
 // that descriptor; the caller still owns the original fd.
@@ -95,9 +116,10 @@ pub fn create_write(path: [u8]^, _mode: i32) -> File!Error {
 // Atomically creates a brand-new write-only binary file via UCRT _wsopen_s(_O_CREAT | _O_EXCL).
 // Fails with Error.AlreadyExists if path already exists (including existing directories)
 // without modifying or truncating any existing file.
-pub fn create_new(path: [u8]^, _mode: i32) -> File!Error {
+pub fn create_new(path: [u8]^, mode: i32) -> File!Error {
     let wpath = utf8_path_to_utf16(path)!;
     let view = wpath.as_slice();
+    if mode < 0 { return .err(Error.Open); }
     var fd: i32 = -1;
     var rc: i32 = -1;
     // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_EXCL (0x0400) | _O_BINARY (0x8000) = 34049

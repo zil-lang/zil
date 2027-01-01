@@ -943,3 +943,525 @@ fn main() -> i32 {
         }
     }
 }
+
+#[test]
+fn std_io_file_close_and_write_bytes_new_mode_execute_natively() {
+    let dir = temp_dir("file-close-and-mode");
+    let work_root = dir.join("work");
+    std::fs::create_dir_all(&work_root).expect("create work root");
+    let work_root_str = work_root.to_str().expect("utf8 path").replace('\\', "/");
+
+    let unix_fd_checks = if cfg!(unix) {
+        r#"
+    // Verify zero double-close after explicit File.close() when the OS reuses the freed fd,
+    // and verify File.close() surfaces OS close(2) errors (EBADF) as io.Error.Write.
+    let reused_path = path.join(root, "reused_fd.dat")!;
+    let broken_path = path.join(root, "broken_close.dat")!;
+    let _ = fs.remove_file(reused_path.as_slice());
+    let _ = fs.remove_file(broken_path.as_slice());
+
+    let probe1 = dup_and_close_probe();
+    if probe1 < 0 { return 40; }
+    if true {
+        let first = io.create_new(reused_path.as_slice(), 384)!;
+        io.write_all(first^, "FIRST")!;
+        first.close()!;
+
+        // Immediately allocate a fresh descriptor; POSIX reuses probe1.
+        // Exiting the block must not trigger a double-close of first's old fd.
+        let second = io.create_new(broken_path.as_slice(), 384)!;
+        io.write_all(second^, "SECOND-ALIVE")!;
+        second.close()!;
+    }
+    let second_back = fs.read_to_bytes(broken_path.as_slice())!;
+    if !bytes_eq(second_back.as_slice(), "SECOND-ALIVE") { return 41; }
+
+    let _ = fs.remove_file(broken_path.as_slice());
+    let probe2 = dup_and_close_probe();
+    if probe2 < 0 { return 42; }
+    let doomed = io.create_new(broken_path.as_slice(), 384)!;
+    // Close the underlying fd directly so File.close() observes EBADF and returns io.Error.Write.
+    if raw_close(probe2) != 0 { return 43; }
+    doomed.close() match {
+        .ok(_) => { return 44; }
+        .err(e) => {
+            e match {
+                io.Error.Write => {}
+                _ => { return 45; }
+            };
+        }
+    };
+"#
+    } else {
+        ""
+    };
+
+    let unix_externs = if cfg!(unix) {
+        r#"extern "C" fn dup(fd: i32) -> i32;
+extern "C" fn close(fd: i32) -> i32;
+
+fn dup_and_close_probe() -> i32 {
+    var fd: i32 = -1;
+    trust {
+        fd = dup(0);
+        if fd >= 0 {
+            let _ = close(fd);
+        }
+    }
+    return fd;
+}
+
+fn raw_close(fd: i32) -> i32 {
+    var rc: i32 = -1;
+    trust { rc = close(fd); }
+    return rc;
+}
+"#
+    } else {
+        ""
+    };
+
+    let src = format!(
+        r#"import std.fs;
+import std.io;
+import std.path;
+{unix_externs}
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {{
+    if a.len() != b.len() {{ return false; }}
+    var i: i64 = 0;
+    while i < a.len() {{
+        if a[i] != b[i] {{ return false; }}
+        i += 1;
+    }}
+    return true;
+}}
+
+fn main() -> i32!io.Error {{
+    let root = "{work_root_str}";
+    let closed_path = path.join(root, "checked_close.dat")!;
+    let priv_path = path.join(root, "private_0600.dat")!;
+    let neg_mode_path = path.join(root, "neg_mode.dat")!;
+
+    let _ = fs.remove_file(closed_path.as_slice());
+    let _ = fs.remove_file(priv_path.as_slice());
+    let _ = fs.remove_file(neg_mode_path.as_slice());
+
+    // 1. Explicit File.close() succeeds and flushes exact payload.
+    let f = io.create_new(closed_path.as_slice(), 384)!;
+    io.write_all(f^, "CHECKED-CLOSE-OK")!;
+    f.close()!;
+    let read_closed = fs.read_to_bytes(closed_path.as_slice())!;
+    if !bytes_eq(read_closed.as_slice(), "CHECKED-CLOSE-OK") {{ return 10; }}
+
+    // 2. fs.write_bytes_new_mode creates private file (0600 = 384) and rejects existing path.
+    fs.write_bytes_new_mode(priv_path.as_slice(), "PRIVATE-PREFS", 384)!;
+    let read_priv = fs.read_to_bytes(priv_path.as_slice())!;
+    if !bytes_eq(read_priv.as_slice(), "PRIVATE-PREFS") {{ return 20; }}
+
+    fs.write_bytes_new_mode(priv_path.as_slice(), "CLOBBER", 384) match {{
+        .ok(_) => {{ return 21; }}
+        .err(e) => {{
+            e match {{
+                io.Error.AlreadyExists => {{}}
+                _ => {{ return 22; }}
+            }};
+        }}
+    }};
+    let read_priv2 = fs.read_to_bytes(priv_path.as_slice())!;
+    if !bytes_eq(read_priv2.as_slice(), "PRIVATE-PREFS") {{ return 23; }}
+
+    // 3. Negative mode fails with io.Error.Open and creates no file.
+    fs.write_bytes_new_mode(neg_mode_path.as_slice(), "NOPE", -1) match {{
+        .ok(_) => {{ return 30; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Open => {{}}
+                _ => {{ return 31; }}
+            }};
+        }}
+    }};
+    if fs.exists(neg_mode_path.as_slice()) {{ return 32; }}
+{unix_fd_checks}
+    return 0;
+}}
+"#
+    );
+
+    let entry = write_source(&dir, "main.zil", &src);
+    let (code, stdout, stderr) = build_and_run_dual(&dir, "file-close-mode", &entry);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let priv_meta =
+            std::fs::metadata(work_root.join("private_0600.dat")).expect("stat private_0600.dat");
+        let mode = priv_meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "write_bytes_new_mode(0600) must not grant group/other bits, got mode {mode:#o}"
+        );
+        assert_eq!(
+            mode & 0o600,
+            0o600,
+            "write_bytes_new_mode(0600) must keep owner rw bits, got mode {mode:#o}"
+        );
+    }
+}
+
+#[test]
+fn std_io_file_use_after_close_is_statically_rejected() {
+    let dir = temp_dir("file-use-after-close");
+    let src = r#"import std.io;
+
+fn main() -> i32!io.Error {
+    let f = io.create_new("/tmp/zil_should_never_compile.dat", 384)!;
+    f.close()!;
+    io.write_all(f^, "boom")!;
+    return 0;
+}
+"#;
+    let entry = write_source(&dir, "main.zil", src);
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::SafeReject,
+        "using File after consuming File.close() must be statically rejected, got {:?}: {:?}",
+        report.status,
+        report.diagnostics
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn std_fs_write_bytes_new_preserves_ownership_on_write_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("write-bytes-new-fsize-ownership");
+    let src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(mode_kind) => {
+            env.arg(2) match {
+                Option.None() => { return 11; }
+                Option.Some(target) => {
+                    let payload = "12345678";
+                    let res = if mode_kind.as_slice().len() == 1 && mode_kind.as_slice()[0] == 109u8 {
+                        fs.write_bytes_new_mode(target.as_slice(), payload, 384)
+                    } else {
+                        fs.write_bytes_new(target.as_slice(), payload)
+                    };
+                    res match {
+                        .ok(_) => { return 0; }
+                        .err(e) => {
+                            e match {
+                                io.Error.Write => { return 2; }
+                                io.Error.AlreadyExists => { return 3; }
+                                _ => { return 4; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+"#;
+    let entry = write_source(&dir, "fsize_writer.zil", src);
+
+    // Emit LLVM IR once and prove write_bytes_new / write_bytes_new_mode never reference @unlink.
+    let ir_exe = dir.join(format!("fsize-ir{}", std::env::consts::EXE_SUFFIX));
+    let mut ir_session = CompilationSession::new();
+    let ir_report = ir_session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(ir_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        ir_report.status,
+        ResultCategory::Success,
+        "IR build failed: {:?}",
+        ir_report.diagnostics
+    );
+    let ir_text =
+        std::fs::read_to_string(format!("{}.ll", ir_exe.display())).expect("read emitted .ll");
+    for sym in [
+        "@__zil_fn_std_fs_write_bytes_new(",
+        "@__zil_fn_std_fs_write_bytes_new_mode(",
+    ] {
+        let def_offset = ir_text
+            .match_indices("define ")
+            .find_map(|(idx, _)| {
+                let line_end = ir_text[idx..]
+                    .find('\n')
+                    .map_or(ir_text.len(), |off| idx + off);
+                ir_text[idx..line_end].contains(sym).then_some(idx)
+            })
+            .unwrap_or_else(|| panic!("expected emitted IR definition for {sym}"));
+        let body = &ir_text[def_offset..];
+        let end = body
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("expected closing brace for {sym}"));
+        let fn_ir = &body[..end];
+        assert!(
+            !fn_ir.contains("remove_file") && !fn_ir.contains("@unlink"),
+            "{sym} must never blindly unlink a public target path on failure:\n{fn_ir}"
+        );
+    }
+
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("fsize-{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let report = session.compile_path(
+            &entry,
+            &CompileOptions {
+                stop_after: Stage::Build,
+                optimization: opt,
+                backend,
+                output: Some(exe.clone()),
+                codegen: CodegenOptions { units: 1, jobs: 1 },
+                ..CompileOptions::default()
+            },
+        );
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "build failed ({label}): {:?}",
+            report.diagnostics
+        );
+
+        let target_default = dir.join(format!("partial-default-{label}.dat"));
+        let target_mode = dir.join(format!("partial-mode-{label}.dat"));
+        let existing = dir.join(format!("preexisting-{label}.dat"));
+        let _ = std::fs::remove_file(&target_default);
+        let _ = std::fs::remove_file(&target_mode);
+        std::fs::write(&existing, b"KEEP-ME-INTACT").expect("seed preexisting file");
+
+        let run_with_fsize4 = |kind: &str, path: &Path| -> i32 {
+            let out = Command::new("python3")
+                .arg("-c")
+                .arg(
+                    "import resource, signal, subprocess, sys; \
+                     signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
+                     resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4)); \
+                     sys.exit(subprocess.call(sys.argv[1:], restore_signals=False))",
+                )
+                .arg(&exe)
+                .arg(kind)
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("spawn python3 RLIMIT_FSIZE wrapper");
+            out.status.code().unwrap_or(-1)
+        };
+
+        // 1. Under RLIMIT_FSIZE=4, write_bytes_new and write_bytes_new_mode surface io.Error.Write
+        //    (exit 2) and NEVER blindly unlink path (preserving ownership against concurrent replacement);
+        //    the partial file created by this call stays on disk with exact prefix bytes and mode.
+        assert_eq!(
+            run_with_fsize4("d", &target_default),
+            2,
+            "write_bytes_new must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
+        );
+        assert_eq!(
+            std::fs::read(&target_default).expect("partial file must not be blindly unlinked"),
+            b"1234",
+            "write_bytes_new must surface write error without blind path unlink ({label})"
+        );
+
+        assert_eq!(
+            run_with_fsize4("m", &target_mode),
+            2,
+            "write_bytes_new_mode must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
+        );
+        assert_eq!(
+            std::fs::read(&target_mode).expect("partial mode file must not be blindly unlinked"),
+            b"1234",
+            "write_bytes_new_mode must surface write error without blind path unlink ({label})"
+        );
+        let priv_mode = std::fs::metadata(&target_mode)
+            .expect("stat partial mode file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            priv_mode & 0o077,
+            0,
+            "partial file from write_bytes_new_mode(0600) must keep private mode, got {priv_mode:#o}"
+        );
+
+        // 2. Subsequent write_bytes_new* calls on the existing partial path return AlreadyExists (exit 3)
+        //    without clobbering or deleting the path.
+        for (kind, path) in [("d", &target_default), ("m", &target_mode)] {
+            let out = Command::new(&exe)
+                .arg(kind)
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("spawn second exclusive write");
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "second exclusive write on occupied path must return AlreadyExists for kind={kind} ({label})"
+            );
+            assert_eq!(
+                std::fs::read(path).expect("occupied path must stay untouched"),
+                b"1234",
+                "occupied path content must remain intact for kind={kind} ({label})"
+            );
+        }
+
+        // 3. Preexisting file under RLIMIT_FSIZE=4 returns AlreadyExists (exit 3) and is NEVER touched.
+        assert_eq!(
+            run_with_fsize4("m", &existing),
+            3,
+            "write_bytes_new_mode on existing path must return AlreadyExists ({label})"
+        );
+        assert_eq!(
+            std::fs::read(&existing).expect("preexisting file must survive"),
+            b"KEEP-ME-INTACT",
+            "preexisting file must never be modified or unlinked ({label})"
+        );
+    }
+
+    // 4. Verify caller-controlled private staging pattern (create_new + write_all + checked close
+    //    inside a caller-owned staging directory, with explicit cleanup of the staging file on error
+    //    and atomic rename on success).
+    let stage_src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn publish_staged(stage_path: [u8]^, final_path: [u8]^, data: [u8]^) -> ()!io.Error {
+    let f = io.create_new(stage_path, 384)!;
+    io.write_all(f^, data) match {
+        .ok(_) => {
+            f.close() match {
+                .ok(_) => { return fs.rename(stage_path, final_path); }
+                .err(e) => {
+                    let _ = fs.remove_file(stage_path);
+                    return .err(e);
+                }
+            };
+        }
+        .err(e) => {
+            let _ = f.close();
+            let _ = fs.remove_file(stage_path);
+            return .err(e);
+        }
+    };
+}
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(stage_path) => {
+            env.arg(2) match {
+                Option.None() => { return 11; }
+                Option.Some(final_path) => {
+                    publish_staged(stage_path.as_slice(), final_path.as_slice(), "12345678") match {
+                        .ok(_) => { return 0; }
+                        .err(e) => {
+                            e match {
+                                io.Error.Write => { return 2; }
+                                _ => { return 4; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+"#;
+    let stage_entry = write_source(&dir, "staged_publish.zil", stage_src);
+    let stage_exe = dir.join(format!("staged-bin{}", std::env::consts::EXE_SUFFIX));
+    let mut stage_session = CompilationSession::new();
+    let stage_report = stage_session.compile_path(
+        &stage_entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(stage_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        stage_report.status,
+        ResultCategory::Success,
+        "staged publish build failed: {:?}",
+        stage_report.diagnostics
+    );
+
+    let private_stage_dir = dir.join("private_stage");
+    std::fs::create_dir_all(&private_stage_dir).expect("create private stage dir");
+    std::fs::set_permissions(&private_stage_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 stage dir");
+    let stage_file = private_stage_dir.join("tmp.part");
+    let final_file = dir.join("published.dat");
+    let _ = std::fs::remove_file(&stage_file);
+    let _ = std::fs::remove_file(&final_file);
+
+    let fail_out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import resource, signal, subprocess, sys; \
+             signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
+             resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4)); \
+             sys.exit(subprocess.call(sys.argv[1:], restore_signals=False))",
+        )
+        .arg(&stage_exe)
+        .arg(&stage_file)
+        .arg(&final_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn staged writer under RLIMIT_FSIZE=4");
+    assert_eq!(fail_out.status.code(), Some(2));
+    assert!(!stage_file.exists(), "caller-owned staging file cleaned up");
+    assert!(
+        !final_file.exists(),
+        "public target must remain untouched when staged write fails"
+    );
+
+    let ok_out = Command::new(&stage_exe)
+        .arg(&stage_file)
+        .arg(&final_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn staged writer normally");
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(!stage_file.exists());
+    assert_eq!(
+        std::fs::read(&final_file).expect("read published file"),
+        b"12345678"
+    );
+}

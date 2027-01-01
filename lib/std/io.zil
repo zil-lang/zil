@@ -12,7 +12,29 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, }
 pub struct ReadResult { pub count: i64, pub eof: bool, }
 pub struct File { fd: i32, }
-impl Drop for File { fn drop(self: Self~) { trust { close(self.fd); } } }
+impl Drop for File {
+    fn drop(self: Self~) {
+        if self.fd >= 0 {
+            trust { close(self.fd); }
+            self.fd = -1;
+        }
+    }
+}
+impl File {
+    // Explicitly closes the file descriptor and surfaces OS close(2) errors (e.g. delayed flush EIO/ENOSPC).
+    // Consumes File by value and disarms Drop to guarantee zero double-close and statically prevent use-after-close.
+    pub fn close(self: Self) -> ()!Error {
+        var owned = self;
+        let fd = owned.fd;
+        owned.fd = -1;
+        if fd < 0 { return (); }
+        var rc: i32 = 0;
+        // On Linux POSIX, close(2) always releases the descriptor even on EINTR; never retry close.
+        trust { rc = close(fd); }
+        if rc != 0 { return .err(Error.Write); }
+        return ();
+    }
+}
 
 // The returned duplicate has independent ownership. Dropping it closes only
 // that descriptor; the caller still owns the original fd.
