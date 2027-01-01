@@ -1413,18 +1413,18 @@ Windows 平台基础 I/O 与错误适配。源码：[`lib/std/windows/io.zil`](.
 - [`L54`](../../lib/std/windows/io.zil#L54) `pub fn stderr() -> File!Error`
 - [`L92`](../../lib/std/windows/io.zil#L92) `pub fn open_read(path: [u8]^) -> File!Error`
 - [`L104`](../../lib/std/windows/io.zil#L104) `pub fn create_write(path: [u8]^, _mode: i32) -> File!Error`
-- [`L119`](../../lib/std/windows/io.zil#L119) `pub fn create_new(path: [u8]^, _mode: i32) -> File!Error`
-- [`L141`](../../lib/std/windows/io.zil#L141) `pub fn empty_buffer() -> [u8; 64]`
-- [`L154`](../../lib/std/windows/io.zil#L154) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
-- [`L174`](../../lib/std/windows/io.zil#L174) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
-- [`L244`](../../lib/std/windows/io.zil#L244) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
-- [`L248`](../../lib/std/windows/io.zil#L248) `pub fn print(bytes: [u8]^) -> ()!Error`
-- [`L252`](../../lib/std/windows/io.zil#L252) `pub fn println(bytes: [u8]^) -> ()!Error`
-- [`L257`](../../lib/std/windows/io.zil#L257) `pub fn eprint(bytes: [u8]^) -> ()!Error`
-- [`L261`](../../lib/std/windows/io.zil#L261) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
-- [`L266`](../../lib/std/windows/io.zil#L266) `pub fn print_i64(value: i64) -> ()!Error`
-- [`L287`](../../lib/std/windows/io.zil#L287) `pub fn println_i64(value: i64) -> ()!Error`
-- [`L292`](../../lib/std/windows/io.zil#L292) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
+- [`L119`](../../lib/std/windows/io.zil#L119) `pub fn create_new(path: [u8]^, mode: i32) -> File!Error`
+- [`L142`](../../lib/std/windows/io.zil#L142) `pub fn empty_buffer() -> [u8; 64]`
+- [`L155`](../../lib/std/windows/io.zil#L155) `pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error`
+- [`L175`](../../lib/std/windows/io.zil#L175) `pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error`
+- [`L245`](../../lib/std/windows/io.zil#L245) `pub fn write_all(file: File^, source: [u8]^) -> ()!Error`
+- [`L249`](../../lib/std/windows/io.zil#L249) `pub fn print(bytes: [u8]^) -> ()!Error`
+- [`L253`](../../lib/std/windows/io.zil#L253) `pub fn println(bytes: [u8]^) -> ()!Error`
+- [`L258`](../../lib/std/windows/io.zil#L258) `pub fn eprint(bytes: [u8]^) -> ()!Error`
+- [`L262`](../../lib/std/windows/io.zil#L262) `pub fn eprintln(bytes: [u8]^) -> ()!Error`
+- [`L267`](../../lib/std/windows/io.zil#L267) `pub fn print_i64(value: i64) -> ()!Error`
+- [`L288`](../../lib/std/windows/io.zil#L288) `pub fn println_i64(value: i64) -> ()!Error`
+- [`L293`](../../lib/std/windows/io.zil#L293) `pub fn write_chunk(file: File^, buffer: [u8; 64]^, count: i64) -> i64!Error`
 
 **Trait 实现**
 

@@ -116,9 +116,10 @@ pub fn create_write(path: [u8]^, _mode: i32) -> File!Error {
 // Atomically creates a brand-new write-only binary file via UCRT _wsopen_s(_O_CREAT | _O_EXCL).
 // Fails with Error.AlreadyExists if path already exists (including existing directories)
 // without modifying or truncating any existing file.
-pub fn create_new(path: [u8]^, _mode: i32) -> File!Error {
+pub fn create_new(path: [u8]^, mode: i32) -> File!Error {
     let wpath = utf8_path_to_utf16(path)!;
     let view = wpath.as_slice();
+    if mode < 0 { return .err(Error.Open); }
     var fd: i32 = -1;
     var rc: i32 = -1;
     // _O_WRONLY (1) | _O_CREAT (0x0100) | _O_EXCL (0x0400) | _O_BINARY (0x8000) = 34049
