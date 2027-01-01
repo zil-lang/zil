@@ -3272,6 +3272,7 @@ mod tests {
             not_send: false,
             not_share: false,
             scope_addr: None,
+            min_align: None,
         });
         let args = tys.intern_args(GenericArgs {
             tys: Vec::new(),

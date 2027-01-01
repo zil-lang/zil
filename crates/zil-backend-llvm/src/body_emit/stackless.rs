@@ -97,14 +97,35 @@ fn fn_uses_serial_exec(func: &Function) -> bool {
     })
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SelectArmLayout {
+    pub(super) arm_slot: usize,
+    pub(super) res_idx: usize,
+    pub(super) cl_idx: usize,
+    pub(super) frame_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SelectStateLayout {
+    pub(super) st_ty: String,
+    pub(super) size: u64,
+    pub(super) align: u64,
+    pub(super) llvm_abi_align: u64,
+    pub(super) arms: Vec<SelectArmLayout>,
+}
+
 pub(super) struct FnInlineFrameLayout {
     pub(super) frame_ty: String,
+    pub(super) frame_size: u64,
+    pub(super) frame_align: u64,
+    pub(super) frame_llvm_align: u64,
+    pub(super) local_fields: Vec<usize>,
     pub(super) uses_wait_node: bool,
     pub(super) dyn_call_slot_field: Option<usize>,
     pub(super) serial_slot_field: Option<usize>,
     pub(super) inlineable: bool,
     pub(super) call_child_field: HashMap<usize, (usize, FnId)>,
-    pub(super) select_state_field: HashMap<usize, (usize, String, Vec<bool>)>,
+    pub(super) select_state_field: HashMap<usize, (usize, SelectStateLayout)>,
 }
 
 impl FnInlineFrameLayout {
@@ -201,34 +222,148 @@ fn resolve_try_join_arms(
     Some(arms)
 }
 
+pub(super) type SelectArmSpec = (TyId, TyId, Option<(String, u64, u64, u64)>);
+
+pub(super) fn build_select_state_layout(
+    module: &Module,
+    arms: &[SelectArmSpec],
+) -> Result<SelectStateLayout, BodyEmitError> {
+    let tlayout = module.target.target.layout();
+    let ptr_sz = u64::from(tlayout.pointer_bytes());
+    let ptr_al = u64::from(tlayout.pointer_abi_align);
+    let mut st_fields = vec!["i32".to_string(), "i32".to_string()];
+    let mut st_off = 8u64;
+    let mut st_al = 4u64;
+    let mut st_llvm_al = 4u64;
+    let mut arm_layouts = Vec::with_capacity(arms.len());
+
+    for (cl_ty, res_ty, inline_child) in arms {
+        let mut arm_parts = vec!["i32".to_string(), "i32".to_string(), "ptr".to_string()];
+        let mut aoff = align_up_u64(8, ptr_al) + ptr_sz;
+        let mut a_al = ptr_al.max(4);
+        let mut a_llvm_al = ptr_al.max(4);
+
+        let (res_sz, res_al) = type_storage_size_align(module, *res_ty)?;
+        let res_llvm_al = target_llvm_abi_align(&module.tys, tlayout, *res_ty, &mut Vec::new());
+        let res_stor = llvm_storage_ty(module, *res_ty)?;
+        let res_llvm_off = align_up_u64(aoff, res_llvm_al);
+        let res_sem_off = align_up_u64(aoff, res_al);
+        if res_sem_off > res_llvm_off {
+            arm_parts.push(format!("[{} x i8]", res_sem_off - aoff));
+        }
+        let res_idx = arm_parts.len();
+        arm_parts.push(res_stor);
+        aoff = res_sem_off
+            .checked_add(res_sz)
+            .ok_or_else(|| BodyEmitError::new("select arm layout overflow"))?;
+        a_al = a_al.max(res_al);
+        a_llvm_al = a_llvm_al.max(res_llvm_al);
+
+        let (cl_sz, cl_al) = type_storage_size_align(module, *cl_ty)?;
+        let cl_llvm_al = target_llvm_abi_align(&module.tys, tlayout, *cl_ty, &mut Vec::new());
+        let cl_stor = llvm_storage_ty(module, *cl_ty)?;
+        let cl_llvm_off = align_up_u64(aoff, cl_llvm_al);
+        let cl_sem_off = align_up_u64(aoff, cl_al);
+        if cl_sem_off > cl_llvm_off {
+            arm_parts.push(format!("[{} x i8]", cl_sem_off - aoff));
+        }
+        let cl_idx = arm_parts.len();
+        arm_parts.push(cl_stor);
+        aoff = cl_sem_off
+            .checked_add(cl_sz)
+            .ok_or_else(|| BodyEmitError::new("select arm layout overflow"))?;
+        a_al = a_al.max(cl_al);
+        a_llvm_al = a_llvm_al.max(cl_llvm_al);
+
+        let frame_idx = if let Some((child_ty, child_sz, child_al, child_llvm_al)) = inline_child {
+            let f_llvm_off = align_up_u64(aoff, *child_llvm_al);
+            let f_sem_off = align_up_u64(aoff, *child_al);
+            if f_sem_off > f_llvm_off {
+                arm_parts.push(format!("[{} x i8]", f_sem_off - aoff));
+            }
+            let fidx = arm_parts.len();
+            arm_parts.push(child_ty.clone());
+            aoff = f_sem_off
+                .checked_add(*child_sz)
+                .ok_or_else(|| BodyEmitError::new("select arm child frame overflow"))?;
+            a_al = a_al.max(*child_al);
+            a_llvm_al = a_llvm_al.max(*child_llvm_al);
+            Some(fidx)
+        } else {
+            None
+        };
+
+        let arm_final_sz = align_up_u64(aoff, a_al);
+        let arm_nat_sz = align_up_u64(aoff, a_llvm_al);
+        if arm_final_sz > arm_nat_sz {
+            arm_parts.push(format!("[{} x i8]", arm_final_sz - aoff));
+        }
+        let arm_ty = format!("{{ {} }}", arm_parts.join(", "));
+
+        let s_llvm_off = align_up_u64(st_off, a_llvm_al);
+        let s_sem_off = align_up_u64(st_off, a_al);
+        if s_sem_off > s_llvm_off {
+            st_fields.push(format!("[{} x i8]", s_sem_off - st_off));
+        }
+        let arm_slot = st_fields.len();
+        st_fields.push(arm_ty);
+        st_off = s_sem_off
+            .checked_add(arm_final_sz)
+            .ok_or_else(|| BodyEmitError::new("select state layout overflow"))?;
+        st_al = st_al.max(a_al);
+        st_llvm_al = st_llvm_al.max(a_llvm_al);
+        arm_layouts.push(SelectArmLayout {
+            arm_slot,
+            res_idx,
+            cl_idx,
+            frame_idx,
+        });
+    }
+
+    let st_final_sz = align_up_u64(st_off, st_al);
+    let st_nat_sz = align_up_u64(st_off, st_llvm_al);
+    if st_final_sz > st_nat_sz {
+        st_fields.push(format!("[{} x i8]", st_final_sz - st_off));
+    }
+    Ok(SelectStateLayout {
+        st_ty: format!("{{ {} }}", st_fields.join(", ")),
+        size: st_final_sz,
+        align: st_al,
+        llvm_abi_align: st_llvm_al,
+        arms: arm_layouts,
+    })
+}
+
 fn build_select_race_state_ty(
     module: &Module,
     arms: &[(TyId, TyId, FnId)],
-    syms: &[String],
     stackless_suspends: &[bool],
     inlineable: &HashMap<usize, bool>,
-) -> Result<(String, Vec<bool>), BodyEmitError> {
-    let mut st_fields = vec!["i32".to_string(), "i32".to_string()];
-    let mut arm_inline = Vec::with_capacity(arms.len());
+    plan_layouts: &HashMap<usize, FnInlineFrameLayout>,
+) -> Result<SelectStateLayout, BodyEmitError> {
+    let mut specs = Vec::with_capacity(arms.len());
     for &(cl_ty, res_ty, c_fn_id) in arms {
-        let res_stor = llvm_storage_ty(module, res_ty)?;
-        let cl_stor = llvm_storage_ty(module, cl_ty)?;
         let is_susp = stackless_suspends
             .get(c_fn_id.index())
             .copied()
             .unwrap_or(false);
         let is_inl = is_susp && inlineable.get(&c_fn_id.index()).copied().unwrap_or(false);
-        arm_inline.push(is_inl);
-        if is_inl {
-            let csym = &syms[c_fn_id.index()];
-            st_fields.push(format!(
-                "{{ i32, i32, ptr, {res_stor}, {cl_stor}, %__zil_frame_{csym} }}"
-            ));
+        let child = if is_inl {
+            let l = plan_layouts.get(&c_fn_id.index()).ok_or_else(|| {
+                BodyEmitError::new("inline select/try_join arm layout missing in topological order")
+            })?;
+            Some((
+                l.frame_ty.clone(),
+                l.frame_size,
+                l.frame_align,
+                l.frame_llvm_align,
+            ))
         } else {
-            st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
-        }
+            None
+        };
+        specs.push((cl_ty, res_ty, child));
     }
-    Ok((format!("{{ {} }}", st_fields.join(", ")), arm_inline))
+    build_select_state_layout(module, &specs)
 }
 
 /// Computes intra-CGU inline child frame layouts and topological `%__zil_frame_<sym>`
@@ -407,6 +542,16 @@ pub(super) fn build_unit_inline_frame_plan(
 
     // 4. Build %__zil_frame_<sym> definitions in topological order (every embedded
     //    child frame %__zil_frame_<v> is guaranteed to be defined before %__zil_frame_<u>).
+    let tlayout = module.target.target.layout();
+    let ptr_sz = u64::from(tlayout.pointer_bytes());
+    let ptr_al = u64::from(tlayout.pointer_abi_align);
+    let wait_node_al = ptr_al.max(8);
+    let wait_node_sz = {
+        let mut o = 16u64; // 4 x i32
+        o = align_up_u64(o, ptr_al) + 5 * ptr_sz; // 5 x ptr
+        o = align_up_u64(o, 8) + 8; // i64
+        align_up_u64(o, wait_node_al)
+    };
     let mut plan = UnitInlineFramePlan {
         type_defs: String::with_capacity(ordered_fns.len() * 128),
         layouts: HashMap::with_capacity(ordered_fns.len()),
@@ -415,17 +560,39 @@ pub(super) fn build_unit_inline_frame_plan(
         let func = &module.functions[u];
         let sym = &syms[u];
         let uses_wait_node = fn_uses_wait_node(func);
-        let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len() + 2);
+        let mut frame_fields = Vec::with_capacity(4 + func.body.locals.len() + 4);
         frame_fields.push("i32".to_string());
         frame_fields.push("ptr".to_string());
         frame_fields.push("ptr".to_string());
-        frame_fields.push(if uses_wait_node {
-            "%__zil_wait_node".to_string()
+        let mut off = align_up_u64(4, ptr_al) + 2 * ptr_sz;
+        let mut frame_align = ptr_al.max(4);
+        let mut frame_llvm_align = ptr_al.max(4);
+        if uses_wait_node {
+            frame_fields.push("%__zil_wait_node".to_string());
+            off = align_up_u64(off, wait_node_al) + wait_node_sz;
+            frame_align = frame_align.max(wait_node_al);
+            frame_llvm_align = frame_llvm_align.max(wait_node_al);
         } else {
-            "i8".to_string()
-        });
+            frame_fields.push("i8".to_string());
+            off += 1;
+        }
+        let mut local_fields = Vec::with_capacity(func.body.locals.len());
         for local in &func.body.locals {
+            let (f_sz, f_al) = type_storage_size_align(module, local.ty)?;
+            let f_llvm_al = target_llvm_abi_align(&module.tys, tlayout, local.ty, &mut Vec::new());
+            let llvm_off = align_up_u64(off, f_llvm_al);
+            let sem_off = align_up_u64(off, f_al);
+            if sem_off > llvm_off {
+                let pad = sem_off - off;
+                frame_fields.push(format!("[{pad} x i8]"));
+            }
+            local_fields.push(frame_fields.len());
             frame_fields.push(llvm_storage_ty(module, local.ty)?);
+            off = sem_off
+                .checked_add(f_sz)
+                .ok_or_else(|| BodyEmitError::new("async frame layout size overflow"))?;
+            frame_align = frame_align.max(f_al);
+            frame_llvm_align = frame_llvm_align.max(f_llvm_al);
         }
 
         let mut call_child_field = HashMap::new();
@@ -443,11 +610,30 @@ pub(super) fn build_unit_inline_frame_plan(
             match callee {
                 Callee::Direct(fid) => {
                     if inlineable.get(&fid.index()).copied().unwrap_or(false) {
-                        let field_idx = *callee_to_field.entry(fid.index()).or_insert_with(|| {
-                            let idx = frame_fields.len();
-                            frame_fields.push(format!("%__zil_frame_{}", syms[fid.index()]));
+                        let field_idx = if let Some(&idx) = callee_to_field.get(&fid.index()) {
                             idx
-                        });
+                        } else {
+                            let child = plan.layouts.get(&fid.index()).ok_or_else(|| {
+                                BodyEmitError::new(
+                                    "inline child frame layout missing in topological order",
+                                )
+                            })?;
+                            let llvm_off = align_up_u64(off, child.frame_llvm_align);
+                            let sem_off = align_up_u64(off, child.frame_align);
+                            if sem_off > llvm_off {
+                                let pad = sem_off - off;
+                                frame_fields.push(format!("[{pad} x i8]"));
+                            }
+                            let idx = frame_fields.len();
+                            frame_fields.push(child.frame_ty.clone());
+                            off = sem_off.checked_add(child.frame_size).ok_or_else(|| {
+                                BodyEmitError::new("async inline child frame size overflow")
+                            })?;
+                            frame_align = frame_align.max(child.frame_align);
+                            frame_llvm_align = frame_llvm_align.max(child.frame_llvm_align);
+                            callee_to_field.insert(fid.index(), idx);
+                            idx
+                        };
                         call_child_field.insert(bi, (field_idx, *fid));
                     }
                 }
@@ -456,11 +642,30 @@ pub(super) fn build_unit_inline_frame_plan(
                         resolve_closure_fn_id(module, &func.body, closure, closure_to_fn)
                         && inlineable.get(&cfn.index()).copied().unwrap_or(false)
                     {
-                        let field_idx = *callee_to_field.entry(cfn.index()).or_insert_with(|| {
-                            let idx = frame_fields.len();
-                            frame_fields.push(format!("%__zil_frame_{}", syms[cfn.index()]));
+                        let field_idx = if let Some(&idx) = callee_to_field.get(&cfn.index()) {
                             idx
-                        });
+                        } else {
+                            let child = plan.layouts.get(&cfn.index()).ok_or_else(|| {
+                                BodyEmitError::new(
+                                    "inline closure child frame layout missing in topological order",
+                                )
+                            })?;
+                            let llvm_off = align_up_u64(off, child.frame_llvm_align);
+                            let sem_off = align_up_u64(off, child.frame_align);
+                            if sem_off > llvm_off {
+                                let pad = sem_off - off;
+                                frame_fields.push(format!("[{pad} x i8]"));
+                            }
+                            let idx = frame_fields.len();
+                            frame_fields.push(child.frame_ty.clone());
+                            off = sem_off.checked_add(child.frame_size).ok_or_else(|| {
+                                BodyEmitError::new("async inline child frame size overflow")
+                            })?;
+                            frame_align = frame_align.max(child.frame_align);
+                            frame_llvm_align = frame_llvm_align.max(child.frame_llvm_align);
+                            callee_to_field.insert(cfn.index(), idx);
+                            idx
+                        };
                         call_child_field.insert(bi, (field_idx, cfn));
                     }
                 }
@@ -468,32 +673,54 @@ pub(super) fn build_unit_inline_frame_plan(
                     if let Some(arms) =
                         resolve_select_race_arms(module, &func.body, args, dest, closure_to_fn)
                     {
-                        let (st_ty, arm_inline) = build_select_race_state_ty(
+                        let st_lay = build_select_race_state_ty(
                             module,
                             &arms,
-                            syms,
                             stackless_suspends,
                             &inlineable,
+                            &plan.layouts,
                         )?;
+                        let llvm_off = align_up_u64(off, st_lay.llvm_abi_align);
+                        let sem_off = align_up_u64(off, st_lay.align);
+                        if sem_off > llvm_off {
+                            let pad = sem_off - off;
+                            frame_fields.push(format!("[{pad} x i8]"));
+                        }
                         let field_idx = frame_fields.len();
-                        frame_fields.push(st_ty.clone());
-                        select_state_field.insert(bi, (field_idx, st_ty, arm_inline));
+                        frame_fields.push(st_lay.st_ty.clone());
+                        off = sem_off.checked_add(st_lay.size).ok_or_else(|| {
+                            BodyEmitError::new("async select state size overflow")
+                        })?;
+                        frame_align = frame_align.max(st_lay.align);
+                        frame_llvm_align = frame_llvm_align.max(st_lay.llvm_abi_align);
+                        select_state_field.insert(bi, (field_idx, st_lay));
                     }
                 }
                 Callee::Intrinsic(IntrinsicOp::TryJoin) => {
                     if let Some(arms) =
                         resolve_try_join_arms(module, &func.body, args, closure_to_fn)
                     {
-                        let (st_ty, arm_inline) = build_select_race_state_ty(
+                        let st_lay = build_select_race_state_ty(
                             module,
                             &arms,
-                            syms,
                             stackless_suspends,
                             &inlineable,
+                            &plan.layouts,
                         )?;
+                        let llvm_off = align_up_u64(off, st_lay.llvm_abi_align);
+                        let sem_off = align_up_u64(off, st_lay.align);
+                        if sem_off > llvm_off {
+                            let pad = sem_off - off;
+                            frame_fields.push(format!("[{pad} x i8]"));
+                        }
                         let field_idx = frame_fields.len();
-                        frame_fields.push(st_ty.clone());
-                        select_state_field.insert(bi, (field_idx, st_ty, arm_inline));
+                        frame_fields.push(st_lay.st_ty.clone());
+                        off = sem_off.checked_add(st_lay.size).ok_or_else(|| {
+                            BodyEmitError::new("async try_join state size overflow")
+                        })?;
+                        frame_align = frame_align.max(st_lay.align);
+                        frame_llvm_align = frame_llvm_align.max(st_lay.llvm_abi_align);
+                        select_state_field.insert(bi, (field_idx, st_lay));
                     }
                 }
                 Callee::DynSlot { object, slot } => {
@@ -502,6 +729,13 @@ pub(super) fn build_unit_inline_frame_plan(
                     {
                         let idx = frame_fields.len();
                         frame_fields.push("{ ptr, ptr }".to_string());
+                        off = align_up_u64(off, ptr_al)
+                            .checked_add(2 * ptr_sz)
+                            .ok_or_else(|| {
+                                BodyEmitError::new("async frame layout size overflow")
+                            })?;
+                        frame_align = frame_align.max(ptr_al);
+                        frame_llvm_align = frame_llvm_align.max(ptr_al);
                         dyn_call_slot_field = Some(idx);
                     }
                 }
@@ -512,10 +746,22 @@ pub(super) fn build_unit_inline_frame_plan(
         let serial_slot_field = if fn_uses_serial_exec(func) {
             let idx = frame_fields.len();
             frame_fields.push("{ ptr, ptr }".to_string());
+            off = align_up_u64(off, ptr_al)
+                .checked_add(2 * ptr_sz)
+                .ok_or_else(|| BodyEmitError::new("async frame layout size overflow"))?;
+            frame_align = frame_align.max(ptr_al);
+            frame_llvm_align = frame_llvm_align.max(ptr_al);
             Some(idx)
         } else {
             None
         };
+
+        let frame_size = align_up_u64(off, frame_align);
+        let frame_nat_size = align_up_u64(off, frame_llvm_align);
+        if frame_size > frame_nat_size {
+            let pad = frame_size - off;
+            frame_fields.push(format!("[{pad} x i8]"));
+        }
 
         let frame_ty = format!("%__zil_frame_{sym}");
         let _ = writeln!(
@@ -527,6 +773,10 @@ pub(super) fn build_unit_inline_frame_plan(
             u,
             FnInlineFrameLayout {
                 frame_ty,
+                frame_size,
+                frame_align,
+                frame_llvm_align,
+                local_fields,
                 uses_wait_node,
                 dyn_call_slot_field,
                 serial_slot_field,
@@ -802,7 +1052,7 @@ pub(super) fn emit_stackless_function(
     for (i, &pt) in func.sig.params.iter().enumerate() {
         let lt = llvm_ty(module, pt)?;
         if lt != "void" {
-            let field_idx = 4 + i;
+            let field_idx = layout.local_fields[i];
             let _ = writeln!(
                 out,
                 "  %l{i}_p = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
@@ -861,6 +1111,9 @@ pub(super) fn emit_stackless_function(
     out.push_str("  ret void\n");
     out.push_str("}\n\n");
 
+    let over_aligned_frame =
+        !cfg.no_heap && layout.frame_align > heap_default_align(module.target.target.layout());
+
     // 3. `@__zil_frame_new_<sym>` (heap/TLS-cached wrapper over `@__zil_frame_init_<sym>`)
     let _ = writeln!(
         out,
@@ -870,7 +1123,21 @@ pub(super) fn emit_stackless_function(
     out.push_str("entry:\n");
     let _ = writeln!(out, "  %sz_ptr = getelementptr {frame_ty}, ptr null, i32 1");
     out.push_str("  %sz = ptrtoint ptr %sz_ptr to i64\n");
-    out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
+    if over_aligned_frame {
+        let _ = writeln!(
+            out,
+            "  %frame = call ptr @__zil_aligned_alloc(i64 %sz, i64 {})",
+            layout.frame_align
+        );
+        out.push_str("  %ok = icmp ne ptr %frame, null\n");
+        out.push_str("  br i1 %ok, label %init_ok, label %oom\n");
+        out.push_str("oom:\n");
+        out.push_str("  call void @abort()\n");
+        out.push_str("  unreachable\n");
+        out.push_str("init_ok:\n");
+    } else {
+        out.push_str("  %frame = call ptr @__zil_async_frame_alloc(i64 %sz)\n");
+    }
     let mut call_init_args = Vec::with_capacity(1 + forward_args.len());
     call_init_args.push("ptr %frame".to_string());
     call_init_args.extend(forward_args.iter().cloned());
@@ -894,9 +1161,13 @@ pub(super) fn emit_stackless_function(
     if layout.needs_deinit() {
         let _ = writeln!(out, "  call void @__zil_frame_deinit_{sym}(ptr %__frame)");
     }
-    let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
-    out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
-    out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
+    if over_aligned_frame {
+        out.push_str("  call void @__zil_aligned_free(ptr %__frame)\n");
+    } else {
+        let _ = writeln!(out, "  %fsz_p = getelementptr {frame_ty}, ptr null, i32 1");
+        out.push_str("  %fsz = ptrtoint ptr %fsz_p to i64\n");
+        out.push_str("  call void @__zil_async_frame_free(ptr %__frame, i64 %fsz)\n");
+    }
     out.push_str("  br label %done\n");
     out.push_str("done:\n");
     out.push_str("  ret void\n");
@@ -958,8 +1229,7 @@ pub(super) fn emit_stackless_function(
         );
         out.push_str("  %__env = load ptr, ptr %__env_p\n");
     }
-    for i in 0..func.body.locals.len() {
-        let field_idx = 4 + i;
+    for (i, &field_idx) in layout.local_fields.iter().enumerate() {
         let _ = writeln!(
             out,
             "  %l{i} = getelementptr inbounds {frame_ty}, ptr %__frame, i32 0, i32 {field_idx}"
@@ -975,6 +1245,7 @@ pub(super) fn emit_stackless_function(
             body: &func.body,
             target: cfg.target,
             is_stackless_frame: true,
+            no_heap: cfg.no_heap,
             has_serial_exec,
             stackless_suspends: cfg.stackless_suspends,
             closure_to_fn: cfg.closure_to_fn,
@@ -1919,9 +2190,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  {rp} = load ptr, ptr {rp_p}");
                 let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {rp}");
+                let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                 let _ = writeln!(
                     self.out,
-                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                 );
                 let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
             }
@@ -1976,16 +2248,11 @@ impl<'a> FnEmitter<'a> {
         };
 
         let inline_sel = self.inline_frames.layout(self.fn_id).and_then(|l| {
-            let (sel_field, st_ty, arm_inline) = l.select_state_field.get(&self.cur_block_idx)?;
-            if arm_inline.len() != arm_count {
+            let (sel_field, st_lay) = l.select_state_field.get(&self.cur_block_idx)?;
+            if st_lay.arms.len() != arm_count {
                 return None;
             }
-            Some((
-                l.frame_ty.clone(),
-                *sel_field,
-                st_ty.clone(),
-                arm_inline.clone(),
-            ))
+            Some((l.frame_ty.clone(), *sel_field, st_lay.clone()))
         });
 
         struct ArmInfo {
@@ -2003,7 +2270,7 @@ impl<'a> FnEmitter<'a> {
 
         let mut arms_info = Vec::with_capacity(arm_count);
         let mut evaluated_ops = Vec::with_capacity(arm_count);
-        let mut st_fields = vec!["i32".to_string(), "i32".to_string()]; // 0: phase, 1: winner
+        let mut fallback_specs = Vec::with_capacity(arm_count);
         for (i, arg) in args.iter().enumerate() {
             let (cl_v, cl_lt, cl_ty_opt) = self.emit_operand(arg)?;
             let cl_ty = cl_ty_opt
@@ -2026,8 +2293,8 @@ impl<'a> FnEmitter<'a> {
             let is_inline = is_susp
                 && inline_sel
                     .as_ref()
-                    .and_then(|(_, _, _, ai)| ai.get(i).copied())
-                    .unwrap_or(false);
+                    .and_then(|(_, _, lay)| lay.arms.get(i).and_then(|a| a.frame_idx))
+                    .is_some();
             let uses_wait_node = self
                 .inline_frames
                 .layout(c_fn_id)
@@ -2042,17 +2309,7 @@ impl<'a> FnEmitter<'a> {
                 )
                 .ok_or_else(|| BodyEmitError::new("SelectOutcome variant field missing"))?;
             let res_lt = llvm_ty(self.module, res_ty)?;
-            let res_stor = llvm_storage_ty(self.module, res_ty)?;
-            let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
-            // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> [, %__zil_frame_<csym>] }`
-            // status: 0 = unstarted, 1 = running, 2 = ready, 3 = cancelled
-            if is_inline {
-                st_fields.push(format!(
-                    "{{ i32, i32, ptr, {res_stor}, {cl_stor}, %__zil_frame_{csym} }}"
-                ));
-            } else {
-                st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
-            }
+            fallback_specs.push((cl_ty, res_ty, None));
             evaluated_ops.push(cl_v);
             arms_info.push(ArmInfo {
                 cl_ty,
@@ -2067,14 +2324,17 @@ impl<'a> FnEmitter<'a> {
                 res_needs_drop: self.tys().needs_cleanup(res_ty, &ParamEnv::default()),
             });
         }
-        let st_ty = if let Some((_, _, ref planned_ty, _)) = inline_sel {
-            planned_ty.clone()
+        let st_lay = if let Some((_, _, ref planned_lay)) = inline_sel {
+            planned_lay.clone()
         } else {
-            format!("{{ {} }}", st_fields.join(", "))
+            build_select_state_layout(self.module, &fallback_specs)?
         };
+        let st_ty = st_lay.st_ty.as_str();
+        let over_aligned_st =
+            !self.no_heap && st_lay.align > heap_default_align(self.module.target.target.layout());
 
         // Initialize select state struct (either inline inside `%__frame` or heap fallback).
-        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_sel {
+        if let Some((ref parent_frame_ty, sel_field, _)) = inline_sel {
             let st_p = self.fresh();
             let ph_init = self.fresh();
             let w_init = self.fresh();
@@ -2093,7 +2353,9 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(self.out, "  store i32 -1, ptr {w_init}");
             for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
-                let fld = 2 + i;
+                let arm_lay = &st_lay.arms[i];
+                let fld = arm_lay.arm_slot;
+                let cl_idx = arm_lay.cl_idx;
                 let st0_p = self.fresh();
                 let cf0_p = self.fresh();
                 let _ = writeln!(
@@ -2118,7 +2380,7 @@ impl<'a> FnEmitter<'a> {
                     let ep = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 {cl_idx}"
                     );
                     let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
                 }
@@ -2135,7 +2397,15 @@ impl<'a> FnEmitter<'a> {
                 "  {sz_p} = getelementptr {st_ty}, ptr null, i32 1"
             );
             let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
-            let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
+            if over_aligned_st {
+                let _ = writeln!(
+                    self.out,
+                    "  {st_p} = call ptr @__zil_aligned_alloc(i64 {sz}, i64 {})",
+                    st_lay.align
+                );
+            } else {
+                let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
+            }
             let _ = writeln!(self.out, "  {oom} = icmp eq ptr {st_p}, null");
             let _ = writeln!(
                 self.out,
@@ -2153,10 +2423,12 @@ impl<'a> FnEmitter<'a> {
             for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
                 if arm.cl_lt != "void" {
                     let ep = self.fresh();
-                    let fld = 2 + i;
+                    let arm_lay = &st_lay.arms[i];
+                    let fld = arm_lay.arm_slot;
+                    let cl_idx = arm_lay.cl_idx;
                     let _ = writeln!(
                         self.out,
-                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 {cl_idx}"
                     );
                     let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
                 }
@@ -2171,7 +2443,7 @@ impl<'a> FnEmitter<'a> {
         let r_st = self.fresh();
         let phase_p = self.fresh();
         let win_p = self.fresh();
-        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_sel {
+        if let Some((ref parent_frame_ty, sel_field, _)) = inline_sel {
             let _ = writeln!(
                 self.out,
                 "  {r_st} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {sel_field}"
@@ -2209,8 +2481,8 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(self.out, "__zil_sel_pc_{state_id}:");
             let _ = writeln!(self.out, "  store i32 2, ptr {phase_p}");
-            for i in 0..arm_count {
-                let fld = 2 + i;
+            for arm_lay in st_lay.arms.iter().take(arm_count) {
+                let fld = arm_lay.arm_slot;
                 let cf_p = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -2236,7 +2508,10 @@ impl<'a> FnEmitter<'a> {
 
         // --- Phase 0: Lazy source-order racing across arms 0..N-1 ---
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let res_idx = arm_lay.res_idx;
+            let cl_idx = arm_lay.cl_idx;
             let next_race_lbl = if i + 1 < arm_count {
                 format!("__zil_sel_race_{state_id}_{}", i + 1)
             } else {
@@ -2265,11 +2540,11 @@ impl<'a> FnEmitter<'a> {
             }
             let _ = writeln!(
                 self.out,
-                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
             );
             let _ = writeln!(
                 self.out,
-                "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 4"
+                "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {cl_idx}"
             );
             let _ = writeln!(self.out, "  {ast} = load i32, ptr {ast_p}");
 
@@ -2280,10 +2555,13 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "__zil_sel_rstart_{state_id}_{i}:");
                 if arm.is_inline {
+                    let frame_idx = arm_lay.frame_idx.ok_or_else(|| {
+                        BodyEmitError::new("SelectRace inline arm missing frame_idx")
+                    })?;
                     let nf = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {nf} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                        "  {nf} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                     );
                     let _ = writeln!(
                         self.out,
@@ -2311,9 +2589,12 @@ impl<'a> FnEmitter<'a> {
                 };
                 let pst = self.fresh();
                 if arm.is_inline {
+                    let frame_idx = arm_lay.frame_idx.ok_or_else(|| {
+                        BodyEmitError::new("SelectRace inline arm missing frame_idx")
+                    })?;
                     let _ = writeln!(
                         self.out,
-                        "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                        "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                     );
                 } else {
                     let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
@@ -2368,9 +2649,9 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i32 2, ptr {ast_p}");
                 let _ = writeln!(self.out, "  store i32 {i}, ptr {win_p}");
                 let _ = writeln!(self.out, "  store i32 1, ptr {phase_p}");
-                for j in 0..arm_count {
+                for (j, j_arm) in st_lay.arms.iter().enumerate().take(arm_count) {
                     if j != i {
-                        let jfld = 2 + j;
+                        let jfld = j_arm.arm_slot;
                         let jcf = self.fresh();
                         let _ = writeln!(
                             self.out,
@@ -2404,9 +2685,9 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i32 2, ptr {ast_p}");
                 let _ = writeln!(self.out, "  store i32 {i}, ptr {win_p}");
                 let _ = writeln!(self.out, "  store i32 1, ptr {phase_p}");
-                for j in 0..arm_count {
+                for (j, j_arm) in st_lay.arms.iter().enumerate().take(arm_count) {
                     if j != i {
-                        let jfld = 2 + j;
+                        let jfld = j_arm.arm_slot;
                         let jcf = self.fresh();
                         let _ = writeln!(
                             self.out,
@@ -2431,7 +2712,9 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  br label %__zil_sel_darm_{state_id}_0");
 
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let res_idx = arm_lay.res_idx;
             let next_drain = if i + 1 < arm_count {
                 format!("__zil_sel_darm_{state_id}_{}", i + 1)
             } else {
@@ -2464,7 +2747,7 @@ impl<'a> FnEmitter<'a> {
             }
             let _ = writeln!(
                 self.out,
-                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
             );
             let _ = writeln!(self.out, "  {ast} = load i32, ptr {ast_p}");
             let _ = writeln!(self.out, "  {is_run} = icmp eq i32 {ast}, 1");
@@ -2486,9 +2769,12 @@ impl<'a> FnEmitter<'a> {
             };
             let pst = self.fresh();
             if arm.is_inline {
+                let frame_idx = arm_lay
+                    .frame_idx
+                    .ok_or_else(|| BodyEmitError::new("SelectRace inline arm missing frame_idx"))?;
                 let _ = writeln!(
                     self.out,
-                    "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                    "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                 );
             } else {
                 let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
@@ -2567,7 +2853,10 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  br label %__zil_sel_cl_{state_id}_0");
 
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let cl_idx = arm_lay.cl_idx;
+            let res_idx = arm_lay.res_idx;
             let next_cl = if i + 1 < arm_count {
                 format!("__zil_sel_cl_{state_id}_{}", i + 1)
             } else {
@@ -2603,7 +2892,7 @@ impl<'a> FnEmitter<'a> {
                 let cl_dtor = self.use_slot_dtor(arm.cl_ty);
                 let _ = writeln!(
                     self.out,
-                    "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 4"
+                    "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {cl_idx}"
                 );
                 let _ = writeln!(self.out, "  call void @{cl_dtor}(ptr {aen_p})");
                 let _ = writeln!(self.out, "  br label %{next_cl}");
@@ -2631,7 +2920,7 @@ impl<'a> FnEmitter<'a> {
                 let res_dtor = self.use_slot_dtor(arm.res_ty);
                 let _ = writeln!(
                     self.out,
-                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
                 );
                 let _ = writeln!(self.out, "  call void @{res_dtor}(ptr {ars_p})");
                 let _ = writeln!(self.out, "  br label %{next_cl}");
@@ -2647,9 +2936,15 @@ impl<'a> FnEmitter<'a> {
             "  br i1 {was_pc}, label %__zil_sel_fpc_{state_id}, label %__zil_sel_fw_{state_id}"
         );
 
+        let free_fn = if over_aligned_st {
+            "@__zil_aligned_free"
+        } else {
+            "@free"
+        };
+
         let _ = writeln!(self.out, "__zil_sel_fpc_{state_id}:");
         if inline_sel.is_none() {
-            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+            let _ = writeln!(self.out, "  call void {free_fn}(ptr {r_st})");
             self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
         }
         self.emit_stackless_cancel_jump(cancel);
@@ -2668,7 +2963,9 @@ impl<'a> FnEmitter<'a> {
         self.out.push_str("  call void @abort()\n  unreachable\n");
 
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let res_idx = arm_lay.res_idx;
             let _ = writeln!(self.out, "__zil_sel_out_{state_id}_{i}:");
             let tag_p = self.fresh();
             let _ = writeln!(
@@ -2680,20 +2977,21 @@ impl<'a> FnEmitter<'a> {
                 let ars_p = self.fresh();
                 let rv = self.fresh();
                 let pay_p = self.fresh();
-                let vslot = 1 + i;
+                let (vslot, fslot) =
+                    enum_variant_llvm_slot_and_field(self.module, out_adt, out_args, i, 0)?;
                 let _ = writeln!(
                     self.out,
-                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
                 );
                 let _ = writeln!(self.out, "  {rv} = load {}, ptr {ars_p}", arm.res_lt);
                 let _ = writeln!(
                     self.out,
-                    "  {pay_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr}, i32 0, i32 {vslot}, i32 0"
+                    "  {pay_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr}, i32 0, i32 {vslot}, i32 {fslot}"
                 );
                 let _ = writeln!(self.out, "  store {} {rv}, ptr {pay_p}", arm.res_lt);
             }
             if inline_sel.is_none() {
-                let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+                let _ = writeln!(self.out, "  call void {free_fn}(ptr {r_st})");
                 self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
             }
             let _ = writeln!(self.out, "  br label %bb{}", target.0);

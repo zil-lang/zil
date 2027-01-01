@@ -154,7 +154,7 @@ pub(super) fn tbaa_record_layout(
     }
     visiting.push(id);
     let mut cur: u64 = 0;
-    let mut max_align: u64 = 1;
+    let mut max_align: u64 = u64::from(def.min_align.unwrap_or(1));
     let mut field_tys = Vec::with_capacity(fields.len());
     let mut field_offsets = Vec::with_capacity(fields.len());
     for f in fields {

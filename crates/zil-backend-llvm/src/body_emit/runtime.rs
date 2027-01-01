@@ -104,6 +104,7 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
         test_harness: false,
         actual_units: 1,
         single_exe: true,
+        no_heap: false,
         header,
         runtime_defs,
         runtime_decls,
@@ -220,7 +221,7 @@ pub fn prepare_verified_body_units_with_options<'a>(
     header.push_str("%__zil_scope_seg = type { ptr, i64 }\n");
     header.push_str("%__zil_scope_dtor = type { ptr, ptr, ptr }\n");
     header.push_str("%__zil_compact_arena = type { ptr, ptr, i64, i64, ptr, i64, ptr }\n");
-    header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr, i32 }\n");
+    header.push_str("%__zil_pool = type { ptr, ptr, i64, i64, i64, i64, ptr, i32, i64 }\n");
     header.push_str("%__zil_pool_meta = type { i32, i32 }\n");
 
     let target_entry = entry_name.unwrap_or("main");
@@ -260,11 +261,14 @@ pub fn prepare_verified_body_units_with_options<'a>(
 
     let prune_exe = emit_c_main && main_fn.is_some();
     let single_exe = actual_units == 1 && prune_exe;
-    let reach = if prune_exe {
+    let mut reach = if prune_exe {
         compute_codegen_reachability(module, main_fn.as_ref().map(|(id, _, _)| *id))
     } else {
         CodegenReachability::all(module)
     };
+    if no_heap.is_some() {
+        reach.uses_aligned_heap = false;
+    }
     header
         .push_str("%__zil_wait_node = type { i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, i64 }\n");
     header.push_str("%__zil_waker = type { i32, i32, ptr, ptr, ptr, ptr, i32 }\n");
@@ -311,8 +315,16 @@ pub fn prepare_verified_body_units_with_options<'a>(
         runtime_decls.push_str("declare void @__zil_compact_merge_commit(ptr, ptr)\n");
         runtime_decls.push_str("declare void @__zil_compact_merge_rollback(ptr, ptr)\n");
     }
+    if reach.uses_aligned_heap {
+        runtime_decls
+            .push_str("declare noalias ptr @__zil_aligned_alloc(i64, i64) nounwind willreturn\n");
+        runtime_decls.push_str(
+            "declare noalias ptr @__zil_aligned_realloc(ptr, i64, i64, i64) nounwind willreturn\n",
+        );
+        runtime_decls.push_str("declare void @__zil_aligned_free(ptr) nounwind willreturn\n");
+    }
     if reach.uses_pool {
-        runtime_decls.push_str("declare ptr @__zil_pool_new(i64, ptr)\n");
+        runtime_decls.push_str("declare ptr @__zil_pool_new(i64, i64, ptr)\n");
         runtime_decls.push_str("declare ptr @__zil_pool_alloc_slot(ptr, ptr)\n");
         runtime_decls.push_str("declare ptr @__zil_pool_lookup(ptr, i64)\n");
         runtime_decls.push_str("declare ptr @__zil_pool_remove(ptr, i64)\n");
@@ -325,6 +337,14 @@ pub fn prepare_verified_body_units_with_options<'a>(
         runtime_decls.push_str(
             "declare noalias ptr @__zil_vec_try_realloc(ptr, i64, i64) nounwind willreturn\n",
         );
+        if reach.uses_aligned_heap {
+            runtime_decls.push_str(
+                "declare noalias ptr @__zil_vec_realloc_aligned_or_abort(ptr, i64, i64, i64, i64) nounwind\n",
+            );
+            runtime_decls.push_str(
+                "declare noalias ptr @__zil_vec_try_realloc_aligned(ptr, i64, i64, i64, i64) nounwind willreturn\n",
+            );
+        }
     }
     if reach.uses_stackless_async {
         stackless_rt::emit_stackless_async_runtime_decls(
@@ -909,6 +929,92 @@ done:\n\
 }}\n"
         );
     }
+    if reach.uses_aligned_heap {
+        let _ = writeln!(
+            runtime_defs,
+            "define {runtime_linkage}noalias ptr @__zil_aligned_alloc(i64 %sz, i64 %al) noinline nounwind willreturn {{\n\
+entry:\n\
+  %bad_sz = icmp slt i64 %sz, 0\n\
+  %bad_al = icmp sle i64 %al, 0\n\
+  %bad = or i1 %bad_sz, %bad_al\n\
+  br i1 %bad, label %fail, label %prep\n\
+prep:\n\
+  %al_sm = icmp ult i64 %al, 8\n\
+  %eff_al = select i1 %al_sm, i64 8, i64 %al\n\
+  %sz_z = icmp eq i64 %sz, 0\n\
+  %eff_sz = select i1 %sz_z, i64 1, i64 %sz\n\
+  %max_al = icmp ugt i64 %eff_al, 536870912\n\
+  br i1 %max_al, label %fail, label %chk_ov\n\
+chk_ov:\n\
+  %extra = add i64 %eff_al, 8\n\
+  %lim = sub i64 9223372036854775807, %extra\n\
+  %ov = icmp ugt i64 %eff_sz, %lim\n\
+  br i1 %ov, label %fail, label %do_alloc\n\
+do_alloc:\n\
+  %tot = add i64 %eff_sz, %extra\n\
+  %raw = call ptr @calloc(i64 1, i64 %tot)\n\
+  %is_null = icmp eq ptr %raw, null\n\
+  br i1 %is_null, label %fail, label %align_ptr\n\
+align_ptr:\n\
+  %raw_i = ptrtoint ptr %raw to i64\n\
+  %base = add i64 %raw_i, 8\n\
+  %mask = sub i64 %eff_al, 1\n\
+  %bumped = add i64 %base, %mask\n\
+  %nmask = xor i64 %mask, -1\n\
+  %aligned_i = and i64 %bumped, %nmask\n\
+  %delta = sub i64 %aligned_i, %raw_i\n\
+  %aligned = getelementptr inbounds i8, ptr %raw, i64 %delta\n\
+  %hdr = getelementptr inbounds i8, ptr %aligned, i64 -8\n\
+  store ptr %raw, ptr %hdr\n\
+  ret ptr %aligned\n\
+fail:\n\
+  ret ptr null\n\
+}}\n\
+define {runtime_linkage}void @__zil_aligned_free(ptr %p) noinline nounwind willreturn {{\n\
+entry:\n\
+  %is_null = icmp eq ptr %p, null\n\
+  br i1 %is_null, label %done, label %do_free\n\
+do_free:\n\
+  %hdr = getelementptr inbounds i8, ptr %p, i64 -8\n\
+  %raw = load ptr, ptr %hdr\n\
+  call void @free(ptr %raw)\n\
+  br label %done\n\
+done:\n\
+  ret void\n\
+}}\n\
+define {runtime_linkage}noalias ptr @__zil_aligned_realloc(ptr %old, i64 %old_sz, i64 %new_sz, i64 %al) noinline nounwind willreturn {{\n\
+entry:\n\
+  %np = call ptr @__zil_aligned_alloc(i64 %new_sz, i64 %al)\n\
+  %ok = icmp ne ptr %np, null\n\
+  br i1 %ok, label %chk_old, label %fail\n\
+chk_old:\n\
+  %no_old = icmp eq ptr %old, null\n\
+  br i1 %no_old, label %ret_np, label %prep_copy\n\
+prep_copy:\n\
+  %use_old = icmp ult i64 %old_sz, %new_sz\n\
+  %copy_n = select i1 %use_old, i64 %old_sz, i64 %new_sz\n\
+  br label %copy_loop\n\
+copy_loop:\n\
+  %i = phi i64 [ 0, %prep_copy ], [ %inext, %copy_step ]\n\
+  %more = icmp ult i64 %i, %copy_n\n\
+  br i1 %more, label %copy_step, label %free_old\n\
+copy_step:\n\
+  %sp = getelementptr inbounds i8, ptr %old, i64 %i\n\
+  %dp = getelementptr inbounds i8, ptr %np, i64 %i\n\
+  %b = load i8, ptr %sp\n\
+  store i8 %b, ptr %dp\n\
+  %inext = add i64 %i, 1\n\
+  br label %copy_loop\n\
+free_old:\n\
+  call void @__zil_aligned_free(ptr %old)\n\
+  br label %ret_np\n\
+ret_np:\n\
+  ret ptr %np\n\
+fail:\n\
+  ret ptr null\n\
+}}\n"
+        );
+    }
     if reach.uses_vec {
         let _ = writeln!(
             runtime_defs,
@@ -947,19 +1053,118 @@ ret_ok:\n\
   ret ptr %new_data\n\
 }}\n"
         );
+        if reach.uses_aligned_heap {
+            let _ = writeln!(
+                runtime_defs,
+                "define {runtime_linkage}noalias ptr @__zil_vec_try_realloc_aligned(ptr %old_data, i64 %old_cap, i64 %need, i64 %elem_sz, i64 %elem_al) noinline nounwind willreturn {{\n\
+entry:\n\
+  %bad_cap = icmp sle i64 %need, 0\n\
+  %bad_elem = icmp slt i64 %elem_sz, 0\n\
+  %bad = or i1 %bad_cap, %bad_elem\n\
+  br i1 %bad, label %fail, label %check_zst\n\
+check_zst:\n\
+  %is_zst = icmp eq i64 %elem_sz, 0\n\
+  br i1 %is_zst, label %zst_alloc, label %mul_check\n\
+zst_alloc:\n\
+  %zst_ptr = call ptr @__zil_aligned_realloc(ptr %old_data, i64 1, i64 1, i64 %elem_al)\n\
+  ret ptr %zst_ptr\n\
+mul_check:\n\
+  %mul = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 %need, i64 %elem_sz)\n\
+  %total_bytes = extractvalue {{ i64, i1 }} %mul, 0\n\
+  %ov = extractvalue {{ i64, i1 }} %mul, 1\n\
+  br i1 %ov, label %fail, label %do_alloc\n\
+do_alloc:\n\
+  %old_bytes = mul i64 %old_cap, %elem_sz\n\
+  %new_data = call ptr @__zil_aligned_realloc(ptr %old_data, i64 %old_bytes, i64 %total_bytes, i64 %elem_al)\n\
+  ret ptr %new_data\n\
+fail:\n\
+  ret ptr null\n\
+}}\n\
+define {runtime_linkage}noalias ptr @__zil_vec_realloc_aligned_or_abort(ptr %old_data, i64 %old_cap, i64 %new_cap, i64 %elem_sz, i64 %elem_al) noinline nounwind {{\n\
+entry:\n\
+  %new_data = call ptr @__zil_vec_try_realloc_aligned(ptr %old_data, i64 %old_cap, i64 %new_cap, i64 %elem_sz, i64 %elem_al)\n\
+  %ok = icmp ne ptr %new_data, null\n\
+  br i1 %ok, label %ret_ok, label %oom\n\
+oom:\n\
+  call void @abort()\n\
+  unreachable\n\
+ret_ok:\n\
+  ret ptr %new_data\n\
+}}\n"
+            );
+        }
     }
     if reach.uses_pool {
-        // %__zil_pool = { meta, data, len, cnt, cap, stride, dtor, free_head } (64 bytes)
+        // %__zil_pool = { meta, data, len, cnt, cap, stride, dtor, free_head, align } (72 bytes)
         // %__zil_pool_meta = { gen: i32, tag_or_next: i32 } (8 bytes):
         //   tag_or_next == -1 (0xffffffff): LIVE
         //   tag_or_next == -2 (0xfffffffe): RETIRED (gen wrapped u32::MAX)
         //   tag_or_next == -3 (0xfffffffd): FREE_END (tail of intrusive free list)
         //   tag_or_next in 0..0xfffffffd:   FREE (next free slot index)
+        let default_al = heap_default_align(module.target.target.layout());
+        let pool_grow_data = if reach.uses_aligned_heap {
+            format!(
+                "grow_data:\n\
+  store ptr %nmeta, ptr %meta_p\n\
+  %old_data = load ptr, ptr %data_p\n\
+  %dbytes = mul i64 %ncap, %stride\n\
+  %al_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 8\n\
+  %pal = load i64, ptr %al_p\n\
+  %over_al = icmp ugt i64 %pal, {default_al}\n\
+  br i1 %over_al, label %grow_data_al, label %grow_data_std\n\
+grow_data_al:\n\
+  %old_dbytes = mul i64 %cap0, %stride\n\
+  %ndata_al = call ptr @__zil_aligned_realloc(ptr %old_data, i64 %old_dbytes, i64 %dbytes, i64 %pal)\n\
+  br label %grow_data_merge\n\
+grow_data_std:\n\
+  %ndata_std = call ptr @realloc(ptr %old_data, i64 %dbytes)\n\
+  br label %grow_data_merge\n\
+grow_data_merge:\n\
+  %ndata = phi ptr [ %ndata_al, %grow_data_al ], [ %ndata_std, %grow_data_std ]\n\
+  %d_ok = icmp ne ptr %ndata, null\n\
+  br i1 %d_ok, label %grow_ok, label %oom\n"
+            )
+        } else {
+            "grow_data:\n\
+  store ptr %nmeta, ptr %meta_p\n\
+  %old_data = load ptr, ptr %data_p\n\
+  %dbytes = mul i64 %ncap, %stride\n\
+  %ndata = call ptr @realloc(ptr %old_data, i64 %dbytes)\n\
+  %d_ok = icmp ne ptr %ndata, null\n\
+  br i1 %d_ok, label %grow_ok, label %oom\n"
+                .to_string()
+        };
+        let pool_free_data = if reach.uses_aligned_heap {
+            format!(
+                "free_all:\n\
+  call void @free(ptr %meta)\n\
+  %fal_p = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 8\n\
+  %fal = load i64, ptr %fal_p\n\
+  %f_over = icmp ugt i64 %fal, {default_al}\n\
+  br i1 %f_over, label %free_data_al, label %free_data_std\n\
+free_data_al:\n\
+  call void @__zil_aligned_free(ptr %data)\n\
+  br label %free_hdr\n\
+free_data_std:\n\
+  call void @free(ptr %data)\n\
+  br label %free_hdr\n\
+free_hdr:\n\
+  call void @free(ptr %p)\n\
+  br label %done\n"
+            )
+        } else {
+            "free_all:\n\
+  call void @free(ptr %meta)\n\
+  call void @free(ptr %data)\n\
+  call void @free(ptr %p)\n\
+  br label %done\n"
+                .to_string()
+        };
         let _ = writeln!(
             runtime_defs,
-            "define {runtime_linkage}ptr @__zil_pool_new(i64 %stride, ptr %dtor) {{\n\
+            "define {runtime_linkage}ptr @__zil_pool_new(i64 %stride, i64 %align, ptr %dtor) {{\n\
 entry:\n\
-  %p = call ptr @calloc(i64 1, i64 64)\n\
+  %p = call ptr @calloc(i64 1, i64 72)\n\
   %ok = icmp ne ptr %p, null\n\
   br i1 %ok, label %init, label %oom\n\
 oom:\n\
@@ -971,9 +1176,11 @@ init:\n\
   %sp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 5\n\
   %dp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 6\n\
   %fp = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 7\n\
+  %ap = getelementptr inbounds %__zil_pool, ptr %p, i32 0, i32 8\n\
   store i64 %eff, ptr %sp\n\
   store ptr %dtor, ptr %dp\n\
   store i32 -3, ptr %fp\n\
+  store i64 %align, ptr %ap\n\
   ret ptr %p\n\
 }}\n\
 define {runtime_linkage}ptr @__zil_pool_alloc_slot(ptr %p, ptr %out_key) {{\n\
@@ -1025,13 +1232,7 @@ grow:\n\
   %nmeta = call ptr @realloc(ptr %meta0, i64 %mbytes)\n\
   %m_ok = icmp ne ptr %nmeta, null\n\
   br i1 %m_ok, label %grow_data, label %oom\n\
-grow_data:\n\
-  store ptr %nmeta, ptr %meta_p\n\
-  %old_data = load ptr, ptr %data_p\n\
-  %dbytes = mul i64 %ncap, %stride\n\
-  %ndata = call ptr @realloc(ptr %old_data, i64 %dbytes)\n\
-  %d_ok = icmp ne ptr %ndata, null\n\
-  br i1 %d_ok, label %grow_ok, label %oom\n\
+{pool_grow_data}\
 grow_ok:\n\
   store ptr %ndata, ptr %data_p\n\
   store i64 %ncap, ptr %cap_p\n\
@@ -1180,11 +1381,7 @@ dcall:\n\
 dnext:\n\
   %inext = add i64 %i, 1\n\
   br label %dloop\n\
-free_all:\n\
-  call void @free(ptr %meta)\n\
-  call void @free(ptr %data)\n\
-  call void @free(ptr %p)\n\
-  br label %done\n\
+{pool_free_data}\
 done:\n\
   ret void\n\
 }}\n"
@@ -1490,6 +1687,7 @@ done:\n\
         test_harness,
         actual_units,
         single_exe,
+        no_heap: no_heap.is_some(),
         header,
         runtime_defs,
         runtime_decls,

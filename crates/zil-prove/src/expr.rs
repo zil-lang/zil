@@ -5010,6 +5010,7 @@ mod tests {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         tys.add_adt(AdtDef {
             name: "m2.Item".to_owned(),
@@ -5022,6 +5023,7 @@ mod tests {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         tys.add_adt(AdtDef {
             name: "Pair".to_owned(),
@@ -5034,6 +5036,7 @@ mod tests {
             is_linear: false,
             not_send: false,
             not_share: false,
+            min_align: None,
         });
         let ir = IrModule {
             target: Default::default(),

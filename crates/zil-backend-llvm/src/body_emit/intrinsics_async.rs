@@ -38,37 +38,29 @@ impl<'a> FnEmitter<'a> {
                         ))
                     })?;
                 let d_llvm = llvm_ty(self.module, d_ty)?;
-                let c_stor = llvm_storage_ty(self.module, concrete_ty)?;
-                let tmp_slot = self.alloc_entry(&c_stor);
+                let tmp_slot = self.alloc_entry_ty(concrete_ty)?;
                 if lt0 != "void" {
                     let _ = writeln!(self.out, "  store {lt0} {v0}, ptr {tmp_slot}");
                 }
-                let sz = if lt0 == "void" {
-                    "1".to_string()
-                } else {
-                    let gep = self.fresh();
-                    let sz_raw = self.fresh();
-                    let is_zero = self.fresh();
-                    let sz_nz = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {gep} = getelementptr {c_stor}, ptr null, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {sz_raw} = ptrtoint ptr {gep} to i64");
-                    let _ = writeln!(self.out, "  {is_zero} = icmp eq i64 {sz_raw}, 0");
-                    let _ = writeln!(
-                        self.out,
-                        "  {sz_nz} = select i1 {is_zero}, i64 1, i64 {sz_raw}"
-                    );
-                    sz_nz
-                };
+                let (c_sz, c_al) = type_storage_size_align(self.module, concrete_ty)?;
+                let alloc_sz = if lt0 == "void" { 1 } else { c_sz.max(1) };
                 let mem = self.fresh();
                 let is_null = self.fresh();
                 let l_fail = format!("od_fail_{}", self.tmp);
                 let l_ok = format!("od_ok_{}", self.tmp);
                 let l_done = format!("od_done_{}", self.tmp);
                 self.tmp += 1;
-                let _ = writeln!(self.out, "  {mem} = call ptr @calloc(i64 1, i64 {sz})");
+                if type_needs_aligned_heap(self.module, concrete_ty)? {
+                    let _ = writeln!(
+                        self.out,
+                        "  {mem} = call ptr @__zil_aligned_alloc(i64 {alloc_sz}, i64 {c_al})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {mem} = call ptr @calloc(i64 1, i64 {alloc_sz})"
+                    );
+                }
                 let _ = writeln!(self.out, "  {is_null} = icmp eq ptr {mem}, null");
                 let _ = writeln!(
                     self.out,
@@ -387,59 +379,19 @@ reject:\n\
                     1
                 };
 
-                // Allocate one contiguous zeroed block `(task + env + res + inline_frame)`
-                // from the owning scope (reusing finished detached task blocks in O(1)).
-                let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
+                // Allocate one contiguous zeroed block `(task + [align_slack] + env + res + inline_frame)`
+                // from the owning scope (reusing finished detached task blocks in O(1), or static BSS
+                // task slots under `--no-heap`). Mirrors `async_deployment.rs` byte-for-byte.
                 let tid = self.tmp;
                 self.tmp += 1;
 
-                let t_sz_p = self.fresh();
-                let t_sz_raw = self.fresh();
-                let t_sz_a0 = self.fresh();
-                let env_off = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {t_sz_p} = getelementptr %__zil_async_task, ptr null, i32 1"
-                );
-                let _ = writeln!(self.out, "  {t_sz_raw} = ptrtoint ptr {t_sz_p} to i64");
-                let _ = writeln!(self.out, "  {t_sz_a0} = add i64 {t_sz_raw}, 15");
-                let _ = writeln!(self.out, "  {env_off} = and i64 {t_sz_a0}, -16");
-
-                let cl_sz_p = self.fresh();
-                let cl_sz_raw = self.fresh();
-                let cl_sz_a0 = self.fresh();
-                let cl_sz_al = self.fresh();
-                let res_off = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {cl_sz_p} = getelementptr {cl_stor}, ptr null, i32 1"
-                );
-                let _ = writeln!(self.out, "  {cl_sz_raw} = ptrtoint ptr {cl_sz_p} to i64");
-                let _ = writeln!(self.out, "  {cl_sz_a0} = add i64 {cl_sz_raw}, 15");
-                let _ = writeln!(self.out, "  {cl_sz_al} = and i64 {cl_sz_a0}, -16");
-                let _ = writeln!(self.out, "  {res_off} = add i64 {env_off}, {cl_sz_al}");
-
+                let (cl_sz, cl_align) = type_storage_size_align(self.module, cl_ty)?;
                 let res_llvm = llvm_ty(self.module, res_ty)?;
-                let frame_off = if res_llvm == "void" {
-                    res_off.clone()
+                let (res_sz, res_align) = if res_llvm == "void" {
+                    (0u64, 1u64)
                 } else {
-                    let res_stor = llvm_storage_ty(self.module, res_ty)?;
-                    let r_sz_p = self.fresh();
-                    let r_sz_raw = self.fresh();
-                    let r_sz_a0 = self.fresh();
-                    let r_sz_al = self.fresh();
-                    let fo = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {r_sz_p} = getelementptr {res_stor}, ptr null, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {r_sz_raw} = ptrtoint ptr {r_sz_p} to i64");
-                    let _ = writeln!(self.out, "  {r_sz_a0} = add i64 {r_sz_raw}, 15");
-                    let _ = writeln!(self.out, "  {r_sz_al} = and i64 {r_sz_a0}, -16");
-                    let _ = writeln!(self.out, "  {fo} = add i64 {res_off}, {r_sz_al}");
-                    fo
+                    type_storage_size_align(self.module, res_ty)?
                 };
-
                 let is_susp = self
                     .stackless_suspends
                     .get(c_fn_id.index())
@@ -452,26 +404,35 @@ reject:\n\
                 } else {
                     None
                 };
-
-                let total_sz = if let Some(layout) = inline_layout {
-                    let fsz_p = self.fresh();
-                    let fsz_raw = self.fresh();
-                    let fsz_a0 = self.fresh();
-                    let fsz_al = self.fresh();
-                    let tot = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {fsz_p} = getelementptr {}, ptr null, i32 1",
-                        layout.frame_ty
-                    );
-                    let _ = writeln!(self.out, "  {fsz_raw} = ptrtoint ptr {fsz_p} to i64");
-                    let _ = writeln!(self.out, "  {fsz_a0} = add i64 {fsz_raw}, 15");
-                    let _ = writeln!(self.out, "  {fsz_al} = and i64 {fsz_a0}, -16");
-                    let _ = writeln!(self.out, "  {tot} = add i64 {frame_off}, {fsz_al}");
-                    tot
+                let (frame_sz, frame_align) = if let Some(layout) = inline_layout {
+                    (layout.frame_size, layout.frame_align)
                 } else {
-                    frame_off.clone()
+                    (0u64, 1u64)
                 };
+
+                let payload_align = 16u64.max(cl_align).max(res_align).max(frame_align);
+                let payload_slack = payload_align.saturating_sub(16);
+                let res_rel = align_up_u64(cl_sz, res_align.max(16));
+                let frame_rel = align_up_u64(res_rel + res_sz, frame_align.max(16));
+                let payload_sz = align_up_u64(frame_rel + frame_sz, 16);
+                let payload_plus_slack = payload_slack + payload_sz;
+
+                let t_sz_p = self.fresh();
+                let t_sz_raw = self.fresh();
+                let t_sz_a0 = self.fresh();
+                let hdr_off = self.fresh();
+                let total_sz = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {t_sz_p} = getelementptr %__zil_async_task, ptr null, i32 1"
+                );
+                let _ = writeln!(self.out, "  {t_sz_raw} = ptrtoint ptr {t_sz_p} to i64");
+                let _ = writeln!(self.out, "  {t_sz_a0} = add i64 {t_sz_raw}, 15");
+                let _ = writeln!(self.out, "  {hdr_off} = and i64 {t_sz_a0}, -16");
+                let _ = writeln!(
+                    self.out,
+                    "  {total_sz} = add i64 {hdr_off}, {payload_plus_slack}"
+                );
 
                 let task_mem = self.fresh();
                 if let Some(res_arg) = res_ptr_arg.as_deref() {
@@ -485,11 +446,38 @@ reject:\n\
                         "  {task_mem} = call ptr @__zil_async_scope_alloc_task(ptr {scope_ptr}, i64 {total_sz})"
                     );
                 }
-                let env_ptr = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {env_ptr} = getelementptr inbounds i8, ptr {task_mem}, i64 {env_off}"
-                );
+
+                let payload_base = if payload_align > 16 {
+                    let p0 = self.fresh();
+                    let p0_i = self.fresh();
+                    let p_add = self.fresh();
+                    let p_al_i = self.fresh();
+                    let p_delta = self.fresh();
+                    let pb = self.fresh();
+                    let mask = payload_align - 1;
+                    let neg_al = -(payload_align as i64);
+                    let _ = writeln!(
+                        self.out,
+                        "  {p0} = getelementptr inbounds i8, ptr {task_mem}, i64 {hdr_off}"
+                    );
+                    let _ = writeln!(self.out, "  {p0_i} = ptrtoint ptr {p0} to i64");
+                    let _ = writeln!(self.out, "  {p_add} = add i64 {p0_i}, {mask}");
+                    let _ = writeln!(self.out, "  {p_al_i} = and i64 {p_add}, {neg_al}");
+                    let _ = writeln!(self.out, "  {p_delta} = sub i64 {p_al_i}, {p0_i}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {pb} = getelementptr inbounds i8, ptr {p0}, i64 {p_delta}"
+                    );
+                    pb
+                } else {
+                    let pb = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {pb} = getelementptr inbounds i8, ptr {task_mem}, i64 {hdr_off}"
+                    );
+                    pb
+                };
+                let env_ptr = payload_base.clone();
                 if cl_lt != "void" {
                     let _ = writeln!(self.out, "  store {cl_lt} {cl_v}, ptr {env_ptr}");
                 }
@@ -500,7 +488,7 @@ reject:\n\
                     let rp = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {rp} = getelementptr inbounds i8, ptr {task_mem}, i64 {res_off}"
+                        "  {rp} = getelementptr inbounds i8, ptr {payload_base}, i64 {res_rel}"
                     );
                     rp
                 };
@@ -517,7 +505,7 @@ reject:\n\
                         let frame = self.fresh();
                         let _ = writeln!(
                             self.out,
-                            "  {frame} = getelementptr inbounds i8, ptr {task_mem}, i64 {frame_off}"
+                            "  {frame} = getelementptr inbounds i8, ptr {payload_base}, i64 {frame_rel}"
                         );
                         let _ = writeln!(
                             self.out,
@@ -665,9 +653,10 @@ run:\n\
                         "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                     );
                     let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                    let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                     let _ = writeln!(
                         self.out,
-                        "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                        "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                     );
                     let _ = writeln!(self.out, "  store ptr {res_h}, ptr {pay1}");
                     let _ = writeln!(self.out, "  br label %{l_done}");

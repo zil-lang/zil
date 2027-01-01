@@ -2831,6 +2831,7 @@ impl<'m, 'c, 'a, 'e, 'b> FnRemapper<'m, 'c, 'a, 'e, 'b> {
             || prev_def.not_send != curr_def.not_send
             || prev_def.not_share != curr_def.not_share
             || prev_def.scope_addr != curr_def.scope_addr
+            || prev_def.min_align != curr_def.min_align
             || prev_def.variants.len() != curr_def.variants.len()
         {
             self.adt_verified.remove(&prev_id);

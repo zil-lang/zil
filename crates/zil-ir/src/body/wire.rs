@@ -34,7 +34,7 @@ const MODULE_MAGIC: &[u8; 4] = b"ZIRB";
 const CERT_MAGIC: &[u8; 4] = b"ZIRC";
 const SEM_MAGIC: &[u8; 4] = b"ZSEM";
 const FN_CERT_MAGIC: &[u8; 4] = b"ZIFC";
-pub const WIRE_VERSION: u32 = 10;
+pub const WIRE_VERSION: u32 = 11;
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEQ_LEN: usize = 65_536;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
@@ -756,6 +756,7 @@ fn encode_adt_def(w: &mut Writer, d: &AdtDef) {
     w.bool(d.is_linear);
     w.bool(d.not_send);
     w.bool(d.not_share);
+    w.opt(d.min_align.as_ref(), |w, &a| w.u32(a));
 }
 fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     let name = r.string()?;
@@ -783,6 +784,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
     let is_linear = r.bool()?;
     let not_send = r.bool()?;
     let not_share = r.bool()?;
+    let min_align = r.opt(|r| r.u32())?;
     Ok(AdtDef {
         name,
         kind,
@@ -794,6 +796,7 @@ fn decode_adt_def(r: &mut Reader<'_>) -> Result<AdtDef, WireError> {
         is_linear,
         not_send,
         not_share,
+        min_align,
     })
 }
 

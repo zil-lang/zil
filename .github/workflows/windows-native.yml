@@ -151,6 +151,7 @@ jobs:
           cargo test --locked -p zil-driver --features llvm-api --test numeric_correctness_native -- --nocapture
           cargo test --locked -p zil-driver --features llvm-api --test win64_pipeline_native
           cargo test --locked -p zil-driver --features llvm-api --test win64_abi_and_runtime_native
+          cargo test --locked -p zil-driver --features llvm-api --test struct_align_lowering_native
           cargo test --locked -p zil-driver --features llvm-api --test win64_concurrency_and_async_native
           cargo test --locked -p zil-driver --features llvm-api --test win64_stdlib_and_apps_native
           cargo test --locked -p zil-driver --features llvm-api --test stdlib_fs_and_path_native

@@ -6,7 +6,12 @@
 //! completes, cancels and drains the sibling to quiescence on the first observed `.err(e)`
 //! or parent cancellation, and drops unstarted closures / undelivered results exactly once.
 
-use super::{BackendPlaceCx, BodyEmitError, FnEmitter, llvm_storage_ty, llvm_ty};
+use super::stackless::build_select_state_layout;
+use super::{
+    BackendPlaceCx, BodyEmitError, FnEmitter, error_union_arm_llvm_slot,
+    error_union_arm_llvm_slot_from_ty, heap_default_align, llvm_storage_ty, llvm_ty,
+    tuple_field_llvm_idx,
+};
 use std::fmt::Write as _;
 use zil_ir::body::{BlockId, FnId, Operand, ParamEnv, Place, TyId, TyKind, type_place};
 
@@ -48,16 +53,11 @@ impl<'a> FnEmitter<'a> {
         let err_stor = llvm_storage_ty(self.module, err_ty)?;
 
         let inline_tj = self.inline_frames.layout(self.fn_id).and_then(|l| {
-            let (sel_field, st_ty, arm_inline) = l.select_state_field.get(&self.cur_block_idx)?;
-            if arm_inline.len() != 2 {
+            let (sel_field, st_lay) = l.select_state_field.get(&self.cur_block_idx)?;
+            if st_lay.arms.len() != 2 {
                 return None;
             }
-            Some((
-                l.frame_ty.clone(),
-                *sel_field,
-                st_ty.clone(),
-                arm_inline.clone(),
-            ))
+            Some((l.frame_ty.clone(), *sel_field, st_lay.clone()))
         });
 
         struct ArmInfo {
@@ -77,9 +77,7 @@ impl<'a> FnEmitter<'a> {
 
         let mut arms_info = Vec::with_capacity(2);
         let mut evaluated_ops = Vec::with_capacity(2);
-        // State struct: `{ i32 phase, i32 err_arm, arm0, arm1 }`
-        // phase: 0 = joining, 1 = draining_err, 2 = draining_parent_cancel, 3 = both_ok
-        let mut st_fields = vec!["i32".to_string(), "i32".to_string()];
+        let mut fallback_specs = Vec::with_capacity(2);
         for (i, arg) in args.iter().enumerate() {
             let (cl_v, cl_lt, cl_ty_opt) = self.emit_operand(arg)?;
             let cl_ty =
@@ -102,8 +100,8 @@ impl<'a> FnEmitter<'a> {
             let is_inline = is_susp
                 && inline_tj
                     .as_ref()
-                    .and_then(|(_, _, _, ai)| ai.get(i).copied())
-                    .unwrap_or(false);
+                    .and_then(|(_, _, lay)| lay.arms.get(i).and_then(|a| a.frame_idx))
+                    .is_some();
             let uses_wait_node = self
                 .inline_frames
                 .layout(c_fn_id)
@@ -119,16 +117,7 @@ impl<'a> FnEmitter<'a> {
             let res_lt = llvm_ty(self.module, res_ty)?;
             let res_stor = llvm_storage_ty(self.module, res_ty)?;
             let ok_stor = llvm_storage_ty(self.module, elems[i])?;
-            let cl_stor = llvm_storage_ty(self.module, cl_ty)?;
-            // Per-arm slot: `{ i32 status, i32 arm_cancel, ptr frame, <res_stor>, <cl_stor> [, %__zil_frame_<csym>] }`
-            // status: 0 = unstarted, 1 = running, 2 = ok_ready/raced_ready, 3 = winning_err, 4 = cancelled
-            if is_inline {
-                st_fields.push(format!(
-                    "{{ i32, i32, ptr, {res_stor}, {cl_stor}, %__zil_frame_{csym} }}"
-                ));
-            } else {
-                st_fields.push(format!("{{ i32, i32, ptr, {res_stor}, {cl_stor} }}"));
-            }
+            fallback_specs.push((cl_ty, res_ty, None));
             evaluated_ops.push(cl_v);
             arms_info.push(ArmInfo {
                 cl_ty,
@@ -145,14 +134,17 @@ impl<'a> FnEmitter<'a> {
                 res_needs_drop: self.tys().needs_cleanup(res_ty, &ParamEnv::default()),
             });
         }
-        let st_ty = if let Some((_, _, ref planned_ty, _)) = inline_tj {
-            planned_ty.clone()
+        let st_lay = if let Some((_, _, ref planned_lay)) = inline_tj {
+            planned_lay.clone()
         } else {
-            format!("{{ {} }}", st_fields.join(", "))
+            build_select_state_layout(self.module, &fallback_specs)?
         };
+        let st_ty = st_lay.st_ty.as_str();
+        let over_aligned_st =
+            !self.no_heap && st_lay.align > heap_default_align(self.module.target.target.layout());
 
         // Initialize TryJoin state struct (inline inside `%__frame` or heap fallback).
-        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_tj {
+        if let Some((ref parent_frame_ty, sel_field, _)) = inline_tj {
             let st_p = self.fresh();
             let ph_init = self.fresh();
             let err_init = self.fresh();
@@ -171,7 +163,9 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(self.out, "  store i32 -1, ptr {err_init}");
             for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
-                let fld = 2 + i;
+                let arm_lay = &st_lay.arms[i];
+                let fld = arm_lay.arm_slot;
+                let cl_idx = arm_lay.cl_idx;
                 let st0_p = self.fresh();
                 let cf0_p = self.fresh();
                 let _ = writeln!(
@@ -196,7 +190,7 @@ impl<'a> FnEmitter<'a> {
                     let ep = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 {cl_idx}"
                     );
                     let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
                 }
@@ -213,7 +207,15 @@ impl<'a> FnEmitter<'a> {
                 "  {sz_p} = getelementptr {st_ty}, ptr null, i32 1"
             );
             let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
-            let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
+            if over_aligned_st {
+                let _ = writeln!(
+                    self.out,
+                    "  {st_p} = call ptr @__zil_aligned_alloc(i64 {sz}, i64 {})",
+                    st_lay.align
+                );
+            } else {
+                let _ = writeln!(self.out, "  {st_p} = call ptr @calloc(i64 1, i64 {sz})");
+            }
             let _ = writeln!(self.out, "  {oom} = icmp eq ptr {st_p}, null");
             let _ = writeln!(
                 self.out,
@@ -231,10 +233,12 @@ impl<'a> FnEmitter<'a> {
             for (i, (arm, cl_v)) in arms_info.iter().zip(&evaluated_ops).enumerate() {
                 if arm.cl_lt != "void" {
                     let ep = self.fresh();
-                    let fld = 2 + i;
+                    let arm_lay = &st_lay.arms[i];
+                    let fld = arm_lay.arm_slot;
+                    let cl_idx = arm_lay.cl_idx;
                     let _ = writeln!(
                         self.out,
-                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 4"
+                        "  {ep} = getelementptr inbounds {st_ty}, ptr {st_p}, i32 0, i32 {fld}, i32 {cl_idx}"
                     );
                     let _ = writeln!(self.out, "  store {} {cl_v}, ptr {ep}", arm.cl_lt);
                 }
@@ -249,7 +253,7 @@ impl<'a> FnEmitter<'a> {
         let r_st = self.fresh();
         let phase_p = self.fresh();
         let err_p = self.fresh();
-        if let Some((ref parent_frame_ty, sel_field, _, _)) = inline_tj {
+        if let Some((ref parent_frame_ty, sel_field, _)) = inline_tj {
             let _ = writeln!(
                 self.out,
                 "  {r_st} = getelementptr inbounds {parent_frame_ty}, ptr %__frame, i32 0, i32 {sel_field}"
@@ -287,8 +291,8 @@ impl<'a> FnEmitter<'a> {
             );
             let _ = writeln!(self.out, "__zil_tj_pc_{state_id}:");
             let _ = writeln!(self.out, "  store i32 2, ptr {phase_p}");
-            for i in 0..2 {
-                let fld = 2 + i;
+            for arm_lay in st_lay.arms.iter().take(2) {
+                let fld = arm_lay.arm_slot;
                 let cf_p = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -314,8 +318,11 @@ impl<'a> FnEmitter<'a> {
 
         // --- Phase 0: Advance both arms in source order ---
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
-            let sib_fld = 2 + (1 - i);
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let res_idx = arm_lay.res_idx;
+            let cl_idx = arm_lay.cl_idx;
+            let sib_fld = st_lay.arms[1 - i].arm_slot;
             let next_join_lbl = if i == 0 {
                 format!("__zil_tj_join_{state_id}_1")
             } else {
@@ -344,11 +351,11 @@ impl<'a> FnEmitter<'a> {
             }
             let _ = writeln!(
                 self.out,
-                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
             );
             let _ = writeln!(
                 self.out,
-                "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 4"
+                "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {cl_idx}"
             );
             let _ = writeln!(self.out, "  {ast} = load i32, ptr {ast_p}");
 
@@ -359,10 +366,13 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "__zil_tj_jstart_{state_id}_{i}:");
                 if arm.is_inline {
+                    let frame_idx = arm_lay.frame_idx.ok_or_else(|| {
+                        BodyEmitError::new("TryJoin inline arm missing frame_idx")
+                    })?;
                     let nf = self.fresh();
                     let _ = writeln!(
                         self.out,
-                        "  {nf} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                        "  {nf} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                     );
                     let _ = writeln!(
                         self.out,
@@ -385,9 +395,12 @@ impl<'a> FnEmitter<'a> {
                 let f = self.fresh();
                 let pst = self.fresh();
                 if arm.is_inline {
+                    let frame_idx = arm_lay.frame_idx.ok_or_else(|| {
+                        BodyEmitError::new("TryJoin inline arm missing frame_idx")
+                    })?;
                     let _ = writeln!(
                         self.out,
-                        "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                        "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                     );
                 } else {
                     let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
@@ -504,13 +517,17 @@ impl<'a> FnEmitter<'a> {
         let ok0 = self.fresh();
         let ok1 = self.fresh();
         let both_ok = self.fresh();
+        let arm0_slot = st_lay.arms[0].arm_slot;
+        let arm1_slot = st_lay.arms[1].arm_slot;
+        let arm0_res_idx = st_lay.arms[0].res_idx;
+        let arm1_res_idx = st_lay.arms[1].res_idx;
         let _ = writeln!(
             self.out,
-            "  {s0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 0"
+            "  {s0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm0_slot}, i32 0"
         );
         let _ = writeln!(
             self.out,
-            "  {s1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 0"
+            "  {s1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm1_slot}, i32 0"
         );
         let _ = writeln!(self.out, "  {s0} = load i32, ptr {s0_p}");
         let _ = writeln!(self.out, "  {s1} = load i32, ptr {s1_p}");
@@ -534,7 +551,9 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  br label %__zil_tj_darm_{state_id}_0");
 
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let res_idx = arm_lay.res_idx;
             let next_drain = if i == 0 {
                 format!("__zil_tj_darm_{state_id}_1")
             } else {
@@ -567,7 +586,7 @@ impl<'a> FnEmitter<'a> {
             }
             let _ = writeln!(
                 self.out,
-                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
             );
             let _ = writeln!(self.out, "  {ast} = load i32, ptr {ast_p}");
             let _ = writeln!(self.out, "  {is_run} = icmp eq i32 {ast}, 1");
@@ -584,9 +603,12 @@ impl<'a> FnEmitter<'a> {
             let f = self.fresh();
             let pst = self.fresh();
             if arm.is_inline {
+                let frame_idx = arm_lay
+                    .frame_idx
+                    .ok_or_else(|| BodyEmitError::new("TryJoin inline arm missing frame_idx"))?;
                 let _ = writeln!(
                     self.out,
-                    "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 5"
+                    "  {f} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {frame_idx}"
                 );
             } else {
                 let _ = writeln!(self.out, "  {f} = load ptr, ptr {afr_p}");
@@ -664,7 +686,10 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  br label %__zil_tj_cl_{state_id}_0");
 
         for (i, arm) in arms_info.iter().enumerate() {
-            let fld = 2 + i;
+            let arm_lay = &st_lay.arms[i];
+            let fld = arm_lay.arm_slot;
+            let cl_idx = arm_lay.cl_idx;
+            let res_idx = arm_lay.res_idx;
             let next_cl = if i == 0 {
                 format!("__zil_tj_cl_{state_id}_1")
             } else {
@@ -700,7 +725,7 @@ impl<'a> FnEmitter<'a> {
                 let cl_dtor = self.use_slot_dtor(arm.cl_ty);
                 let _ = writeln!(
                     self.out,
-                    "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 4"
+                    "  {aen_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {cl_idx}"
                 );
                 let _ = writeln!(self.out, "  call void @{cl_dtor}(ptr {aen_p})");
                 let _ = writeln!(self.out, "  br label %{next_cl}");
@@ -730,7 +755,7 @@ impl<'a> FnEmitter<'a> {
                 let res_dtor = self.use_slot_dtor(arm.res_ty);
                 let _ = writeln!(
                     self.out,
-                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 3"
+                    "  {ars_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {fld}, i32 {res_idx}"
                 );
                 let _ = writeln!(self.out, "  call void @{res_dtor}(ptr {ars_p})");
                 let _ = writeln!(self.out, "  br label %{next_cl}");
@@ -746,15 +771,33 @@ impl<'a> FnEmitter<'a> {
             "  switch i32 {ph_fin}, label %__zil_tj_ferr_{state_id} [ i32 2, label %__zil_tj_fpc_{state_id} i32 3, label %__zil_tj_fok_{state_id} ]"
         );
 
+        let free_fn = if over_aligned_st {
+            "@__zil_aligned_free"
+        } else {
+            "@free"
+        };
+
         // Parent-cancelled exit.
         let _ = writeln!(self.out, "__zil_tj_fpc_{state_id}:");
         if inline_tj.is_none() {
-            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+            let _ = writeln!(self.out, "  call void {free_fn}(ptr {r_st})");
             self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
         }
         self.emit_stackless_cancel_jump(cancel);
 
-        // Both-ok exit: dest = { i1 1, { arm0.res.1, arm1.res.1 }, undef }.
+        // Both-ok exit: dest = { i1 1, ..., { arm0.res.ok, arm1.res.ok }, ... }.
+        let dest_ok_slot = error_union_arm_llvm_slot(self.module, pair_ty, err_ty, true)?;
+        let dest_err_slot = error_union_arm_llvm_slot(self.module, pair_ty, err_ty, false)?;
+        let arm0_ok_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[0].res_ty, true)?;
+        let arm1_ok_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[1].res_ty, true)?;
+        let arm0_err_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[0].res_ty, false)?;
+        let arm1_err_slot =
+            error_union_arm_llvm_slot_from_ty(self.module, arms_info[1].res_ty, false)?;
+        let tup_idx0 = tuple_field_llvm_idx(self.module, &elems, 0)?;
+        let tup_idx1 = tuple_field_llvm_idx(self.module, &elems, 1)?;
         let _ = writeln!(self.out, "__zil_tj_fok_{state_id}:");
         let (d_ptr_ok, _) = self.emit_place_ptr(dest)?;
         let tag_ok_p = self.fresh();
@@ -771,11 +814,11 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  store i1 1, ptr {tag_ok_p}");
         let _ = writeln!(
             self.out,
-            "  {a_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 1"
+            "  {a_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm0_slot}, i32 {arm0_res_idx}, i32 {arm0_ok_slot}"
         );
         let _ = writeln!(
             self.out,
-            "  {b_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 1"
+            "  {b_src_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm1_slot}, i32 {arm1_res_idx}, i32 {arm1_ok_slot}"
         );
         let _ = writeln!(
             self.out,
@@ -789,11 +832,11 @@ impl<'a> FnEmitter<'a> {
         );
         let _ = writeln!(
             self.out,
-            "  {a_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 1, i32 0"
+            "  {a_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 {dest_ok_slot}, i32 {tup_idx0}"
         );
         let _ = writeln!(
             self.out,
-            "  {b_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 1, i32 1"
+            "  {b_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_ok}, i32 0, i32 {dest_ok_slot}, i32 {tup_idx1}"
         );
         let _ = writeln!(
             self.out,
@@ -806,12 +849,12 @@ impl<'a> FnEmitter<'a> {
             arms_info[1].ok_stor
         );
         if inline_tj.is_none() {
-            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+            let _ = writeln!(self.out, "  call void {free_fn}(ptr {r_st})");
             self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
         }
         let _ = writeln!(self.out, "  br label %bb{}", target.0);
 
-        // First-error exit: dest = { i1 0, undef, arm[err_arm].res.2 }.
+        // First-error exit: dest = { i1 0, ..., arm[err_arm].res.err }.
         let _ = writeln!(self.out, "__zil_tj_ferr_{state_id}:");
         let (d_ptr_err, _) = self.emit_place_ptr(dest)?;
         let tag_err_p = self.fresh();
@@ -831,11 +874,11 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {is_e0} = icmp eq i32 {err_arm_v}, 0");
         let _ = writeln!(
             self.out,
-            "  {e0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 2, i32 3, i32 2"
+            "  {e0_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm0_slot}, i32 {arm0_res_idx}, i32 {arm0_err_slot}"
         );
         let _ = writeln!(
             self.out,
-            "  {e1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 3, i32 3, i32 2"
+            "  {e1_p} = getelementptr inbounds {st_ty}, ptr {r_st}, i32 0, i32 {arm1_slot}, i32 {arm1_res_idx}, i32 {arm1_err_slot}"
         );
         let _ = writeln!(
             self.out,
@@ -844,11 +887,11 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {e_val} = load {err_stor}, ptr {e_src_p}");
         let _ = writeln!(
             self.out,
-            "  {e_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_err}, i32 0, i32 2"
+            "  {e_dst_p} = getelementptr inbounds {dest_stor}, ptr {d_ptr_err}, i32 0, i32 {dest_err_slot}"
         );
         let _ = writeln!(self.out, "  store {err_stor} {e_val}, ptr {e_dst_p}");
         if inline_tj.is_none() {
-            let _ = writeln!(self.out, "  call void @free(ptr {r_st})");
+            let _ = writeln!(self.out, "  call void {free_fn}(ptr {r_st})");
             self.out.push_str("  store ptr null, ptr %__ch_ptr\n");
         }
         let _ = writeln!(self.out, "  br label %bb{}", target.0);

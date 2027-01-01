@@ -90,19 +90,8 @@ impl<'a> FnEmitter<'a> {
                 let (sz, al) = if val_lt == "void" {
                     ("0".to_string(), "1".to_string())
                 } else {
-                    let st = llvm_storage_ty(self.module, val_ty)?;
-                    let sz_p = self.fresh();
-                    let sz_i = self.fresh();
-                    let al_p = self.fresh();
-                    let al_i = self.fresh();
-                    let _ = writeln!(self.out, "  {sz_p} = getelementptr {st}, ptr null, i32 1");
-                    let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
-                    let _ = writeln!(
-                        self.out,
-                        "  {al_p} = getelementptr {{ i8, {st} }}, ptr null, i32 0, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {al_i} = ptrtoint ptr {al_p} to i64");
-                    (sz_i, al_i)
+                    let (sz_u, al_u) = type_storage_size_align(self.module, val_ty)?;
+                    (sz_u.to_string(), al_u.to_string())
                 };
                 let needs_drop = self.tys().needs_cleanup(val_ty, &ParamEnv::default());
                 let tid = self.tmp;
@@ -200,19 +189,8 @@ impl<'a> FnEmitter<'a> {
                 let (sz, al) = if val_lt == "void" {
                     ("0".to_string(), "1".to_string())
                 } else {
-                    let st = llvm_storage_ty(self.module, val_ty)?;
-                    let sz_p = self.fresh();
-                    let sz_i = self.fresh();
-                    let al_p = self.fresh();
-                    let al_i = self.fresh();
-                    let _ = writeln!(self.out, "  {sz_p} = getelementptr {st}, ptr null, i32 1");
-                    let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
-                    let _ = writeln!(
-                        self.out,
-                        "  {al_p} = getelementptr {{ i8, {st} }}, ptr null, i32 0, i32 1"
-                    );
-                    let _ = writeln!(self.out, "  {al_i} = ptrtoint ptr {al_p} to i64");
-                    (sz_i, al_i)
+                    let (sz_u, al_u) = type_storage_size_align(self.module, val_ty)?;
+                    (sz_u.to_string(), al_u.to_string())
                 };
                 let d_llvm = llvm_storage_ty(self.module, d_ty)?;
                 let err_ty = match self.tys().get(d_ty) {
@@ -259,9 +237,10 @@ impl<'a> FnEmitter<'a> {
                             "  {tag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                         );
                         let _ = writeln!(self.out, "  store i1 1, ptr {tag_p}");
+                        let ok_slot = error_union_arm_llvm_slot_from_ty(self.module, d_ty, true)?;
                         let _ = writeln!(
                             self.out,
-                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
+                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {ok_slot}"
                         );
                         let _ = writeln!(self.out, "  store ptr {slot}, ptr {ok_p}");
                         let _ = writeln!(self.out, "  br label %{l_done}");
@@ -307,9 +286,10 @@ impl<'a> FnEmitter<'a> {
                             "  {tag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                         );
                         let _ = writeln!(self.out, "  store i1 1, ptr {tag_p}");
+                        let ok_slot = error_union_arm_llvm_slot_from_ty(self.module, d_ty, true)?;
                         let _ = writeln!(
                             self.out,
-                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
+                            "  {ok_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {ok_slot}"
                         );
                         let _ = writeln!(self.out, "  {off_tr} = trunc i64 {off64} to {off_lt}");
                         let _ = writeln!(self.out, "  store {off_lt} {off_tr}, ptr {ok_p}");
@@ -325,9 +305,10 @@ impl<'a> FnEmitter<'a> {
                     "  {etag_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                 );
                 let _ = writeln!(self.out, "  store i1 0, ptr {etag_p}");
+                let err_slot = error_union_arm_llvm_slot_from_ty(self.module, d_ty, false)?;
                 let _ = writeln!(
                     self.out,
-                    "  {err_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2"
+                    "  {err_p} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {err_slot}"
                 );
                 let _ = writeln!(
                     self.out,
@@ -456,14 +437,7 @@ impl<'a> FnEmitter<'a> {
                     Some(TyKind::Opaque(OpaqueTy::Pool { element })) => *element,
                     _ => return Err(BodyEmitError::new("PoolNew dest is not Pool<T>")),
                 };
-                let elem_st = llvm_storage_ty(self.module, elem_ty)?;
-                let sz_p = self.fresh();
-                let sz_i = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {sz_p} = getelementptr {elem_st}, ptr null, i32 1"
-                );
-                let _ = writeln!(self.out, "  {sz_i} = ptrtoint ptr {sz_p} to i64");
+                let (elem_sz, elem_al) = type_storage_size_align(self.module, elem_ty)?;
                 let dtor_arg = if self.tys().needs_cleanup(elem_ty, &ParamEnv::default()) {
                     format!("@{}", self.use_slot_dtor(elem_ty))
                 } else {
@@ -472,7 +446,7 @@ impl<'a> FnEmitter<'a> {
                 let hdr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {hdr} = call ptr @__zil_pool_new(i64 {sz_i}, ptr {dtor_arg})"
+                    "  {hdr} = call ptr @__zil_pool_new(i64 {elem_sz}, i64 {elem_al}, ptr {dtor_arg})"
                 );
                 let _ = writeln!(self.out, "  store ptr {hdr}, ptr {d_ptr}");
                 Ok(())
@@ -526,9 +500,10 @@ impl<'a> FnEmitter<'a> {
                     "  {tag1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 0"
                 );
                 let _ = writeln!(self.out, "  store i32 1, ptr {tag1}");
+                let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                 let _ = writeln!(
                     self.out,
-                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                    "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                 );
                 let _ = writeln!(self.out, "  store ptr {slot}, ptr {pay1}");
                 let _ = writeln!(self.out, "  br label %{l_done}");
@@ -600,10 +575,11 @@ impl<'a> FnEmitter<'a> {
                     if elem_lt != "void" {
                         let v = self.fresh();
                         let pay1 = self.fresh();
+                        let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                         let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {slot}");
                         let _ = writeln!(
                             self.out,
-                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                         );
                         let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
                     }
@@ -756,10 +732,18 @@ impl<'a> FnEmitter<'a> {
                 let old_data = self.fresh();
                 let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
                 let new_data = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {new_data} = call ptr @__zil_vec_try_realloc(ptr {old_data}, i64 {need}, i64 {elem_sz})"
-                );
+                if type_needs_aligned_heap(self.module, elem)? {
+                    let (_, elem_al) = type_storage_size_align(self.module, elem)?;
+                    let _ = writeln!(
+                        self.out,
+                        "  {new_data} = call ptr @__zil_vec_try_realloc_aligned(ptr {old_data}, i64 {cur_cap}, i64 {need}, i64 {elem_sz}, i64 {elem_al})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {new_data} = call ptr @__zil_vec_try_realloc(ptr {old_data}, i64 {need}, i64 {elem_sz})"
+                    );
+                }
                 let ok_grow = self.fresh();
                 let _ = writeln!(self.out, "  {ok_grow} = icmp ne ptr {new_data}, null");
                 let _ = writeln!(self.out, "  br i1 {ok_grow}, label %{cl}, label %{fl}");
@@ -847,9 +831,10 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  store i1 0, ptr {err_tag}");
                 let err_val = self.fresh();
+                let err_slot = error_union_arm_llvm_slot_from_ty(self.module, d_ty, false)?;
                 let _ = writeln!(
                     self.out,
-                    "  {err_val} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2"
+                    "  {err_val} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {err_slot}"
                 );
                 if val_lt == "void" {
                     let _ = writeln!(self.out, "  store i8 0, ptr {err_val}");
@@ -955,10 +940,18 @@ impl<'a> FnEmitter<'a> {
                 let old_data = self.fresh();
                 let _ = writeln!(self.out, "  {old_data} = load ptr, ptr {data_slot}");
                 let new_data = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {new_data} = call ptr @__zil_vec_realloc_or_abort(ptr {old_data}, i64 {new_cap}, i64 {elem_sz})"
-                );
+                if type_needs_aligned_heap(self.module, elem)? {
+                    let (_, elem_al) = type_storage_size_align(self.module, elem)?;
+                    let _ = writeln!(
+                        self.out,
+                        "  {new_data} = call ptr @__zil_vec_realloc_aligned_or_abort(ptr {old_data}, i64 {cap}, i64 {new_cap}, i64 {elem_sz}, i64 {elem_al})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {new_data} = call ptr @__zil_vec_realloc_or_abort(ptr {old_data}, i64 {new_cap}, i64 {elem_sz})"
+                    );
+                }
                 let _ = writeln!(self.out, "  store ptr {new_data}, ptr {data_slot}");
                 let _ = writeln!(self.out, "  store i64 {new_cap}, ptr {cap_slot}");
                 let _ = writeln!(self.out, "  br label %{wl}");
@@ -1056,9 +1049,10 @@ impl<'a> FnEmitter<'a> {
                         let v = self.fresh();
                         let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {src}");
                         let pay1 = self.fresh();
+                        let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                         let _ = writeln!(
                             self.out,
-                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                         );
                         let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
                     }
@@ -1179,9 +1173,10 @@ impl<'a> FnEmitter<'a> {
                         let v = self.fresh();
                         let _ = writeln!(self.out, "  {v} = load {elem_lt}, ptr {src}");
                         let pay1 = self.fresh();
+                        let (some_slot, some_field) = option_some_llvm_slot(self.module, d_ty)?;
                         let _ = writeln!(
                             self.out,
-                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2, i32 0"
+                            "  {pay1} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {some_slot}, i32 {some_field}"
                         );
                         let _ = writeln!(self.out, "  store {elem_lt} {v}, ptr {pay1}");
                     }
@@ -1324,14 +1319,31 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             IntrinsicOp::MutexCreate => {
-                let (val, val_lt, _) = self.emit_operand(&args[0])?;
+                let (val, val_lt, val_ty_opt) = self.emit_operand(&args[0])?;
+                let payload_ty = val_ty_opt
+                    .or_else(|| match self.tys().get(d_ty) {
+                        Some(TyKind::ErrorUnion { ok, .. }) => match self.tys().get(*ok) {
+                            Some(TyKind::Opaque(OpaqueTy::Mutex { payload })) => Some(*payload),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .ok_or_else(|| BodyEmitError::new("MutexCreate missing payload type"))?;
+                let (p_sz, p_al) = type_storage_size_align(self.module, payload_ty)?;
+                let payload_off = align_up_u64(64, p_al);
+                let total_sz = payload_off
+                    .checked_add(p_sz)
+                    .ok_or_else(|| BodyEmitError::new("Mutex box size overflow"))?;
+                let needs_aligned = type_needs_aligned_heap(self.module, payload_ty)?;
                 let d_llvm = llvm_storage_ty(self.module, d_ty)?;
-                let store_lt = if val_lt == "void" { "i8" } else { &val_lt };
-                let box_ty = format!("{{ [8 x i64], {store_lt} }}");
+                let (ok_ty, err_ty) = match self.tys().get(d_ty) {
+                    Some(TyKind::ErrorUnion { ok, err }) => (*ok, *err),
+                    _ => return Err(BodyEmitError::new("MutexCreate dest not ErrorUnion")),
+                };
+                let ok_slot = error_union_arm_llvm_slot(self.module, ok_ty, err_ty, true)?;
+                let err_slot = error_union_arm_llvm_slot(self.module, ok_ty, err_ty, false)?;
                 let tid = self.tmp;
                 self.tmp += 1;
-                let sz_ptr = self.fresh();
-                let sz = self.fresh();
                 let raw = self.fresh();
                 let is_null = self.fresh();
                 let l_alloc_ok = format!("mc_aok_{tid}");
@@ -1339,12 +1351,17 @@ impl<'a> FnEmitter<'a> {
                 let l_init_fail = format!("mc_ifail_{tid}");
                 let l_fail = format!("mc_fail_{tid}");
                 let l_done = format!("mc_done_{tid}");
-                let _ = writeln!(
-                    self.out,
-                    "  {sz_ptr} = getelementptr {box_ty}, ptr null, i32 1"
-                );
-                let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_ptr} to i64");
-                let _ = writeln!(self.out, "  {raw} = call ptr @calloc(i64 1, i64 {sz})");
+                if needs_aligned {
+                    let _ = writeln!(
+                        self.out,
+                        "  {raw} = call ptr @__zil_aligned_alloc(i64 {total_sz}, i64 {p_al})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  {raw} = call ptr @calloc(i64 1, i64 {total_sz})"
+                    );
+                }
                 let _ = writeln!(self.out, "  {is_null} = icmp eq ptr {raw}, null");
                 let _ = writeln!(
                     self.out,
@@ -1367,7 +1384,11 @@ impl<'a> FnEmitter<'a> {
                         "  br i1 {init_ok}, label %{l_init_ok}, label %{l_init_fail}"
                     );
                     let _ = writeln!(self.out, "{l_init_fail}:");
-                    let _ = writeln!(self.out, "  call void @free(ptr {raw})");
+                    if needs_aligned {
+                        let _ = writeln!(self.out, "  call void @__zil_aligned_free(ptr {raw})");
+                    } else {
+                        let _ = writeln!(self.out, "  call void @free(ptr {raw})");
+                    }
                     let _ = writeln!(self.out, "  br label %{l_fail}");
                 }
                 let _ = writeln!(self.out, "{l_fail}:");
@@ -1380,7 +1401,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store i1 0, ptr {e_tag}");
                 let _ = writeln!(
                     self.out,
-                    "  {e_slot} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 2"
+                    "  {e_slot} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {err_slot}"
                 );
                 let _ = writeln!(self.out, "  store i32 0, ptr {e_slot}");
                 let _ = writeln!(self.out, "  br label %{l_done}");
@@ -1388,7 +1409,7 @@ impl<'a> FnEmitter<'a> {
                 let pay_p = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {pay_p} = getelementptr inbounds {box_ty}, ptr {raw}, i32 0, i32 1"
+                    "  {pay_p} = getelementptr inbounds i8, ptr {raw}, i64 {payload_off}"
                 );
                 if val_lt == "void" {
                     let _ = writeln!(self.out, "  store i8 0, ptr {pay_p}");
@@ -1404,7 +1425,7 @@ impl<'a> FnEmitter<'a> {
                 let ok_val = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {ok_val} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 1"
+                    "  {ok_val} = getelementptr inbounds {d_llvm}, ptr {d_ptr}, i32 0, i32 {ok_slot}"
                 );
                 let _ = writeln!(self.out, "  store ptr {raw}, ptr {ok_val}");
                 let _ = writeln!(self.out, "  br label %{l_done}");
@@ -1437,12 +1458,19 @@ impl<'a> FnEmitter<'a> {
             }
             IntrinsicOp::MutexValue => {
                 let (guard_ptr, _, _) = self.emit_operand(&args[0])?;
+                let payload_off = match self.tys().get(d_ty) {
+                    Some(TyKind::Ref { pointee, .. }) => {
+                        let (_, p_al) = type_storage_size_align(self.module, *pointee)?;
+                        align_up_u64(64, p_al)
+                    }
+                    _ => 64,
+                };
                 let handle = self.fresh();
                 let pay = self.fresh();
                 let _ = writeln!(self.out, "  {handle} = load ptr, ptr {guard_ptr}");
                 let _ = writeln!(
                     self.out,
-                    "  {pay} = getelementptr inbounds i8, ptr {handle}, i64 64"
+                    "  {pay} = getelementptr inbounds i8, ptr {handle}, i64 {payload_off}"
                 );
                 let _ = writeln!(self.out, "  store ptr {pay}, ptr {d_ptr}");
                 Ok(())

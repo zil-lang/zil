@@ -48,6 +48,14 @@ pub(crate) fn check_drop_bindings(module: &Module) -> Result<(), CheckError> {
     for a in 0..tys.adt_count() {
         let adt = AdtId::from_index(a);
         let def = tys.adt(adt);
+        if let Some(al) = def.min_align
+            && (al == 0 || !al.is_power_of_two() || al > (1 << 29))
+        {
+            return Err(fail(
+                0,
+                "ADT min_align must be a positive power of two <= 536870912",
+            ));
+        }
         if def.kind == AdtKind::Record && def.user_drop && !bound.contains(&adt) {
             return Err(fail(0, "resource with a user drop has no cleanup entry"));
         }

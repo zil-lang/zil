@@ -2133,6 +2133,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             not_send: decl.not_send,
             not_share: decl.not_share,
             scope_addr: decl.scope_addr,
+            min_align: decl.min_align,
         });
         self.adts.insert(key, id);
         let addr_specs: Vec<ScopeAddrSpec> = canon_addrs
@@ -2175,6 +2176,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
                 not_send: decl.not_send,
                 not_share: decl.not_share,
                 scope_addr: decl.scope_addr,
+                min_align: decl.min_align,
             },
         );
         Some(id)
@@ -2289,6 +2291,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             not_send: false,
             not_share: false,
             scope_addr: None,
+            min_align: None,
         });
         self.unions.insert(template_members, id);
         Some(UnionLowered::Adt {
@@ -2328,6 +2331,7 @@ impl<'c, 'a, 'e> Mono<'c, 'a, 'e> {
             not_send: false,
             not_share: false,
             scope_addr: None,
+            min_align: None,
         });
         self.select_outcomes.insert(key, id);
         id

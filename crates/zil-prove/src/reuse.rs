@@ -3166,6 +3166,7 @@ fn encode_adt_def(
     fp_write_bool(b, adt.is_linear);
     fp_write_bool(b, adt.not_send);
     fp_write_bool(b, adt.not_share);
+    fp_write_u32(b, adt.min_align.unwrap_or(0));
     fp_write_u64(b, adt.variants.len() as u64);
     for v in &adt.variants {
         fp_write_str(b, &v.name);

@@ -293,6 +293,8 @@ pub struct AdtDef {
     pub not_send: bool,
     /// True when declared with `impl !Share for S {}` (`zil_scope.md §5, §9`).
     pub not_share: bool,
+    /// Explicit minimum alignment in bytes from `#[align(N)]` (power of two, `<= 1 << 29`).
+    pub min_align: Option<u32>,
 }
 
 impl AdtDef {
