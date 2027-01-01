@@ -4302,6 +4302,68 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 ty: result,
                 span,
             }
+        } else if let TyData::Opaque(OpaqueKind::ForeignCallback { params, result }) =
+            self.types.data(ct).clone()
+        {
+            if self.in_unsafe == 0 {
+                self.error(
+                    diag::TRUST_REQUIRED,
+                    span,
+                    "calling an `extern \"C\"` function pointer requires a `trust { ... }` block",
+                );
+            }
+            for &p in &params {
+                let np = self.types.shallow(p);
+                if !crate::items::decls::is_c_abi_param(np, self.types) {
+                    self.error(
+                        diag::FFI_DECLARATION,
+                        span,
+                        "extern \"C\" function pointer parameter type is outside the C value ABI",
+                    );
+                }
+            }
+            let nr = self.types.shallow(result);
+            if !matches!(self.types.data(nr), TyData::Unit)
+                && !crate::items::decls::is_c_abi_param(nr, self.types)
+            {
+                self.error(
+                    diag::FFI_DECLARATION,
+                    span,
+                    "extern \"C\" function pointer return type is outside the C value ABI",
+                );
+            }
+            if arguments.len() != params.len() {
+                self.error(
+                    diag::CALL_ARITY,
+                    span,
+                    format!(
+                        "function expects {} argument(s), found {}",
+                        params.len(),
+                        arguments.len()
+                    ),
+                );
+                return self.err_expr(span);
+            }
+            let mut args = Vec::new();
+            for (idx, (a, p)) in arguments.iter().zip(&params).enumerate() {
+                let v = self.infer_expected(&a.value, *p);
+                args.push(self.coerce_arg_with(
+                    v,
+                    *p,
+                    a.span,
+                    ExpectedOrigin::IndirectCallArg {
+                        param_idx: idx as u32,
+                    },
+                ));
+            }
+            Expr {
+                kind: ExprKind::IndirectCall {
+                    callee: Box::new(callee_expr),
+                    args,
+                },
+                ty: result,
+                span,
+            }
         } else if matches!(self.types.data(ct), TyData::Var(_)) {
             let mut args = Vec::with_capacity(arguments.len());
             let mut param_tys = Vec::with_capacity(arguments.len());

@@ -6,6 +6,11 @@ impl<'a> FnEmitter<'a> {
         &self.syms[fid.index()]
     }
 
+    pub(super) fn use_c_callback_wrapper(&mut self, fid: FnId) -> String {
+        self.refs.c_callback_wrappers.push(fid.index());
+        c_callback_wrapper_sym(&self.syms[fid.index()])
+    }
+
     pub(super) fn use_static(&mut self, idx: usize) -> &'a str {
         self.refs.statics.push(idx);
         &self.static_syms[idx]
@@ -2441,44 +2446,71 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     Callee::Foreign(fid) => {
-                        let mut arg_strs = Vec::new();
-                        for a in args {
+                        let fdecl = &self.module.foreigns[fid.index()];
+                        if args.len() != fdecl.params.len() {
+                            return Err(BodyEmitError::new("foreign call arity mismatch"));
+                        }
+                        let f_params = fdecl.params.clone();
+                        let f_result = fdecl.result;
+                        let sym = sanitize_symbol(&fdecl.symbol);
+                        let mut arg_strs = Vec::with_capacity(args.len());
+                        for (a, pty) in args.iter().zip(f_params) {
                             let (v, lt, _) = self.emit_operand(a)?;
                             if lt != "void" {
-                                arg_strs.push(format!("{lt} {v}"));
+                                let ext = c_abi_param_suffix(self.target, self.tys(), pty);
+                                arg_strs.push(format!("{lt}{ext} {v}"));
                             }
                         }
-                        let sym = sanitize_symbol(&self.module.foreigns[fid.index()].symbol);
                         if d_llvm == "void" {
                             let _ =
                                 writeln!(self.out, "  call void @{sym}({})", arg_strs.join(", "));
                         } else {
+                            let ret_ext = c_abi_ret_prefix(self.target, self.tys(), f_result);
                             let r = self.fresh();
                             let _ = writeln!(
                                 self.out,
-                                "  {r} = call {d_llvm} @{sym}({})",
+                                "  {r} = call {ret_ext}{d_llvm} @{sym}({})",
                                 arg_strs.join(", ")
                             );
                             let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");
                         }
                     }
                     Callee::Indirect(op) => {
-                        let (fptr, _, _) = self.emit_operand(op)?;
-                        let mut arg_strs = Vec::new();
-                        for a in args {
+                        let (fptr, _, fptr_ty) = self.emit_operand(op)?;
+                        let c_abi_sig = fptr_ty.and_then(|tid| match self.tys().get(tid) {
+                            Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result })) => {
+                                Some((params.clone(), *result))
+                            }
+                            _ => None,
+                        });
+                        if let Some((ref c_params, _)) = c_abi_sig
+                            && args.len() != c_params.len()
+                        {
+                            return Err(BodyEmitError::new(
+                                "indirect extern \"C\" call arity mismatch",
+                            ));
+                        }
+                        let mut arg_strs = Vec::with_capacity(args.len());
+                        for (idx, a) in args.iter().enumerate() {
                             let (v, lt, _) = self.emit_operand(a)?;
                             if lt != "void" {
-                                arg_strs.push(format!("{lt} {v}"));
+                                let ext = c_abi_sig.as_ref().map_or("", |(c_params, _)| {
+                                    c_abi_param_suffix(self.target, self.tys(), c_params[idx])
+                                });
+                                arg_strs.push(format!("{lt}{ext} {v}"));
                             }
                         }
                         if d_llvm == "void" {
                             let _ =
                                 writeln!(self.out, "  call void {fptr}({})", arg_strs.join(", "));
                         } else {
+                            let ret_ext = c_abi_sig.as_ref().map_or("", |(_, c_result)| {
+                                c_abi_ret_prefix(self.target, self.tys(), *c_result)
+                            });
                             let r = self.fresh();
                             let _ = writeln!(
                                 self.out,
-                                "  {r} = call {d_llvm} {fptr}({})",
+                                "  {r} = call {ret_ext}{d_llvm} {fptr}({})",
                                 arg_strs.join(", ")
                             );
                             let _ = writeln!(self.out, "  store {d_llvm} {r}, ptr {d_ptr}");

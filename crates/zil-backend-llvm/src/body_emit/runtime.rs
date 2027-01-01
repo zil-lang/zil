@@ -84,6 +84,11 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
         }
     }
     let stackless_suspends = vec![false; fn_count];
+    let c_callback_wrappers_needed = compute_c_callback_wrappers_needed(
+        module,
+        &reach.fns,
+        zil_base::ResolvedTarget::Wasm32Unknown,
+    );
 
     let header_fp = zil_base::Fingerprint::of(header.as_bytes());
     let runtime_defs_fp = zil_base::Fingerprint::of(runtime_defs.as_bytes());
@@ -116,6 +121,7 @@ pub fn prepare_verified_body_units_for_wasm32<'a>(
         closure_fn_by_def,
         drop_fn_by_adt,
         stackless_suspends,
+        c_callback_wrappers_needed,
     })
 }
 
@@ -1566,17 +1572,23 @@ done:\n\
             continue;
         }
         let ret = llvm_ty(module, f.result)?;
+        let ret_ext = if ret == "void" {
+            ""
+        } else {
+            c_abi_ret_prefix(target, &module.tys, f.result)
+        };
         let mut params = Vec::with_capacity(f.params.len());
         for &p in &f.params {
             let t = llvm_ty(module, p)?;
             if t != "void" {
-                params.push(t);
+                let ext = c_abi_param_suffix(target, &module.tys, p);
+                params.push(format!("{t}{ext}"));
             }
         }
         let nonlazy = if is_windows { "" } else { " nonlazybind" };
         let _ = writeln!(
             foreign_header,
-            "declare {ret} @{}({}){nonlazy}",
+            "declare {ret_ext}{ret} @{}({}){nonlazy}",
             sanitize_symbol(&f.symbol),
             params.join(", ")
         );
@@ -1655,6 +1667,7 @@ done:\n\
     }
 
     let stackless_suspends = compute_stackless_suspends(module, &closure_fn_by_def);
+    let c_callback_wrappers_needed = compute_c_callback_wrappers_needed(module, &reach.fns, target);
 
     let header_fp = zil_base::Fingerprint::of(header.as_bytes());
     let runtime_defs_fp = zil_base::Fingerprint::of(runtime_defs.as_bytes());
@@ -1687,5 +1700,6 @@ done:\n\
         closure_fn_by_def,
         drop_fn_by_adt,
         stackless_suspends,
+        c_callback_wrappers_needed,
     })
 }

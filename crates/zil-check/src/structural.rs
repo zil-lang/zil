@@ -622,6 +622,85 @@ pub(crate) fn check_unsafe_raw_pointer_ops(module: &Module) -> Result<(), CheckE
                     ));
                 }
             }
+            if let Terminator::Call {
+                callee: zil_ir::body::Callee::Indirect(op),
+                ..
+            } = &block.terminator
+                && let Some(op_ty) = match op {
+                    Operand::Copy(p) | Operand::Move(p) => type_place(p, &cx).ok().map(|t| t.ty()),
+                    Operand::Const(_) | Operand::Pooled(_) => None,
+                }
+                && let zil_ir::body::TyKind::Opaque(zil_ir::body::OpaqueTy::ForeignCallback {
+                    params,
+                    result,
+                }) = tys.kind(op_ty)
+            {
+                if depth == 0 {
+                    return Err(fail(
+                        fid,
+                        "indirect `extern \"C\"` function pointer call requires a `trust` block",
+                    ));
+                }
+                let is_c_abi_ir = |tid: zil_ir::body::TyId| -> bool {
+                    use zil_ir::body::{OpaqueTy, TyKind};
+                    match tys.kind(tid) {
+                        TyKind::Int(_) | TyKind::Float(_) | TyKind::RawPtr { .. } => true,
+                        TyKind::Opaque(op) => match op {
+                            OpaqueTy::ForeignHandle | OpaqueTy::ForeignCallback { .. } => true,
+                            OpaqueTy::Vec { .. }
+                            | OpaqueTy::VecIntoIter { .. }
+                            | OpaqueTy::Cell { .. }
+                            | OpaqueTy::SyncCell(_)
+                            | OpaqueTy::Mutex { .. }
+                            | OpaqueTy::MutexGuard { .. }
+                            | OpaqueTy::CWideString
+                            | OpaqueTy::CVoid
+                            | OpaqueTy::ScopeArena { .. }
+                            | OpaqueTy::Pool { .. }
+                            | OpaqueTy::PoolKey { .. }
+                            | OpaqueTy::AsyncTaskScope { .. }
+                            | OpaqueTy::AsyncTask { .. }
+                            | OpaqueTy::AsyncTaskGroup
+                            | OpaqueTy::AsyncTaskReservation { .. }
+                            | OpaqueTy::SerialExec => false,
+                        },
+                        TyKind::Adt { adt, args } if tys.is_option_adt(*adt) => tys
+                            .get_args(*args)
+                            .and_then(|ga| ga.tys.first().copied())
+                            .is_some_and(|inner| matches!(tys.kind(inner), TyKind::RawPtr { .. })),
+                        TyKind::Unit
+                        | TyKind::Bool
+                        | TyKind::Never
+                        | TyKind::Adt { .. }
+                        | TyKind::Tuple(_)
+                        | TyKind::Array { .. }
+                        | TyKind::Slice(_)
+                        | TyKind::Ref { .. }
+                        | TyKind::ScopePtr { .. }
+                        | TyKind::ErrorUnion { .. }
+                        | TyKind::FnPtr { .. }
+                        | TyKind::Closure { .. }
+                        | TyKind::Dyn { .. }
+                        | TyKind::BoxDyn { .. }
+                        | TyKind::Param(_) => false,
+                    }
+                };
+                for &p in params {
+                    if !is_c_abi_ir(p) {
+                        return Err(fail(
+                            fid,
+                            "indirect `extern \"C\"` call parameter type is outside the C value ABI",
+                        ));
+                    }
+                }
+                if !matches!(tys.kind(*result), zil_ir::body::TyKind::Unit) && !is_c_abi_ir(*result)
+                {
+                    return Err(fail(
+                        fid,
+                        "indirect `extern \"C\"` call return type is outside the C value ABI",
+                    ));
+                }
+            }
             if matches!(block.terminator, Terminator::Return { .. }) && depth != 0 {
                 return Err(fail(fid, "unbalanced `unsafe` block at function return"));
             }

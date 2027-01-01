@@ -1616,6 +1616,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 let fn_expr = self.infer(&fn_arg.value);
                 let fn_ty = self.normalize(fn_expr.ty);
+                let is_static_fn = matches!(fn_expr.kind, ExprKind::FnRef { .. });
                 let TyData::FnPtr {
                     params,
                     result,
@@ -1630,6 +1631,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return Some(self.err_expr(span));
                 };
+                if !is_static_fn {
+                    self.error(
+                        diag::FFI_DECLARATION,
+                        fn_arg.span,
+                        "`c_callback` requires a non-capturing function name, not a closure or value",
+                    );
+                    return Some(self.err_expr(span));
+                }
                 if requires_trust {
                     self.error(
                         diag::FFI_DECLARATION,

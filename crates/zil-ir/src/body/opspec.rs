@@ -1490,7 +1490,10 @@ fn callee_sig(
             Ok((sig.params.clone(), sig.result))
         }
         Callee::Indirect(o) => {
-            let TyKind::FnPtr { params, result } = tys.kind(operand_ty(o, cx)?) else {
+            let (TyKind::FnPtr { params, result }
+            | TyKind::Opaque(crate::body::OpaqueTy::ForeignCallback { params, result })) =
+                tys.kind(operand_ty(o, cx)?)
+            else {
                 return Err(ConstraintError::Operator {
                     reason: "indirect call of a non-function",
                 });
