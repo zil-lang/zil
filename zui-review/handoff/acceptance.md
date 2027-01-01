@@ -1,47 +1,52 @@
 # ZUI 验收意见
 
-[共同入口](README.md) · [ZUI 交付](zui.md) · [ZIL 回执](zil.md) · [三轮记录](https://github.com/zil-lang/zil/blob/4feacd81a636959cf875ac55f556bed25b42bbaf/zui-review/handoff/acceptance.md) · [二轮与 12 项上游验收](https://github.com/zil-lang/zil/blob/335d2a51e426fded13d7e0be69d6553272afdd36/zui-review/handoff/acceptance.md)
+[共同入口](README.md) · [ZUI 交付](zui.md) · [ZIL 回执](zil.md) · [第四轮与历史记录](https://github.com/zil-lang/zil/blob/1919db02f9ab214af81be0e77efe30fad11e41c8/zui-review/handoff/acceptance.md)
 
-## 桌面检查器 · 四轮验收
+## 中文回放检查器 · 第五轮
 
-对照 [v0.6.2 阶段 1–4](../v0.6.2/zui-goal-v0.6.2.md#L38-L45)，读取[交接 52329278](https://github.com/zil-lang/zil/blob/52329278153c35d7efc1137a88277dc6e4c2a9fd/zui-review/handoff/zui.md)，独立验收 [ZUI 4c283136](https://github.com/zil-lang/zui/tree/4c283136815d695f433c2a2723e75fee508e2f7d)。Linux x86_64，ZIL 0.10.0 源码构建 [d1c6f781](https://github.com/zil-lang/zil/commit/d1c6f781b3dea21c3d3bc7a135e2e3d98abd35d2)，Clang 19.1.7，检查器 O2。
+核对[交接 64c5dc8d](https://github.com/zil-lang/zil/blob/64c5dc8d5d5d6015564f2985ae21611fef818663/zui-review/handoff/zui.md)和 [ZUI 63e0d8ee](https://github.com/zil-lang/zui/tree/63e0d8ee7b80cfce06390200d257b8db72f8508e)。Linux x86_64，ZIL 0.10.0 源码构建 [d1c6f781](https://github.com/zil-lang/zil/commit/d1c6f781b3dea21c3d3bc7a135e2e3d98abd35d2)，Clang 19.1.7。检查器 O2，实窗用 Xvfb + X11 软件绘制。
 
-**签收本轮修好的具体行为。阶段 1–4 暂不整体签收。** 分类或级别被改写后可能报告一致，键盘和鼠标也可能选错记录。另已复现旧帧清除新重绘请求、完成票据持续增长。
+**第四轮三个 P0 原例均通过。暂不签收[阶段 1–4](../v0.6.2/zui-goal-v0.6.2.md#L38-L45)整体完成。** 本轮发现两个会让用户看到错误记录的换源问题。建议先合并修复这两个问题，同时推进宿主、设备回收与真实平台工作。
 
-### 已独立验证
+### 本轮签收范围
 
-| 范围 | 复验结果 |
+| 范围 | 独立证据 |
 |---|---|
-| UI-1 录制 | 末尾追加残缺行，读 B 和换 B 均退出 3，定位 `MalformedRow` 第 523 行第 4 字段。1 对 3 和 3 对 1 在仅看差异时均有 2 条，首差与选中均为 #1。空 A 对 3 条 B 得到 3 条。零匹配时有无定位均选中 −1。只改详情定位 #17，改末行标题可完整显示 #519 |
-| UI-2 输入 | 960×540 Xvfb，实际 X11 窗口，使用[三份样例录制](https://github.com/zil-lang/zui/tree/4c283136815d695f433c2a2723e75fee508e2f7d/examples/recordings)。点击 #3，下滚两格再按空格仍选 #3。A+C 定位 #108，逐字键入“输入法”得到 87/520，勾选仅看差异得到 1 条。Ctrl+B 换 B，定位 #42，切浅色后按钮变为“切换深色”。再换残缺文件，错误提示与 #42 同屏，末帧与退出 PPM 的像素差为 0 |
-| UI-3 宿主 | 上述换源及切主题序列有 165 个 OS 事件、建树 1 次、布局 28 次、绘制 35 次、局部文本重排 1 次。与 GM 的操作序列不同，不据此换算提速。单独空闲 3 秒，进程 CPU 计时未增加。[X11 入口](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/apps/replay_inspector/main.zil#L433-L464)已用实际时钟、预算和呈现结果。Linux 运行 Win32 验证程序，旧表面拒收、迟到票据退休和设备恢复通过 |
-| 集成 | 按 [CI 目标](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/tools/ci.sh)逐一核实清单、执行 lock 后分组并行 test，16 包、2 应用首次 **172/172**，默认 5 秒期限，零重试。Win32 逆向依赖扫描通过。独立反例另计 |
+| UI-1 录制 | 以基准副本作 B，第 3 行分类、级别分别改成 99，均退出 3，`MalformedRow` 准确定位第 4、第 5 字段。换入残缺 B 仍报第 523 行第 4 字段 |
+| UI-2 事件身份 | #0 和 #1 共用业务键 1，点第二行，焦点和详情指向 #1，退出选中 #1。原 A+C 点 #3 → Ctrl+F 输入 1 → Esc → 空格，250 条匹配，选中 #1，焦点节点 20。两次均只建树一次 |
+| UI-2 局部更新 | A+B 定位 #42，从 960×540 缩至 640×400，左侧 #37–42，底部三处轨道标签分开，建树一次。另一窗口滚两次，4 次布局、2 次详情更新、2 次跳过 |
+| UI-3 宿主 | 同一表面 640×480 rev 1 → 900×600 rev 2，使用 `submit_prepared_frame_for_driver` 拒收旧帧，布局、绘制、唤醒均保留。逐次提交完成 512 帧，0 在途、1 个槽，第 513 帧不受第 1 帧重投影响。Linux 运行 Win32 验证程序通过 |
+| 集成 | 按 [CI 清单](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/tools/ci.sh)核对 18 个目标，逐目标 lock 后分组并行 test。16 包、2 应用，默认 5 秒期限，首次 **186/186**，无重试。Win32 逆向依赖扫描通过。以下独立反例另计 |
 
-**覆盖边界。** X11 使用软件绘制和 Unicode 键事件。独立 Windows 窗口、系统输入法组字与候选窗、UIA / AT-SPI 读屏、真实 Wayland 合成器及硬件 GPU 呈现仍待实测。协议验证仅签收对应状态转换。
+### P0 · UI-1 / UI-2　换源应一次更新选择、详情、焦点和时间轴
 
-### 优先修正的三个用户可见问题
+**1. 常规操作会让空格激活另一行。** 使用[仓库录制](https://github.com/zil-lang/zui/tree/63e0d8ee7b80cfce06390200d257b8db72f8508e/examples/recordings) A 与首差 #42 的 B，停在概览。鼠标点 #3，Ctrl+B 把 B 换成 `baseline_a.zrec`。此时 A、B 相同，右侧仍显示 #3，列表失去选中填色，焦点框与时间轴都在 #0。按空格，退出选中 #0。全程录制加载成功。
 
-1. **P0 · UI-1　未知分类和级别会漏报差异。** 复制 [baseline_a.zrec](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/examples/recordings/baseline_a.zrec) 为 B，分别只把第 3 行按制表符分隔的第 4 或第 5 字段从 0 改为 99。两次均退出 0，520 条、差异 0、首差 −1。[解码器](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_data/lib.zil#L3905-L3945)只检查整数可读，[分类](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_data/lib.zil#L2503-L2511)和[级别](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_data/lib.zil#L2452-L2457)分别回落到 Input 和 Info。V1 按定义域检查，报第 3 行第 4 或第 5 字段。若协议允许未来扩展码，则保留原值参与比较。不得把未知值归为正常值。
-2. **P0 · UI-2　重复业务键定位到首条。** 对同一基准仅将第 4 行第 2 字段由 2 改为 1，保留不同的步骤 #0 和 #1。单录制打开，点第二行。焦点框在 #1，高亮、详情和退出选中却在 #0。未修改业务键的 A+C 窗口同一点击可选中 #1。[出现标识固定为 0](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_inspector_core/lib.zil#L1251-L1256)，[激活按业务键回查](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_inspector_core/lib.zil#L1705-L1713)并[取第一条](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_data/lib.zil#L2713-L2723)。按[重复与顺序](../v0.6.2/zui-design-v0.6.2.md#L262)区分对象与事件。允许同一对象产生多条事件，用源代次和稳定的原始事件身份区分出现，筛选、重排不重编号。把同一身份贯穿挂载、命中、焦点、语义动作和详情。唯一键快路径保留。
-3. **P0 · UI-2　筛掉原焦点后复用了别人的槽位。** 在原始 A+C 上点 #3，Ctrl+F 输入数字 `1`。#3 消失，当前选中 #1。Esc 后焦点框在 #11，按空格实际选中 #11。与重复业务键无关。[返回焦点](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_inspector_core/lib.zil#L1494-L1528)在找不到旧键后仍尝试旧节点号。区分静态控件与动态行的焦点恢复方式。动态实例消失后优先当前选中可见行，再到首个可聚焦行或稳定容器。旧节点号不能授权新绑定。
+[更换 B](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1119-L1140)改变[投影编号](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_data/lib.zil#L3514-L3517)并重建时间轴。[过滤提交](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1368-L1378)见旧步号仍在就保留旧实例，换源代码只在新首差可见时重新选择。**保留业务意图，重新解析当前实例。** 若当前策略允许跳转且首差可见，选新首差。否则优先保留仍存活的 A 侧事件，再按可见结果回退或清空。仅旧 B 有的事件不能按相同下标继承。新模型提交后用同一个已解析结果更新选择、详情、时间轴和语义，再恢复列表焦点。普通刷新不要强行把用户滚离的行拉回。
 
-### 宿主与终态设计
+**2. 大列表可稳定显示上一个文件的首差。** 生成三份各 131073 行事件的 V1 录制，步骤 0…131072，业务键为步号加一，时间戳为步号乘 16667，分类和级别均 0。A 的状态哈希均为 1，B 只将 #131072 改为 2，C 只将 #0 改为 2，其余字段相同。A+B 用 `--only-diff --locate-first-diff` 启动，保持差异页签与窗口宽度，Ctrl+B 换成 C。列表唯一一行、时间轴、退出时首差和选中均为 #0，**右侧首差仍是 #131072，业务键仍为 131073**。
 
-- **P1 · UI-3　旧帧抹掉新布局。** 独立消费工程沿用 [Linux 现有用例](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_platform_linux/test_linux.zil#L664-L690) 的建帧方式，显式带当前环境修订。准备 640×480、rev 1，同一表面调用 [on_xdg_toplevel_configure](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_platform_linux/lib.zil#L1100-L1107)(900, 600)，确认 rev 2 且布局与绘制均脏，再提交旧帧。[Linux 协议入口](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_platform_linux/lib.zil#L1503-L1538)编译成功即给出 Accepted，[宿主](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_host/lib.zil#L1388-L1396)清掉新布局、绘制和唤醒三项。这里复现的是协议层。按[在途工作](../v0.6.2/zui-design-v0.6.2.md#L553-L558)，校验目标、环境和输出版本。编译成功只表示可提交。实际出口接受后也只能确认该候选覆盖的更新，迟到回执仅结清旧工作。
-- **P1 · UI-3　帧票据随总帧数增长。** 同一设备、表面，输出序号 1 到 512，逐次 begin → submit → complete，每次完成后再发下一帧。全部成功，在途为零，仍保留 512 个 Completed。[分配与回收](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_gfx/lib.zil#L1360-L1443)持续追加，提交与完成线性查找。使用带代次的可复用槽或按票号索引的在途表，结清即释放。需保留的诊断历史单独限长。保证迟到、重复回执不能命中新帧。
-- **P1 · UI-2/3　缩窗与局部更新。** 实窗 A+B 定位 #42，从 960×540 缩为 640×400，左栏只见 #34–39，右侧仍为 #42，再点定位才恢复。下方六条中文轨道标签相互覆盖。原本可见的活动行在尺寸变化时保持可见，尊重用户主动滚离的情况。按[可用轨高与真实字形度量](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_inspector_core/lib.zil#L2610-L2637)决定是否减少标签密度。另据源码，[详情 Calc](https://github.com/zil-lang/zui/blob/4c283136815d695f433c2a2723e75fee508e2f7d/packages/zui_inspector_core/lib.zil#L2474-L2480)求值后只存结果，同步详情无条件执行。若保留，按源及内容修订、选中实例与页签控制内容更新，宽度、字体和样式另管测量失效。只比较步号与页签会漏掉同一步的换源。
+[详情键](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L68-L76)用 `src × 1048576 + (step + 2) × 8 + tab`。源版本加一与步号减少 131072 精确抵消，[更新条件](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2599-L2615)遂跳过新内容。保留细粒度更新，建议比较确切的源修订、选中事件与页签，宽度等排版输入单独失效。可用 Calc 版本触发检查，避免把有碰撞的编码当成精确身份。回归可直接覆盖这对输入，不必提交大录制。断言屏幕显示的步号和键，计数仅辅助诊断。
 
-### 下一批并行安排
+### P1 · UI-3　按目标和版本确认帧，只回收已完成的工作
 
-[提交图](https://github.com/zil-lang/zui/compare/c7e67d877f2fda90f5e171d5ed8cefd9e6d72b51...4c283136815d695f433c2a2723e75fee508e2f7d)确认四条独立开发线从同一基线分出，最后由共享内核集成。提交图不能证明实际并行时长。GM ① 先约定 **事件实例身份** 和 **输出回执覆盖范围**，各线可立即同时推进。只在消费接口合入时汇合。
+以下是 Linux 上独立 ZIL 消费工程验证的协议行为。未测物理 GPU、真实 Win32 窗口或 Wayland 合成器。
 
-| 负责人 | 修改范围 | 下一次交付 |
-|---|---|---|
-| A 数据 | `zui_data` | 分类与级别定义域、稳定事件身份。复用两条变体录制 |
-| B 控件 | `zui_controls` | 按实例挂载、撤销和恢复焦点，键盘与语义激活指向同一事件 |
-| C 宿主 | `zui_host`、`zui_platform_linux` | 拆开编译与接受，拒绝跨环境旧帧，保留较新的待绘范围 |
-| D 设备 | `zui_gfx`、`zui_platform_win32` | 票据有界回收、代次防错认，保留原来的解绑和丢设备用例。具备 Windows 环境时并行推进独立窗口 |
-| E 集成 | `zui_inspector_core`、应用 | 先处理缩窗、标签和详情更新。A+B 到位即接入重复事件与焦点返回，两端回执可另批合入。共享入口由一人写入 |
-| GM ② 上游 | ZIL 模块解析 | [模块身份五例](zil.md)仍待回执。核对时主线仍为 [211335e4](https://github.com/zil-lang/zil/commit/211335e407e52cb1a121d88ed7c5db8880e2d020)，未见开放 Issue。沿用[前轮结论](https://github.com/zil-lang/zil/blob/4feacd81a636959cf875ac55f556bed25b42bbaf/zui-review/handoff/acceptance.md)，与 A–E 独立推进 |
+- **同一环境的回执会倒退。** 生成序号 11 的接受回执，标一次绘制脏，再生成 12。先交 12 后交 11，均返回成功，`last_presented_output_seq` 从 12 退至 11。再交 rev 1 的迟到拒绝，新 rev 2 已清的绘制标记又变脏。[回执处理](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_host/lib.zil#L1486-L1523)需按实际输出目标校验顺序，过期和重复回执只结清所属工作。保留合法的部分覆盖，勿清掉较新的更新。
+- **不同路径对接受的定义仍不统一。** 配置 rev 2 后，先调[旧入口](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_linux/lib.zil#L1611-L1626)仍接受 rev 1，再调新入口才拒绝。新入口也仍在[编译成功时发接受回执](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_linux/lib.zil#L1672-L1687)。Win32 软件路径中，旧表面 64×48 解绑并重绑 96×72 后，`present_frame(old)` 将[旧像素标为新表面](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_platform_win32/lib.zil#L457-L463)，计数加一，并[清除新目标的布局、绘制与唤醒](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_host/lib.zil#L1528-L1561)。建议各出口共用候选身份和覆盖范围，在触碰平台目标前校验，只有对应出口实际接收后才能确认。编译、打包和回收各自报告自身结果。
+- **解绑与完成之间仍需保留资源归属。** 同一表面连续提交 17 帧，均未完成时解绑，再逐一交回。17 次均未错误发布，但 `total_completed_tickets` 只增加 16。[解绑](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_gfx/lib.zil#L1594-L1629)立即释放提交槽，[迟到完成](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_gfx/lib.zil#L1566-L1589)依赖 16 项诊断历史。按[在途工作](../v0.6.2/zui-design-v0.6.2.md#L548-L558)，将提交后尚未完成的归属交给独立的有界回收表或设备完成凭据，资源不足时施加背压。诊断环允许覆盖。此例证实记账丢失，尚不能据此断言真机资源泄漏。
 
-优先合入 A+B+E 的三项 P0。C、D 不必等 UI 合并或 ZIL 发版。复用现有样例和测试入口，每项留下能区分修复前后的最短操作即可。GM ① 在 [zui.md](zui.md) 关联 UI-1 至 UI-3 的产品提交、合入点和剩余真机范围。GM ② 更新 [zil.md](zil.md)。
+### 下一批如何并行
+
+[提交图](https://github.com/zil-lang/zui/compare/4c283136815d695f433c2a2723e75fee508e2f7d...63e0d8ee7b80cfce06390200d257b8db72f8508e)显示四条实现线从 `f98a119` 分出，最后由共享应用集成。继续分包推进，避免让同一份 `zui_inspector_core/lib.zil` 排队等待四条线。
+
+| 独立写入范围 | 可直接推进的工作 |
+|---|---|
+| A　检查器内核 | 同一人合并两项换源修复，先合入。复用现有入口，不需要另建演示 |
+| B　控件和布局 | 提供紧凑尺寸下可更新的按钮与筛选栏样式，A 负责调用。实窗缩至 640×400 时“复制位置”“仅看差异”等被截，直接按同尺寸启动会用短标签。对齐[构造期](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2143-L2193)和[更新期](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L2477-L2518)的规则，保留挂载身份 |
+| C　共享宿主与 Linux | 统一回执顺序与覆盖规则，分离编译和接受。和 D 先约定接口，同步推进真实 Wayland 窗口与输入连接 |
+| D　Win32 | 先拒绝失效软件帧，独立窗口入口与[现有协议验证](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/apps/inspector_win32/main.zil#L415-L432)分开。具备 Windows 主机时接真窗口、TSF、UIA |
+| E　图形设备 | 分离提交资源归属和短期诊断，保持正常帧有界复用。无须等待真实窗口 |
+| GM ②　ZIL | [模块身份五例](zil.md)待维护窗口回执。核对时主线仍为 [211335e4](https://github.com/zil-lang/zil/commit/211335e407e52cb1a121d88ed7c5db8880e2d020)，不阻塞以上五线 |
+
+**阶段边界。** Linux [实窗入口](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/apps/replay_inspector/main.zil#L714-L716)使用 X11。独立 Windows 窗口、系统中文组字、读屏与跨启动布局恢复仍缺产品证据。当前[偏好保存与恢复](https://github.com/zil-lang/zui/blob/63e0d8ee7b80cfce06390200d257b8db72f8508e/packages/zui_inspector_core/lib.zil#L1214-L1241)仅找到测试调用。优先推进可实际使用的双宿主路径。GM ① 更新 [zui.md](zui.md)，分列产品入口、协议验证和实际系统操作。GM ② 更新 [zil.md](zil.md)。
