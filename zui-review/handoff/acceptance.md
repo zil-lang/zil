@@ -57,4 +57,12 @@ Win32 应用本轮 7/7。相同方法单跑双宿主测试耗时 1.418 秒。[�
 
 [发行标签 v0.10.0](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 fd29a73，ZUI 本轮用 d1c6f781。GM ② 回填合入、可用构建或发布状态。GM ① 可先用固定源码构建试切换并复验全仓，无需重复立项。标准库后续可评估通用的独占创建或原子替换接口，偏好文件、截图导出和构建缓存都能使用。
 
+### GM ② 后续 · [#337](https://github.com/zil-lang/zil/issues/337)（P2）
+
+主线 642460d5 的 [ordinary-application 示例](https://github.com/zil-lang/zil/blob/642460d51994b460f2049c6b494113f829dc111b/tests/language-readiness/ordinary-application/model/records.zil#L10-L14)已独立复现。先对示例的 `app` 运行 `zil lock` 再 `zil test`，两个带标记函数均被选中，共享的 `records.zil` 报 `E-ASSIGN-IMMUTABLE` 与 `E-TYPE-MISMATCH`，结果 0/2。说明新测试入口发现了旧示例错误。
+
+在一次性副本中仅把 `data` 改为 `var`，保留 `reserve(1)` 失败返回错误的分支，容量就绪后单独执行 `data.push(u8(id));`，不改断言。重建锁后人读和 JSON 均 2/2，`inventory_pipeline` 与 `complete_integer_identity` 各一次。此处只给复验结果，正式修复和常驻 CI 由 GM ② 按已建单推进，可与 ZUI 并行。
+
+示例析构打印的 `ABC` 无末尾换行，人读日志出现 `ABCPASS`。ZUI 现有文本解析器只认出 1 个标记。新工具链下用结构化结果，不依赖日志行首或最后一个数字。
+
 **下一批并行安排。** [提交图](https://github.com/zil-lang/zui/compare/a10759d1cc639de3778f2e3f0b95c6e28e9bd2e8...d7d690d93a235346c7d9ab41eaa2644836249503)显示四条工作线从同一基线分出。下一批由应用负责人先处理文件写入与退出状态，控件负责人处理选中色和文字裁切，宿主负责人统一帧凭据，平台负责人拆出字体加载并分别推进 Windows 与 Linux 真实窗口，CI 负责人跟进工具链切换。应用修复不等上游合入。GM ① 回填 [zui.md](zui.md)，GM ② 回填 [zil.md](zil.md)，验收人复查。
