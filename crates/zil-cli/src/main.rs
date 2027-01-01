@@ -1167,11 +1167,11 @@ fn run_tests(
             passed += 1;
         }
         if !json {
-            eprintln!(
-                "{} {}::{name}",
-                if outcome == "pass" { "PASS" } else { "FAIL" },
-                source.display()
-            );
+            if outcome == "pass" {
+                eprintln!("PASS {}::{name}", source.display());
+            } else {
+                eprintln!("FAIL {}::{name} ({outcome})", source.display());
+            }
         }
         match render_options.format {
             DiagnosticFormat::CompactJson => {

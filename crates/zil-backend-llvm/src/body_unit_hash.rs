@@ -134,6 +134,7 @@ impl<'p, 'a> UnitBodyHasher<'p, 'a> {
             self.tag(&[
                 u8::from(self.plan.emit_c_main),
                 u8::from(self.plan.custom_entry),
+                u8::from(self.plan.test_harness),
             ]);
             if self.plan.emit_c_main
                 && let Some((main_id, ref sym, res_ty)) = self.plan.main_fn
