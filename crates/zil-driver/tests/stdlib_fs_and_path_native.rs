@@ -1208,6 +1208,7 @@ fn main() -> i32 {
     for sym in [
         "@__zil_fn_std_fs_write_bytes_new(",
         "@__zil_fn_std_fs_write_bytes_new_mode(",
+        "@__zil_fn_std_fs_create_staged_new(",
     ] {
         let def_offset = ir_text
             .match_indices("define ")
@@ -1250,11 +1251,11 @@ fn main() -> i32 {
             report.diagnostics
         );
 
-        let target_default = dir.join(format!("partial-default-{label}.dat"));
-        let target_mode = dir.join(format!("partial-mode-{label}.dat"));
-        let existing = dir.join(format!("preexisting-{label}.dat"));
-        let _ = std::fs::remove_file(&target_default);
-        let _ = std::fs::remove_file(&target_mode);
+        let sub_dir = dir.join(format!("sub-{label}"));
+        std::fs::create_dir_all(&sub_dir).expect("create sub dir");
+        let target_default = sub_dir.join("partial-default.dat");
+        let target_mode = sub_dir.join("partial-mode.dat");
+        let existing = sub_dir.join("preexisting.dat");
         std::fs::write(&existing, b"KEEP-ME-INTACT").expect("seed preexisting file");
 
         let run_with_fsize4 = |kind: &str, path: &Path| -> i32 {
@@ -1278,17 +1279,16 @@ fn main() -> i32 {
         };
 
         // 1. Under RLIMIT_FSIZE=4, write_bytes_new and write_bytes_new_mode surface io.Error.Write
-        //    (exit 2) and NEVER blindly unlink path (preserving ownership against concurrent replacement);
-        //    the partial file created by this call stays on disk with exact prefix bytes and mode.
+        //    (exit 2) and leave ZERO partial-file residue (O_TMPFILE anonymous inode is reclaimed
+        //    by the kernel on Drop with ZERO @unlink and ZERO TOCTOU risk).
         assert_eq!(
             run_with_fsize4("d", &target_default),
             2,
             "write_bytes_new must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
         );
-        assert_eq!(
-            std::fs::read(&target_default).expect("partial file must not be blindly unlinked"),
-            b"1234",
-            "write_bytes_new must surface write error without blind path unlink ({label})"
+        assert!(
+            !target_default.exists(),
+            "write_bytes_new must leave zero partial-file residue on RLIMIT_FSIZE failure ({label})"
         );
 
         assert_eq!(
@@ -1296,24 +1296,24 @@ fn main() -> i32 {
             2,
             "write_bytes_new_mode must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
         );
-        assert_eq!(
-            std::fs::read(&target_mode).expect("partial mode file must not be blindly unlinked"),
-            b"1234",
-            "write_bytes_new_mode must surface write error without blind path unlink ({label})"
-        );
-        let priv_mode = std::fs::metadata(&target_mode)
-            .expect("stat partial mode file")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            priv_mode & 0o077,
-            0,
-            "partial file from write_bytes_new_mode(0600) must keep private mode, got {priv_mode:#o}"
+        assert!(
+            !target_mode.exists(),
+            "write_bytes_new_mode must leave zero partial-file residue on RLIMIT_FSIZE failure ({label})"
         );
 
-        // 2. Subsequent write_bytes_new* calls on the existing partial path return AlreadyExists (exit 3)
-        //    without clobbering or deleting the path.
+        // Directory must contain ONLY the seeded preexisting file (zero orphan temp files).
+        let entries: Vec<_> = std::fs::read_dir(&sub_dir)
+            .expect("read sub_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "failed O_TMPFILE writes must leave zero orphan directory entries ({label}): {entries:?}"
+        );
+
+        // 2. Subsequent unconstrained retry on the same paths succeeds cleanly (no stuck residue)
+        //    and preserves explicit 0600 mode.
         for (kind, path) in [("d", &target_default), ("m", &target_mode)] {
             let out = Command::new(&exe)
                 .arg(kind)
@@ -1322,18 +1322,33 @@ fn main() -> i32 {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output()
-                .expect("spawn second exclusive write");
+                .expect("spawn unconstrained retry");
             assert_eq!(
                 out.status.code(),
-                Some(3),
-                "second exclusive write on occupied path must return AlreadyExists for kind={kind} ({label})"
+                Some(0),
+                "retry after failed staged write must succeed for kind={kind} ({label})"
             );
             assert_eq!(
-                std::fs::read(path).expect("occupied path must stay untouched"),
-                b"1234",
-                "occupied path content must remain intact for kind={kind} ({label})"
+                std::fs::read(path).expect("read retried file"),
+                b"12345678",
+                "retried file content mismatch for kind={kind} ({label})"
             );
         }
+        let priv_mode = std::fs::metadata(&target_mode)
+            .expect("stat mode file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            priv_mode & 0o077,
+            0,
+            "write_bytes_new_mode(0600) must keep private mode, got {priv_mode:#o}"
+        );
+        assert_eq!(
+            priv_mode & 0o600,
+            0o600,
+            "write_bytes_new_mode(0600) must grant owner rw bits, got {priv_mode:#o}"
+        );
 
         // 3. Preexisting file under RLIMIT_FSIZE=4 returns AlreadyExists (exit 3) and is NEVER touched.
         assert_eq!(
@@ -1348,7 +1363,229 @@ fn main() -> i32 {
         );
     }
 
-    // 4. Verify caller-controlled private staging pattern (create_new + write_all + checked close
+    // 4. Adversarial concurrent-replacement ownership & RAII StagedFile verification:
+    //    - Uncommitted StagedFile is invisible before commit() and publishes atomically with 0600.
+    //    - If a concurrent writer creates the target path BEFORE StagedFile drops or commits:
+    //      * Dropping StagedFile NEVER deletes or modifies the concurrent writer's file.
+    //      * Committing StagedFile returns AlreadyExists and NEVER overwrites or deletes it.
+    let staged_src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn drop_uncommitted_after_race(path: [u8]^) -> i32 {
+    let staged = fs.create_staged_new(path, 384) match {
+        .ok(s) => s,
+        .err(_) => { return 21; }
+    };
+    staged.write_all("PARTIAL-A") match {
+        .ok(_) => {}
+        .err(_) => { return 22; }
+    };
+    if fs.exists(path) { return 23; }
+    // Simulate concurrent writer creating path while staged is still open & uncommitted.
+    fs.write_bytes_new(path, "WINNER-B") match {
+        .ok(_) => {}
+        .err(_) => { return 24; }
+    };
+    // Return here drops `staged` without commit(); WINNER-B must survive untouched.
+    return 0;
+}
+
+fn commit_after_race(path: [u8]^) -> i32 {
+    let staged = fs.create_staged_new(path, 384) match {
+        .ok(s) => s,
+        .err(_) => { return 31; }
+    };
+    staged.write_all("LATE-A") match {
+        .ok(_) => {}
+        .err(_) => { return 32; }
+    };
+    fs.write_bytes_new(path, "WINNER-C") match {
+        .ok(_) => {}
+        .err(_) => { return 33; }
+    };
+    staged.commit() match {
+        .ok(_) => { return 34; }
+        .err(e) => {
+            e match {
+                io.Error.AlreadyExists => { return 0; }
+                _ => { return 35; }
+            };
+        }
+    };
+}
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(dir_arg) => {
+            // Case A: multi-chunk streaming commit with invisible pre-commit state.
+            let mut_a = {
+                var p: Vec<u8> = Vec.new();
+                var i: i64 = 0;
+                while i < dir_arg.len() { p.push(dir_arg.as_slice()[i]); i += 1; }
+                let suf = "/stream_ok.bin";
+                i = 0;
+                while i < suf.len() { p.push(suf[i]); i += 1; }
+                p
+            };
+            let staged_ok = fs.create_staged_new(mut_a.as_slice(), 384) match {
+                .ok(s) => s,
+                .err(_) => { return 11; }
+            };
+            staged_ok.write_all("PART-1-") match {
+                .ok(_) => {}
+                .err(_) => { return 12; }
+            };
+            if fs.exists(mut_a.as_slice()) { return 13; }
+            staged_ok.write_all("PART-2") match {
+                .ok(_) => {}
+                .err(_) => { return 14; }
+            };
+            staged_ok.commit() match {
+                .ok(_) => {}
+                .err(_) => { return 15; }
+            };
+            let got_a = fs.read_to_bytes(mut_a.as_slice()) match {
+                .ok(b) => b,
+                .err(_) => { return 16; }
+            };
+            if !bytes_eq(got_a.as_slice(), "PART-1-PART-2") { return 17; }
+
+            // Case B: drop uncommitted after concurrent replacement.
+            let mut_b = {
+                var p: Vec<u8> = Vec.new();
+                var i: i64 = 0;
+                while i < dir_arg.len() { p.push(dir_arg.as_slice()[i]); i += 1; }
+                let suf = "/race_drop.bin";
+                i = 0;
+                while i < suf.len() { p.push(suf[i]); i += 1; }
+                p
+            };
+            let rc_b = drop_uncommitted_after_race(mut_b.as_slice());
+            if rc_b != 0 { return rc_b; }
+            let got_b = fs.read_to_bytes(mut_b.as_slice()) match {
+                .ok(b) => b,
+                .err(_) => { return 25; }
+            };
+            if !bytes_eq(got_b.as_slice(), "WINNER-B") { return 26; }
+
+            // Case C: commit after concurrent replacement returns AlreadyExists and keeps WINNER-C.
+            let mut_c = {
+                var p: Vec<u8> = Vec.new();
+                var i: i64 = 0;
+                while i < dir_arg.len() { p.push(dir_arg.as_slice()[i]); i += 1; }
+                let suf = "/race_commit.bin";
+                i = 0;
+                while i < suf.len() { p.push(suf[i]); i += 1; }
+                p
+            };
+            let rc_c = commit_after_race(mut_c.as_slice());
+            if rc_c != 0 { return rc_c; }
+            let got_c = fs.read_to_bytes(mut_c.as_slice()) match {
+                .ok(b) => b,
+                .err(_) => { return 36; }
+            };
+            if !bytes_eq(got_c.as_slice(), "WINNER-C") { return 37; }
+            return 0;
+        }
+    };
+}
+"#;
+    let staged_entry = write_source(&dir, "staged_race.zil", staged_src);
+    let staged_exe = dir.join(format!("staged-race{}", std::env::consts::EXE_SUFFIX));
+    let mut staged_session = CompilationSession::new();
+    let staged_report = staged_session.compile_path(
+        &staged_entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(staged_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        staged_report.status,
+        ResultCategory::Success,
+        "staged_race build failed: {:?}",
+        staged_report.diagnostics
+    );
+    let race_dir = dir.join("race-work");
+    std::fs::create_dir_all(&race_dir).expect("create race_dir");
+    let race_out = Command::new(&staged_exe)
+        .arg(&race_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run staged_race");
+    assert_eq!(
+        race_out.status.code(),
+        Some(0),
+        "staged_race failed: stderr={}",
+        String::from_utf8_lossy(&race_out.stderr)
+    );
+    let stream_mode = std::fs::metadata(race_dir.join("stream_ok.bin"))
+        .expect("stat stream_ok.bin")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        stream_mode & 0o077,
+        0,
+        "StagedFile(0600) must preserve private mode on commit, got {stream_mode:#o}"
+    );
+    let race_entries: Vec<_> = std::fs::read_dir(&race_dir)
+        .expect("read race_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        race_entries.len(),
+        3,
+        "race_dir must contain exactly 3 committed files with zero orphan temp files: {race_entries:?}"
+    );
+
+    // 5. Static compile-time safety: StagedFile.commit() consumes by value, rejecting use-after-commit.
+    let uac_src = r#"import std.fs;
+import std.io;
+
+fn bad_use_after_commit(path: [u8]^) -> ()!io.Error {
+    let staged = fs.create_staged_new(path, 384)!;
+    staged.commit()!;
+    return staged.write_all("AFTER-COMMIT");
+}
+
+fn main() -> i32 { return 0; }
+"#;
+    let uac_entry = write_source(&dir, "use_after_commit.zil", uac_src);
+    let mut uac_session = CompilationSession::new();
+    let uac_rep = uac_session.compile_path(
+        &uac_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        uac_rep.status,
+        ResultCategory::SafeReject,
+        "use-after-commit on StagedFile must be statically rejected: {:?}",
+        uac_rep.diagnostics
+    );
+
+    // 6. Verify caller-controlled private staging pattern (create_new + write_all + checked close
     //    inside a caller-owned staging directory, with explicit cleanup of the staging file on error
     //    and atomic rename on success).
     let stage_src = r#"import std.env;

@@ -176,7 +176,40 @@ fn main() -> i32!io.Error {
             fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
                 .err(_) => { return 66; }
+            };
+
+            // StagedFile: uncommitted drop must delete exclusively owned file by HANDLE
+            // (zero DeleteFileW, zero residue), while live dwShareMode = 0 blocks external delete.
+            {
+                let staged_drop = fs.create_staged_new(bin_path.as_slice(), 384)!;
+                staged_drop.write_all("UNCOMMITTED")!;
+                fs.write_bytes_new(bin_path.as_slice(), "CLOBBER") match {
+                    .ok(_) => { return 67; }
+                    .err(e) => {
+                        e match {
+                            io.Error.AlreadyExists => {}
+                            _ => { return 68; }
+                        };
+                    }
+                };
+                fs.remove_file(bin_path.as_slice()) match {
+                    .ok(_) => { return 69; }
+                    .err(_) => {}
+                };
             }
+            if fs.exists(bin_path.as_slice()) { return 70; }
+
+            // StagedFile: multi-chunk write + commit() publishes exact bytes.
+            let staged_ok = fs.create_staged_new(bin_path.as_slice(), 384)!;
+            staged_ok.write_all(raw[0..4]^)!;
+            staged_ok.write_all(raw[4..8]^)!;
+            staged_ok.commit()!;
+            let back4 = fs.read_to_bytes(bin_path.as_slice())!;
+            if !bytes_eq(back4.as_slice(), raw[0..8]^) { return 71; }
+            fs.remove_file(bin_path.as_slice()) match {
+                .ok(_) => {}
+                .err(_) => { return 72; }
+            };
         }
     };
 
@@ -274,6 +307,10 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             "@_read",
             "@_write",
             "@_setmode",
+            "@CreateFileW",
+            "@WriteFile",
+            "@SetFileInformationByHandle",
+            "@CloseHandle",
             "@GetFileAttributesW",
             "@GetFileAttributesExW",
             "@CreateDirectoryW",
@@ -301,6 +338,7 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
         for sym in [
             "@__zil_fn_std_fs_write_bytes_new(",
             "@__zil_fn_std_fs_write_bytes_new_mode(",
+            "@__zil_fn_std_fs_create_staged_new(",
         ] {
             let def_offset = ir
                 .match_indices("define ")
