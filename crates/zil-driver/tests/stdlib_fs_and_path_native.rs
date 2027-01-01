@@ -587,3 +587,359 @@ fn main() -> i32!io.Error {
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
 }
+
+#[test]
+fn std_io_create_new_and_fs_write_bytes_new_preserve_existing_and_distinguish_errors() {
+    let dir = temp_dir("create-new");
+    let work_root = dir.join("work");
+    std::fs::create_dir_all(&work_root).expect("create work root");
+    let work_root_str = work_root.to_str().expect("utf8 path").replace('\\', "/");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            work_root.join("sentinel.dat"),
+            work_root.join("link_existing"),
+        )
+        .expect("create symlink to existing target");
+        std::os::unix::fs::symlink(
+            work_root.join("dangling_target.dat"),
+            work_root.join("link_dangling"),
+        )
+        .expect("create dangling symlink");
+    }
+
+    let symlink_checks = if cfg!(unix) {
+        r#"
+    // Existing symlink (pointing to sentinel) must fail AlreadyExists and leave target intact.
+    let link_existing = path.join(root, "link_existing")!;
+    io.create_new(link_existing.as_slice(), 420) match {
+        .ok(_) => { return 40; }
+        .err(e) => {
+            e match {
+                io.Error.AlreadyExists => {}
+                _ => { return 41; }
+            };
+        }
+    };
+    fs.write_bytes_new(link_existing.as_slice(), "CLOBBER-SYMLINK") match {
+        .ok(_) => { return 42; }
+        .err(e) => {
+            e match {
+                io.Error.AlreadyExists => {}
+                _ => { return 43; }
+            };
+        }
+    };
+    let after_sym = fs.read_to_bytes(sentinel.as_slice())!;
+    if !bytes_eq(after_sym.as_slice(), original) { return 44; }
+
+    // Dangling symlink must ALSO fail AlreadyExists and MUST NOT create its target.
+    let link_dangling = path.join(root, "link_dangling")!;
+    let dangling_target = path.join(root, "dangling_target.dat")!;
+    io.create_new(link_dangling.as_slice(), 420) match {
+        .ok(_) => { return 45; }
+        .err(e) => {
+            e match {
+                io.Error.AlreadyExists => {}
+                _ => { return 46; }
+            };
+        }
+    };
+    fs.write_bytes_new(link_dangling.as_slice(), "DANGLING-WRITE") match {
+        .ok(_) => { return 47; }
+        .err(e) => {
+            e match {
+                io.Error.AlreadyExists => {}
+                _ => { return 48; }
+            };
+        }
+    };
+    if fs.exists(dangling_target.as_slice()) { return 49; }
+"#
+    } else {
+        ""
+    };
+
+    let src = format!(
+        r#"import std.fs;
+import std.io;
+import std.path;
+
+fn bytes_eq(a: [u8]^, b: [u8]^) -> bool {{
+    if a.len() != b.len() {{ return false; }}
+    var i: i64 = 0;
+    while i < a.len() {{
+        if a[i] != b[i] {{ return false; }}
+        i += 1;
+    }}
+    return true;
+}}
+
+fn main() -> i32!io.Error {{
+    let root = "{work_root_str}";
+    let original = "ORIGINAL-RECORDING-BYTES-82193-DO-NOT-CLOBBER";
+    let sentinel = path.join(root, "sentinel.dat")!;
+    let fresh = path.join(root, "fresh.dat")!;
+    let existing_dir = path.join(root, "existing_dir")!;
+    let missing_parent = path.join(root, "no_such_parent/file.dat")!;
+
+    // Clean up any leftover outputs from earlier backend iterations in the dual runner.
+    let _ = fs.remove_file(sentinel.as_slice());
+    let _ = fs.remove_file(fresh.as_slice());
+    let _ = fs.remove_dir(existing_dir.as_slice());
+
+    // 1. Fresh exclusive creation via io.create_new succeeds and writes exact bytes.
+    if true {{
+        let f = io.create_new(sentinel.as_slice(), 420)!;
+        io.write_all(f^, original)!;
+    }}
+    let read1 = fs.read_to_bytes(sentinel.as_slice())!;
+    if !bytes_eq(read1.as_slice(), original) {{ return 10; }}
+
+    // 2. Second io.create_new on existing file returns AlreadyExists and leaves file untouched.
+    io.create_new(sentinel.as_slice(), 420) match {{
+        .ok(_) => {{ return 11; }}
+        .err(e) => {{
+            e match {{
+                io.Error.AlreadyExists => {{}}
+                _ => {{ return 12; }}
+            }};
+        }}
+    }};
+    let read2 = fs.read_to_bytes(sentinel.as_slice())!;
+    if !bytes_eq(read2.as_slice(), original) {{ return 13; }}
+
+    // 3. fs.write_bytes_new succeeds on fresh path and returns AlreadyExists on existing path.
+    fs.write_bytes_new(fresh.as_slice(), "FRESH-PAYLOAD")!;
+    let fresh_read = fs.read_to_bytes(fresh.as_slice())!;
+    if !bytes_eq(fresh_read.as_slice(), "FRESH-PAYLOAD") {{ return 14; }}
+    fs.write_bytes_new(sentinel.as_slice(), "OVERWRITE-ATTEMPT") match {{
+        .ok(_) => {{ return 15; }}
+        .err(e) => {{
+            e match {{
+                io.Error.AlreadyExists => {{}}
+                _ => {{ return 16; }}
+            }};
+        }}
+    }};
+    let read3 = fs.read_to_bytes(sentinel.as_slice())!;
+    if !bytes_eq(read3.as_slice(), original) {{ return 17; }}
+
+    // 4. Existing directory must return AlreadyExists, never Open.
+    fs.mkdir(existing_dir.as_slice())!;
+    io.create_new(existing_dir.as_slice(), 420) match {{
+        .ok(_) => {{ return 20; }}
+        .err(e) => {{
+            e match {{
+                io.Error.AlreadyExists => {{}}
+                _ => {{ return 21; }}
+            }};
+        }}
+    }};
+    fs.write_bytes_new(existing_dir.as_slice(), "DIR-CLOBBER") match {{
+        .ok(_) => {{ return 22; }}
+        .err(e) => {{
+            e match {{
+                io.Error.AlreadyExists => {{}}
+                _ => {{ return 23; }}
+            }};
+        }}
+    }};
+
+    // 5. Missing parent directory must return Open (distinguished from AlreadyExists).
+    io.create_new(missing_parent.as_slice(), 420) match {{
+        .ok(_) => {{ return 30; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Open => {{}}
+                _ => {{ return 31; }}
+            }};
+        }}
+    }};
+    fs.write_bytes_new(missing_parent.as_slice(), "MISSING-PARENT") match {{
+        .ok(_) => {{ return 32; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Open => {{}}
+                _ => {{ return 33; }}
+            }};
+        }}
+    }};
+
+    // 6. Invalid paths (empty / embedded NUL) return InvalidPath.
+    io.create_new("", 420) match {{
+        .ok(_) => {{ return 34; }}
+        .err(e) => {{
+            e match {{
+                io.Error.InvalidPath => {{}}
+                _ => {{ return 35; }}
+            }};
+        }}
+    }};
+    io.create_new("bad\0path", 420) match {{
+        .ok(_) => {{ return 36; }}
+        .err(e) => {{
+            e match {{
+                io.Error.InvalidPath => {{}}
+                _ => {{ return 37; }}
+            }};
+        }}
+    }};
+{symlink_checks}
+    // 7. Existing overwrite semantics of io.create_write and fs.write_bytes remain intact.
+    if true {{
+        let ow = io.create_write(fresh.as_slice(), 420)!;
+        io.write_all(ow^, "TRUNC1")!;
+    }}
+    let ow_read1 = fs.read_to_bytes(fresh.as_slice())!;
+    if !bytes_eq(ow_read1.as_slice(), "TRUNC1") {{ return 60; }}
+    fs.write_bytes(fresh.as_slice(), "TRUNC2")!;
+    let ow_read2 = fs.read_to_bytes(fresh.as_slice())!;
+    if !bytes_eq(ow_read2.as_slice(), "TRUNC2") {{ return 61; }}
+
+    return 0;
+}}
+"#
+    );
+
+    let entry = write_source(&dir, "main.zil", &src);
+
+    // Also verify the emitted LLVM IR passes structured LLVM-API preflight (critical on Linux
+    // where zil_posix_openat_mode emits a variadic @openat call).
+    let ir_exe = dir.join(format!("ir-check{}", std::env::consts::EXE_SUFFIX));
+    let mut session = CompilationSession::new();
+    let ir_opts = CompileOptions {
+        stop_after: Stage::Build,
+        optimization: Optimization::O0,
+        backend: NativeBackend::Clang,
+        output: Some(ir_exe.clone()),
+        codegen: CodegenOptions { units: 1, jobs: 1 },
+        ..CompileOptions::default()
+    };
+    let ir_report = session.compile_path(&entry, &ir_opts);
+    assert_eq!(
+        ir_report.status,
+        ResultCategory::Success,
+        "IR build failed: {:?}",
+        ir_report.diagnostics
+    );
+    let ir_path = PathBuf::from(format!("{}.ll", ir_exe.display()));
+    let ir_text = std::fs::read_to_string(&ir_path).expect("read emitted .ll");
+    let host_triple = zil_base::TargetProfile::host_llvm().triple;
+    zil_backend_llvm::preflight_structured_ir(&ir_text, &host_triple, "create-new-preflight")
+        .expect("create_new emitted IR must pass structured LLVM-API preflight");
+
+    let (code, stdout, stderr) = build_and_run_dual(&dir, "create-new", &entry);
+    assert_eq!(code, 0, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+}
+
+#[test]
+fn std_io_create_new_concurrent_contention_has_single_winner() {
+    let dir = temp_dir("create-new-race");
+    let src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(target) => {
+            env.arg(2) match {
+                Option.None() => { return 11; }
+                Option.Some(payload) => {
+                    fs.write_bytes_new(target.as_slice(), payload.as_slice()) match {
+                        .ok(_) => { return 0; }
+                        .err(e) => {
+                            e match {
+                                io.Error.AlreadyExists => { return 2; }
+                                _ => { return 3; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+"#;
+    let entry = write_source(&dir, "race_worker.zil", src);
+
+    let workers = 8usize;
+    let rounds = 8usize;
+    for (label, backend, opt) in dual_configs() {
+        let exe = dir.join(format!("race-{label}{}", std::env::consts::EXE_SUFFIX));
+        let mut session = CompilationSession::new();
+        let opts = CompileOptions {
+            stop_after: Stage::Build,
+            optimization: opt,
+            backend,
+            output: Some(exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        };
+        let report = session.compile_path(&entry, &opts);
+        assert_eq!(
+            report.status,
+            ResultCategory::Success,
+            "race worker build failed ({label}): {:?}",
+            report.diagnostics
+        );
+
+        for round in 0..rounds {
+            let target = dir.join(format!("contested-{label}-{round}.dat"));
+            let _ = std::fs::remove_file(&target);
+            let target_str = target.to_str().expect("utf8 path").to_owned();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let b = std::sync::Arc::clone(&barrier);
+                let bin = exe.clone();
+                let t = target_str.clone();
+                let payload = format!("winner-{label}-r{round}-w{w}");
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let out = Command::new(&bin)
+                        .arg(&t)
+                        .arg(&payload)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .expect("spawn race worker");
+                    (out.status.code().unwrap_or(-1), payload)
+                }));
+            }
+            let mut winners = Vec::new();
+            let mut already_exists = 0usize;
+            for h in handles {
+                let (code, payload) = h.join().expect("join race worker");
+                match code {
+                    0 => winners.push(payload),
+                    2 => already_exists += 1,
+                    other => panic!(
+                        "unexpected worker exit code {other} on {label} round {round} (payload {payload})"
+                    ),
+                }
+            }
+            assert_eq!(
+                winners.len(),
+                1,
+                "expected strictly 1 creator on {label} round {round}, got winners={winners:?}"
+            );
+            assert_eq!(
+                already_exists,
+                workers - 1,
+                "expected strictly {} AlreadyExists failures on {label} round {round}, got {already_exists}",
+                workers - 1
+            );
+            let actual = std::fs::read_to_string(&target).expect("read winning file");
+            assert_eq!(
+                actual, winners[0],
+                "winning file content corrupted on {label} round {round}"
+            );
+        }
+    }
+}
