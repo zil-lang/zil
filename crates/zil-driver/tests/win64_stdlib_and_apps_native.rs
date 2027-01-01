@@ -140,7 +140,7 @@ fn main() -> i32!io.Error {
         Option.Some(bin_path) => {
             let raw = [65u8, 10u8, 13u8, 10u8, 0u8, 26u8, 255u8, 90u8];
             let _ = fs.remove_file(bin_path.as_slice());
-            fs.write_bytes_new(bin_path.as_slice(), raw[0..8]^)!;
+            fs.write_bytes_new_mode(bin_path.as_slice(), raw[0..8]^, 384)!;
             io.create_new(bin_path.as_slice(), 420) match {
                 .ok(_) => { return 60; }
                 .err(e) => {
@@ -167,6 +167,15 @@ fn main() -> i32!io.Error {
             fs.remove_file(bin_path.as_slice()) match {
                 .ok(_) => {}
                 .err(_) => { return 57; }
+            };
+            let explicit_f = io.create_new(bin_path.as_slice(), 384)!;
+            io.write_all(explicit_f^, raw[0..8]^)!;
+            explicit_f.close()!;
+            let back3 = fs.read_to_bytes(bin_path.as_slice())!;
+            if !bytes_eq(back3.as_slice(), raw[0..8]^) { return 65; }
+            fs.remove_file(bin_path.as_slice()) match {
+                .ok(_) => {}
+                .err(_) => { return 66; }
             }
         }
     };
@@ -287,6 +296,27 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             assert!(
                 ir.contains(expected),
                 "Win64 std IR must reference Windows Unicode/UCRT/Winsock2 symbol {expected}"
+            );
+        }
+        for sym in [
+            "@__zil_fn_std_fs_write_bytes_new(",
+            "@__zil_fn_std_fs_write_bytes_new_mode(",
+        ] {
+            let def_offset = ir
+                .match_indices("define ")
+                .find_map(|(idx, _)| {
+                    let line_end = ir[idx..].find('\n').map_or(ir.len(), |off| idx + off);
+                    ir[idx..line_end].contains(sym).then_some(idx)
+                })
+                .unwrap_or_else(|| panic!("expected Win64 IR definition for {sym}"));
+            let body = &ir[def_offset..];
+            let end = body
+                .find("\n}\n")
+                .unwrap_or_else(|| panic!("expected closing brace for {sym}"));
+            let fn_ir = &body[..end];
+            assert!(
+                !fn_ir.contains("remove_file") && !fn_ir.contains("@DeleteFileW"),
+                "Win64 {sym} must never blindly delete a public target path on failure:\n{fn_ir}"
             );
         }
         for forbidden in [

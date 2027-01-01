@@ -136,17 +136,39 @@ pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error {
     return io.read_to_end(file^, 9223372036854775807);
 }
 
-// Creates or truncates path (mode 0644), writes all bytes, and closes cleanly.
+// Creates or truncates path (mode 0644), writes all bytes, and checks close().
 pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error {
     let file = io.create_write(path, 420)!;
-    return io.write_all(file^, data);
+    io.write_all(file^, data) match {
+        .ok(_) => { return file.close(); }
+        .err(e) => {
+            let _ = file.close();
+            return .err(e);
+        }
+    };
 }
 
-// Atomically creates a brand-new file (mode 0644), writes all bytes, and closes cleanly.
+// Atomically creates a brand-new file with explicit POSIX mode, writes all bytes, and checks close().
 // Fails with io.Error.AlreadyExists if path already exists without modifying it.
+// Ownership contract: once path is created in a shared namespace, write or close failure closes
+// the descriptor and returns the error WITHOUT blindly unlinking path by name (preventing TOCTOU
+// deletion of a concurrent replacement). A partial file may remain at path on mid-write failure;
+// callers needing all-or-nothing publication should stage inside a private caller-owned directory.
+pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error {
+    let file = io.create_new(path, mode)!;
+    io.write_all(file^, data) match {
+        .ok(_) => { return file.close(); }
+        .err(e) => {
+            let _ = file.close();
+            return .err(e);
+        }
+    };
+}
+
+// Atomically creates a brand-new file (mode 0644), writes all bytes, and checks close().
+// Follows the same non-blind-unlink ownership contract as write_bytes_new_mode.
 pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error {
-    let file = io.create_new(path, 420)!;
-    return io.write_all(file^, data);
+    return write_bytes_new_mode(path, data, 420);
 }
 
 // Returns true iff path exists (F_OK = 0); returns false on empty path or embedded NUL.
