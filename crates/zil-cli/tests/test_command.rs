@@ -519,3 +519,40 @@ fn main() -> i32 { return 7; }
     assert_eq!(main_run.status.code(), Some(7), "{main_run:?}");
     assert!(main_run.stdout.is_empty());
 }
+
+#[test]
+fn ordinary_application_fixture_passes_zil_test() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let fixture = repo_root.join("tests/language-readiness/ordinary-application");
+    let scratch = Scratch::new("ordinary-app");
+    for rel in [
+        "app/Zil.toml",
+        "app/main.zil",
+        "app/checks.zil",
+        "model/Zil.toml",
+        "model/records.zil",
+    ] {
+        let content =
+            fs::read_to_string(fixture.join(rel)).expect("read ordinary-application file");
+        scratch.write(rel, &content);
+    }
+    let app_dir = scratch.0.join("app");
+    lock_project(&app_dir);
+
+    let res = run_zil_test(&app_dir, &["--json"]);
+    assert_eq!(res.status.code(), Some(0), "{res:?}");
+    let out = String::from_utf8(res.stdout).unwrap();
+    assert_eq!(
+        extract_json_outcomes(&out),
+        vec![
+            ("inventory_pipeline".into(), "pass".into()),
+            ("complete_integer_identity".into(), "pass".into()),
+        ],
+        "{out}"
+    );
+}

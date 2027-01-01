@@ -8,8 +8,9 @@ pub struct Packet {data:Vec<u8>, lease:Lease, pub id:u32,}
 impl owning_map.KeyEq for Key {fn same(self:Self^,other:Self^)->bool{return self.id==other.id;}}
 impl owning_hash_map.KeyHash for Key {fn hash(self:Self^)->i64{return i64(self.id);}}
 pub fn packet(id:u32)->Packet!() {
-    let data=Vec.new();
-    if !data.reserve(1) || !data.push(u8(id)) {return .err(());}
+    var data=Vec.new();
+    if !data.reserve(1) {return .err(());}
+    data.push(u8(id));
     return Packet{data:data,lease:Lease{code:i32(id)+45},id:id};
 }
 pub fn amount(packet:Packet^)->u32 {return packet.id;}
