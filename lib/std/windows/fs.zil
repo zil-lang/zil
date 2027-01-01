@@ -241,36 +241,34 @@ pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error {
 // Creates or truncates path, writes all bytes, and checks close().
 pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error {
     let file = io.create_write(path, 420)!;
-    io.write_all(file^, data)!;
-    return file.close();
+    io.write_all(file^, data) match {
+        .ok(_) => { return file.close(); }
+        .err(e) => {
+            let _ = file.close();
+            return .err(e);
+        }
+    };
 }
 
-// Atomically creates a brand-new file (POSIX mode parameter accepted for cross-platform parity),
-// writes all bytes, and checks close(). On write or close failure, closes the handle first (required
-// before DeleteFileW on Windows) and removes ONLY the file exclusively created by this call.
-// Fails with io.Error.AlreadyExists if path already exists without modifying or removing it.
+// Atomically creates a brand-new file (mode >= 0 validated for cross-platform parity), writes all
+// bytes, and checks close(). Fails with io.Error.AlreadyExists if path already exists without
+// modifying it. Ownership contract: once path is created in a shared namespace, write or close
+// failure closes the handle and returns the error WITHOUT blindly deleting path by name
+// (preventing TOCTOU deletion of a concurrent replacement). A partial file may remain at path on
+// mid-write failure; callers needing all-or-nothing publication should stage in a private directory.
 pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error {
     let file = io.create_new(path, mode)!;
     io.write_all(file^, data) match {
-        .ok(_) => {
-            file.close() match {
-                .ok(_) => { return (); }
-                .err(e) => {
-                    let _ = remove_file(path);
-                    return .err(e);
-                }
-            };
-        }
+        .ok(_) => { return file.close(); }
         .err(e) => {
             let _ = file.close();
-            let _ = remove_file(path);
             return .err(e);
         }
     };
 }
 
 // Atomically creates a brand-new file, writes all bytes, and checks close().
-// On write or close failure, removes the newly created partial file; never modifies or removes existing files.
+// Follows the same non-blind-delete ownership contract as write_bytes_new_mode.
 pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error {
     return write_bytes_new_mode(path, data, 420);
 }

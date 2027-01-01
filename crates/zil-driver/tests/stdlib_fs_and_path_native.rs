@@ -1144,8 +1144,10 @@ fn main() -> i32!io.Error {
 
 #[cfg(unix)]
 #[test]
-fn std_fs_write_bytes_new_cleans_up_partial_file_on_write_failure() {
-    let dir = temp_dir("write-bytes-new-fsize-cleanup");
+fn std_fs_write_bytes_new_preserves_ownership_on_write_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("write-bytes-new-fsize-ownership");
     let src = r#"import std.env;
 import std.fs;
 import std.io;
@@ -1180,6 +1182,52 @@ fn main() -> i32 {
 }
 "#;
     let entry = write_source(&dir, "fsize_writer.zil", src);
+
+    // Emit LLVM IR once and prove write_bytes_new / write_bytes_new_mode never reference @unlink.
+    let ir_exe = dir.join(format!("fsize-ir{}", std::env::consts::EXE_SUFFIX));
+    let mut ir_session = CompilationSession::new();
+    let ir_report = ir_session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O0,
+            backend: NativeBackend::Clang,
+            output: Some(ir_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        ir_report.status,
+        ResultCategory::Success,
+        "IR build failed: {:?}",
+        ir_report.diagnostics
+    );
+    let ir_text =
+        std::fs::read_to_string(format!("{}.ll", ir_exe.display())).expect("read emitted .ll");
+    for sym in [
+        "@__zil_fn_std_fs_write_bytes_new(",
+        "@__zil_fn_std_fs_write_bytes_new_mode(",
+    ] {
+        let def_offset = ir_text
+            .match_indices("define ")
+            .find_map(|(idx, _)| {
+                let line_end = ir_text[idx..]
+                    .find('\n')
+                    .map_or(ir_text.len(), |off| idx + off);
+                ir_text[idx..line_end].contains(sym).then_some(idx)
+            })
+            .unwrap_or_else(|| panic!("expected emitted IR definition for {sym}"));
+        let body = &ir_text[def_offset..];
+        let end = body
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("expected closing brace for {sym}"));
+        let fn_ir = &body[..end];
+        assert!(
+            !fn_ir.contains("remove_file") && !fn_ir.contains("@unlink"),
+            "{sym} must never blindly unlink a public target path on failure:\n{fn_ir}"
+        );
+    }
 
     for (label, backend, opt) in dual_configs() {
         let exe = dir.join(format!("fsize-{label}{}", std::env::consts::EXE_SUFFIX));
@@ -1229,16 +1277,18 @@ fn main() -> i32 {
             out.status.code().unwrap_or(-1)
         };
 
-        // 1. Both write_bytes_new and write_bytes_new_mode fail with io.Error.Write (exit 2)
-        //    under RLIMIT_FSIZE=4 and leave NO truncated partial file behind.
+        // 1. Under RLIMIT_FSIZE=4, write_bytes_new and write_bytes_new_mode surface io.Error.Write
+        //    (exit 2) and NEVER blindly unlink path (preserving ownership against concurrent replacement);
+        //    the partial file created by this call stays on disk with exact prefix bytes and mode.
         assert_eq!(
             run_with_fsize4("d", &target_default),
             2,
             "write_bytes_new must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
         );
-        assert!(
-            !target_default.exists(),
-            "write_bytes_new must remove partial file after write failure ({label})"
+        assert_eq!(
+            std::fs::read(&target_default).expect("partial file must not be blindly unlinked"),
+            b"1234",
+            "write_bytes_new must surface write error without blind path unlink ({label})"
         );
 
         assert_eq!(
@@ -1246,12 +1296,46 @@ fn main() -> i32 {
             2,
             "write_bytes_new_mode must return io.Error.Write under RLIMIT_FSIZE=4 ({label})"
         );
-        assert!(
-            !target_mode.exists(),
-            "write_bytes_new_mode must remove partial file after write failure ({label})"
+        assert_eq!(
+            std::fs::read(&target_mode).expect("partial mode file must not be blindly unlinked"),
+            b"1234",
+            "write_bytes_new_mode must surface write error without blind path unlink ({label})"
+        );
+        let priv_mode = std::fs::metadata(&target_mode)
+            .expect("stat partial mode file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            priv_mode & 0o077,
+            0,
+            "partial file from write_bytes_new_mode(0600) must keep private mode, got {priv_mode:#o}"
         );
 
-        // 2. Existing file under RLIMIT_FSIZE=4 fails with AlreadyExists (exit 3) and is NEVER removed.
+        // 2. Subsequent write_bytes_new* calls on the existing partial path return AlreadyExists (exit 3)
+        //    without clobbering or deleting the path.
+        for (kind, path) in [("d", &target_default), ("m", &target_mode)] {
+            let out = Command::new(&exe)
+                .arg(kind)
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .expect("spawn second exclusive write");
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "second exclusive write on occupied path must return AlreadyExists for kind={kind} ({label})"
+            );
+            assert_eq!(
+                std::fs::read(path).expect("occupied path must stay untouched"),
+                b"1234",
+                "occupied path content must remain intact for kind={kind} ({label})"
+            );
+        }
+
+        // 3. Preexisting file under RLIMIT_FSIZE=4 returns AlreadyExists (exit 3) and is NEVER touched.
         assert_eq!(
             run_with_fsize4("m", &existing),
             3,
@@ -1262,27 +1346,122 @@ fn main() -> i32 {
             b"KEEP-ME-INTACT",
             "preexisting file must never be modified or unlinked ({label})"
         );
-
-        // 3. Subsequent retry without RLIMIT_FSIZE succeeds cleanly (never hits AlreadyExists).
-        for (kind, path) in [("d", &target_default), ("m", &target_mode)] {
-            let out = Command::new(&exe)
-                .arg(kind)
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("spawn retry writer");
-            assert_eq!(
-                out.status.code(),
-                Some(0),
-                "retry after partial-write cleanup must succeed for kind={kind} ({label})"
-            );
-            assert_eq!(
-                std::fs::read(path).expect("read retried file"),
-                b"12345678",
-                "retried file content mismatch for kind={kind} ({label})"
-            );
-        }
     }
+
+    // 4. Verify caller-controlled private staging pattern (create_new + write_all + checked close
+    //    inside a caller-owned staging directory, with explicit cleanup of the staging file on error
+    //    and atomic rename on success).
+    let stage_src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn publish_staged(stage_path: [u8]^, final_path: [u8]^, data: [u8]^) -> ()!io.Error {
+    let f = io.create_new(stage_path, 384)!;
+    io.write_all(f^, data) match {
+        .ok(_) => {
+            f.close() match {
+                .ok(_) => { return fs.rename(stage_path, final_path); }
+                .err(e) => {
+                    let _ = fs.remove_file(stage_path);
+                    return .err(e);
+                }
+            };
+        }
+        .err(e) => {
+            let _ = f.close();
+            let _ = fs.remove_file(stage_path);
+            return .err(e);
+        }
+    };
+}
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(stage_path) => {
+            env.arg(2) match {
+                Option.None() => { return 11; }
+                Option.Some(final_path) => {
+                    publish_staged(stage_path.as_slice(), final_path.as_slice(), "12345678") match {
+                        .ok(_) => { return 0; }
+                        .err(e) => {
+                            e match {
+                                io.Error.Write => { return 2; }
+                                _ => { return 4; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+"#;
+    let stage_entry = write_source(&dir, "staged_publish.zil", stage_src);
+    let stage_exe = dir.join(format!("staged-bin{}", std::env::consts::EXE_SUFFIX));
+    let mut stage_session = CompilationSession::new();
+    let stage_report = stage_session.compile_path(
+        &stage_entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(stage_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        stage_report.status,
+        ResultCategory::Success,
+        "staged publish build failed: {:?}",
+        stage_report.diagnostics
+    );
+
+    let private_stage_dir = dir.join("private_stage");
+    std::fs::create_dir_all(&private_stage_dir).expect("create private stage dir");
+    std::fs::set_permissions(&private_stage_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 stage dir");
+    let stage_file = private_stage_dir.join("tmp.part");
+    let final_file = dir.join("published.dat");
+    let _ = std::fs::remove_file(&stage_file);
+    let _ = std::fs::remove_file(&final_file);
+
+    let fail_out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import resource, signal, subprocess, sys; \
+             signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
+             resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4)); \
+             sys.exit(subprocess.call(sys.argv[1:], restore_signals=False))",
+        )
+        .arg(&stage_exe)
+        .arg(&stage_file)
+        .arg(&final_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn staged writer under RLIMIT_FSIZE=4");
+    assert_eq!(fail_out.status.code(), Some(2));
+    assert!(!stage_file.exists(), "caller-owned staging file cleaned up");
+    assert!(
+        !final_file.exists(),
+        "public target must remain untouched when staged write fails"
+    );
+
+    let ok_out = Command::new(&stage_exe)
+        .arg(&stage_file)
+        .arg(&final_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn staged writer normally");
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(!stage_file.exists());
+    assert_eq!(
+        std::fs::read(&final_file).expect("read published file"),
+        b"12345678"
+    );
 }

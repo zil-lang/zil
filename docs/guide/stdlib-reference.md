@@ -38,7 +38,7 @@
 | 迭代与算法 | [`std.iter`](#std-iter) | 6 | 3 | 21 | Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain` |
 | I/O、文件系统、网络与环境 | [`std.io`](#std-io) | 3 | 0 | 19 | 基础文件句柄与标准 I/O 错误类型 |
 | I/O、文件系统、网络与环境 | [`std.buffered_io`](#std-buffered_io) | 4 | 1 | 17 | 固定容量缓冲读写器（`BufReader` / `BufWriter`） |
-| I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 15 | 文件读写、目录遍历、元数据与重命名 |
+| I/O、文件系统、网络与环境 | [`std.fs`](#std-fs) | 2 | 0 | 15 | 文件读写、目录遍历、元数据与重命名（`write_bytes*` 显式检查关闭；`write_bytes_new*` 独占新建后若写/关失败仅关句柄不按公开路径盲删，可能遗留部分文件，原子发布请于受控暂存目录分步落盘） |
 | I/O、文件系统、网络与环境 | [`std.path`](#std-path) | 0 | 0 | 5 | 路径拼接、分割与扩展名操作 |
 | I/O、文件系统、网络与环境 | [`std.env`](#std-env) | 0 | 0 | 6 | 命令行参数与进程环境访问 |
 | I/O、文件系统、网络与环境 | [`std.time`](#std-time) | 0 | 0 | 2 | 单调时钟与墙上时间查询 |
@@ -57,7 +57,7 @@
 | --- | ---: | ---: | ---: | --- |
 | [`std.windows.env`](#std-windows-env) | 0 | 0 | 6 | Windows 平台命令行与环境适配 |
 | [`std.windows.float`](#std-windows-float) | 2 | 0 | 4 | Windows 平台浮点文本解析与格式化适配 |
-| [`std.windows.fs`](#std-windows-fs) | 2 | 0 | 15 | Windows Win32 Unicode (`*W`) 文件系统适配 |
+| [`std.windows.fs`](#std-windows-fs) | 2 | 0 | 15 | Windows Win32 Unicode (`*W`) 文件系统适配（`write_bytes*` 显式检查关闭；`write_bytes_new*` 独占新建后若写/关失败仅关句柄不按公开路径盲删，可能遗留部分文件） |
 | [`std.windows.io`](#std-windows-io) | 3 | 0 | 19 | Windows 平台基础 I/O 与错误适配 |
 | [`std.windows.net`](#std-windows-net) | 6 | 0 | 23 | Windows Winsock2 TCP 网络适配 |
 | [`std.windows.path`](#std-windows-path) | 0 | 0 | 5 | Windows 路径分隔符与前缀处理 |
@@ -726,7 +726,7 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 <a id="std-fs"></a>
 ### `std.fs`
 
-文件读写、目录遍历、元数据与重命名。源码：[`lib/std/fs.zil`](../../lib/std/fs.zil)。
+文件读写、目录遍历、元数据与重命名（`write_bytes*` 显式检查关闭；`write_bytes_new*` 独占新建后若写/关失败仅关句柄不按公开路径盲删，可能遗留部分文件，原子发布请于受控暂存目录分步落盘）。源码：[`lib/std/fs.zil`](../../lib/std/fs.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
@@ -737,19 +737,19 @@ Copy 迭代、`LendingIterator` 与拥有型 `Iterator`/`Map`/`Filter`/`Drain`�
 
 - [`L134`](../../lib/std/fs.zil#L134) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
 - [`L140`](../../lib/std/fs.zil#L140) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L149`](../../lib/std/fs.zil#L149) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
-- [`L171`](../../lib/std/fs.zil#L171) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L176`](../../lib/std/fs.zil#L176) `pub fn exists(path: [u8]^) -> bool`
-- [`L189`](../../lib/std/fs.zil#L189) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
-- [`L200`](../../lib/std/fs.zil#L200) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L218`](../../lib/std/fs.zil#L218) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L226`](../../lib/std/fs.zil#L226) `pub fn is_file(path: [u8]^) -> bool`
-- [`L234`](../../lib/std/fs.zil#L234) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L240`](../../lib/std/fs.zil#L240) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
-- [`L252`](../../lib/std/fs.zil#L252) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
-- [`L288`](../../lib/std/fs.zil#L288) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
-- [`L298`](../../lib/std/fs.zil#L298) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
-- [`L311`](../../lib/std/fs.zil#L311) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
+- [`L157`](../../lib/std/fs.zil#L157) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
+- [`L170`](../../lib/std/fs.zil#L170) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L175`](../../lib/std/fs.zil#L175) `pub fn exists(path: [u8]^) -> bool`
+- [`L188`](../../lib/std/fs.zil#L188) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
+- [`L199`](../../lib/std/fs.zil#L199) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L217`](../../lib/std/fs.zil#L217) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L225`](../../lib/std/fs.zil#L225) `pub fn is_file(path: [u8]^) -> bool`
+- [`L233`](../../lib/std/fs.zil#L233) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L239`](../../lib/std/fs.zil#L239) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L251`](../../lib/std/fs.zil#L251) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L287`](../../lib/std/fs.zil#L287) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L297`](../../lib/std/fs.zil#L297) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
+- [`L310`](../../lib/std/fs.zil#L310) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
@@ -1361,7 +1361,7 @@ Windows 平台浮点文本解析与格式化适配。源码：[`lib/std/windows/
 <a id="std-windows-fs"></a>
 ### `std.windows.fs`
 
-Windows Win32 Unicode (`*W`) 文件系统适配。源码：[`lib/std/windows/fs.zil`](../../lib/std/windows/fs.zil)。
+Windows Win32 Unicode (`*W`) 文件系统适配（`write_bytes*` 显式检查关闭；`write_bytes_new*` 独占新建后若写/关失败仅关句柄不按公开路径盲删，可能遗留部分文件）。源码：[`lib/std/windows/fs.zil`](../../lib/std/windows/fs.zil)。
 
 **公开类型（Types / Resources / Packages / Enums）**
 
@@ -1372,19 +1372,19 @@ Windows Win32 Unicode (`*W`) 文件系统适配。源码：[`lib/std/windows/fs.
 
 - [`L236`](../../lib/std/windows/fs.zil#L236) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
 - [`L242`](../../lib/std/windows/fs.zil#L242) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L252`](../../lib/std/windows/fs.zil#L252) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
-- [`L274`](../../lib/std/windows/fs.zil#L274) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L279`](../../lib/std/windows/fs.zil#L279) `pub fn exists(path: [u8]^) -> bool`
-- [`L293`](../../lib/std/windows/fs.zil#L293) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
-- [`L303`](../../lib/std/windows/fs.zil#L303) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L329`](../../lib/std/windows/fs.zil#L329) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L337`](../../lib/std/windows/fs.zil#L337) `pub fn is_file(path: [u8]^) -> bool`
-- [`L345`](../../lib/std/windows/fs.zil#L345) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L351`](../../lib/std/windows/fs.zil#L351) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
-- [`L362`](../../lib/std/windows/fs.zil#L362) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
-- [`L397`](../../lib/std/windows/fs.zil#L397) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
-- [`L407`](../../lib/std/windows/fs.zil#L407) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
-- [`L420`](../../lib/std/windows/fs.zil#L420) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
+- [`L259`](../../lib/std/windows/fs.zil#L259) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
+- [`L272`](../../lib/std/windows/fs.zil#L272) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L277`](../../lib/std/windows/fs.zil#L277) `pub fn exists(path: [u8]^) -> bool`
+- [`L291`](../../lib/std/windows/fs.zil#L291) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
+- [`L301`](../../lib/std/windows/fs.zil#L301) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L327`](../../lib/std/windows/fs.zil#L327) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L335`](../../lib/std/windows/fs.zil#L335) `pub fn is_file(path: [u8]^) -> bool`
+- [`L343`](../../lib/std/windows/fs.zil#L343) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L349`](../../lib/std/windows/fs.zil#L349) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L360`](../../lib/std/windows/fs.zil#L360) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L395`](../../lib/std/windows/fs.zil#L395) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L405`](../../lib/std/windows/fs.zil#L405) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
+- [`L418`](../../lib/std/windows/fs.zil#L418) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 

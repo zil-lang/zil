@@ -298,6 +298,27 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
                 "Win64 std IR must reference Windows Unicode/UCRT/Winsock2 symbol {expected}"
             );
         }
+        for sym in [
+            "@__zil_fn_std_fs_write_bytes_new(",
+            "@__zil_fn_std_fs_write_bytes_new_mode(",
+        ] {
+            let def_offset = ir
+                .match_indices("define ")
+                .find_map(|(idx, _)| {
+                    let line_end = ir[idx..].find('\n').map_or(ir.len(), |off| idx + off);
+                    ir[idx..line_end].contains(sym).then_some(idx)
+                })
+                .unwrap_or_else(|| panic!("expected Win64 IR definition for {sym}"));
+            let body = &ir[def_offset..];
+            let end = body
+                .find("\n}\n")
+                .unwrap_or_else(|| panic!("expected closing brace for {sym}"));
+            let fn_ir = &body[..end];
+            assert!(
+                !fn_ir.contains("remove_file") && !fn_ir.contains("@DeleteFileW"),
+                "Win64 {sym} must never blindly delete a public target path on failure:\n{fn_ir}"
+            );
+        }
         for forbidden in [
             "@_sopen_s",
             "@GetFileAttributesExA",
