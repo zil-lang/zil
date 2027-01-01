@@ -33,32 +33,38 @@ extern "C" fn CreateFileW(
     creation_disposition: u32,
     flags_and_attrs: u32,
     template_file: c_handle,
-) -> i64;
+) -> c_handle;
 extern "C" fn WriteFile(
-    handle: i64,
+    handle: c_handle,
     buffer: u8^&,
     bytes_to_write: u32,
     bytes_written: u32~&,
     overlapped: c_handle,
 ) -> i32;
 extern "C" fn SetFileInformationByHandle(
-    handle: i64,
+    handle: c_handle,
     info_class: i32,
     info: u8^&,
     buf_size: u32,
 ) -> i32;
-extern "C" fn CloseHandle(handle: i64) -> i32;
+extern "C" fn CloseHandle(handle: c_handle) -> i32;
 extern "C" fn GetLastError() -> u32;
 
 pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }
 pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }
 
+fn win32_invalid_handle() -> c_handle {
+    // INVALID_HANDLE_VALUE = (HANDLE)(LONG_PTR)-1 on Windows x64.
+    var raw: i64 = -1;
+    trust { return (raw.^&.cast.<c_handle>()).*; }
+}
+
 // Exclusively owned uncommitted new file backed by CreateFileW(CREATE_NEW, GENERIC_WRITE|DELETE,
 // dwShareMode = 0). No other process can open, rename, or replace the file while the handle is live.
 // Dropping without commit() marks deletion directly on the open kernel HANDLE via
 // SetFileInformationByHandle (zero DeleteFileW, zero TOCTOU) before closing it.
-pub struct StagedFile { h: i64, }
-fn discard_staged_handle(h: i64) {
+pub struct StagedFile { h: c_handle, }
+fn discard_staged_handle(h: c_handle) {
     // Prefer FileDispositionInfoEx (21) with FILE_DISPOSITION_DELETE (1) |
     // FILE_DISPOSITION_POSIX_SEMANTICS (2) = 3; fall back to FileDispositionInfo (4).
     var ex_buf: [u8; 4] = [3u8, 0u8, 0u8, 0u8];
@@ -72,9 +78,9 @@ fn discard_staged_handle(h: i64) {
 }
 impl Drop for StagedFile {
     fn drop(self: Self~) {
-        if self.h != -1 {
+        if self.h != c_null() {
             let h = self.h;
-            self.h = -1;
+            self.h = c_null();
             discard_staged_handle(h);
         }
     }
@@ -305,7 +311,7 @@ impl StagedFile {
     // On failure, dropping StagedFile marks deletion directly on the open HANDLE before closing,
     // leaving zero partial-file residue and zero blind DeleteFileW(path) TOCTOU risk.
     pub fn write_all(self: Self^, data: [u8]^) -> ()!io.Error {
-        if self.h == -1 { return .err(io.Error.Write); }
+        if self.h == c_null() { return .err(io.Error.Write); }
         var at: i64 = 0;
         while at < data.len() {
             var chunk = data.len() - at;
@@ -327,8 +333,8 @@ impl StagedFile {
     pub fn commit(self: Self) -> ()!io.Error {
         var owned = self;
         let h = owned.h;
-        owned.h = -1;
-        if h == -1 { return (); }
+        owned.h = c_null();
+        if h == c_null() { return (); }
         var ok: i32 = 0;
         trust { ok = CloseHandle(h); }
         if ok == 0 { return .err(io.Error.Write); }
@@ -345,13 +351,14 @@ pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
     if mode < 0 { return .err(io.Error.Open); }
     let wpath = io_wpath(path)!;
     let view = wpath.as_slice();
-    var h: i64 = -1;
+    let invalid_h = win32_invalid_handle();
+    var h = invalid_h;
     // GENERIC_WRITE (0x40000000) | DELETE (0x00010000) = 1073807360;
     // dwShareMode = 0 (exclusive); CREATE_NEW = 1; FILE_ATTRIBUTE_NORMAL = 128.
     trust {
         h = CreateFileW(view[0]^, 1073807360u32, 0u32, c_null(), 1u32, 128u32, c_null());
     }
-    if h == -1 {
+    if h == invalid_h || h == c_null() {
         var err: u32 = 0u32;
         trust { err = GetLastError(); }
         // ERROR_FILE_EXISTS = 80, ERROR_ALREADY_EXISTS = 183.

@@ -301,6 +301,8 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
         let ir_path = PathBuf::from(format!("{}.ll", out_exe.display()));
         let ir = std::fs::read_to_string(&ir_path)
             .unwrap_or_else(|e| panic!("failed to read emitted {}: {e}", ir_path.display()));
+        zil_backend_llvm::preflight_structured_ir(&ir, &target.triple, "win64-std-surface")
+            .unwrap_or_else(|e| panic!("Win64 std surface structured IR preflight failed: {e:?}"));
         assert!(ir.contains("target triple = \"x86_64-pc-windows-msvc\""));
         for expected in [
             "@_wsopen_s",

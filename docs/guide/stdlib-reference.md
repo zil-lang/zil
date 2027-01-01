@@ -1375,36 +1375,36 @@ Windows Win32 Unicode (`*W`) 文件系统适配（`write_bytes*` 显式检查关
 
 - [`L53`](../../lib/std/windows/fs.zil#L53) `pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }`
 - [`L54`](../../lib/std/windows/fs.zil#L54) `pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }`
-- [`L60`](../../lib/std/windows/fs.zil#L60) `pub struct StagedFile { h: i64, }`
+- [`L66`](../../lib/std/windows/fs.zil#L66) `pub struct StagedFile { h: c_handle, }`
 
-**方法（`impl StagedFile`，[`L303`](../../lib/std/windows/fs.zil#L303)）**
+**方法（`impl StagedFile`，[`L309`](../../lib/std/windows/fs.zil#L309)）**
 
-- [`L307`](../../lib/std/windows/fs.zil#L307) `pub fn write_all(self: Self^, data: [u8]^) -> ()!io.Error`
-- [`L327`](../../lib/std/windows/fs.zil#L327) `pub fn commit(self: Self) -> ()!io.Error`
+- [`L313`](../../lib/std/windows/fs.zil#L313) `pub fn write_all(self: Self^, data: [u8]^) -> ()!io.Error`
+- [`L333`](../../lib/std/windows/fs.zil#L333) `pub fn commit(self: Self) -> ()!io.Error`
 
 **公开函数**
 
-- [`L286`](../../lib/std/windows/fs.zil#L286) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
-- [`L292`](../../lib/std/windows/fs.zil#L292) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L344`](../../lib/std/windows/fs.zil#L344) `pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error`
-- [`L376`](../../lib/std/windows/fs.zil#L376) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
-- [`L384`](../../lib/std/windows/fs.zil#L384) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
-- [`L389`](../../lib/std/windows/fs.zil#L389) `pub fn exists(path: [u8]^) -> bool`
-- [`L403`](../../lib/std/windows/fs.zil#L403) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
-- [`L413`](../../lib/std/windows/fs.zil#L413) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
-- [`L439`](../../lib/std/windows/fs.zil#L439) `pub fn is_dir(path: [u8]^) -> bool`
-- [`L447`](../../lib/std/windows/fs.zil#L447) `pub fn is_file(path: [u8]^) -> bool`
-- [`L455`](../../lib/std/windows/fs.zil#L455) `pub fn file_size(path: [u8]^) -> i64!io.Error`
-- [`L461`](../../lib/std/windows/fs.zil#L461) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
-- [`L472`](../../lib/std/windows/fs.zil#L472) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
-- [`L507`](../../lib/std/windows/fs.zil#L507) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
-- [`L517`](../../lib/std/windows/fs.zil#L517) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
-- [`L530`](../../lib/std/windows/fs.zil#L530) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
+- [`L292`](../../lib/std/windows/fs.zil#L292) `pub fn read_to_bytes(path: [u8]^) -> Vec<u8>!io.Error`
+- [`L298`](../../lib/std/windows/fs.zil#L298) `pub fn write_bytes(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L350`](../../lib/std/windows/fs.zil#L350) `pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error`
+- [`L383`](../../lib/std/windows/fs.zil#L383) `pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error`
+- [`L391`](../../lib/std/windows/fs.zil#L391) `pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error`
+- [`L396`](../../lib/std/windows/fs.zil#L396) `pub fn exists(path: [u8]^) -> bool`
+- [`L410`](../../lib/std/windows/fs.zil#L410) `pub fn remove_file(path: [u8]^) -> ()!RemoveError`
+- [`L420`](../../lib/std/windows/fs.zil#L420) `pub fn metadata(path: [u8]^) -> Metadata!io.Error`
+- [`L446`](../../lib/std/windows/fs.zil#L446) `pub fn is_dir(path: [u8]^) -> bool`
+- [`L454`](../../lib/std/windows/fs.zil#L454) `pub fn is_file(path: [u8]^) -> bool`
+- [`L462`](../../lib/std/windows/fs.zil#L462) `pub fn file_size(path: [u8]^) -> i64!io.Error`
+- [`L468`](../../lib/std/windows/fs.zil#L468) `pub fn mkdir(path: [u8]^) -> ()!io.Error`
+- [`L479`](../../lib/std/windows/fs.zil#L479) `pub fn mkdir_all(path: [u8]^) -> ()!io.Error`
+- [`L514`](../../lib/std/windows/fs.zil#L514) `pub fn remove_dir(path: [u8]^) -> ()!io.Error`
+- [`L524`](../../lib/std/windows/fs.zil#L524) `pub fn rename(from: [u8]^, to: [u8]^) -> ()!io.Error`
+- [`L537`](../../lib/std/windows/fs.zil#L537) `pub fn read_dir(path: [u8]^) -> Vec<Vec<u8>>!io.Error`
 
 **Trait 实现**
 
-- [`L73`](../../lib/std/windows/fs.zil#L73) `impl Drop for StagedFile`
-- [`L84`](../../lib/std/windows/fs.zil#L84) `impl Drop for FindHandle`
+- [`L79`](../../lib/std/windows/fs.zil#L79) `impl Drop for StagedFile`
+- [`L90`](../../lib/std/windows/fs.zil#L90) `impl Drop for FindHandle`
 
 <a id="std-windows-io"></a>
 ### `std.windows.io`
