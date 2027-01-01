@@ -21,16 +21,16 @@ extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 pub enum RemoveError { InvalidPath, Allocation, InvalidResult, Remove, }
 pub struct Metadata { pub size: i64, pub is_dir: bool, pub is_file: bool, }
 
-// Exclusively owned uncommitted new file backed by an anonymous Linux O_TMPFILE inode
-// (pinned to its parent directory fd) and published atomically via linkat(/proc/self/fd/N)
-// on commit(). Dropping without commit() closes the descriptors so the kernel reclaims
-// the anonymous inode with zero directory residue and zero blind path unlink (zero TOCTOU).
-// On filesystems without O_TMPFILE support, falls back to O_CREAT|O_EXCL without blind unlink.
+// Exclusively owned uncommitted new file strictly backed by an anonymous Linux O_TMPFILE inode
+// (pinned to its parent directory via O_PATH) and published atomically via linkat(/proc/self/fd/N)
+// on commit(). Dropping or calling discard() before commit() closes the descriptors so the kernel
+// reclaims the anonymous inode with zero directory residue and zero blind path unlink (zero TOCTOU).
+// Never silently falls back to creating a visible partial file at path when O_TMPFILE or /proc/self/fd
+// is unavailable; returns io.Error.Unsupported before creating any directory entry instead.
 pub struct StagedFile {
     fd: i32,
     dirfd: i32,
     leaf: Vec<u8>,
-    is_tmpfile: bool,
 }
 impl Drop for StagedFile {
     fn drop(self: Self~) {
@@ -234,65 +234,82 @@ impl StagedFile {
         return ();
     }
 
-    // Atomically publishes the staged file at its target name via linkat(/proc/self/fd/N)
-    // without overwriting any existing path (returns io.Error.AlreadyExists on race), then
-    // checks close(2) and disarms Drop. Consumes StagedFile by value.
+    // Atomically publishes the staged anonymous inode at its target name via linkat(/proc/self/fd/N)
+    // without overwriting any existing path, then closes both descriptors and disarms Drop.
+    // Error contract:
+    // - Pre-publish failure (target NOT published by this call; anonymous inode reclaimed):
+    //   io.Error.AlreadyExists (EEXIST), io.Error.Unsupported (EOPNOTSUPP), or io.Error.Write.
+    // - Post-publish close failure (linkat SUCCEEDED so target IS ALREADY PUBLISHED, then close(2)
+    //   failed): io.Error.CloseAfterPublish. Callers must NOT blindly unlink(path) or assume an empty slot.
     pub fn commit(self: Self) -> ()!io.Error {
         var owned = self;
         let fd = owned.fd;
         let dirfd = owned.dirfd;
-        let is_tmp = owned.is_tmpfile;
         owned.fd = -1;
         owned.dirfd = -1;
         if fd < 0 {
             if dirfd >= 0 { trust { let _ = close(dirfd); } }
             return ();
         }
-        if is_tmp {
-            var proc_buf: [u8; 32] = [
-                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-            ];
-            if !format_proc_self_fd(fd, proc_buf~) {
-                trust { let _ = close(fd); }
-                if dirfd >= 0 { trust { let _ = close(dirfd); } }
-                return .err(io.Error.InvalidResult);
-            }
-            let leaf_view = owned.leaf.as_slice();
-            var rc: i32 = -1;
-            var err: i32 = 0;
-            // AT_FDCWD = -100, AT_SYMLINK_FOLLOW = 0x400 (1024).
-            trust {
-                zil_glibc_errno_exchange(0);
-                rc = linkat(-100, proc_buf[0]^, dirfd, leaf_view[0]^, 1024);
-                if rc != 0 { err = zil_glibc_errno_exchange(0); }
-            }
-            var close_rc: i32 = 0;
-            trust { close_rc = close(fd); }
+        var proc_buf: [u8; 32] = [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ];
+        if !format_proc_self_fd(fd, proc_buf~) {
+            trust { let _ = close(fd); }
             if dirfd >= 0 { trust { let _ = close(dirfd); } }
-            if rc != 0 {
-                // EEXIST = 17 on Linux x86_64: concurrent writer created path first.
-                if err == 17 { return .err(io.Error.AlreadyExists); }
-                return .err(io.Error.Write);
-            }
-            if close_rc != 0 { return .err(io.Error.Write); }
-            return ();
+            return .err(io.Error.InvalidResult);
+        }
+        let leaf_view = owned.leaf.as_slice();
+        var rc: i32 = -1;
+        var err: i32 = 0;
+        // AT_FDCWD = -100, AT_SYMLINK_FOLLOW = 0x400 (1024).
+        trust {
+            zil_glibc_errno_exchange(0);
+            rc = linkat(-100, proc_buf[0]^, dirfd, leaf_view[0]^, 1024);
+            if rc != 0 { err = zil_glibc_errno_exchange(0); }
         }
         var close_rc: i32 = 0;
         trust { close_rc = close(fd); }
+        if dirfd >= 0 { trust { let _ = close(dirfd); } }
+        if rc != 0 {
+            // EEXIST = 17 on Linux x86_64: concurrent writer created path first.
+            if err == 17 { return .err(io.Error.AlreadyExists); }
+            // EOPNOTSUPP = 95 on Linux x86_64: filesystem rejected hard-linking anonymous inode.
+            if err == 95 { return .err(io.Error.Unsupported); }
+            return .err(io.Error.Write);
+        }
+        if close_rc != 0 { return .err(io.Error.CloseAfterPublish); }
+        return ();
+    }
+
+    // Explicitly discards an uncommitted StagedFile by closing both descriptors without publishing.
+    // The kernel reclaims the anonymous O_TMPFILE inode with zero directory residue and zero unlink.
+    // Surfaces io.Error.Write if close(fd) failed; consumes StagedFile by value and disarms Drop.
+    pub fn discard(self: Self) -> ()!io.Error {
+        var owned = self;
+        let fd = owned.fd;
+        let dirfd = owned.dirfd;
+        owned.fd = -1;
+        owned.dirfd = -1;
+        var close_rc: i32 = 0;
+        if fd >= 0 { trust { close_rc = close(fd); } }
         if dirfd >= 0 { trust { let _ = close(dirfd); } }
         if close_rc != 0 { return .err(io.Error.Write); }
         return ();
     }
 }
 
-// Opens an uncommitted staged new file pinned to path's parent directory.
+// Opens a strictly anonymous uncommitted staged new file pinned to path's parent directory.
+// Opens the parent directory with O_PATH | O_DIRECTORY | O_CLOEXEC (requiring only search 'x'
+// permission so execute+write-only 0300 directories work identically to openat(O_CREAT|O_EXCL)).
 // Fails fast with io.Error.AlreadyExists if path already exists (including symlinks/dirs).
-// On Linux filesystems supporting O_TMPFILE, creates an anonymous unlinked inode with explicit
-// POSIX mode so dropping before commit() reclaims it in the kernel with zero directory residue
-// and zero TOCTOU unlink; falls back to O_CREAT|O_EXCL without blind unlink if unsupported.
+// Requires Linux O_TMPFILE and /proc/self/fd; if unsupported, fails with io.Error.Unsupported
+// BEFORE creating any directory entry at path (never silently falls back to a visible partial file).
+// Compatibility path for non-O_TMPFILE filesystems: use std.io.create_new + io.write_all + file.close()
+// or a caller-owned private staging directory (0700) + fs.rename.
 pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
     if path.len() == 0 || path.len() == 9223372036854775807 { return .err(io.Error.InvalidPath); }
     var last_slash: i64 = -1;
@@ -333,13 +350,14 @@ pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
     let parent_view = c_parent.as_slice();
     let leaf_view = c_leaf.as_slice();
 
-    // Open and pin parent directory: O_RDONLY(0) | O_DIRECTORY(65536) | O_CLOEXEC(524288) = 589824.
+    // Open and pin parent directory with O_PATH (2097152) | O_DIRECTORY (65536) | O_CLOEXEC (524288)
+    // = 2686976 (0x290000). O_PATH requires only search ('x') permission, preserving 0300 directories.
     var dirfd: i32 = -1;
     var dir_err: i32 = 0;
     loop {
         trust {
             zil_glibc_errno_exchange(0);
-            dirfd = zil_posix_openat_mode(-100, parent_view[0]^, 589824, 0u32);
+            dirfd = zil_posix_openat_mode(-100, parent_view[0]^, 2686976, 0u32);
             if dirfd < 0 { dir_err = zil_glibc_errno_exchange(0); }
         }
         if dirfd < 0 {
@@ -360,6 +378,18 @@ pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
         return .err(io.Error.AlreadyExists);
     }
 
+    // Verify /proc/self/fd is mounted before creating an anonymous inode so commit() can publish it.
+    let proc_dir: [u8; 14] = [
+        47u8, 112u8, 114u8, 111u8, 99u8, 47u8, 115u8, 101u8,
+        108u8, 102u8, 47u8, 102u8, 100u8, 0u8,
+    ];
+    var proc_ok: i32 = -1;
+    trust { proc_ok = access(proc_dir[0]^, 0); }
+    if proc_ok != 0 {
+        trust { let _ = close(dirfd); }
+        return .err(io.Error.Unsupported);
+    }
+
     // Create anonymous O_TMPFILE in dirfd: O_WRONLY(1) | O_TMPFILE(4259840) | O_CLOEXEC(524288) = 4784129.
     let dot: [u8; 2] = [46u8, 0u8];
     var fd: i32 = -1;
@@ -374,36 +404,25 @@ pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
             if err == 4 { continue; }
             break;
         }
-        return StagedFile { fd: fd, dirfd: dirfd, leaf: c_leaf, is_tmpfile: true };
-    }
-
-    // Fallback when filesystem does not support O_TMPFILE (EOPNOTSUPP=95, EISDIR=21, EINVAL=22):
-    // open O_CREAT|O_EXCL|O_CLOEXEC (524481) inside dirfd and still never blind-unlink on failure.
-    if err == 95 || err == 21 || err == 22 {
-        loop {
-            trust {
-                zil_glibc_errno_exchange(0);
-                fd = zil_posix_openat_mode(dirfd, leaf_view[0]^, 524481, u32(mode));
-                if fd < 0 { err = zil_glibc_errno_exchange(0); }
-            }
-            if fd < 0 {
-                if err == 4 { continue; }
-                trust { let _ = close(dirfd); }
-                if err == 17 { return .err(io.Error.AlreadyExists); }
-                return .err(io.Error.Open);
-            }
-            return StagedFile { fd: fd, dirfd: dirfd, leaf: c_leaf, is_tmpfile: false };
-        }
+        return StagedFile { fd: fd, dirfd: dirfd, leaf: c_leaf };
     }
 
     trust { let _ = close(dirfd); }
+    // EOPNOTSUPP=95, EISDIR=21, EINVAL=22: filesystem lacks O_TMPFILE support.
+    // Fail strictly before creating any target entry; never silently expose a partial file.
+    if err == 95 || err == 21 || err == 22 { return .err(io.Error.Unsupported); }
     return .err(io.Error.Open);
 }
 
 // Atomically creates a brand-new file with explicit POSIX mode, writes all bytes, publishes via
-// linkat (never overwriting existing paths), and checks close(). On write failure, the anonymous
-// O_TMPFILE inode is reclaimed by the kernel on Drop with zero partial-file residue and zero
-// blind path unlink (zero TOCTOU risk against concurrent replacements).
+// linkat (never overwriting existing paths), and checks close().
+// - On unsupported filesystems (no O_TMPFILE or /proc/self/fd), returns io.Error.Unsupported BEFORE
+//   creating any target entry (use std.io.create_new or a private staging directory as the explicit
+//   compatibility path).
+// - On pre-publish write or link failure, returns io.Error.Write (or io.Error.AlreadyExists on race)
+//   while Drop lets the kernel reclaim the anonymous inode with zero residue and zero blind unlink.
+// - If linkat publishes the target and close(2) then fails, returns io.Error.CloseAfterPublish so
+//   callers know the path is already published and must not blindly unlink or assume an empty slot.
 pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error {
     let staged = create_staged_new(path, mode)!;
     staged.write_all(data)!;
@@ -411,7 +430,7 @@ pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error 
 }
 
 // Atomically creates a brand-new file (mode 0644), writes all bytes, publishes atomically,
-// and checks close(). Shares the exact zero-TOCTOU StagedFile ownership contract.
+// and checks close(). Shares the exact strict StagedFile ownership and error contract.
 pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error {
     return write_bytes_new_mode(path, data, 420);
 }

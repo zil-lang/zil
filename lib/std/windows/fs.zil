@@ -61,27 +61,33 @@ fn win32_invalid_handle() -> c_handle {
 
 // Exclusively owned uncommitted new file backed by CreateFileW(CREATE_NEW, GENERIC_WRITE|DELETE,
 // dwShareMode = 0). No other process can open, rename, or replace the file while the handle is live.
-// Dropping without commit() marks deletion directly on the open kernel HANDLE via
+// Dropping without commit() or calling discard() marks deletion directly on the open kernel HANDLE via
 // SetFileInformationByHandle (zero DeleteFileW, zero TOCTOU) before closing it.
+// Note: Unlike Linux O_TMPFILE, Windows creates the exclusive directory entry during CreateFileW; if
+// BOTH FileDispositionInfoEx and FileDispositionInfo fail on the handle (e.g. non-NTFS/remote volumes),
+// zero-residue cannot be promised because stdlib never falls back to blind DeleteFileW(path). Call
+// discard() explicitly when visibility into handle-disposition failure is required.
 pub struct StagedFile { h: c_handle, }
-fn discard_staged_handle(h: c_handle) {
+fn discard_staged_handle(h: c_handle) -> bool {
     // Prefer FileDispositionInfoEx (21) with FILE_DISPOSITION_DELETE (1) |
     // FILE_DISPOSITION_POSIX_SEMANTICS (2) = 3; fall back to FileDispositionInfo (4).
     var ex_buf: [u8; 4] = [3u8, 0u8, 0u8, 0u8];
-    var ok: i32 = 0;
-    trust { ok = SetFileInformationByHandle(h, 21, ex_buf[0]^, 4u32); }
-    if ok == 0 {
+    var disp_ok: i32 = 0;
+    trust { disp_ok = SetFileInformationByHandle(h, 21, ex_buf[0]^, 4u32); }
+    if disp_ok == 0 {
         var disp_buf: [u8; 1] = [1u8];
-        trust { let _ = SetFileInformationByHandle(h, 4, disp_buf[0]^, 1u32); }
+        trust { disp_ok = SetFileInformationByHandle(h, 4, disp_buf[0]^, 1u32); }
     }
-    trust { let _ = CloseHandle(h); }
+    var close_ok: i32 = 0;
+    trust { close_ok = CloseHandle(h); }
+    return disp_ok != 0 && close_ok != 0;
 }
 impl Drop for StagedFile {
     fn drop(self: Self~) {
         if self.h != c_null() {
             let h = self.h;
             self.h = c_null();
-            discard_staged_handle(h);
+            let _ = discard_staged_handle(h);
         }
     }
 }
@@ -329,7 +335,9 @@ impl StagedFile {
     }
 
     // Commits the staged file by disarming delete-on-drop and closing the Win32 HANDLE
-    // with error checking. Consumes StagedFile by value.
+    // with error checking. If CloseHandle fails after writes succeeded, returns
+    // io.Error.CloseAfterPublish because the file entry already exists at path (callers
+    // must not blindly DeleteFileW or assume an empty slot). Consumes StagedFile by value.
     pub fn commit(self: Self) -> ()!io.Error {
         var owned = self;
         let h = owned.h;
@@ -337,7 +345,21 @@ impl StagedFile {
         if h == c_null() { return (); }
         var ok: i32 = 0;
         trust { ok = CloseHandle(h); }
-        if ok == 0 { return .err(io.Error.Write); }
+        if ok == 0 { return .err(io.Error.CloseAfterPublish); }
+        return ();
+    }
+
+    // Explicitly discards an uncommitted StagedFile by marking deletion on the open HANDLE
+    // via SetFileInformationByHandle (FileDispositionInfoEx, falling back to FileDispositionInfo)
+    // and closing it. Never calls DeleteFileW(path). Returns io.Error.Write if BOTH handle
+    // dispositions failed or CloseHandle failed (in which case a partial entry may remain).
+    // Consumes StagedFile by value and disarms Drop.
+    pub fn discard(self: Self) -> ()!io.Error {
+        var owned = self;
+        let h = owned.h;
+        owned.h = c_null();
+        if h == c_null() { return (); }
+        if !discard_staged_handle(h) { return .err(io.Error.Write); }
         return ();
     }
 }
@@ -346,7 +368,9 @@ impl StagedFile {
 // CreateFileW(CREATE_NEW, GENERIC_WRITE | DELETE, dwShareMode = 0).
 // Fails with io.Error.AlreadyExists if path already exists (including existing directories).
 // While live, dwShareMode = 0 prevents concurrent processes from opening, renaming, or deleting
-// the file; dropping without commit() marks deletion on the open kernel HANDLE (zero DeleteFileW).
+// the file; dropping without commit() or calling discard() marks deletion on the open kernel HANDLE
+// (zero DeleteFileW, zero TOCTOU). Note: if both FileDispositionInfoEx and FileDispositionInfo fail
+// on an unusual filesystem, zero-residue cannot be promised; use discard() to observe cleanup failure.
 pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
     if mode < 0 { return .err(io.Error.Open); }
     let wpath = io_wpath(path)!;
@@ -377,9 +401,11 @@ pub fn create_staged_new(path: [u8]^, mode: i32) -> StagedFile!io.Error {
 }
 
 // Atomically creates an exclusively owned brand-new file (mode >= 0 validated for cross-platform
-// parity), writes all bytes, and commits with checked CloseHandle. On write failure, Drop marks
-// deletion directly on the open HANDLE (dwShareMode = 0, zero DeleteFileW, zero TOCTOU) so no
-// partial file remains and no concurrent writer's file can ever be deleted.
+// parity), writes all bytes, and commits with checked CloseHandle.
+// - On write failure, Drop marks deletion directly on the open HANDLE (dwShareMode = 0, zero
+//   DeleteFileW, zero TOCTOU); if both Win32 handle-disposition APIs fail on an unsupported volume,
+//   a partial file may remain (use StagedFile.discard() explicitly to observe cleanup errors).
+// - If CloseHandle fails after writes succeeded, returns io.Error.CloseAfterPublish.
 pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error {
     let staged = create_staged_new(path, mode)!;
     staged.write_all(data)!;
@@ -387,7 +413,7 @@ pub fn write_bytes_new_mode(path: [u8]^, data: [u8]^, mode: i32) -> ()!io.Error 
 }
 
 // Atomically creates a brand-new file, writes all bytes, and commits with checked CloseHandle.
-// Shares the exact zero-TOCTOU StagedFile ownership contract.
+// Shares the exact StagedFile ownership and error contract.
 pub fn write_bytes_new(path: [u8]^, data: [u8]^) -> ()!io.Error {
     return write_bytes_new_mode(path, data, 420);
 }

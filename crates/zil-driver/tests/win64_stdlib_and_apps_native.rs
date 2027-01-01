@@ -199,6 +199,12 @@ fn main() -> i32!io.Error {
             }
             if fs.exists(bin_path.as_slice()) { return 70; }
 
+            // StagedFile: explicit discard() deletes by HANDLE and exposes cleanup errors.
+            let staged_disc = fs.create_staged_new(bin_path.as_slice(), 384)!;
+            staged_disc.write_all("DISCARD-ME")!;
+            staged_disc.discard()!;
+            if fs.exists(bin_path.as_slice()) { return 73; }
+
             // StagedFile: multi-chunk write + commit() publishes exact bytes.
             let staged_ok = fs.create_staged_new(bin_path.as_slice(), 384)!;
             staged_ok.write_all(raw[0..4]^)!;

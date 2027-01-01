@@ -1171,6 +1171,8 @@ fn main() -> i32 {
                             e match {
                                 io.Error.Write => { return 2; }
                                 io.Error.AlreadyExists => { return 3; }
+                                io.Error.Unsupported => { return 5; }
+                                io.Error.CloseAfterPublish => { return 6; }
                                 _ => { return 4; }
                             };
                         }
@@ -1700,5 +1702,360 @@ fn main() -> i32 {
     assert_eq!(
         std::fs::read(&final_file).expect("read published file"),
         b"12345678"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn std_fs_staged_strict_contract_handles_exec_only_dir_eopnotsupp_and_post_publish_close_eio() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("staged-strict-contract");
+    let writer_src = r#"import std.env;
+import std.fs;
+import std.io;
+
+fn main() -> i32 {
+    env.arg(1) match {
+        Option.None() => { return 10; }
+        Option.Some(kind) => {
+            env.arg(2) match {
+                Option.None() => { return 11; }
+                Option.Some(target) => {
+                    let ks = kind.as_slice();
+                    if ks.len() == 1 && ks[0] == 100u8 {
+                        // 'd': create_staged_new + write_all + explicit discard()
+                        let st = fs.create_staged_new(target.as_slice(), 384) match {
+                            .ok(s) => s,
+                            .err(e) => {
+                                e match {
+                                    io.Error.AlreadyExists => { return 3; }
+                                    io.Error.Unsupported => { return 5; }
+                                    _ => { return 4; }
+                                };
+                            }
+                        };
+                        st.write_all("12345678") match {
+                            .ok(_) => {}
+                            .err(_) => { return 2; }
+                        };
+                        st.discard() match {
+                            .ok(_) => { return 0; }
+                            .err(e) => {
+                                e match {
+                                    io.Error.Write => { return 7; }
+                                    io.Error.CloseAfterPublish => { return 6; }
+                                    _ => { return 8; }
+                                };
+                            }
+                        };
+                    }
+                    // default ('m'): write_bytes_new_mode(..., 0600)
+                    fs.write_bytes_new_mode(target.as_slice(), "12345678", 384) match {
+                        .ok(_) => { return 0; }
+                        .err(e) => {
+                            e match {
+                                io.Error.Write => { return 2; }
+                                io.Error.AlreadyExists => { return 3; }
+                                io.Error.Unsupported => { return 5; }
+                                io.Error.CloseAfterPublish => { return 6; }
+                                _ => { return 4; }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+"#;
+    let entry = write_source(&dir, "strict_writer.zil", writer_src);
+    let base_exe = dir.join("strict-writer-base");
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(base_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "strict_writer build failed: {:?}",
+        report.diagnostics
+    );
+
+    // 1. Linux parent directory with mode 0300 (-wx------: writable & searchable, non-readable).
+    //    O_PATH | O_DIRECTORY | O_CLOEXEC must succeed where O_RDONLY would regress with EACCES.
+    let wx_dir = dir.join("wx_only_dir");
+    std::fs::create_dir_all(&wx_dir).expect("create wx_dir");
+    let preexisting = wx_dir.join("existing.dat");
+    let created = wx_dir.join("created.dat");
+    let discarded = wx_dir.join("discarded.dat");
+    std::fs::write(&preexisting, b"KEEP-EXIST").expect("seed existing.dat");
+    std::fs::set_permissions(&wx_dir, std::fs::Permissions::from_mode(0o300))
+        .expect("chmod 0300 wx_dir");
+
+    let run_wx_new = Command::new(&base_exe)
+        .arg("m")
+        .arg(&created)
+        .output()
+        .expect("run write_bytes_new_mode in 0300 dir");
+    let run_wx_exist = Command::new(&base_exe)
+        .arg("m")
+        .arg(&preexisting)
+        .output()
+        .expect("run preexisting check in 0300 dir");
+    let run_wx_disc = Command::new(&base_exe)
+        .arg("d")
+        .arg(&discarded)
+        .output()
+        .expect("run discard in 0300 dir");
+
+    // Restore 0700 immediately so assertions & temp cleanup can always inspect/remove wx_dir.
+    std::fs::set_permissions(&wx_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore 0700 wx_dir");
+
+    assert_eq!(
+        run_wx_new.status.code(),
+        Some(0),
+        "write_bytes_new_mode must succeed inside a 0300 parent directory"
+    );
+    assert_eq!(
+        std::fs::read(&created).expect("read created.dat"),
+        b"12345678"
+    );
+    let created_mode = std::fs::metadata(&created)
+        .expect("stat created.dat")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        created_mode & 0o077,
+        0,
+        "0300-dir write_bytes_new_mode(0600) must preserve private permissions, got {created_mode:#o}"
+    );
+    assert_eq!(
+        run_wx_exist.status.code(),
+        Some(3),
+        "preexisting file in 0300 parent directory must return AlreadyExists"
+    );
+    assert_eq!(
+        std::fs::read(&preexisting).expect("read existing.dat"),
+        b"KEEP-EXIST"
+    );
+    assert_eq!(
+        run_wx_disc.status.code(),
+        Some(0),
+        "explicit StagedFile.discard() in 0300 parent directory must succeed"
+    );
+    assert!(
+        !discarded.exists(),
+        "explicit StagedFile.discard() must leave zero directory residue"
+    );
+
+    // Resolve the exact clang binary used by zil_driver for linker-wrap simulations.
+    let clang_bin = report
+        .commands
+        .first()
+        .and_then(|cmd| cmd.first())
+        .map(String::as_str)
+        .unwrap_or("clang");
+    let ll_path = PathBuf::from(format!("{}.ll", base_exe.display()));
+    assert!(
+        ll_path.exists(),
+        "expected emitted LLVM IR at {}",
+        ll_path.display()
+    );
+
+    // 2. Simulated O_TMPFILE -> EOPNOTSUPP via -Wl,--wrap=openat:
+    //    Strict staged API must return io.Error.Unsupported (exit 5) BEFORE creating any file
+    //    at target — even under RLIMIT_FSIZE=4, zero partial "1234" residue is ever created.
+    let eopnotsupp_c = dir.join("wrap_eopnotsupp.c");
+    std::fs::write(
+        &eopnotsupp_c,
+        r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+
+extern int __real_openat(int dirfd, const char *pathname, int flags, ...);
+
+int __wrap_openat(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || ((flags & O_TMPFILE) == O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t)va_arg(ap, unsigned int);
+        va_end(ap);
+    }
+    if ((flags & O_TMPFILE) == O_TMPFILE) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    return __real_openat(dirfd, pathname, flags, mode);
+}
+"#,
+    )
+    .expect("write wrap_eopnotsupp.c");
+    let eopnotsupp_exe = dir.join("strict-writer-eopnotsupp");
+    let link_eop = Command::new(clang_bin)
+        .arg("-O2")
+        .arg(&ll_path)
+        .arg(&eopnotsupp_c)
+        .arg("-Wl,--wrap=openat")
+        .arg("-o")
+        .arg(&eopnotsupp_exe)
+        .output()
+        .expect("link wrap_eopnotsupp");
+    assert!(
+        link_eop.status.success(),
+        "linking wrap_eopnotsupp failed: {}",
+        String::from_utf8_lossy(&link_eop.stderr)
+    );
+
+    let eop_dir = dir.join("eop-work");
+    std::fs::create_dir_all(&eop_dir).expect("create eop_dir");
+    let eop_target = eop_dir.join("never_partial.dat");
+    let eop_out = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import resource, signal, subprocess, sys; \
+             signal.signal(signal.SIGXFSZ, signal.SIG_IGN); \
+             resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4)); \
+             sys.exit(subprocess.call(sys.argv[1:], restore_signals=False))",
+        )
+        .arg(&eopnotsupp_exe)
+        .arg("m")
+        .arg(&eop_target)
+        .output()
+        .expect("run EOPNOTSUPP simulation under RLIMIT_FSIZE=4");
+    assert_eq!(
+        eop_out.status.code(),
+        Some(5),
+        "O_TMPFILE EOPNOTSUPP must return io.Error.Unsupported (exit 5), never silently fall back"
+    );
+    assert!(
+        !eop_target.exists(),
+        "O_TMPFILE EOPNOTSUPP must NOT create any partial file at target"
+    );
+    let eop_entries: Vec<_> = std::fs::read_dir(&eop_dir).expect("read eop_dir").collect();
+    assert!(
+        eop_entries.is_empty(),
+        "O_TMPFILE EOPNOTSUPP must leave zero orphan directory entries: {eop_entries:?}"
+    );
+
+    // 3. Simulated post-linkat close(fd) -> EIO via -Wl,--wrap=linkat -Wl,--wrap=close:
+    //    Must return io.Error.CloseAfterPublish (exit 6), strictly distinct from pre-publish
+    //    io.Error.Write (exit 2), so callers know target WAS already published at path.
+    let close_eio_c = dir.join("wrap_close_eio.c");
+    std::fs::write(
+        &close_eio_c,
+        r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int __real_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags);
+extern int __real_close(int fd);
+
+static int g_published_fd = -1;
+
+int __wrap_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    int rc = __real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+    if (rc == 0 && oldpath != NULL && strncmp(oldpath, "/proc/self/fd/", 14) == 0) {
+        g_published_fd = atoi(oldpath + 14);
+    }
+    return rc;
+}
+
+int __wrap_close(int fd) {
+    if (g_published_fd >= 0 && fd == g_published_fd) {
+        g_published_fd = -1;
+        (void)__real_close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return __real_close(fd);
+}
+"#,
+    )
+    .expect("write wrap_close_eio.c");
+    let close_eio_exe = dir.join("strict-writer-close-eio");
+    let link_close = Command::new(clang_bin)
+        .arg("-O2")
+        .arg(&ll_path)
+        .arg(&close_eio_c)
+        .arg("-Wl,--wrap=linkat")
+        .arg("-Wl,--wrap=close")
+        .arg("-o")
+        .arg(&close_eio_exe)
+        .output()
+        .expect("link wrap_close_eio");
+    assert!(
+        link_close.status.success(),
+        "linking wrap_close_eio failed: {}",
+        String::from_utf8_lossy(&link_close.stderr)
+    );
+
+    let eio_dir = dir.join("eio-work");
+    std::fs::create_dir_all(&eio_dir).expect("create eio_dir");
+    let eio_target = eio_dir.join("published_then_eio.dat");
+    let eio_out = Command::new(&close_eio_exe)
+        .arg("m")
+        .arg(&eio_target)
+        .output()
+        .expect("run post-publish close EIO simulation");
+    assert_eq!(
+        eio_out.status.code(),
+        Some(6),
+        "post-linkat close(fd)=EIO must return io.Error.CloseAfterPublish (exit 6), not pre-publish Write"
+    );
+    assert_eq!(
+        std::fs::read(&eio_target).expect("published target must exist after linkat"),
+        b"12345678"
+    );
+    let eio_retry = Command::new(&close_eio_exe)
+        .arg("m")
+        .arg(&eio_target)
+        .output()
+        .expect("retry after CloseAfterPublish");
+    assert_eq!(
+        eio_retry.status.code(),
+        Some(3),
+        "subsequent create on already-published path must return AlreadyExists"
+    );
+
+    // 4. Static compile-time safety: StagedFile.discard() consumes by value, rejecting use-after-discard.
+    let uad_src = r#"import std.fs;
+import std.io;
+
+fn bad_use_after_discard(path: [u8]^) -> ()!io.Error {
+    let staged = fs.create_staged_new(path, 384)!;
+    staged.discard()!;
+    return staged.write_all("AFTER-DISCARD");
+}
+
+fn main() -> i32 { return 0; }
+"#;
+    let uad_entry = write_source(&dir, "use_after_discard.zil", uad_src);
+    let mut uad_session = CompilationSession::new();
+    let uad_rep = uad_session.compile_path(
+        &uad_entry,
+        &CompileOptions {
+            stop_after: Stage::Verify,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        uad_rep.status,
+        ResultCategory::SafeReject,
+        "use-after-discard on StagedFile must be statically rejected: {:?}",
+        uad_rep.diagnostics
     );
 }
