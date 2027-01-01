@@ -31,7 +31,7 @@
 
 | 编号 | 事项 | 分支 / PR / Issue | 当前状态 | 退出条件 |
 | --- | --- | --- | --- | --- |
-| **G9.11** | ZUI 正式组件库与真实应用深化（主线 80%） | `feat/011-zui-components` | 🚀 独立窗口推进中（上游 `#333`/`#334`/`#337`/`#339` 已全部闭环合入 `main`） | 在 `ui_scene` + `WidgetHost` + `serial @w {}` 上落地真实布局/渲染/事件/控件与应用验证 |
+| **G9.11** | 真实搜索响应与取消，按 [合入规则](workflow.md#merge-gate) 决定是否采用 ZIL 并发能力 | [独立 ZUI](https://github.com/zil-lang/zui) · [三方交接](https://github.com/zil-lang/zil/tree/review-zui/zui-review/handoff) | GM ① 比较同步基线与后台搜索，GM ② 并行支持通用语言障碍，其他任务照常推进 | 连续输入、换源和关窗不接收旧结果。保留小数据体验，在同负载下证明降低尾延迟或消除实际风险、维护负担且无关键退化才采用，否则保留原方案 |
 | **P0–P3 并行池** | 语言正确性、性能与文档持续完善（副线 20%） | [GitHub Issues](https://github.com/zil-lang/zil/issues)（当前 0 项开放） | ✅ `#333`/`#334`/`#337`/`#339` 全部闭环，持续承接新反馈 | 按 P0–P3 分级动态响应并保持全量 CI 绿灯 |
 
 ---
