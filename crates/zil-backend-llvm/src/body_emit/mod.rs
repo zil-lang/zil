@@ -242,6 +242,7 @@ pub struct PreparedBodyUnits<'a> {
     pub(crate) closure_fn_by_def: std::collections::HashMap<zil_ir::body::ClosureId, usize>,
     pub(crate) drop_fn_by_adt: std::collections::HashMap<zil_ir::body::AdtId, usize>,
     pub(crate) stackless_suspends: Vec<bool>,
+    pub(crate) c_callback_wrappers_needed: Vec<bool>,
 }
 
 impl<'a> PreparedBodyUnits<'a> {
@@ -343,6 +344,22 @@ impl<'a> PreparedBodyUnits<'a> {
                 &mut defs_buf,
             )?;
             defs_buf.push('\n');
+            if self
+                .c_callback_wrappers_needed
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                emit_c_callback_wrapper_def(
+                    module,
+                    func,
+                    &self.syms[idx],
+                    self.target,
+                    self.single_exe,
+                    &mut defs_buf,
+                )?;
+                defs_buf.push('\n');
+            }
         }
 
         // Emit dyn Trait vtables, drop shims, and slot thunks in unit 0.
@@ -716,6 +733,23 @@ impl<'a> PreparedBodyUnits<'a> {
                     wrote_decl = true;
                 }
             }
+            if !refs.c_callback_wrappers.is_empty() {
+                refs.c_callback_wrappers
+                    .sort_by(|&a, &b| self.syms[a].cmp(&self.syms[b]));
+                refs.c_callback_wrappers.dedup();
+                for &idx in &refs.c_callback_wrappers {
+                    if self.reach.fns[idx] && self.unit_of_fn[idx] != unit_idx {
+                        emit_c_callback_wrapper_decl(
+                            module,
+                            &module.functions[idx],
+                            &self.syms[idx],
+                            self.target,
+                            &mut out,
+                        )?;
+                        wrote_decl = true;
+                    }
+                }
+            }
             if unit_idx != 0 && !refs.dyns.is_empty() {
                 refs.dyns.sort_unstable();
                 refs.dyns.dedup();
@@ -803,11 +837,265 @@ impl<'a> PreparedBodyUnits<'a> {
 #[derive(Default)]
 struct UnitRefs {
     fns: Vec<usize>,
+    c_callback_wrappers: Vec<usize>,
     dyns: Vec<usize>,
     statics: Vec<usize>,
     slot_dtors: Vec<TyId>,
     llvm_intrinsics: std::collections::BTreeSet<&'static str>,
     tbaa: TbaaTable,
+}
+
+/// Target-specific LLVM parameter/return extension attribute for `extern "C"` ABI boundaries.
+///
+/// Matches Clang's emitted LLVM IR per `ResolvedTarget`:
+/// - `LinuxX64` (SysV x86_64) & `Wasm32Unknown`: narrow signed integers (`i8`/`i16`) require
+///   `signext`; narrow unsigned integers (`u8`/`u16`) and `bool` (`i1`) require `zeroext` on
+///   both parameters and return values.
+/// - `WindowsX64` (Win64 x64 MSVC): narrow integers (`i8`/`u8`/`i16`/`u16`) carry no
+///   `signext`/`zeroext` attribute; `bool` (`i1`) requires `zeroext`.
+pub(super) fn c_abi_ext_attr(
+    target: zil_base::ResolvedTarget,
+    tys: &TyTable,
+    ty: TyId,
+) -> Option<&'static str> {
+    match tys.get(ty) {
+        Some(TyKind::Bool) => Some("zeroext"),
+        Some(TyKind::Int(IntTy::I8 | IntTy::I16)) => match target {
+            zil_base::ResolvedTarget::LinuxX64 | zil_base::ResolvedTarget::Wasm32Unknown => {
+                Some("signext")
+            }
+            zil_base::ResolvedTarget::WindowsX64 => None,
+        },
+        Some(TyKind::Int(IntTy::U8 | IntTy::U16)) => match target {
+            zil_base::ResolvedTarget::LinuxX64 | zil_base::ResolvedTarget::Wasm32Unknown => {
+                Some("zeroext")
+            }
+            zil_base::ResolvedTarget::WindowsX64 => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn c_abi_ret_prefix(
+    target: zil_base::ResolvedTarget,
+    tys: &TyTable,
+    ty: TyId,
+) -> &'static str {
+    match c_abi_ext_attr(target, tys, ty) {
+        Some("signext") => "signext ",
+        Some("zeroext") => "zeroext ",
+        _ => "",
+    }
+}
+
+pub(super) fn c_abi_param_suffix(
+    target: zil_base::ResolvedTarget,
+    tys: &TyTable,
+    ty: TyId,
+) -> &'static str {
+    match c_abi_ext_attr(target, tys, ty) {
+        Some("signext") => " signext",
+        Some("zeroext") => " zeroext",
+        _ => "",
+    }
+}
+
+pub(super) fn c_abi_sig_needs_ext(
+    target: zil_base::ResolvedTarget,
+    tys: &TyTable,
+    params: &[TyId],
+    result: TyId,
+) -> bool {
+    c_abi_ext_attr(target, tys, result).is_some()
+        || params
+            .iter()
+            .any(|&p| c_abi_ext_attr(target, tys, p).is_some())
+}
+
+pub(super) fn c_callback_wrapper_sym(fn_sym: &str) -> String {
+    format!("__zil_c_cb_{fn_sym}")
+}
+
+/// Resolves the static `FnId` referenced by a `c_callback(fn_name)` operand in Body IR.
+pub(super) fn resolve_c_callback_fn_id(
+    body: &zil_ir::body::Body,
+    cur_block_idx: usize,
+    op: &Operand,
+) -> Option<FnId> {
+    let mut loc = match op {
+        Operand::Copy(p) | Operand::Move(p) if p.projections.is_empty() => match p.root {
+            PlaceRoot::Local(id) => id,
+            PlaceRoot::Capture(_) => return None,
+        },
+        Operand::Copy(_) | Operand::Move(_) | Operand::Const(_) | Operand::Pooled(_) => {
+            return None;
+        }
+    };
+    for _ in 0..8 {
+        let mut found_in_cur = None;
+        if let Some(block) = body.blocks.get(cur_block_idx) {
+            for inst in block.instructions.iter().rev() {
+                if let InstructionKind::Assign { dest, value } = &inst.kind
+                    && dest.projections.is_empty()
+                    && matches!(dest.root, PlaceRoot::Local(id) if id == loc)
+                {
+                    found_in_cur = Some(value);
+                    break;
+                }
+            }
+        }
+        let assign_val = found_in_cur.or_else(|| {
+            let mut single: Option<&Rvalue> = None;
+            for block in &body.blocks {
+                for inst in &block.instructions {
+                    if let InstructionKind::Assign { dest, value } = &inst.kind
+                        && dest.projections.is_empty()
+                        && matches!(dest.root, PlaceRoot::Local(id) if id == loc)
+                    {
+                        if single.is_some() {
+                            return None;
+                        }
+                        single = Some(value);
+                    }
+                }
+            }
+            single
+        })?;
+        match assign_val {
+            Rvalue::FnRef(fid) => return Some(*fid),
+            Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) if p.projections.is_empty() => {
+                match p.root {
+                    PlaceRoot::Local(next) => loc = next,
+                    PlaceRoot::Capture(_) => return None,
+                }
+            }
+            Rvalue::Use(_)
+            | Rvalue::Ref { .. }
+            | Rvalue::Reserve { .. }
+            | Rvalue::SliceRef { .. }
+            | Rvalue::AddrOf { .. }
+            | Rvalue::PtrCast { .. }
+            | Rvalue::PtrAdd { .. }
+            | Rvalue::UnsizeDyn { .. }
+            | Rvalue::Aggregate { .. }
+            | Rvalue::ErrorUnion { .. }
+            | Rvalue::Unary { .. }
+            | Rvalue::Binary { .. }
+            | Rvalue::Convert { .. }
+            | Rvalue::Discriminant(_)
+            | Rvalue::ErrorArm(_)
+            | Rvalue::Len(_)
+            | Rvalue::ForeignFnRef(_)
+            | Rvalue::StaticUtf(_) => return None,
+        }
+    }
+    None
+}
+
+pub(super) fn compute_c_callback_wrappers_needed(
+    module: &Module,
+    reachable_fns: &[bool],
+    target: zil_base::ResolvedTarget,
+) -> Vec<bool> {
+    let mut needed = vec![false; module.functions.len()];
+    for (idx, func) in module.functions.iter().enumerate() {
+        if !reachable_fns.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for (bidx, block) in func.body.blocks.iter().enumerate() {
+            if let Terminator::Call {
+                callee: Callee::Intrinsic(IntrinsicOp::CCallback),
+                args,
+                ..
+            } = &block.terminator
+                && let Some(arg0) = args.first()
+                && let Some(fid) = resolve_c_callback_fn_id(&func.body, bidx, arg0)
+                && let Some(target_fn) = module.functions.get(fid.index())
+                && c_abi_sig_needs_ext(
+                    target,
+                    &module.tys,
+                    &target_fn.sig.params,
+                    target_fn.sig.result,
+                )
+            {
+                needed[fid.index()] = true;
+            }
+        }
+    }
+    needed
+}
+
+fn emit_c_callback_wrapper_decl(
+    module: &Module,
+    func: &Function,
+    sym: &str,
+    target: zil_base::ResolvedTarget,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let wsym = c_callback_wrapper_sym(sym);
+    let ret = llvm_ty(module, func.sig.result)?;
+    let ret_ext = if ret == "void" {
+        ""
+    } else {
+        c_abi_ret_prefix(target, &module.tys, func.sig.result)
+    };
+    let mut param_tys = Vec::with_capacity(func.sig.params.len());
+    for &pt in &func.sig.params {
+        let lt = llvm_ty(module, pt)?;
+        if lt != "void" {
+            let ext = c_abi_param_suffix(target, &module.tys, pt);
+            param_tys.push(format!("{lt}{ext}"));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "declare {ret_ext}{ret} @{wsym}({})",
+        param_tys.join(", ")
+    );
+    Ok(())
+}
+
+fn emit_c_callback_wrapper_def(
+    module: &Module,
+    func: &Function,
+    sym: &str,
+    target: zil_base::ResolvedTarget,
+    internalize: bool,
+    out: &mut String,
+) -> Result<(), BodyEmitError> {
+    let wsym = c_callback_wrapper_sym(sym);
+    let ret = llvm_ty(module, func.sig.result)?;
+    let ret_ext = if ret == "void" {
+        ""
+    } else {
+        c_abi_ret_prefix(target, &module.tys, func.sig.result)
+    };
+    let mut param_sigs = Vec::with_capacity(func.sig.params.len());
+    let mut call_args = Vec::with_capacity(func.sig.params.len());
+    for (i, &pt) in func.sig.params.iter().enumerate() {
+        let lt = llvm_ty(module, pt)?;
+        if lt != "void" {
+            let ext = c_abi_param_suffix(target, &module.tys, pt);
+            param_sigs.push(format!("{lt}{ext} %p{i}"));
+            call_args.push(format!("{lt} %p{i}"));
+        }
+    }
+    let linkage = if internalize { "internal " } else { "" };
+    let _ = writeln!(
+        out,
+        "define {linkage}{ret_ext}{ret} @{wsym}({}) {{",
+        param_sigs.join(", ")
+    );
+    out.push_str("entry:\n");
+    if ret == "void" {
+        let _ = writeln!(out, "  call void @{sym}({})", call_args.join(", "));
+        out.push_str("  ret void\n");
+    } else {
+        let _ = writeln!(out, "  %r = call {ret} @{sym}({})", call_args.join(", "));
+        let _ = writeln!(out, "  ret {ret} %r");
+    }
+    out.push_str("}\n");
+    Ok(())
 }
 
 fn fn_module_key(name: &str) -> &str {

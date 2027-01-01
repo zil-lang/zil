@@ -1573,8 +1573,25 @@ impl<'a> FnEmitter<'a> {
                 Ok(())
             }
             IntrinsicOp::CCallback => {
-                let (fn_ptr, _, _) = self.emit_operand(&args[0])?;
-                let _ = writeln!(self.out, "  store ptr {fn_ptr}, ptr {d_ptr}");
+                let needs_wrapper = match self.tys().get(d_ty) {
+                    Some(TyKind::Opaque(OpaqueTy::ForeignCallback { params, result })) => {
+                        c_abi_sig_needs_ext(self.target, self.tys(), params, *result)
+                    }
+                    _ => false,
+                };
+                if needs_wrapper {
+                    let fid = resolve_c_callback_fn_id(self.body, self.cur_block_idx, &args[0])
+                        .ok_or_else(|| {
+                            BodyEmitError::new(
+                                "c_callback with narrow C-ABI scalar types requires a static function item",
+                            )
+                        })?;
+                    let wsym = self.use_c_callback_wrapper(fid);
+                    let _ = writeln!(self.out, "  store ptr @{wsym}, ptr {d_ptr}");
+                } else {
+                    let (fn_ptr, _, _) = self.emit_operand(&args[0])?;
+                    let _ = writeln!(self.out, "  store ptr {fn_ptr}, ptr {d_ptr}");
+                }
                 Ok(())
             }
             op @ (IntrinsicOp::YieldNow
