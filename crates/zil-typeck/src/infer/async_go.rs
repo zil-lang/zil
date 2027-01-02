@@ -302,6 +302,7 @@ pub(super) struct GoParentSavedState {
     defer_depth: u32,
     in_unsafe: u32,
     in_select_candidate: bool,
+    in_isolated_expr_depth: u32,
     capture_stack: Vec<CaptureEnv>,
     hidden_pipe_locals: HashMap<String, LocalId>,
 }
@@ -391,6 +392,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             in_select_candidate: std::mem::replace(
                 &mut self.in_select_candidate,
                 next.in_select_candidate,
+            ),
+            in_isolated_expr_depth: std::mem::replace(
+                &mut self.in_isolated_expr_depth,
+                next.in_isolated_expr_depth,
             ),
             capture_stack: std::mem::replace(&mut self.capture_stack, next.capture_stack),
             hidden_pipe_locals: std::mem::replace(
@@ -1418,6 +1423,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             defer_depth: 0,
             in_unsafe: 0,
             in_select_candidate: false,
+            in_isolated_expr_depth: 0,
             capture_stack: Vec::new(),
             hidden_pipe_locals: HashMap::new(),
         };
@@ -1758,6 +1764,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
+        let saved_isolated_depth = self.in_isolated_expr_depth;
 
         self.scopes.push(Vec::new());
         self.scope_frames.push(ScopeFrame {
@@ -1773,6 +1780,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = 0;
         self.in_unsafe = 0;
         self.in_select_candidate = false;
+        self.in_isolated_expr_depth = 0;
 
         let block_expr_ast = ast::Expr {
             kind: ast::ExprKind::Block {
@@ -1822,6 +1830,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
+        self.in_isolated_expr_depth = saved_isolated_depth;
 
         let (cid, captures) =
             self.finalize_async_closure(closure_locals, result_ty, body_expr, span);
@@ -1855,6 +1864,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
+        let saved_isolated_depth = self.in_isolated_expr_depth;
 
         self.scopes.push(Vec::new());
         self.scope_frames.push(ScopeFrame {
@@ -1870,6 +1880,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = 0;
         self.in_unsafe = 0;
         self.in_select_candidate = for_select_candidate;
+        self.in_isolated_expr_depth = 0;
 
         let usage = scan_closure_usage(&[], expr);
         self.capture_stack.push(CaptureEnv {
@@ -1913,6 +1924,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
+        self.in_isolated_expr_depth = saved_isolated_depth;
 
         let (cid, captures) =
             self.finalize_async_closure(closure_locals, result_ty, body_expr, span);
@@ -2170,7 +2182,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             );
             return self.err_expr(span);
         };
-        let Some(ItemRef::Fn(fn_ref)) = self.items.lookup_item(self.decl.module, &path) else {
+        let Some(ItemRef::Fn(fn_ref)) = self.items.lookup_item(self.current_module, &path) else {
             self.error(
                 diag::NAME_UNRESOLVED,
                 fn_arg.span,

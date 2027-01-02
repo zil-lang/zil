@@ -525,7 +525,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             ast::ExprKind::Match { value, arms } => self.infer_match(value, arms, None, span),
             ast::ExprKind::TypeApply { callee, arguments } => {
                 if let Some(path) = Self::expr_path(callee).filter(|p| !self.path_is_value(p))
-                    && let Some(ItemRef::Fn(f)) = self.items.lookup_item(self.decl.module, &path)
+                    && let Some(ItemRef::Fn(f)) = self.items.lookup_item(self.current_module, &path)
                 {
                     let decl = self.items.func(f);
                     let n = decl.generics.len();
@@ -596,6 +596,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 span,
             ),
             ast::ExprKind::Propagate { expr: inner } => {
+                if self.in_isolated_expr_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot propagate (`!`) out of a field default or constant expression",
+                    );
+                    return self.err_expr(span);
+                }
                 if self.in_select_candidate {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -816,6 +824,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 self.infer_block_expr(label.as_deref(), block, None, span)
             }
             ast::ExprKind::Return(val_opt) => {
+                if self.in_isolated_expr_depth > 0 {
+                    self.error(
+                        diag::LOOP_CONTROL,
+                        span,
+                        "cannot `return` out of a field default or constant expression",
+                    );
+                    return self.err_expr(span);
+                }
                 if self.in_select_candidate {
                     self.error(
                         diag::LOOP_CONTROL,
@@ -1866,6 +1882,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let saved_defer = self.defer_depth;
         let saved_unsafe = self.in_unsafe;
         let saved_select_cand = self.in_select_candidate;
+        let saved_isolated_depth = self.in_isolated_expr_depth;
 
         self.scopes.push(Vec::new());
         self.scope_frames.push(ScopeFrame {
@@ -1881,6 +1898,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = 0;
         self.in_unsafe = 0;
         self.in_select_candidate = false;
+        self.in_isolated_expr_depth = 0;
         let usage = if move_capture {
             ClosureUsage::default()
         } else {
@@ -1975,6 +1993,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         self.defer_depth = saved_defer;
         self.in_unsafe = saved_unsafe;
         self.in_select_candidate = saved_select_cand;
+        self.in_isolated_expr_depth = saved_isolated_depth;
 
         let mut env = self
             .capture_stack
@@ -2601,7 +2620,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
 
     fn expr_references_local_or_generic(&self, expr: &ast::Expr) -> bool {
         if let ast::ExprKind::Name(name) = &expr.kind {
-            self.lookup_local(name).is_some() || self.decl.generics.iter().any(|g| g.name == *name)
+            if self.lookup_local(name).is_some() {
+                return true;
+            }
+            if let Some(iso) = &self.isolated_type_params {
+                iso.iter().any(|(g, _)| g == name)
+            } else {
+                self.decl.generics.iter().any(|g| g.name == *name)
+            }
         } else if let ast::ExprKind::Group(inner) = &expr.kind {
             self.expr_references_local_or_generic(inner)
         } else if let ast::ExprKind::Binary { left, right, .. } = &expr.kind {
@@ -2851,7 +2877,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             }
             let prefix = &path[..path.len() - 1];
             let prefix_is_enum = (prefix == ["Self"]
-                && self.decl.self_ty.is_some_and(|st| {
+                && self.current_self_ty.is_some_and(|st| {
                     matches!(
                         self.types.data(self.types.shallow(st)),
                         TyData::Adt { adt, .. } if self.items.adt(*adt).kind == AdtKind::Enum
@@ -2859,7 +2885,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }))
                 || self
                     .items
-                    .resolve_adt_of(self.decl.module, prefix, self.types)
+                    .resolve_adt_of(self.current_module, prefix, self.types)
                     .is_some_and(|adt| self.items.adt(adt).kind == AdtKind::Enum);
             if prefix_is_enum {
                 if let Some((adt, variant)) = self.resolve_variant_path(&path, span) {
@@ -2888,7 +2914,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 return self.err_expr(span);
             }
             let target_adt = if prefix == ["Self"] {
-                self.decl.self_ty.and_then(|st| {
+                self.current_self_ty.and_then(|st| {
                     if let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(st)) {
                         Some(adt)
                     } else {
@@ -2897,7 +2923,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 })
             } else {
                 self.items
-                    .resolve_adt_of(self.decl.module, prefix, self.types)
+                    .resolve_adt_of(self.current_module, prefix, self.types)
             };
             if let Some(adt) = target_adt
                 && let Some(mname) = path.last()
@@ -3186,7 +3212,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     self.diags.push(d);
                     return self.err_expr(span);
                 };
-                if decl.module != self.decl.module && !decl.variants[0].fields[field].public {
+                if decl.module != self.current_module && !decl.variants[0].fields[field].public {
                     let fspan = decl.variants[0].fields[field].span;
                     let mut d = diag::error(
                         "E-VISIBILITY",
@@ -3527,7 +3553,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         span: Span,
     ) -> Expr {
         let decl = self.items.adt(adt);
-        let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
+        let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.current_module;
         let adt_kind = decl.kind;
         let user_drop = decl.user_drop;
         let is_linear = decl.is_linear;
@@ -3795,7 +3821,27 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                         if let Some(def_expr) = default_expr {
                             let ft =
                                 self.field_ty_scoped(adt, variant, i as u32, &args, &scope_addrs);
-                            let v = self.infer_expected(&def_expr, ft);
+                            let extra_scope_frame =
+                                struct_arena.map(|(arena_local, _, addr_spec)| ScopeFrame {
+                                    label: None,
+                                    target: Some(ScopeTarget::LocalArena(arena_local)),
+                                    lazy_arena_local: None,
+                                    region: None,
+                                    addr: addr_spec,
+                                    is_loop_iter: false,
+                                    is_closure_scope: false,
+                                });
+                            let v = self.infer_field_default(
+                                adt,
+                                variant,
+                                i as u32,
+                                &args,
+                                adt_ty,
+                                &def_expr,
+                                ft,
+                                extra_scope_frame,
+                                span,
+                            );
                             out.push(self.coerce_value_with(
                                 v,
                                 ft,

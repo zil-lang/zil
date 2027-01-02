@@ -1842,7 +1842,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     Vec::new()
                 };
                 let decl = self.items.adt(adt);
-                let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.decl.module;
+                let is_cross_mod = decl.kind != AdtKind::Enum && decl.module != self.current_module;
                 let adt_name = decl.name.clone();
                 let user_field_count = decl.user_field_count(variant);
                 let adt_span = decl.span;

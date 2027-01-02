@@ -188,10 +188,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             .map(|f| (f.ty, f.default.clone()))
                             .collect();
                         let mut out = Vec::with_capacity(vfields.len());
-                        for (fty_raw, fdef) in vfields {
+                        for (field_idx, (fty_raw, fdef)) in vfields.into_iter().enumerate() {
                             let fty = self.types.subst(fty_raw, &args);
                             if let Some(ast_def) = fdef {
-                                let inferred = self.infer_expected(&ast_def, fty);
+                                let inferred = self.infer_field_default(
+                                    adt,
+                                    0,
+                                    field_idx as u32,
+                                    &args,
+                                    ty,
+                                    &ast_def,
+                                    fty,
+                                    None,
+                                    span,
+                                );
                                 out.push(self.coerce_value(inferred, fty, span));
                             } else {
                                 out.push(self.default_value_expr(fty, span, depth + 1)?);

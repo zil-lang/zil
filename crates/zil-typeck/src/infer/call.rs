@@ -491,9 +491,9 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 arguments: enum_type_args,
             } = &object.kind
             && let Some(enum_path) = Self::expr_path(enum_callee).filter(|p| !self.path_is_value(p))
-            && let Some(adt) = self
-                .items
-                .resolve_adt_of(self.decl.module, &enum_path, self.types)
+            && let Some(adt) =
+                self.items
+                    .resolve_adt_of(self.current_module, &enum_path, self.types)
             && self.items.adt(adt).kind == AdtKind::Enum
             && let Some(v_idx) = self.items.adt(adt).variant_named(variant)
         {
@@ -570,12 +570,12 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 arguments: host_type_args,
             } = &object.kind
             && let Some(host_path) = Self::expr_path(host_callee).filter(|p| !self.path_is_value(p))
-            && let Some(adt) = self
-                .items
-                .resolve_adt_of(self.decl.module, &host_path, self.types)
+            && let Some(adt) =
+                self.items
+                    .resolve_adt_of(self.current_module, &host_path, self.types)
         {
             if let Some(method) = self.items.adt(adt).method_named(mname).cloned() {
-                if !method.public && self.decl.module != self.items.adt(adt).module {
+                if !method.public && self.current_module != self.items.adt(adt).module {
                     let mut d = diag::error(
                         "E-VISIBILITY",
                         span,
@@ -634,7 +634,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                             .map(|m| (m, impl_args))
                     })
                 {
-                    if !method.public && self.decl.module != method.module {
+                    if !method.public && self.current_module != method.module {
                         let mut d = diag::error(
                             "E-VISIBILITY",
                             span,
@@ -780,7 +780,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     span,
                 };
             }
-            if let Some(item) = self.items.lookup_item(self.decl.module, &path) {
+            if let Some(item) = self.items.lookup_item(self.current_module, &path) {
                 match item {
                     ItemRef::Fn(f) => {
                         return self.direct_call(f, explicit.map(Vec::as_slice), arguments, span);
@@ -872,14 +872,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if path.len() >= 2 && explicit.is_none() {
                 let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
                 let resolved_enum = if enum_path == ["Self"]
-                    && let Some(self_ty) = self.decl.self_ty
+                    && let Some(self_ty) = self.current_self_ty
                     && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
                     && self.items.adt(adt).kind == AdtKind::Enum
                 {
                     Some(adt)
                 } else {
                     self.items
-                        .resolve_adt_of(self.decl.module, enum_path, self.types)
+                        .resolve_adt_of(self.current_module, enum_path, self.types)
                         .filter(|&adt| self.items.adt(adt).kind == AdtKind::Enum)
                 };
                 if let Some(adt) = resolved_enum
@@ -927,20 +927,20 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             if path.len() >= 2 {
                 let (host_path, mname) = (&path[..path.len() - 1], &path[path.len() - 1]);
                 let resolved_host = if host_path == ["Self"]
-                    && let Some(self_ty) = self.decl.self_ty
+                    && let Some(self_ty) = self.current_self_ty
                     && let TyData::Adt { adt, args, .. } =
                         self.types.data(self.types.shallow(self_ty)).clone()
                 {
                     Some((adt, Some(args)))
                 } else {
                     self.items
-                        .resolve_adt_of(self.decl.module, host_path, self.types)
+                        .resolve_adt_of(self.current_module, host_path, self.types)
                         .map(|adt| (adt, None))
                 };
                 if let Some((adt, self_args)) = resolved_host
                     && let Some(method) = self.items.adt(adt).method_named(mname).cloned()
                 {
-                    if !method.public && self.decl.module != self.items.adt(adt).module {
+                    if !method.public && self.current_module != self.items.adt(adt).module {
                         self.error(
                             "E-VISIBILITY",
                             span,
@@ -981,13 +981,13 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
                 // Static inherent impl method call: `Type.fn(...)`, `Self.fn(...)`, `i64.fn(...)`.
                 let exact_host_ty: Option<Ty> = if host_path == ["Self"] {
-                    self.decl.self_ty.map(|t| self.types.shallow(t))
+                    self.current_self_ty.map(|t| self.types.shallow(t))
                 } else if let [scalar_name] = host_path
                     && let Some(scalar) = scalar_type(scalar_name)
                 {
                     Some(self.types.intern(scalar))
                 } else if let Some(ItemRef::TypeAlias(ta_mod, ta_idx)) =
-                    self.items.lookup_item(self.decl.module, host_path)
+                    self.items.lookup_item(self.current_module, host_path)
                 {
                     Some(self.items.modules[ta_mod.0 as usize].type_aliases[ta_idx as usize].1)
                 } else {
@@ -995,7 +995,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 };
                 let bare_host_adt = if exact_host_ty.is_none() {
                     self.items
-                        .resolve_adt_of(self.decl.module, host_path, self.types)
+                        .resolve_adt_of(self.current_module, host_path, self.types)
                 } else {
                     None
                 };
@@ -1056,7 +1056,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     None
                 };
                 if let Some((method, impl_args)) = found_inherent {
-                    if !method.public && self.decl.module != method.module {
+                    if !method.public && self.current_module != method.module {
                         self.error(
                             "E-VISIBILITY",
                             span,
@@ -1221,7 +1221,8 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 }
             }
-            if let [param_name, method_name] = path.as_slice()
+            if self.isolated_type_params.is_none()
+                && let [param_name, method_name] = path.as_slice()
                 && let Some(param_idx) = self.generic_names.iter().rposition(|g| g == param_name)
             {
                 let bounds = self.decl.generics[param_idx].traits.clone();
@@ -1298,7 +1299,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             {
                 return expr;
             }
-            if let Some(private_item) = self.items.lookup_private_item(self.decl.module, &path) {
+            if let Some(private_item) = self.items.lookup_private_item(self.current_module, &path) {
                 self.report_private_item_error(&path, private_item, span);
                 return self.err_expr(span);
             }
@@ -1311,7 +1312,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
             .with_reason("unknown_function")
             .with_origin(zil_base::DiagnosticOrigin::RootCause);
             if let [name] = path.as_slice() {
-                let candidates: Vec<&str> = self.items.modules[self.decl.module.0 as usize]
+                let candidates: Vec<&str> = self.items.modules[self.current_module.0 as usize]
                     .names
                     .iter()
                     .filter_map(|(k, v)| {
@@ -3407,7 +3408,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                if !method.public && self.decl.module != self.items.adt(adt).module {
+                if !method.public && self.current_module != self.items.adt(adt).module {
                     self.error(
                         "E-VISIBILITY",
                         span,
@@ -3530,7 +3531,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     );
                     return self.err_expr(span);
                 }
-                if !method.public && self.decl.module != method.module {
+                if !method.public && self.current_module != method.module {
                     self.error("E-VISIBILITY", span, format!("method `{mname}` is private"));
                     return self.err_expr(span);
                 }
