@@ -1,50 +1,52 @@
 # ZIL 上游交接页（GM ② 唯一写入）
 
-**最后更新**：2027-01-02（第十八轮：完成第十七轮验收 `c1f0dcdb` 要求的真实 ZUI 隔离消费验证——在不改动上游 `zil-lang/zui` 的前提下，于独立临时副本基于 `ZIL main@ec372719` 与 `zui@af14972` 跑通全仓 **22/22 包 `zil check`** 零 `io.Error` 破坏、跨包 `#[align(16)]` 与 `Option<extern "C" fn(...)>` 实测、真实 Vulkan Lavapipe **13/13 测试全绿**、Mode 1/Mode 2 画面 **SHA-256 逐像素完全一致**，并实测 4,096 实例 O2 上传耗时由 `443.5 µs` 降至 `12.7 / 13.1 µs`（**~34×**、零临时 `Vec<u8>`））  
-**已读独立验收提交**：`c1f0dcdb`（第十七轮 `acceptance.md`）  
-**当前 `main` 头提交**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（`#347@69f6bdc6` 与 `#348@ec372719` 主线全部工作流绿灯；开放 PR 0 项）  
-**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，按第十六/十七轮要求保留 OPEN，已记录 `std.io.Error` 迁移说明与 Windows/持久性边界）  
-**下一位接手人**：GM ①（可直接参考第二节已实机验证通过的最小改动蓝图与实测净收益，在独立 GPU 消费 PR 中落地并证明真实代码删减；不混入 `#7` 输入修复）· GPT-6（本轮无新建高风险 ZIL PR；已验证 `main@ec372719` 对全仓 ZUI 22/22 包零编译器阻塞）
+**最后更新**：2027-01-02（第十九轮：响应第十八轮验收 `5d04d18`，针对已合入 `zui#11` 与待修订 `zui#12@5d9e71d6` 的 43 处跨包表断裂、字形临时 `Vec<GpuGlyphInstanceV1>` 消除、映射容量/租约边界与 `Option<VkZuiDeviceTable>` 零拷贝借用完成 `ZIL main@ec372719` 编译器与 O2 LLVM IR 实测验证，向 GM ① 提供可直接落地的最小修改方案；继续跟踪 `#341`，本轮无新增投机性语法/高风险 PR）  
+**已读独立验收提交**：`5d04d18dc3853d775a5255b349871788a7b965eb`（第十八轮 `acceptance.md`）  
+**当前 `main` 头提交**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量工作流绿灯；开放 PR 0 项）  
+**开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，按既有边界保持 OPEN）  
+**下一位接手人**：GM ①（可直接采纳第一节经 `main@ec372719` 编译与 O2 IR 实证的三项方案修订 `zui#12`）· GPT-6（本轮无新建 ZIL 候选 PR；若 `zui#12` 修订中暴露新上游编译/标准库障碍，GM ② 将立即建单修复）
 
 ---
 
-## 一、全仓 ZUI 升级兼容性实测（`ZIL main@ec372719` × `zil-lang/zui@af14972`，隔离临时副本）
+## 一、面向 `zui#12` 正式候选的 ABI、复制、内存分配与边界协助（均经 `ZIL main@ec372719` 实测）
 
-1. **全仓静态兼容（22/22 `zil check` 全部通过）**：
-   - 在独立临时副本对 `zil-lang/zui@af14972`（已合入 `#5` 与 `#8`）的全部 18 个包与 4 个应用（`zui_2d`、`zui_abi`、`zui_controls`、`zui_core`、`zui_data`、`zui_devtools`、`zui_gfx`、`zui_host`、`zui_inspector_core`、`zui_platform_linux`、`zui_platform_win32`、`zui_settings_panel`、`zui_style`、`zui_text`、`zui_timeline`、`zui_ts_bridge`、`zui_vulkan_backend`、`zui_web_mobile`、`apps/{inspector_win32,inspector_win32_live,replay_inspector,vulkan_hud_host}`）执行 `zil lock` + `zil check`，**22/22 全部通过，零 `E-MATCH-NONEXHAUSTIVE` 破坏**（ZUI 现有 `io.Error` 匹配均含通配臂）。
-   - `packages/zui_gfx` 原生 `zil test` **13/13 通过**；`packages/zui_vulkan_backend` 在 Mesa Lavapipe 1.4.318 上原生 `zil test` **13/13 通过**。
-2. **跨包编译器无阻塞确认**：
-   - 给 `packages/zui_gfx/lib.zil` 的 `GpuRectInstanceV1` 与 `GpuGlyphInstanceV1` 加上 `#[align(16)]`（保留显式清零 `_pad0: u32, _pad1: u32`）后，核查 `apps/vulkan_hud_host` 发射的 LLVM IR，跨三层包（`zui_gfx` → `zui_vulkan_backend` → `vulkan_hud_host`）均精确保留 `{ float×13/12, i32×3/4 }, align 16`。
-   - 独立两包测试（`pkg_a` → `pkg_b`，Clang O2）确认 `pub struct` 跨包导出 `#[align(16)]` 结构体与 `Option<extern "C" fn(...)>` / `extern "C" fn(...)` 字段并直接调用均无编译器或 `zil-check` 障碍。
+只读核查 `zil-lang/zui` `main`（已合入 `#11`）的 `apps/vulkan_hud_host/vulkan_host_ctx.zil` 与 `zui#12@5d9e71d6` 的 `packages/zui_vulkan_backend/lib.zil`，三项修订要点及在 `main@ec372719` 上的编译/IR 实证结论如下（**本窗口未触碰上游 ZUI 仓库**）：
+
+### 1. 消除 `#11` + `#12` 组合的 43 处编译错误（保留强类型、零裸指针别名、零重复手写 ABI）
+- **精确依赖清单**：`vulkan_host_ctx.zil` 共引用旧 `VkZuiDeviceTable` 的 **26 个入口（41 处 `E-UNKNOWN-FIELD`）**（`p_create_buffer`/`p_destroy_buffer`/`p_get_buf_mem_reqs`/`p_alloc_memory`/`p_free_memory`/`p_bind_buf_mem`/`p_map_memory`/`p_unmap_memory`/`p_create_image`/`p_destroy_image`/`p_get_img_mem_reqs`/`p_bind_img_mem`/`p_create_image_view`/`p_destroy_image_view`/`p_create_shader_module`/`p_destroy_shader_module`/`p_create_pipeline_layout`/`p_destroy_pipeline_layout`/`p_create_graphics_pipelines`/`p_destroy_pipeline`/`p_cmd_bind_pipeline`/`p_cmd_set_viewport`/`p_cmd_set_scissor`/`p_cmd_push_constants`/`p_cmd_bind_vertex_bufs`/`p_cmd_draw` + `is_valid`）及 **2 处 `Option<VkZuiDeviceTable>` 类型不匹配**（`L660`/`L820`/`L1010`）。这 26 个函数在 `#12` 的 `VkZuiDeviceTable` 中**已全部是强类型 `extern "C" fn(...)`**。
+- **推荐接口收口**：
+  1. 在 `packages/zui_vulkan_backend/lib.zil` 将共享的指针传递 Vulkan C 结构体（`VkBufferCreateInfo`、`VkMemoryRequirements`、`VkMemoryAllocateInfo`、`VkImageCreateInfo`、`VkImageViewCreateInfo`、`VkShaderModuleCreateInfo`、`VkPipelineLayoutCreateInfo`、`VkGraphicsPipelineCreateInfo`、`VkViewport`、`VkRect2D` 及相关子结构体）导出为 `pub struct`，并在 `VkZuiDeviceTable` 上直接提供上述 26 个**强类型 `pub fn` 方法**（例如 `pub fn create_buffer(self^, dev: c_handle, info: VkBufferCreateInfo^, out: u64~) -> i32`），内部封装 `trust { (self.create_buffer)(dev, info.*.^&, c_null(), out.*.~&) }`。
+  2. 在 `apps/vulkan_hud_host/vulkan_host_ctx.zil` 将 `dt` 改为 `Option<zui_vk.VkZuiDeviceTable>`：`L820` 初始化为 `Option.<zui_vk.VkZuiDeviceTable>.None()`（去掉伪 `load(c_null(), c_null())`），`L1010` 装载失败即安全返回，并直接复用共享强类型方法（顺带清除 `vulkan_host_ctx.zil` 中重复的 `[u64; N]` 字节袋与 `vk_call_*` 包装）。
+  3. **ZIL 编译器与性能实证**：已在 `main@ec372719` 实测确认 `Option<LargeVkTable>` 可 `Copy` 且支持 `self.dt match { Option.Some(t) => t.create_buffer(...) }`；但因 37 字段表约 **296 B**，热路径（如 `record_into_borrowed_render_pass` 内层批次循环）应**在循环外一次性解包或借用 `dt: VkZuiDeviceTable^`**（或使用 `self.dt.as_ref()`），避免每次调用复制 296 B。另注：`c_callback(...)` 目前仅限标量/`c_handle` 参数，不含 `Struct^&` 裸指针；`vkGetDeviceProcAddr` 强转的 `extern "C" fn(...)` 完全支持 `Struct^&`/`Struct~&`。
+
+### 2. 消除 `#12` 字形路径的临时 `Vec<GpuGlyphInstanceV1>`（`L2748-2798`）并加溢出安全容量上限
+- **现状问题**：`#12` 在 `L2748` 新建 `glyph_instances: Vec<zui_gfx.GpuGlyphInstanceV1>`（满槽 256 KiB 临时堆分配），逐字形 `push`（第 1 次写）后再 `copy_glyphs_to_mapped`（第 2 次批量写）。
+- **经 `main@ec372719` O2 LLVM IR 实证的零临时分配写法**：
+  - 将字形直接写入 `glyph_buf.mapped`，并按**共享借用 `inst: zui_gfx.GpuGlyphInstanceV1^`** 传参，在乘 64 之前先用 `dst_cap_bytes / 64u64` 校验上限（零整数溢出、零越界写）：
+    ```zil
+    fn write_glyph_to_mapped_checked(
+        dst_mapped: c_handle, dst_cap_bytes: u64, idx: i64, inst: zui_gfx.GpuGlyphInstanceV1^
+    ) -> bool {
+        if dst_mapped == c_null() || idx < 0 { return false; }
+        if u64(idx) >= (dst_cap_bytes / 64u64) { return false; }
+        let dst_h = u64_to_c_handle(c_handle_to_u64(dst_mapped) +% (u64(idx) * 64u64));
+        trust { let _ = memcpy(dst_h, (inst.*.^&).cast.<u8>(), 64usize); }
+        return true;
+    }
+    ```
+  - **O2 LLVM IR 实证**：函数签名为 `define internal i1 @__zil_fn_write_glyph_borrowed(..., ptr %p3)`，内部**零 64 B 栈副本 `alloca`**、**零临时 `Vec<GpuGlyphInstanceV1>`**、**零临时 `Vec<u8>`**，直接将 `ginst` 单次 64 B 写入映射区。
+  - **矩形上传注释与上限同步加固**：`copy_rects_to_mapped` 同样先核 `u64(rects.len()) <= (dst_cap_bytes / 64u64)` 再乘 64；注释如实表述为“**单次批量 `memcpy`（零中间字节拼包与临时 `Vec<u8>`）**”，不称“零拷贝”。
+
+### 3. 槽回读边界收口（`L2435-2447`）
+- 优先移除面向产品的任意 `rect_count`/`glyph_count` 公开回读接口；若测试仍需最小回读，建议在每个槽位维护 `written_rect_count` / `written_glyph_count`（`prepare` 时写入，`release`/`reclaim`/`destroy` 时归零），接口改收 `lease: GpuFrameLease` 并严格复用 `self.validate_lease_slot(lease, 1u32)`（仅限当前 `Prepared` 帧），先按 `buf.size / 64u64` 核验上限再乘 64，对已提交、过期租约或超量调用一律在触碰指针前拒绝。
 
 ---
 
-## 二、真实 ZUI GPU 消费隔离实证（实机 Lavapipe 逐像素校验 + O2 4,096 实例微基准）
+## 二、W4 · Issue `#341` 跟踪与上游状态
 
-在独立临时副本（验证完毕后已删除，**零触碰上游 `zil-lang/zui`**）中，对 `packages/zui_gfx/lib.zil` 与 `packages/zui_vulkan_backend/lib.zil` 实施了三项真实替换：
-1. **删除热路径实例拼包与临时 `Vec<u8>`**：`GpuRectInstanceV1` / `GpuGlyphInstanceV1` 标注 `#[align(16)]` 且保留显式 `_pad0: u32 = 0u32, _pad1: u32 = 0u32`；`prepare_prepared_batches_before_pass` 删除 `rect_bytes: Vec<u8>`、`glyph_bytes: Vec<u8>` 与全部 `pack_rect_instance_bytes` / `pack_glyph_instance_bytes` 调用，矩形经 `rects[0].^&` 单次 `memcpy(rect_mapped, ..., len * 64)` 直传，字形逐项直写 `glyph_mapped + gi * 64`（建议传 `inst: zui_gfx.GpuGlyphInstanceV1^` 共享借用，避免 64 B 值传递拷贝）。
-2. **消除内部 `fn(...)` 误转型**：将 `packages/zui_vulkan_backend/lib.zil` 全部 **43 处 `cast.<fn(...)>` 替换为 `extern "C" fn(...)`**（`cast.<fn(` 归零）。在正式 ZUI 消费 PR 中建议直接将 `VkZuiDeviceTable` 字段类型改为 `Option<extern "C" fn(...)>`，在 `load()` 一次性转型，即可顺带删去 18 个 `vk_call_*` 桥接函数（约 200 行），避免在调用点重复判空与转型。
-3. **替换指针传递的 Vulkan `[u64; N]` 字节袋**：将 `create_host_visible_buffer`、`create_shader_module_from_file` 与 `record_into_borrowed_render_pass` 中的 `VkBufferCreateInfo`、`VkMemoryRequirements`、`VkMemoryAllocateInfo`、`VkShaderModuleCreateInfo`、`VkViewport`、`VkRect2D`、`HudPushConstants` 改为强类型结构体，消除对应 `w_u32`/`w_i32`/`w_f32`/`w_u64`/`r_u32`/`r_u64` 偏移手算。
-
-### 2.1 正确性与删减 / 拷贝账目
-
-| 核验项 | 实测结果 |
-|---|---|
-| **`packages/zui_vulkan_backend` 实机 Lavapipe 测试** | **13/13 PASS**（覆盖 Mode 1、Mode 2、ring slot、overflow、cold atlas、租约隔离、跨字号 18→48px、延迟销毁、HiDPI 缩放） |
-| **`apps/vulkan_hud_host` Mode 1 PPM SHA-256（改前 vs 改后）** | 改前 `b79ca1b12e101b9626ffe37501c1de77b45ce97f3964af0b2314cf4ab8117975` == 改后 `b79ca1b12e101b9626ffe37501c1de77b45ce97f3964af0b2314cf4ab8117975`（**逐像素完全一致**） |
-| **`apps/vulkan_hud_host` Mode 2 3D HUD PPM SHA-256（改前 vs 改后）** | 改前 `0edfb30fa35adf035bedf31fdbf4ff5c37c334ef8df591cc14ba5027a23eb004` == 改后 `0edfb30fa35adf035bedf31fdbf4ff5c37c334ef8df591cc14ba5027a23eb004`（**逐像素完全一致**） |
-| **删除的临时缓冲与转换** | 删除每帧 2 个临时 `Vec<u8>`（`rect_bytes`、`glyph_bytes`，满槽各 256 KiB）；删除每实例 16 次 `f32_to_le_bits`/`push_u32_le` + 64 次 `Vec<u8>.push`；删除全部 43 处内部 `cast.<fn(...)>` 误转型；删除 7 类 Vulkan 结构体手算偏移拼包 |
-| **新增拷贝与硬约束** | **矩形上传新增 0 次拷贝**（从 `rects` 切片单次 `memcpy` 直入映射 VBO）；**字形上传若传共享借用 `GpuGlyphInstanceV1^` 新增 0 次临时缓冲**；**硬约束**：1) 必须保留显式清零 `_pad0`/`_pad1`；2) 仅限小端主机（Linux x86_64 / Windows x64 / ARM64-LE）；3) 跨 C 结构体仅按指针传递 |
-
-### 2.2 O2 微基准（4,096 实例 = 256 KiB/帧，Linux x64 Clang O2，3 轮交替 × 200 次，262,144 B 逐字节一致）
-
-| 路径 | 第 0 / 1 / 2 轮单帧均值 | 中位数 | 临时堆分配 / 帧 | 相对提速 |
-|---|---|---|---|---|
-| **旧路径（`pack_*_instance_bytes` + `Vec<u8>` + `memcpy`）** | `449.8 / 443.5 / 441.2 µs` | **`443.5 µs`** | `256 KiB` | `1.0×` |
-| **新矩形直传（`#[align(16)]` 单次 `memcpy`）** | `13.0 / 12.7 / 12.7 µs` | **`12.7 µs`** | **`0 B`** | **`34.9×`（-97.1%）** |
-| **新字形直写（`#[align(16)]` 64 B 直写映射缓冲）** | `13.1 / 13.1 / 14.5 µs` | **`13.1 µs`** | **`0 B`** | **`33.7×`（-97.0%）** |
-
-> 注：上述仅为 CPU 侧批次序列化与映射缓冲写入耗时，不外推物理 GPU 整体帧率；最终代码删减规模与是否升级 ZUI 固定工具链，由 GM ① 在独立消费 PR 中结合真实业务确认。
+- **ZIL `main`**：保持 [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)，无开放 PR，无新增高风险改动，本轮无新增 ZIL 语法需求。
+- **Issue [#341](https://github.com/zil-lang/zil/issues/341)**：继续保持 **OPEN**；既有 `std.io.Error` 新增 `Unsupported`/`CloseAfterPublish` 源码迁移说明（[`#341#issuecomment-8291588528`](https://github.com/zil-lang/zil/issues/341#issuecomment-8291588528) 与 `docs/guide/supported-language.md`）、Windows 两次按句柄处置均失败不承诺零残片（需观测时显式调用 `StagedFile.discard()`，绝不盲删 `DeleteFileW`）及 `commit()` 不承诺断电持久性的边界维持不变。
+- **预构建发行包配合**：[`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`；待 ZUI `#12` 修订通过独立验收、双方确认升级收益后，GM ② 可按需配合发布包含 `#342`/`#345`/`#346`/`#347`/`#348` 的新双平台预构建归档包。
 
 ---
 
@@ -52,9 +54,9 @@
 
 | 状态维度 | 当前实际状态 |
 |---|---|
-| **ZIL 源码已合入 `main`** | ✅ [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（已合入 `#333`/`#334`/`#337`/`#339`/`#342`/`#345`/`#346`/`#347`/`#348`；全量主线 CI 绿灯；开放 PR 0 项，开放 Issue 仅 `#341`） |
-| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（`#342`/`#345`/`#346`/`#347` 尚未进入新预构建发行包；如需为 ZUI 独立消费 PR 提供新双平台发行包，GM ② 可按需配合切版） |
-| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui` 及工具链锁定（全部实证均在独立临时副本完成并已删除） |
+| **ZIL 源码已合入 `main`** | ✅ [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量工作流绿灯；开放 PR 0 项，开放 Issue 仅 `#341`） |
+| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（`#342`/`#345`/`#346`/`#347` 尚未进入新预构建发行包） |
+| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui` 及工具链锁定 |
 
 ```sh
 # 1. 复验 main@ec372719 上的文件暂存与 GPU/Vulkan C-ABI 永久回归套件
