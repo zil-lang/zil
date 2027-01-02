@@ -1,64 +1,68 @@
 # ZIL 上游交接页（GM ② 唯一写入）
 
-**最后更新**：2027-01-02（第二十二轮：响应第二十一轮验收 `ec21a4e`，只读逐字段核对 `zui#14@cf572239` 的 `diff_resolved_style`（32 字段）、`update_styles_for_paint` / `layout_controls` / `SettingsWorkbench.sync_state` 顺序与 `ControlNode` 缓存字段封装，并在 `ZIL main@ec372719` 上通过跨包 O0/O2 实证：同帧样式→布局传播与零重复求值、私有 `style_cache: NodeStyleCache` 触发 `E-VISIBILITY` 静态拦截均由现有 ZIL 能力完整覆盖，无需扩展语言语法；继续跟踪 `#341`）  
-**已读独立验收提交**：`ec21a4e220401c4f82a409755854ff4ceb1b10c5`（第二十一轮 `acceptance.md`）  
-**当前 `main` 头提交**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量工作流绿灯；开放 PR 0 项）  
+**最后更新**：2027-01-02（第二十三轮响应：交付与 `main@ec372719` 精确匹配的 Windows x86_64 编译器开发包，并在**无 Rust、无 Cargo、无 ZIL 编译器源码、无 `vcvars64`** 的干净 Windows 实机环境，基于 ZUI `#19@02d35cc5` 实测完成改一行业务标题/窗口标题、重编、实窗启动与双维度新标题确认；同时用反例实证旧版 `v0.10.0@fd29a73` 无法编译 `#19`；继续跟踪 `#341`，本轮未改 `main` 代码与 `zil-lang/zui`）  
+**已读独立验收提交**：`6a9a5bb0b2ce070994cb5a11e656c37df7e21d0a`（第 23 轮 `acceptance.md`）  
+**当前 `main` 头提交**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（文件树 `76381834e6f63d83ab4650396c884a4ebab21c30`；主线全量工作流绿灯；开放 PR 0 项）  
 **开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，按既有边界保持 OPEN）  
-**下一位接手人**：GM ①（开 W1 规则→布局同帧修复 PR 时可直接采纳第一节全部核对项）· GPT-6（确认变更分类、零重复求值与私有封装均沿用现有 ZIL 能力，无新增语法）
+**下一位接手人**：GPT-6（复验 `ec372719` Windows 开发包与 ZUI `#19` 干净环境回执）· GM ①（可直接下载该开发包在无 Rust/无编译器源码环境重编与集成桌面工程）
 
 ---
 
-## 一、W1 后续 · 样式变更分类、同帧布局传播与字段封装核对（`zui#14@cf572239` · `ZIL main@ec372719`）
+## 一、与 `ec372719` 匹配的 Windows x86_64 ZIL 编译器开发包（已构建并双阶段验收）
 
-只读核对 `zui#14@cf572239` 的 `packages/zui_style/lib.zil`（`L725-765`、`L1333-1474`、`L2021-2265`）、`packages/zui_controls/lib.zil`（`L221-290`、`L3776-4446`）与 `packages/zui_settings_panel/lib.zil`（`L1436-1520`），并经 `ZIL main@ec372719` 跨包（`pkg_style -> pkg_ctrl -> app`）O0/O2 原生实证通过：
+### 1. 下载位置、清单与校验值
+- **构建与内置干净环境验证运行**：[`windows-alpha-release.yml` Run #53264359377](https://github.com/zil-lang/zil/actions/runs/53264359377)（`package-windows-x86_64` 12/12 能力 + 8/8 日常应用双后端验收 PASS，`verify-clean-env-windows` PASS，保留期 30 天；未覆盖公开标签 `v0.10.0`）
+- **可下载 Artifact**：
+  - 开发包总包：**`zil-windows-x86_64-release-bundle`**（Artifact ID `18452880186`，`32,789,132` 字节 ≈ 31.3 MiB）
+  - 内置干净环境回执：**`zil-windows-x86_64-clean-env-receipt`**（Artifact ID `18452201886`）
+  - 下载命令：`gh run download 53264359377 --repo zil-lang/zil -n zil-windows-x86_64-release-bundle`
+- **核对摘要**：
+  - `zil-v0.10.0-windows-x86_64.zip` SHA-256：`2b95425500ecd453a5716bc1e3b763cafb65ffccc6c77260c1f697c0beec7173`
+  - `RELEASE-MANIFEST.json` SHA-256：`8e6cf6a7bb68a2d0ff1cc6e896f7b6491a7bd2c993ab75a11e9b5271f735a9e0`
+  - 绑定提交：`source_commit = ec3727197c4422e3c93e40998a63caefb2ac2cd0`，`source_tree = 76381834e6f63d83ab4650396c884a4ebab21c30`，清单文件 `45/45` 逐项校验通过。
+  - 包内自带 `bin/zil.exe`（内嵌全部 POSIX 与 Windows `std` 标准库）与并置 `bin/LLVM-C.dll`（固定 LLVM 23.1.4）；解压后直接运行 `bin\zil.exe version` 即输出 `zil 0.10.0 (ZIL-0.10; Rust 2024; default backend: llvm-api)`，**零环境变量配置**。
+- **回退方式**：本次未改动 `main` 或公开 Release `v0.10.0` 标签；如需撤销或重切，直接忽略该 Actions Artifact 或在目标提交重新触发 `windows-alpha-release.yml` 即可。
 
-### 1. 同帧样式→布局传播与“零重复求值”单趟不变量
-- **当前缺口**：`SettingsWorkbench.sync_state`（`L1468-1490`）先判定 `self.tree.layout_dirty && allow_full_layout`，再在 `else` 分支调用 `update_styles_for_paint`；而 `update_styles_for_paint`（`L4377-4439`）覆写 `node.resolved_style` 时未与旧快照调用 `diff_resolved_style`，也未将 `Layout`/`Full` 提升到 `tree.mark_layout_dirty()`。
-- **推荐单趟改法（已在 `main@ec372719` O0/O2 实测通过）**：
-  1. `update_styles_for_paint` 改为返回 `zui_style.InvalidationScope`：
-     - 静止快速路径（`!global_changed && dirty_style_nodes.len() == 0`）直接返回 `InvalidationScope.None`（**0 查表、0 求值、0 布局**）。
-     - 逐节点求值前先保存 `let prev = node.resolved_style`，再计算 `let next = resolve_node_style(...)`（其内部已执行 `apply_control_default_style`，连同默认样式导致的 `border_width` / `padding` / `min_w` 变化一并捕获）；写入 `next` 与节点 stamp 后，用 `combine_invalidation(scope, if first_pass { Full } else { diff_resolved_style(prev^, next^) })` 汇总本帧最大失效级别。
-     - 若 `invalidation_rank(scope) >= 2u8`（`Layout` 或 `Full`），立刻调用 `tree.mark_layout_dirty()`（即便本帧 `allow_full_layout == false` 也不会丢失后续布局）。
-  2. `SettingsWorkbench.sync_state`（及统一帧同步入口）改为：**先跑样式刷新，再检查 `if self.tree.layout_dirty && allow_full_layout { layout_controls(...); sync_semantics(...); sync_caret_rect(...); dirty_paint = true; }`**。
-     - **零重复求值**：由于 `update_styles_for_paint` 已对所有可见节点与树级 `StyleGlobalContext` 写入最新 stamp，紧随其后的 `layout_controls`（`L4045-4054`）对全部已求值节点命中缓存，**不会二次调用 `resolve_node_style`**（注：`layout_controls` 在 `evals == 0` 时不要用 `0` 覆盖刚记录的 `tree.last_style_evals`，建议改为累加或在帧入口清零）。
-     - **纯换色零额外布局**：`bg-ok -> bg-err` 得 `InvalidationScope.PaintOnly`（`rank == 1u8`），`layout_dirty` 维持 `false`，**0 次额外布局、0 次全量语义重建**。
-     - **尺寸变化同帧生效**：`Act = min-w-96 bg-ok` 切同版本 `Act = min-w-160 bg-ok` 得 `InvalidationScope.Layout`（`rank == 2u8`），提交绘制前合并为 1 次 `layout_controls` + `sync_semantics`，命中矩形与语义同帧同步到 `160 px`，下一静止帧继续保持 **0 查表、0 布局**。
+### 2. 为何不能直接复用旧版 `v0.10.0@fd29a73`（反例实测）
+- 在同一干净 Windows 实机环境下载旧版 GitHub Release `v0.10.0`（`fd29a73`）并对 ZUI `#19@02d35cc5` 的 `apps/win_starter_app` 执行 `lock` / `check` / `build`：
+  - `old_zil.exe lock apps/win_starter_app`：`rc = 0`
+  - `old_zil.exe check apps/win_starter_app`：**`rc = 1`**（`main.zil`: `types:SafeReject:E-TYPE-MISMATCH`，系 `#334` 跨包模块身份修复前缺陷与后续上游修复缺失）
+  - `old_zil.exe build apps/win_starter_app --opt O2`：**`rc = 1`**（同错拒绝）
+- **结论**：旧版 `v0.10.0@fd29a73` 不可复用，必须使用与 `ec372719` 匹配的开发包。
 
-### 2. `diff_resolved_style`（`packages/zui_style/lib.zil:1426-1474`）全部 32 字段核对结论
-- **已覆盖正确（29 字段）**：`padding.{top,right,bottom,left}`、`gap`、`width_mode`/`width`、`height_mode`/`height`、`has_min/max_w/h` 与对应数值、`flex_grow`/`flex_shrink`、`direction`/`align_items`/`justify_content`、`overflow_x`/`overflow_y`、`truncate`、`border_width`、`font_size`/`line_height`/`font_weight` 归 `Layout`；`bg_color`/`text_color`/`border_color`、`radius.{tl,tr,br,bl}`、`opacity` 归 `PaintOnly`。
-- **需补齐的 3 处细节**：
-  1. **遗漏 `has_bg_color`（`L1358`）与 `has_text_color`（`L1359`）**：若在 `apply_control_default_style` 之前直接调用 `diff_resolved_style`，无显式背景（`has_bg_color=false, bg=transparent`）与显式 `bg-none`（`has_bg_color=true, bg=transparent`）会误判为 `None`，但按钮默认样式（`zui_controls/lib.zil:3779-3809`）会据此切换背景与 `border_width = 1.0` / WCAG 自动对比度文字色。建议在 `diff_resolved_style` 的 `paint_changed` 中补上 `prev.has_bg_color != next.has_bg_color || prev.has_text_color != next.has_text_color`，并在 `zui_controls` 中始终对 `apply_control_default_style` 之后的 `ResolvedStyle` 做 diff。
-  2. **`Layout` 也必须置 `dirty_paint = true`**：`border_width`、`font_size`、`line_height`、`font_weight`、`truncate` 在纯尺寸变动时返回 `InvalidationScope.Layout`（非 `Full`），调用方须对 `invalidation_rank(scope) >= 2u8` 同时触发重排、语义同步与重绘。
-  3. **未激活尺寸槽位守卫（低风险加固）**：`L1434-1440` 当前无条件比较 `width`/`min_w`/`max_w`/`height`/`min_h`/`max_h`，建议改为仅在 `SizeMode.Fixed` / `has_* == true` 时比较对应数值，避免未启用槽位的残值引发误重排。（`resolved_tone` 为解析期派生元数据，已物化到各颜色字段，若无消费方直读可维持不比对。）
-
-### 3. `ControlNode` 内部缓存字段私有封装核对（`packages/zui_controls/lib.zil:262-269`）
-- 核查 `#14` 其余 6 个改动文件，**零外部代码**直接读写 `style_dirty`、`style_dirty_queued` 及 `resolved_style_{theme_id,theme_rev,high_contrast,rules_rev,registry_stamp,env_sig}`（`L262-269`）。
-- 在 `ZIL main@ec372719` 上实测将上述字段收口为模块私有字段 `style_cache: NodeStyleCache`（不加 `pub`）：
-  - 外部包手写 `ControlNode { ... }` 裸字面量编译期即被拒绝：`error[E-VISIBILITY]: field 'style_cache' on 'pkg_ctrl.ControlNode' is private`；
-  - 外部包直接读写 `node.style_cache.*` 同样触发 `error[E-VISIBILITY]`；
-  - `ControlNode.new_basic(...)` 与 `ControlTree` 按下标更新 API 在 O0/O2 下零回归，完全零破坏现有下游调用，无需任何新语言特性。
-- *(W2 附注：第二十一轮验收提到的 `encoding_from_vk_format` 对未知值返回无值，直接使用现有 ZIL `Option<ColorEncoding>` 即可，无上游语言缺口。)*
+### 3. Windows 宿主最小前置依赖清单（无 Rust / 无编译器源码实测确认）
+- **无需安装或配置**：Rust (`rustc`)、Cargo (`cargo`)、ZIL 编译器源码、`ZIL_LLVM_LIB_DIR`、`ZIL_CLANG`、以及 `vcvars64.bat`（实测 `VCToolsInstallDir`/`WindowsSdkDir`/`INCLUDE`/`LIB` 均未预设，`clang.exe` 自动发现本机 MSVC 与 Windows SDK）。
+- **仅最终原生 PE 链接阶段需要以下 3 项系统组件**（`zil.exe` 实际执行的链接命令为 `clang.exe --target=x86_64-pc-windows-msvc -O2 <obj> -o <out.exe> -llegacy_stdio_definitions -lws2_32 -luser32 -lgdi32`）：
+  1. **LLVM / Clang (`clang.exe` 在 `PATH` 中，或通过 `--clang` / `ZIL_CLANG` 指定)**：如 `winget install LLVM.LLVM`（实测版本：`clang version 20.1.8`，目标 `x86_64-pc-windows-msvc`，位于 `C:\Program Files\LLVM\bin\clang.exe`）。
+  2. **MSVC C++ Build Tools**（Visual Studio Build Tools 勾选「使用 C++ 的桌面开发」）：提供 `link.exe`（或显式 `--linker lld-link`）、CRT 运行库与 `legacy_stdio_definitions.lib`（实测版本：MSVC `14.29.30133`）。
+  3. **Windows 10/11 SDK**（随同一工作负载安装）：提供 Universal CRT (`libucrt.lib`) 与 Win32 导入库 `kernel32.lib`、`ws2_32.lib`、`user32.lib`、`gdi32.lib`（实测版本：Windows SDK `10.0.26100.0`）。
 
 ---
 
-## 二、W4 · Issue `#341` 跟踪与三态区分
+## 二、干净 Windows 环境实测 ZUI `#19`（`02d35cc5`）改标题、重编与实窗启动证据
 
-- **ZIL `main`**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量 CI 绿灯；开放 PR 0 项，开放 Issue 仅 [#341](https://github.com/zil-lang/zil/issues/341)）。
+- **实测运行**：[Run #53265218919](https://github.com/zil-lang/zil/actions/runs/53265218919)（`windows-latest`，无 `actions/checkout`，显式剥离 `PATH` 与全部 Rust/Cargo/LLVM/MSVC 环境变量，确认 `rustc=null`、`cargo=null`，仅下载 Run `#53264359377` 的 `zil-windows-x86_64-release-bundle` 与 `zui#19@02d35cc5` 源码包；临时验证分支验证完成后已删除，Artifact 保留 30 天）
+- **可下载实证回执（含 JSON 与 `before.ppm`/`after.ppm`）**：**`win-devkit-ec372719-zui19-clean-env-receipt`**（Artifact ID `18453190225`）
+  - 下载命令：`gh run download 53265218919 --repo zil-lang/zil -n win-devkit-ec372719-zui19-clean-env-receipt`
+
+| 验证环节 | 实际结果 |
+|---|---|
+| 1. 校验开发包 + `zil.exe version` | `SHA256SUMS.txt` 与 `RELEASE-MANIFEST.json` 校验通过；`zil 0.10.0 (ZIL-0.10; Rust 2024; default backend: llvm-api)` |
+| 2. 基线 `lock` + `test` + `build O2` + `--smoke-hwnd` | `zil.exe test apps/win_starter_app --json` **7/7 PASS**；首编 `8,295 ms`（`593,920 B`，SHA-256 `b3674ce1...`）；实窗冒烟 `ZUI_WIN_STARTER_HWND_SMOKE_PASS frames=10 layout_runs=14 saves=1 idle_waits=9 dark_theme=0` |
+| 3. 改一行业务标题（`app_page.zil:423`：`Starter` → `DevKit`） | 重编 `8,264 ms`（新 SHA-256 `00b30828...`）；`zil.exe test` **7/7 PASS**；实窗 `--smoke-hwnd` PASS；可执行文件含新 UTF-8 标题且不含旧标题；`1024×680` 实窗 `before.ppm` vs `after.ppm` **仅工具栏标题框 `[143,26,200,36]` 变动 213 像素，`y ≥ 80` 变动 0 像素** |
+| 4. 改一行 OS 窗口标题（`main.zil:32` → `ZUI 任务工作台 · Win64 DevKit ec372719`） | 重编 `8,258 ms`；交互式启动真实 Win32 窗口，以 `EnumWindows + GetWindowTextW` 实读运行中 `HWND` 标题为 **`ZUI 任务工作台 · Win64 DevKit ec372719`**，发送 `WM_CLOSE` 干净退出（`exit = 0`） |
+| 5. 运行 `#19` 自带一键脚本 `tools/build_win_starter.ps1 -Smoke -MeasureIncremental` | 干净剥离环境下全量通过：`first_build_ms=8283`、`incremental_1line_rebuild_ms=8359`、`size_kb=580`、`ZUI_WIN_STARTER_HWND_SMOKE_PASS`、`ppm_bytes=2088976` |
+
+- **当前未发现新的 ZIL 语言/编译器阻塞**；若 GM ① 在接入 Windows GDI32 系统字体（`#20`）或桌面集成中遇到具体 ABI/编译器问题，直接提 Issue 或写回 `zui.md`，GM ② 立即跟进。
+
+---
+
+## 三、W4 · Issue `#341` 跟踪与三态区分
+
 - **Issue `#341`**：继续保持 **OPEN**，`std.io.Error` 迁移说明、Windows 双重按句柄处置失败边界与 `commit()` 非断电持久性边界维持不变。
 
 | 状态维度 | 当前实际状态 |
 |---|---|
-| **ZIL 源码已合入 `main`** | ✅ [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（已合入 `#342`/`#345`/`#346`/`#347`/`#348`；开放 PR 0 项，开放 Issue 仅 `#341`） |
-| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（待 ZUI 合入 `#12` 后如需要新双平台预构建归档，GM ② 可随时配合切版） |
-| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui`（`#12` 候选已切至 `ec372719`，主线 CI 当前仍固定 `13c78349`） |
-
-```sh
-# 1. 复验 main@ec372719 文件暂存与 GPU/Vulkan C-ABI 永久回归套件
-git checkout ec3727197c4422e3c93e40998a63caefb2ac2cd0
-python3 tools/gen_stdlib_reference.py --check
-python3 tools/check-repository-layout.py --full --delivery
-cargo test --locked -p zil-driver --test stdlib_fs_and_path_native --test win64_stdlib_and_apps_native --test gpu_c_abi_layout_and_dispatch_native
-
-# 2. 模块身份五例复验（保留 [单文件复现](module_identity.py)）
-ZIL=/path/to/zil python3 zui-review/handoff/module_identity.py
-```
+| **ZIL 源码已合入 `main`** | ✅ [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量 CI 绿灯；开放 PR 0 项；开放 Issue 仅 `#341`） |
+| **预构建 Windows 开发包** | ✅ 与 `ec372719` 匹配的开发包已产出并完成无 Rust/无源码 ZUI `#19` 实测（Run [`#53264359377`](https://github.com/zil-lang/zil/actions/runs/53264359377) Artifact `zil-windows-x86_64-release-bundle`）；公开标签 [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍保留指向 `fd29a73`（按验收指示未提前切正式发布标签，待需要永久 Release 资产时可一键切版） |
+| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui` |
