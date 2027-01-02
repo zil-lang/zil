@@ -2059,3 +2059,698 @@ fn main() -> i32 { return 0; }
         uad_rep.diagnostics
     );
 }
+
+#[test]
+fn std_io_bulk_read_into_positional_read_at_and_file_size_execute_natively() {
+    let dir = temp_dir("io-bulk-positional");
+    let big_path = dir.join("bulk_512k_tail.bin");
+    let rte_path = dir.join("read_to_end_256k_tail.bin");
+    let boundary_64k_path = dir.join("exact_64k.bin");
+    let boundary_64k_plus_1_path = dir.join("exact_64k_plus_1.bin");
+    let small_path = dir.join("cursor_check_100.bin");
+    let empty_path = dir.join("empty.bin");
+
+    let big_str = big_path.to_str().expect("utf8").replace('\\', "/");
+    let rte_str = rte_path.to_str().expect("utf8").replace('\\', "/");
+    let b64_str = boundary_64k_path.to_str().expect("utf8").replace('\\', "/");
+    let b64p1_str = boundary_64k_plus_1_path
+        .to_str()
+        .expect("utf8")
+        .replace('\\', "/");
+    let small_str = small_path.to_str().expect("utf8").replace('\\', "/");
+    let empty_str = empty_path.to_str().expect("utf8").replace('\\', "/");
+
+    let src = format!(
+        r#"
+import std.fs;
+import std.io;
+
+fn pattern_byte(idx: i64) -> u8 {{
+    let m = idx % 256;
+    if m == 0 {{ return 0u8; }}
+    if m == 1 {{ return 10u8; }}
+    if m == 2 {{ return 13u8; }}
+    if m == 3 {{ return 26u8; }}
+    if m == 4 {{ return 255u8; }}
+    return u8((idx * 131 + 37) % 256);
+}}
+
+fn alloc_filled(len: i64, fill: u8) -> Vec<u8>!io.Error {{
+    var v: Vec<u8> = Vec.new();
+    if !v.reserve(len) {{ return .err(io.Error.Allocation); }}
+    var i: i64 = 0;
+    while i < len {{
+        v.try_push(fill) match {{
+            .ok(_) => {{}},
+            .err(_) => {{ return .err(io.Error.InvalidResult); }}
+        }};
+        i += 1;
+    }}
+    return v;
+}}
+
+fn alloc_pattern(len: i64) -> Vec<u8>!io.Error {{
+    var v: Vec<u8> = Vec.new();
+    if !v.reserve(len) {{ return .err(io.Error.Allocation); }}
+    var i: i64 = 0;
+    while i < len {{
+        v.try_push(pattern_byte(i)) match {{
+            .ok(_) => {{}},
+            .err(_) => {{ return .err(io.Error.InvalidResult); }}
+        }};
+        i += 1;
+    }}
+    return v;
+}}
+
+fn concurrent_reader(rf: io.File^, base: i64, stride: i64, rounds: i64) -> i32 {{
+    var buf: [u8; 512] = [0u8; 512];
+    var r: i64 = 0;
+    while r < rounds {{
+        let off = base + r * stride;
+        io.read_at_full(rf, off, buf[0..512]~) match {{
+            .err(_) => {{ return 1; }}
+            .ok(got) => {{
+                if got != 512 {{ return 2; }}
+                var i: i64 = 0;
+                while i < 512 {{
+                    if buf[i] != pattern_byte(off + i) {{ return 3; }}
+                    i += 1;
+                }}
+            }}
+        }};
+        r += 1;
+    }}
+    return 0;
+}}
+
+fn main() -> i32!io.Error {{
+    let big_path = "{big_str}";
+    let rte_path = "{rte_str}";
+    let b64_path = "{b64_str}";
+    let b64p1_path = "{b64p1_str}";
+    let small_path = "{small_str}";
+    let empty_path = "{empty_str}";
+
+    // 1. Write 512 KiB + 7 bytes (524,295 bytes) containing \0, \n, \r, 0x1A, 0xFF.
+    let big_len: i64 = 524295;
+    let big_data = alloc_pattern(big_len)!;
+    fs.write_bytes(big_path, big_data.as_slice())!;
+
+    let rf = io.open_read(big_path)!;
+    if io.file_size(rf^)! != big_len {{ return 1; }}
+
+    // 2. Bulk read_into across 512 KiB+ file with 90,000-byte chunks, empty slice, tail short read, sentinel retention, EOF.
+    var chunk_vec = alloc_filled(90000, 165u8)!;
+    let chunk = chunk_vec.as_mut_slice();
+    let empty_res = io.read_into(rf^, chunk[0..0]~)!;
+    if empty_res.count != 0 || empty_res.eof {{ return 2; }}
+
+    var pos: i64 = 0;
+    var saw_bulk: bool = false;
+    var saw_tail_retention: bool = false;
+    loop {{
+        // Re-fill tail sentinel before reading the last chunk to verify untouched tail bytes retain old values.
+        if big_len - pos < 90000 {{
+            chunk[89999] = 165u8;
+            if big_len - pos < 89999 {{
+                chunk[big_len - pos] = 165u8;
+            }}
+        }}
+        let res = io.read_into(rf^, chunk)!;
+        if res.eof {{ break; }}
+        if res.count <= 0 || pos + res.count > big_len {{ return 3; }}
+        if res.count > 64 {{ saw_bulk = true; }}
+        var k: i64 = 0;
+        while k < res.count {{
+            if chunk[k] != pattern_byte(pos + k) {{ return 4; }}
+            k += 1;
+        }}
+        if res.count < 90000 {{
+            if chunk[res.count] != 165u8 || chunk[89999] != 165u8 {{ return 5; }}
+            saw_tail_retention = true;
+        }}
+        pos += res.count;
+    }}
+    if pos != big_len || !saw_bulk || !saw_tail_retention {{ return 6; }}
+
+    // Second read_into at EOF must return count=0, eof=true.
+    let eof_res = io.read_into(rf^, chunk[0..64]~)!;
+    if eof_res.count != 0 || !eof_res.eof {{ return 7; }}
+
+    // 3. Random out-of-order read_at: middle, start, near-EOF short read, exact EOF, past EOF, >4 GiB, zero-len, negative.
+    var mid_vec = alloc_filled(4096, 90u8)!;
+    let mid = mid_vec.as_mut_slice();
+    let r_mid = io.read_at(rf^, 200000, mid)!;
+    if r_mid.eof || r_mid.count <= 0 {{ return 8; }}
+    var i: i64 = 0;
+    while i < r_mid.count {{
+        if mid[i] != pattern_byte(200000 + i) {{ return 9; }}
+        i += 1;
+    }}
+
+    var start_buf: [u8; 128] = [90u8; 128];
+    let r_start = io.read_at(rf^, 0, start_buf[0..128]~)!;
+    if r_start.eof || r_start.count <= 0 {{ return 10; }}
+    i = 0;
+    while i < r_start.count {{
+        if start_buf[i] != pattern_byte(i) {{ return 11; }}
+        i += 1;
+    }}
+
+    var tail_buf: [u8; 64] = [90u8; 64];
+    let r_near = io.read_at(rf^, big_len - 17, tail_buf[0..64]~)!;
+    if r_near.eof || r_near.count != 17 {{ return 12; }}
+    i = 0;
+    while i < 17 {{
+        if tail_buf[i] != pattern_byte(big_len - 17 + i) {{ return 13; }}
+        i += 1;
+    }}
+    if tail_buf[17] != 90u8 || tail_buf[63] != 90u8 {{ return 14; }}
+
+    let r_eof = io.read_at(rf^, big_len, tail_buf[0..64]~)!;
+    if !r_eof.eof || r_eof.count != 0 {{ return 15; }}
+
+    let r_past = io.read_at(rf^, big_len + 1000, tail_buf[0..64]~)!;
+    if !r_past.eof || r_past.count != 0 {{ return 16; }}
+
+    // 64-bit offset above 4 GiB verifies 64-bit off_t / Win32 OVERLAPPED.OffsetHigh.
+    let r_high = io.read_at(rf^, 5000000000, tail_buf[0..64]~)!;
+    if !r_high.eof || r_high.count != 0 {{ return 17; }}
+
+    let r_zero = io.read_at(rf^, 100, tail_buf[0..0]~)!;
+    if r_zero.eof || r_zero.count != 0 {{ return 18; }}
+
+    io.read_at(rf^, -1, tail_buf[0..8]~) match {{
+        .ok(_) => {{ return 19; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 20; }}
+            }};
+        }}
+    }};
+    io.read_at(rf^, -9223372036854775807 - 1, tail_buf[0..8]~) match {{
+        .ok(_) => {{ return 21; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 22; }}
+            }};
+        }}
+    }};
+
+    // 4. read_at_full: full fill, near-EOF short tail, exact EOF, >4 GiB, zero-len, negative offset.
+    var full_vec = alloc_filled(100000, 0u8)!;
+    let full = full_vec.as_mut_slice();
+    let got_full = io.read_at_full(rf^, 131072, full)!;
+    if got_full != 100000 {{ return 23; }}
+    i = 0;
+    while i < 100000 {{
+        if full[i] != pattern_byte(131072 + i) {{ return 24; }}
+        i += 1;
+    }}
+    let got_tail = io.read_at_full(rf^, big_len - 300, full[0..1024]~)!;
+    if got_tail != 300 {{ return 25; }}
+    i = 0;
+    while i < 300 {{
+        if full[i] != pattern_byte(big_len - 300 + i) {{ return 26; }}
+        i += 1;
+    }}
+    if io.read_at_full(rf^, big_len, full[0..64]~)! != 0 {{ return 27; }}
+    if io.read_at_full(rf^, 5000000000, full[0..64]~)! != 0 {{ return 28; }}
+    if io.read_at_full(rf^, 0, full[0..0]~)! != 0 {{ return 29; }}
+    io.read_at_full(rf^, -5, full[0..8]~) match {{
+        .ok(_) => {{ return 30; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 31; }}
+            }};
+        }}
+    }};
+
+    // 5. Concurrent multi-task read_at_full on the same shared File^.
+    let t1 = go concurrent_reader(rf^, 0, 1024, 64);
+    let t2 = go concurrent_reader(rf^, 131072, 1024, 64);
+    let t3 = go concurrent_reader(rf^, 262144, 1024, 64);
+    let t4 = go concurrent_reader(rf^, 393216, 1024, 64);
+    if t1.wait() != 0 || t2.wait() != 0 || t3.wait() != 0 || t4.wait() != 0 {{ return 32; }}
+    rf.close()!;
+
+    // 6. Upgraded read_to_end on 256 KiB+ file and exact byte_limit boundary tests.
+    let rte_len: i64 = 262151;
+    let rte_data = alloc_pattern(rte_len)!;
+    fs.write_bytes(rte_path, rte_data.as_slice())!;
+    fs.write_bytes(empty_path, "")!;
+
+    let ef = io.open_read(empty_path)!;
+    if io.file_size(ef^)! != 0 {{ return 33; }}
+    let empty_out = io.read_to_end(ef^, 0)!;
+    if empty_out.len() != 0 {{ return 34; }}
+    ef.close()!;
+
+    let f_neg = io.open_read(rte_path)!;
+    io.read_to_end(f_neg^, -1) match {{
+        .ok(_) => {{ return 35; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 36; }}
+            }};
+        }}
+    }};
+    f_neg.close()!;
+
+    let f_zero = io.open_read(rte_path)!;
+    io.read_to_end(f_zero^, 0) match {{
+        .ok(_) => {{ return 37; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 38; }}
+            }};
+        }}
+    }};
+    f_zero.close()!;
+
+    let f_exact = io.open_read(rte_path)!;
+    let exact_out = io.read_to_end(f_exact^, rte_len)!;
+    if exact_out.len() != rte_len {{ return 39; }}
+    let exact_view = exact_out.as_slice();
+    i = 0;
+    while i < rte_len {{
+        if exact_view[i] != pattern_byte(i) {{ return 40; }}
+        i += 1;
+    }}
+    f_exact.close()!;
+
+    let f_short = io.open_read(rte_path)!;
+    io.read_to_end(f_short^, rte_len - 1) match {{
+        .ok(_) => {{ return 41; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 42; }}
+            }};
+        }}
+    }};
+    f_short.close()!;
+
+    // Exact 64 KiB boundary: 65536 succeeds with byte_limit=65536; 65537 fails with Capacity.
+    let d64 = alloc_pattern(65536)!;
+    fs.write_bytes(b64_path, d64.as_slice())!;
+    let d64p1 = alloc_pattern(65537)!;
+    fs.write_bytes(b64p1_path, d64p1.as_slice())!;
+
+    let f64 = io.open_read(b64_path)!;
+    let o64 = io.read_to_end(f64^, 65536)!;
+    if o64.len() != 65536 {{ return 43; }}
+    f64.close()!;
+
+    let f64p1 = io.open_read(b64p1_path)!;
+    io.read_to_end(f64p1^, 65536) match {{
+        .ok(_) => {{ return 44; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 45; }}
+            }};
+        }}
+    }};
+    f64p1.close()!;
+
+    // Verify read_to_end never over-reads past byte_limit + 1 bytes on Capacity error.
+    let d100 = alloc_pattern(100)!;
+    fs.write_bytes(small_path, d100.as_slice())!;
+    let f100 = io.open_read(small_path)!;
+    io.read_to_end(f100^, 10) match {{
+        .ok(_) => {{ return 46; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Capacity => {{}}
+                _ => {{ return 47; }}
+            }};
+        }}
+    }};
+    // Remaining unread bytes after reading at most byte_limit + 1 (11) bytes must be at least 89.
+    let rest = io.read_to_end(f100^, 100)!;
+    if rest.len() < 89 || rest.len() > 100 {{ return 48; }}
+    f100.close()!;
+
+    return 0;
+}}
+"#
+    );
+
+    let entry = write_source(&dir, "main.zil", &src);
+    let (code, _stdout, stderr) = build_and_run_dual(&dir, "io-bulk-pos", &entry);
+    assert_eq!(
+        code,
+        0,
+        "std.io bulk/positional/file_size native test failed with exit {code}, stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn std_io_linux_positional_cursor_unlinked_pipe_and_short_read_wrap() {
+    let dir = temp_dir("io-linux-edge");
+    let data_path = dir.join("unlink_and_cursor.bin");
+    let data_str = data_path.to_str().expect("utf8");
+
+    // Part A: Unlinked-while-open file_size + read_at, sequential cursor preservation across pread,
+    // non-seekable pipe (ESPIPE on read_at/read_at_full/zero-len read_at, Error.Read on file_size,
+    // success on read_into), and directory fd rejection on file_size.
+    let edge_src = format!(
+        r#"
+import std.fs;
+import std.io;
+
+extern "C" fn pipe(fds: [i32; 2]~&) -> i32;
+extern "C" fn close(fd: i32) -> i32;
+extern "C" fn open(path: u8^&, flags: i32) -> i32;
+
+fn pattern_byte(idx: i64) -> u8 {{
+    return u8((idx * 29 + 11) % 251);
+}}
+
+fn main() -> i32!io.Error {{
+    let p = "{data_str}";
+    let total: i64 = 4096;
+    var payload: Vec<u8> = Vec.new();
+    if !payload.reserve(total) {{ return 1; }}
+    var i: i64 = 0;
+    while i < total {{
+        payload.try_push(pattern_byte(i)) match {{
+            .ok(_) => {{}},
+            .err(_) => {{ return 2; }}
+        }};
+        i += 1;
+    }}
+    fs.write_bytes(p, payload.as_slice())!;
+
+    // 1. Open file, read 10 bytes sequentially, do read_at/read_at_full, then verify sequential cursor is untouched.
+    let rf = io.open_read(p)!;
+    var seq1: [u8; 10] = [0u8; 10];
+    let r1 = io.read_into(rf^, seq1[0..10]~)!;
+    if r1.count != 10 || r1.eof {{ return 3; }}
+    i = 0;
+    while i < 10 {{
+        if seq1[i] != pattern_byte(i) {{ return 4; }}
+        i += 1;
+    }}
+
+    var pos_buf: [u8; 64] = [0u8; 64];
+    let rp1 = io.read_at(rf^, 1000, pos_buf[0..32]~)!;
+    if rp1.count != 32 || rp1.eof {{ return 5; }}
+    i = 0;
+    while i < 32 {{
+        if pos_buf[i] != pattern_byte(1000 + i) {{ return 6; }}
+        i += 1;
+    }}
+    if io.read_at_full(rf^, 2000, pos_buf[0..64]~)! != 64 {{ return 7; }}
+    i = 0;
+    while i < 64 {{
+        if pos_buf[i] != pattern_byte(2000 + i) {{ return 8; }}
+        i += 1;
+    }}
+
+    // Sequential cursor on Linux pread must still be at byte 10.
+    var seq2: [u8; 10] = [0u8; 10];
+    let r2 = io.read_into(rf^, seq2[0..10]~)!;
+    if r2.count != 10 || r2.eof {{ return 9; }}
+    i = 0;
+    while i < 10 {{
+        if seq2[i] != pattern_byte(10 + i) {{ return 10; }}
+        i += 1;
+    }}
+
+    // 2. Unlink path while fd remains open: io.file_size and io.read_at still succeed (zero path TOCTOU).
+    fs.remove_file(p) match {{
+        .ok(_) => {{}}
+        .err(_) => {{ return 11; }}
+    }};
+    if fs.exists(p) {{ return 12; }}
+    if io.file_size(rf^)! != total {{ return 13; }}
+    let rp_unlinked = io.read_at(rf^, 3000, pos_buf[0..40]~)!;
+    if rp_unlinked.count != 40 || rp_unlinked.eof {{ return 14; }}
+    i = 0;
+    while i < 40 {{
+        if pos_buf[i] != pattern_byte(3000 + i) {{ return 15; }}
+        i += 1;
+    }}
+    rf.close()!;
+
+    // 3. Non-seekable pipe: read_at (non-empty and empty), read_at_full, file_size must fail with Error.Read;
+    //    read_into must succeed and read the written bytes.
+    var fds: [i32; 2] = [-1, -1];
+    var prc: i32 = -1;
+    trust {{ prc = pipe(fds~); }}
+    if prc != 0 {{ return 16; }}
+    let pipe_r = io.duplicate(fds[0])!;
+    let pipe_w = io.duplicate(fds[1])!;
+    trust {{
+        let _ = close(fds[0]);
+        let _ = close(fds[1]);
+    }}
+    io.write_all(pipe_w^, "pipe-bulk-payload-0123456789")!;
+    pipe_w.close()!;
+
+    var pbuf: [u8; 64] = [0u8; 64];
+    io.read_at(pipe_r^, 0, pbuf[0..16]~) match {{
+        .ok(_) => {{ return 17; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Read => {{}}
+                _ => {{ return 18; }}
+            }};
+        }}
+    }};
+    io.read_at(pipe_r^, 0, pbuf[0..0]~) match {{
+        .ok(_) => {{ return 19; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Read => {{}}
+                _ => {{ return 20; }}
+            }};
+        }}
+    }};
+    io.read_at_full(pipe_r^, 0, pbuf[0..16]~) match {{
+        .ok(_) => {{ return 21; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Read => {{}}
+                _ => {{ return 22; }}
+            }};
+        }}
+    }};
+    io.file_size(pipe_r^) match {{
+        .ok(_) => {{ return 23; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Read => {{}}
+                _ => {{ return 24; }}
+            }};
+        }}
+    }};
+    let pr = io.read_into(pipe_r^, pbuf[0..64]~)!;
+    if pr.eof || pr.count != 28 {{ return 25; }}
+    let want_pipe = "pipe-bulk-payload-0123456789";
+    i = 0;
+    while i < 28 {{
+        if pbuf[i] != want_pipe[i] {{ return 26; }}
+        i += 1;
+    }}
+    let pr_eof = io.read_into(pipe_r^, pbuf[0..64]~)!;
+    if !pr_eof.eof || pr_eof.count != 0 {{ return 27; }}
+    pipe_r.close()!;
+
+    // 4. Directory fd must fail io.file_size with Error.Read.
+    let tmp_path: [u8; 5] = [47u8, 116u8, 109u8, 112u8, 0u8];
+    var dfd: i32 = -1;
+    trust {{ dfd = open(tmp_path[0]^, 0); }}
+    if dfd < 0 {{ return 28; }}
+    let dir_file = io.duplicate(dfd)!;
+    trust {{ let _ = close(dfd); }}
+    io.file_size(dir_file^) match {{
+        .ok(_) => {{ return 29; }}
+        .err(e) => {{
+            e match {{
+                io.Error.Read => {{}}
+                _ => {{ return 30; }}
+            }};
+        }}
+    }};
+    dir_file.close()!;
+
+    return 0;
+}}
+"#
+    );
+
+    let edge_entry = write_source(&dir, "edge.zil", &edge_src);
+    let (edge_code, _stdout, edge_stderr) = build_and_run_dual(&dir, "io-linux-edge", &edge_entry);
+    assert_eq!(
+        edge_code,
+        0,
+        "Linux io edge test failed with exit {edge_code}, stderr: {}",
+        String::from_utf8_lossy(&edge_stderr)
+    );
+
+    // Part B: Deterministic short-read (<= 13 bytes per pread) + EINTR injection via -Wl,--wrap=pread
+    // proving read_at retries EINTR and read_at_full loops cleanly over short reads to full fill & tail EOF.
+    let wrap_target = dir.join("short_pread_payload.bin");
+    let wrap_target_str = wrap_target.to_str().expect("utf8");
+    let wrap_zil = format!(
+        r#"
+import std.fs;
+import std.io;
+
+fn pattern_byte(idx: i64) -> u8 {{
+    return u8((idx * 17 + 5) % 253);
+}}
+
+fn main() -> i32!io.Error {{
+    let p = "{wrap_target_str}";
+    let total: i64 = 1050;
+    var payload: Vec<u8> = Vec.new();
+    if !payload.reserve(total) {{ return 1; }}
+    var i: i64 = 0;
+    while i < total {{
+        payload.try_push(pattern_byte(i)) match {{
+            .ok(_) => {{}},
+            .err(_) => {{ return 2; }}
+        }};
+        i += 1;
+    }}
+    fs.write_bytes(p, payload.as_slice())!;
+
+    let rf = io.open_read(p)!;
+
+    // Single read_at under 13-byte cap returns 13 bytes despite EINTR injections.
+    var one: [u8; 64] = [0u8; 64];
+    let r1 = io.read_at(rf^, 7, one[0..64]~)!;
+    if r1.eof || r1.count != 13 {{ return 3; }}
+    i = 0;
+    while i < 13 {{
+        if one[i] != pattern_byte(7 + i) {{ return 4; }}
+        i += 1;
+    }}
+
+    // read_at_full must loop over ~77 short pread calls + EINTR retries to fill 1000 bytes exactly.
+    var full: [u8; 1000] = [0u8; 1000];
+    let got_full = io.read_at_full(rf^, 25, full[0..1000]~)!;
+    if got_full != 1000 {{ return 5; }}
+    i = 0;
+    while i < 1000 {{
+        if full[i] != pattern_byte(25 + i) {{ return 6; }}
+        i += 1;
+    }}
+
+    // read_at_full near EOF stops cleanly at exact tail count (37 bytes across 3 short calls).
+    var tail: [u8; 100] = [170u8; 100];
+    let got_tail = io.read_at_full(rf^, total - 37, tail[0..100]~)!;
+    if got_tail != 37 {{ return 7; }}
+    i = 0;
+    while i < 37 {{
+        if tail[i] != pattern_byte(total - 37 + i) {{ return 8; }}
+        i += 1;
+    }}
+    if tail[37] != 170u8 || tail[99] != 170u8 {{ return 9; }}
+
+    rf.close()!;
+    return 0;
+}}
+"#
+    );
+
+    let wrap_entry = write_source(&dir, "wrap_pread.zil", &wrap_zil);
+    let base_exe = dir.join("wrap-pread-base");
+    let mut session = CompilationSession::new();
+    let report = session.compile_path(
+        &wrap_entry,
+        &CompileOptions {
+            stop_after: Stage::Build,
+            optimization: Optimization::O2,
+            backend: NativeBackend::Clang,
+            output: Some(base_exe.clone()),
+            codegen: CodegenOptions { units: 1, jobs: 1 },
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(
+        report.status,
+        ResultCategory::Success,
+        "wrap_pread build failed: {:?}",
+        report.diagnostics
+    );
+    let clang_bin = report
+        .commands
+        .first()
+        .and_then(|cmd| cmd.first())
+        .map(String::as_str)
+        .unwrap_or("clang");
+    let ll_path = PathBuf::from(format!("{}.ll", base_exe.display()));
+    assert!(
+        ll_path.exists(),
+        "expected emitted IR at {}",
+        ll_path.display()
+    );
+
+    let wrap_c = dir.join("wrap_pread.c");
+    std::fs::write(
+        &wrap_c,
+        r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/types.h>
+
+extern ssize_t __real_pread(int fd, void *buf, size_t count, off_t offset);
+
+static int g_calls = 0;
+
+ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
+    g_calls += 1;
+    if ((g_calls % 3) == 1) {
+        errno = EINTR;
+        return -1;
+    }
+    if (count > 13) {
+        count = 13;
+    }
+    return __real_pread(fd, buf, count, offset);
+}
+"#,
+    )
+    .expect("write wrap_pread.c");
+
+    let wrapped_exe = dir.join("wrap-pread-exe");
+    let link_out = Command::new(clang_bin)
+        .arg("-O2")
+        .arg(&ll_path)
+        .arg(&wrap_c)
+        .arg("-Wl,--wrap=pread")
+        .arg("-o")
+        .arg(&wrapped_exe)
+        .output()
+        .expect("link wrap_pread");
+    assert!(
+        link_out.status.success(),
+        "linking wrap_pread failed: {}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+
+    let run_out = Command::new(&wrapped_exe)
+        .output()
+        .expect("run wrap_pread executable");
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "short-read + EINTR pread wrap test failed with exit {:?}, stderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

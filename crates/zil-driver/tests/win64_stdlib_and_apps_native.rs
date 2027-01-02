@@ -111,6 +111,167 @@ fn check_float() -> i32 {
     return 0;
 }
 
+fn pattern_byte(idx: i64) -> u8 {
+    let m = idx % 256;
+    if m == 0 { return 0u8; }
+    if m == 1 { return 10u8; }
+    if m == 2 { return 13u8; }
+    if m == 3 { return 26u8; }
+    if m == 4 { return 255u8; }
+    return u8((idx * 73 + 19) % 256);
+}
+
+fn read_at_worker(rf: io.File^, base: i64, stride: i64, rounds: i64) -> i32 {
+    var buf: [u8; 256] = [0u8; 256];
+    var r: i64 = 0;
+    while r < rounds {
+        let off = base + r * stride;
+        io.read_at_full(rf, off, buf[0..256]~) match {
+            .err(_) => { return 1; }
+            .ok(got) => {
+                if got != 256 { return 2; }
+                var i: i64 = 0;
+                while i < 256 {
+                    if buf[i] != pattern_byte(off + i) { return 3; }
+                    i += 1;
+                }
+            }
+        };
+        r += 1;
+    }
+    return 0;
+}
+
+fn check_bulk_and_positional_io(bin_path: [u8]^) -> i32!io.Error {
+    let total: i64 = 70000;
+    var payload: Vec<u8> = Vec.new();
+    if !payload.reserve(total) { return 80; }
+    var i: i64 = 0;
+    while i < total {
+        payload.try_push(pattern_byte(i)) match {
+            .ok(_) => {},
+            .err(_) => { return 81; }
+        };
+        i += 1;
+    }
+    fs.write_bytes(bin_path, payload.as_slice())!;
+
+    let rf = io.open_read(bin_path)!;
+    if io.file_size(rf^)! != total { return 82; }
+
+    // Bulk read_into across >64 KiB file in 40,000-byte chunks (preserving \0, \r\n, 0x1A, 0xFF).
+    var bulk: Vec<u8> = Vec.new();
+    if !bulk.reserve(40000) { return 83; }
+    i = 0;
+    while i < 40000 {
+        bulk.try_push(165u8) match {
+            .ok(_) => {},
+            .err(_) => { return 84; }
+        };
+        i += 1;
+    }
+    let bslice = bulk.as_mut_slice();
+    let empty_r = io.read_into(rf^, bslice[0..0]~)!;
+    if empty_r.count != 0 || empty_r.eof { return 85; }
+    var pos: i64 = 0;
+    loop {
+        let res = io.read_into(rf^, bslice)!;
+        if res.eof { break; }
+        if res.count <= 0 || pos + res.count > total { return 86; }
+        var k: i64 = 0;
+        while k < res.count {
+            if bslice[k] != pattern_byte(pos + k) { return 87; }
+            k += 1;
+        }
+        pos += res.count;
+    }
+    if pos != total { return 88; }
+
+    // Positional read_at: middle, near-EOF short read, exact EOF, past EOF, >4 GiB offset, zero-len, negative.
+    var small: [u8; 64] = [90u8; 64];
+    let r_mid = io.read_at(rf^, 35000, small[0..64]~)!;
+    if r_mid.eof || r_mid.count <= 0 { return 89; }
+    i = 0;
+    while i < r_mid.count {
+        if small[i] != pattern_byte(35000 + i) { return 90; }
+        i += 1;
+    }
+
+    var tail_buf: [u8; 64] = [90u8; 64];
+    let r_near = io.read_at(rf^, total - 10, tail_buf[0..64]~)!;
+    if r_near.eof || r_near.count != 10 { return 91; }
+    i = 0;
+    while i < 10 {
+        if tail_buf[i] != pattern_byte(total - 10 + i) { return 92; }
+        i += 1;
+    }
+    if tail_buf[10] != 90u8 || tail_buf[63] != 90u8 { return 93; }
+
+    let r_eof = io.read_at(rf^, total, small[0..64]~)!;
+    if !r_eof.eof || r_eof.count != 0 { return 94; }
+
+    let r_past = io.read_at(rf^, total + 500, small[0..64]~)!;
+    if !r_past.eof || r_past.count != 0 { return 95; }
+
+    // 64-bit >4 GiB offset exercises Win32 OVERLAPPED.OffsetHigh.
+    let r_high = io.read_at(rf^, 5000000000, small[0..64]~)!;
+    if !r_high.eof || r_high.count != 0 { return 96; }
+
+    let r_zero = io.read_at(rf^, 100, small[0..0]~)!;
+    if r_zero.eof || r_zero.count != 0 { return 97; }
+
+    io.read_at(rf^, -1, small[0..8]~) match {
+        .ok(_) => { return 98; }
+        .err(e) => {
+            e match {
+                io.Error.Capacity => {}
+                _ => { return 99; }
+            };
+        }
+    };
+
+    // read_at_full: full fill + short tail + EOF.
+    var full_buf: Vec<u8> = Vec.new();
+    if !full_buf.reserve(20000) { return 100; }
+    i = 0;
+    while i < 20000 {
+        full_buf.try_push(0u8) match {
+            .ok(_) => {},
+            .err(_) => { return 101; }
+        };
+        i += 1;
+    }
+    let fslice = full_buf.as_mut_slice();
+    let got_full = io.read_at_full(rf^, 10000, fslice)!;
+    if got_full != 20000 { return 102; }
+    i = 0;
+    while i < 20000 {
+        if fslice[i] != pattern_byte(10000 + i) { return 103; }
+        i += 1;
+    }
+    let got_tail = io.read_at_full(rf^, total - 50, fslice[0..128]~)!;
+    if got_tail != 50 { return 104; }
+    i = 0;
+    while i < 50 {
+        if fslice[i] != pattern_byte(total - 50 + i) { return 105; }
+        i += 1;
+    }
+
+    // Concurrent multi-task read_at_full on shared File^.
+    let t1 = go read_at_worker(rf^, 0, 512, 24);
+    let t2 = go read_at_worker(rf^, 16384, 512, 24);
+    let t3 = go read_at_worker(rf^, 32768, 512, 24);
+    let t4 = go read_at_worker(rf^, 49152, 512, 24);
+    if t1.wait() != 0 || t2.wait() != 0 || t3.wait() != 0 || t4.wait() != 0 { return 106; }
+
+    rf.close()!;
+    fs.remove_file(bin_path) match {
+        .ok(_) => {}
+        .err(_) => { return 107; }
+    };
+    return 0;
+}
+
 fn main() -> i32!io.Error {
     let p_rc = check_windows_paths()!;
     if p_rc != 0 { return p_rc; }
@@ -216,6 +377,9 @@ fn main() -> i32!io.Error {
                 .ok(_) => {}
                 .err(_) => { return 72; }
             };
+
+            let bulk_rc = check_bulk_and_positional_io(bin_path.as_slice())!;
+            if bulk_rc != 0 { return bulk_rc; }
         }
     };
 
@@ -315,6 +479,11 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             "@_read",
             "@_write",
             "@_setmode",
+            "@_get_osfhandle",
+            "@GetFileType",
+            "@GetFileSizeEx",
+            "@ReadFile",
+            "@GetLastError",
             "@CreateFileW",
             "@WriteFile",
             "@SetFileInformationByHandle",
@@ -343,6 +512,10 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
                 "Win64 std IR must reference Windows Unicode/UCRT/Winsock2 symbol {expected}"
             );
         }
+        assert!(
+            ir.contains("{ i64, i64, i32, i32, ptr }"),
+            "Win64 std IR must emit exact 32-byte Win64 OVERLAPPED layout {{ i64, i64, i32, i32, ptr }}"
+        );
         for sym in [
             "@__zil_fn_std_fs_write_bytes_new(",
             "@__zil_fn_std_fs_write_bytes_new_mode(",
@@ -377,6 +550,8 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             "@_rmdir",
             "@_getcwd",
             "@getenv",
+            "@pread",
+            "@fstat",
             "@mkdirat",
             "@openat",
             "@zil_posix_openat_mode",
@@ -392,6 +567,7 @@ fn win64_std_modules_and_all_8_everyday_apps_verify_for_windows_target() {
             "@strtod_l",
             "@strfromd",
             "@__errno_location",
+            "@pthread_create",
         ] {
             assert!(
                 !ir.contains(forbidden),

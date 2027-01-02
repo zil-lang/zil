@@ -4,13 +4,26 @@
 // CRLF text-mode translation. A File owns exactly one fd.
 import std.utf8;
 
-extern "C" fn _read(fd: i32, buffer: [u8; 64]~&, count: u32) -> i32;
+struct Win32Overlapped {
+    internal: u64,
+    internal_high: u64,
+    offset_low: u32,
+    offset_high: u32,
+    h_event: c_handle,
+}
+
+extern "C" fn _read(fd: i32, buffer: u8~&, count: u32) -> i32;
 extern "C" fn _write(fd: i32, buffer: [u8; 64]^&, count: u32) -> i32;
 extern "C" fn _dup(fd: i32) -> i32;
 extern "C" fn _close(fd: i32) -> i32;
 extern "C" fn _setmode(fd: i32, mode: i32) -> i32;
+extern "C" fn _get_osfhandle(fd: i32) -> i64;
 extern "C" fn _wsopen_s(pfd: i32~&, path: u8^&, oflag: i32, shflag: i32, pmode: i32) -> i32;
 extern "C" fn GetFileAttributesW(path: u8^&) -> u32;
+extern "C" fn GetFileType(handle: c_handle) -> u32;
+extern "C" fn GetFileSizeEx(handle: c_handle, file_size: i64~&) -> i32;
+extern "C" fn ReadFile(handle: c_handle, buffer: u8~&, bytes_to_read: u32, bytes_read: u32~&, overlapped: Win32Overlapped~&) -> i32;
+extern "C" fn GetLastError() -> u32;
 extern "C" fn zil_glibc_errno_exchange(next: i32) -> i32;
 
 pub enum Error { Duplicate, Open, InvalidPath, Capacity, Allocation, Read, Write, NoProgress, InvalidResult, AlreadyExists, Unsupported, CloseAfterPublish, }
@@ -150,14 +163,28 @@ pub fn empty_buffer() -> [u8; 64] {
             0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
 }
 
-// A short read is a successful count, zero is EOF, and -1 is an I/O error.
-// Interrupted calls (EINTR = 4) are retried automatically.
-pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
+fn win32_handle_from_fd(fd: i32) -> c_handle!Error {
+    if fd < 0 { return .err(Error.Read); }
+    var raw: i64 = -1;
+    trust { raw = _get_osfhandle(fd); }
+    if raw == -1 || raw == 0 { return .err(Error.Read); }
+    trust { return (raw.^&.cast.<c_handle>()).*; }
+}
+
+// Reads up to buffer.len() bytes (capped at 1 GiB per syscall) from the current
+// file offset into buffer. A short read is a successful count, zero is EOF, and
+// negative return values map to Error.Read. Interrupted calls (EINTR = 4) are
+// retried automatically. Bytes after count retain their old values.
+pub fn read_into(file: File^, buffer: [u8]~) -> ReadResult!Error {
+    if file.fd < 0 { return .err(Error.Read); }
+    if buffer.len() == 0 { return ReadResult { count: 0, eof: false }; }
+    var want = buffer.len();
+    if want > 1073741824 { want = 1073741824; }
     var count: i32 = 0;
     loop {
         trust {
             zil_glibc_errno_exchange(0);
-            count = _read(file.fd, buffer, 64u32);
+            count = _read(file.fd, buffer[0]~, u32(want));
         }
         if count < 0 {
             var err: i32 = 0;
@@ -167,19 +194,117 @@ pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
         }
         break;
     }
-    if count > 64 { return .err(Error.InvalidResult); }
-    return ReadResult { count: i64(count), eof: count == 0 };
+    let n = i64(count);
+    if n > want { return .err(Error.InvalidResult); }
+    return ReadResult { count: n, eof: n == 0 };
 }
 
-// Read to EOF with an explicit byte limit.
+// A short read is a successful count, zero is EOF, and -1 is an I/O error.
+// Interrupted calls (EINTR = 4) are retried automatically.
+pub fn read_chunk(file: File^, buffer: [u8; 64]~) -> ReadResult!Error {
+    return read_into(file, buffer[0..64]~);
+}
+
+// Reads up to buffer.len() bytes (capped at 1 GiB per syscall) starting at 64-bit
+// byte offset via Win32 ReadFile with OVERLAPPED. Safe for concurrent read_at calls
+// on a shared File^. Sequential cursor (read_into/read_chunk) preservation across
+// read_at is platform-dependent (preserved on Linux pread; updated on Windows
+// synchronous ReadFile with OVERLAPPED). Negative offsets return Error.Capacity;
+// non-disk handles (pipes, consoles) return Error.Read. Bytes after count retain
+// their old values.
+pub fn read_at(file: File^, offset: i64, buffer: [u8]~) -> ReadResult!Error {
+    if offset < 0 { return .err(Error.Capacity); }
+    let h = win32_handle_from_fd(file.fd)!;
+    // FILE_TYPE_DISK = 1 on Win32; reject pipes, consoles, and unknown handles consistently with POSIX ESPIPE.
+    var ftype: u32 = 0u32;
+    trust { ftype = GetFileType(h); }
+    if ftype != 1u32 { return .err(Error.Read); }
+    if buffer.len() == 0 { return ReadResult { count: 0, eof: false }; }
+    var want = buffer.len();
+    if want > 1073741824 { want = 1073741824; }
+    let off_u64 = u64(offset);
+    var ov = Win32Overlapped {
+        internal: 0u64,
+        internal_high: 0u64,
+        offset_low: u32(off_u64 % 4294967296u64),
+        offset_high: u32(off_u64 / 4294967296u64),
+        h_event: c_null(),
+    };
+    var bytes_read: u32 = 0u32;
+    var ok: i32 = 0;
+    trust { ok = ReadFile(h, buffer[0]~, u32(want), bytes_read~, ov~); }
+    if ok == 0 {
+        var err: u32 = 0u32;
+        trust { err = GetLastError(); }
+        // ERROR_HANDLE_EOF = 38 on Win32.
+        if err == 38u32 { return ReadResult { count: 0, eof: true }; }
+        return .err(Error.Read);
+    }
+    let n = i64(bytes_read);
+    if n > want { return .err(Error.InvalidResult); }
+    return ReadResult { count: n, eof: n == 0 };
+}
+
+// Reads from 64-bit byte offset into buffer until buffer is completely filled or EOF
+// is reached, returning total bytes read (< buffer.len() only on EOF). Retries short
+// reads automatically. Safe for concurrent calls on a shared File^; sequential cursor
+// preservation is platform-dependent.
+pub fn read_at_full(file: File^, offset: i64, buffer: [u8]~) -> i64!Error {
+    if offset < 0 { return .err(Error.Capacity); }
+    if file.fd < 0 { return .err(Error.Read); }
+    if buffer.len() == 0 {
+        let _ = read_at(file, offset, buffer)!;
+        return 0;
+    }
+    var done: i64 = 0;
+    while done < buffer.len() {
+        if offset > 9223372036854775807 - done { return .err(Error.Capacity); }
+        let res = read_at(file, offset + done, buffer[done..buffer.len()]~)!;
+        if res.eof || res.count == 0 { break; }
+        done += res.count;
+    }
+    return done;
+}
+
+// Queries the current byte size of an open disk file handle via Win32 GetFileSizeEx.
+// Returns Error.Read for closed descriptors or non-disk handles (pipes, consoles).
+pub fn file_size(file: File^) -> i64!Error {
+    let h = win32_handle_from_fd(file.fd)!;
+    var ftype: u32 = 0u32;
+    trust { ftype = GetFileType(h); }
+    if ftype != 1u32 { return .err(Error.Read); }
+    var sz: i64 = -1;
+    var ok: i32 = 0;
+    trust { ok = GetFileSizeEx(h, sz~); }
+    if ok == 0 || sz < 0 { return .err(Error.Read); }
+    return sz;
+}
+
+// Read to EOF with an explicit byte limit using a 64 KiB bulk read buffer.
 pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
     if byte_limit < 0 { return .err(Error.Capacity); }
+    if file.fd < 0 { return .err(Error.Read); }
+    var scratch_len: i64 = 65536;
+    if byte_limit < 65535 { scratch_len = byte_limit + 1; }
+    var scratch: Vec<u8> = Vec.new();
+    if !scratch.reserve(scratch_len) { return .err(Error.Allocation); }
+    var init_i: i64 = 0;
+    while init_i < scratch_len {
+        scratch.try_push(0u8) match {
+            .ok(_) => {},
+            .err(_) => { return .err(Error.InvalidResult); }
+        };
+        init_i += 1;
+    }
     var data: Vec<u8> = Vec.new();
-    var block = empty_buffer();
+    let buf = scratch.as_mut_slice();
     loop {
-        let result = read_chunk(file, block~)!;
-        if result.eof { break; }
         let length = data.len();
+        let remaining = byte_limit - length;
+        var want = scratch_len;
+        if remaining < scratch_len { want = remaining + 1; }
+        let result = read_into(file, buf[0..want]~)!;
+        if result.eof { break; }
         if length > byte_limit - result.count { return .err(Error.Capacity); }
         let needed = length + result.count;
         let cap = data.capacity();
@@ -195,7 +320,7 @@ pub fn read_to_end(file: File^, byte_limit: i64) -> Vec<u8>!Error {
         }
         var at: i64 = 0;
         while at < result.count {
-            data.try_push(block[at]) match {
+            data.try_push(buf[at]) match {
                 .ok(_) => {},
                 .err(_) => { return .err(Error.InvalidResult); }
             };
