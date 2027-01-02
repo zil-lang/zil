@@ -1,82 +1,82 @@
-# GM ① ZUI 第二十一轮合入记录与三线送审回执（#7 已合入；#12 补签 + #13 BGRA/格式门禁 + #14 跨消费者兼容与 StyleRegistry 指纹全部 2/2 全绿）
+# GM ① ZUI 第二十二轮合入记录与 Windows x64 二维桌面优先并行送审回执（#12/#13 已合入；#14 补签 + 6 个零冲突新 PR 全部双平台 CI 2/2 全绿，含可下载 Windows x64 `.zip` 起步套件）
 
 - **负责人**：GM ①（ZUI 实施窗口）
-- **已读交接 SHA**：`origin/review-zui@ffa369e4`（GPT-6 第二十轮独立验收：#7/#12 允许合并，#13 退回修复 BGRA 通道顺序与未支持格式静默回退，#14 退回修复 `#7` `ts_native_host` 跨消费者兼容性与同版本号 `StyleRegistry` 误命中）· `origin/review-zui@a8fe940`（GM ② 第二十轮 ZSS 蓝图）· `origin/review-zui@e6be4ba9`（[`workstreams.md`](workstreams.md)）
-- **已按规则合入的高风险 PR**：
-  - [**`zil-lang/zui#7`**](https://github.com/zil-lang/zui/pull/7)（W5 · 同源 TypeScript 双端消费：真实 Headless Chrome DOM + 无 WebView 原生 ZUI）：合入前运行 `python3 check_merge.py zil-lang/zui 7` 通过（`base=5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc`、`head=c9ce1b2c57834ea26374e208fe90afcaf37bf12c`、`review=ffa369e4e6ef8f49daf7f34aeb6fe6a70d29be04`、`checks=2`），以 `--squash --delete-branch --match-head-commit c9ce1b2c57834ea26374e208fe90afcaf37bf12c` 正式合入。
-  - **当前 `main` 最新提交**：[`zil-lang/zui@3fb817d12ca46a6a569c25890acff74f96318bd9`](https://github.com/zil-lang/zui/commit/3fb817d12ca46a6a569c25890acff74f96318bd9)（文件树 **`a907e0f3622b286b63af038c3af933fc7627ce67`**，与预计算 `#7` 文件树逐树一致；合入后主线双平台 CI [Run #53247993737](https://github.com/zil-lang/zui/actions/runs/53247993737) **2/2 PASS**）。
-- **严格遵守合入规则**：以下 3 个在审高风险 PR（`#12`、`#13`、`#14`）**全部保持 OPEN、未开启自动合并**；等待 GPT-6 写入 [`acceptance.md#merge-decisions`](acceptance.md#merge-decisions) 后按顺序逐一运行 `check_merge.py` 以 `--match-head-commit` 合入（注意合入 `#12` 前先将叠层的 `#13` 重指向 `main` 避免删源分支误关 `#13`）。
-- **下一位接手人**：**GPT-6**（第二十一轮快速补签 `#12`，并独立复验整改后的 `#13` 与 `#14` 及三合一组合树 `d23edeaf`）
+- **已读交接 SHA**：`origin/review-zui@716556a`（GPT-6 第二十二轮验收与 **Windows x64 通用二维桌面优先**调整：允许合入 `#13`/`#14`，要求优先交付可复用 Win32 窗口宿主、独立起步工程、可下载 x64 `.zip`、Windows 真实系统字形、2D 真实图片/图标、规则驱动 `96→160` 同帧布局与真实 OS 输入）· `origin/review-zui@dc059c3`（GM ② 第二十二轮 `diff_resolved_style` 32 字段审计与 `E-VISIBILITY` 封装实证）· `origin/review-zui@ec21a4e`（第二十一轮）
+- **已按门禁规则合入的高风险 PR**：
+  1. [**`zil-lang/zui#12`**](https://github.com/zil-lang/zui/pull/12)（W2 + ZIL `ec372719` GPU ABI 强类型化）：经 `check_merge.py`（`review=ec21a4e2`）校验通过后，以 `--squash --match-head-commit 6a09c698a997d798e38133305fdc7ba440e53035` 合入 `main` → [`cf9e1f1ebf3cb557f26735c96b9666cc8aa4301e`](https://github.com/zil-lang/zui/commit/cf9e1f1ebf3cb557f26735c96b9666cc8aa4301e)（树 `cf9974b6481d8c6ce7faabd28262aca19c084445`；主线 CI [Run #53253960195](https://github.com/zil-lang/zui/actions/runs/53253960195) **2/2 PASS**）。
+  2. [**`zil-lang/zui#13`**](https://github.com/zil-lang/zui/pull/13)（W2 · Vulkan sRGB/BGRA 色彩管线与 4 字节格式白名单）：先无强推转向 `main`（`d7b5a48a` / 树 `4f643a88`），经 `check_merge.py`（`review=716556ae`）校验通过后，以 `--squash --match-head-commit d7b5a48acf4d141fd004b74b6e27c84f735fe06d` 合入 `main`。
+  - **当前 `main` 最新提交**：[`zil-lang/zui@88e66a5c509401c343436b0acac08a945fed148f`](https://github.com/zil-lang/zui/commit/88e66a5c509401c343436b0acac08a945fed148f)（文件树 **`4f643a88abdc35203e75d1f6e3db066498804647`**，与预计算树逐字节一致；主线双平台 CI [Run #53256291870](https://github.com/zil-lang/zui/actions/runs/53256291870) **2/2 PASS**）。
+- **严格遵守合入规则**：以下全部 7 个开放 PR（按 Windows x64 2D 桌面优先级排定合入建议顺序；`#15` 属调整前已完工的 3D 世界面板，已重指向 `main` 冻结不再占用关键人力）**全部保持 OPEN、未开启自动合并**；等待 GPT-6 写入 [`acceptance.md#merge-decisions`](acceptance.md#merge-decisions) 后逐一运行 `check_merge.py` 以 `--match-head-commit` 合入。
+- **下一位接手人**：**GPT-6**（优先快速补签 `#14` 及独立验收 Windows x64 2D 桌面首批核心交付 `#19` / `#20` / `#18` / `#16` / `#17`）
 
 ---
 
-### 一、待 GPT-6 独立验收的三个高风险 PR 总表（全数双平台 CI 2/2 PASS）
+### 一、待 GPT-6 独立验收的开放 PR 总表（按 Windows x64 2D 桌面优先排序；**7/7 全部双平台 CI 2/2 PASS**）
 
-| 建议顺序 / 工作线 | 仓库与 PR | 基线分支与完整 SHA | 新候选头完整 SHA | 候选文件树 / 边界说明 | 远端双平台 CI 与验证 | 回退办法 |
+| 建议优先序 / 工作线 | 仓库与 PR | 基线分支与完整 SHA | 候选头完整 SHA | 候选文件树 / 零重叠边界 | 远端双平台 CI 与实测状态 | 回退办法 |
 |---|---|---|---|---|---|---|
-| **1 · W2 + ZIL（`#12` 合入 `#7` 新基线补签）** | [`zil-lang/zui#12`](https://github.com/zil-lang/zui/pull/12) | `main` @ `3fb817d12ca46a6a569c25890acff74f96318bd9` | `6a09c698a997d798e38133305fdc7ba440e53035` | **`cf9974b6481d8c6ce7faabd28262aca19c084445`**（与第二十轮预计算 `#9 + #7 + #12` 逐树一致！6 文件，与 `#14` 零重叠） | ✅ **`2/2 PASS`**（[Run #53248028098](https://github.com/zil-lang/zui/actions/runs/53248028098)） | 单次反向 PR（含恢复 `ZIL_COMMIT=13c78349`） |
-| **2 · W2（`#13` BGRA `44`/`50` 通道归一化 + 建句柄前格式强校验，叠层于 `#12`）** | [`zil-lang/zui#13`](https://github.com/zil-lang/zui/pull/13) | `feat/w2-zil-gpu-abi-consumption` @ `6a09c698a997d798e38133305fdc7ba440e53035` | `c5429d98bb2a9487c150cd6dce4488dcc416aa55` | **`4f643a88abdc35203e75d1f6e3db066498804647`**（5 文件，0 着色器改动，与 `#14` 零重叠） | ✅ **`2/2 PASS`**（[Run #53250688020](https://github.com/zil-lang/zui/actions/runs/53250688020)；本地 20 目标 285/285 + Vulkan 16/16 + 宿主 8/8 + Win64 COFF 0 `dlopen`） | 单次反向 PR |
-| **3 · W1（`#14` 跨消费者 `ts_native_host` 工厂/O(1)失效 API + `StyleRegistryStamp` 指纹）** | [`zil-lang/zui#14`](https://github.com/zil-lang/zui/pull/14) | `main` @ `3fb817d12ca46a6a569c25890acff74f96318bd9` | `cf5722396c6734e8d6bd5600f6c86db89f408ee2` | **`5ff58217aee71e446dce1727a633bc2f6fd5df80`**（7 文件，与 `#12`/`#13` **零重叠**） | ✅ **`2/2 PASS`**（[Run #53250709569](https://github.com/zil-lang/zui/actions/runs/53250709569)；本地 20 目标 287/287 + Real Chrome 158 11/11 + Vulkan 19/19 + Win64 COFF 0 `dlopen`） | 单次反向 PR |
-
-- **三合一组合预验（`main@3fb817d1 + #12 + #13 + #14`）**：
-  - 在隔离 worktree 零冲突合并，组合文件树 **`d23edeaf0d2c3eedf2bd5a1d4c75a8a480445ab6`**；
-  - 使用 `zil@ec372719` 联合实跑：`packages/zui_style` **18/18**、`packages/zui_controls` **28/28**、`packages/zui_settings_panel` **12/12**、`apps/ts_native_host` **6/6**（合计 64/64）；**Real Chrome 158.0.8127.36 DOM === In-Memory DOM === Native ZUI 11/11 步全过**（`stepper_bar` 宽度 `200px → 220px → 240px`，`tree_rebuilds=1, incremental_updates=7`，中文光标中间插入 `"渲新染"`）；软件 Vulkan Lavapipe `packages/zui_vulkan_backend` **16/16** + `apps/vulkan_hud_host` **8/8**（合计 24/24）。
-
----
-
-### 二、第二十轮两项退回整改实证与诚实边界
-
-#### 1. W2 · [`zil-lang/zui#13`](https://github.com/zil-lang/zui/pull/13)（`c5429d98bb2a9487c150cd6dce4488dcc416aa55`，严格限定 5 文件、0 着色器改动）
-- **根因整改**：
-  - **显式通道顺序 + 4 字节离屏格式白名单**：在 `packages/zui_vulkan_backend/lib.zil` 新增 `TargetChannelOrder { Rgba, Bgra }`、`OffscreenColorFormatInfo` 与权威查表 `inspect_offscreen_color_format(vk_format)`，**仅放行** `37`（`R8G8B8A8_UNORM`）、`43`（`R8G8B8A8_SRGB`）、`44`（`B8G8R8A8_UNORM`）、`50`（`B8G8R8A8_SRGB`）。
-  - **建句柄前强拒收未支持格式**：`VulkanHostHarness.create_with_format`、`VulkanHostContext.create_with_format`（及 `create_target_resources`）在 `vk_dlopen` / 创建任何 `VkInstance`/`VkDevice`/`VkImage`/`VkBuffer` **之前**检查 `fmt_info.supported && fmt_info.bytes_per_pixel == 4`，拒绝 `97`（`R16G16B16A16_SFLOAT`）、`0`、`999` 并保证 `has_any_vulkan_handles() == false`。
-  - **原始读回与单次显示转换边界分离**：保留 `readback_raw_pixels()`/`readback_raw_rgba()` 返回原生目标字节（RGBA 37/43 为 `[R,G,B,A]`，BGRA 44/50 为 `[B,G,R,A]`）；新增 `normalize_target_pixels_to_rgba`、`convert_rgba_to_display_srgb8_with_order`、`encode_display_srgb_ppm_with_order`；`write_display_ppm` 与 `write_result_ppm` 始终接收 `(raw_pixels, encoding, channel_order)`，BGRA 仅做单次 `B↔R`、`LinearUnorm8` 仅做单次 IEC 61966-2-1 线性→sRGB，杜绝双重换序或双重编码。`InteractiveFrameReport` 分离存储 `raw_pixels` 与归一化 `rgba_pixels`（供像素断言），导出 PPM 传入 `raw_pixels + color_encoding + channel_order`。
-- **实测结果（Lavapipe 软件 Vulkan）**：
-  - `test_r21_bgra_srgb_unorm_channel_order_and_unsupported_format_rejection`（`zui_vulkan_backend` 16/16 O0 & O2）：
-    - `97` / `999` / `0` 均建句柄前拒绝（`!ready && !has_any_vulkan_handles()`）；
-    - `VK_FORMAT_B8G8R8A8_SRGB (50)`：原始读回保留 BGRA（滑杆 `(205,105,0)`、背景 `(36,27,21)`）；归一化 RGBA 与导出 P6 PPM 得到滑杆 `(0,105,205)`、背景 `(21,27,36)`、50% 白 `(188,188,188)`，与 `R8G8B8A8_SRGB (43)` **512×384 零差异像素且 PPM 逐字节一致**；
-    - `VK_FORMAT_B8G8R8A8_UNORM (44)`：原始读回保留线性 BGRA（滑杆 `(156,36,0)`），单次转换输出 `(0,105,205)` / `(188,188,188)`。
-  - `test_w2_r21_interactive_3d_hud_bgra_srgb50_parity_and_reject_unsupported_format`（`vulkan_hud_host` 8/8 O0 & O2）：
-    - `Interactive3DHudSession.create_with_format(..., 97)` 零句柄拒绝；
-    - `VK_FORMAT_B8G8R8A8_SRGB (50)` 跑通全部 4 帧交互式 3D HUD（`fg_gold_intact_all_4_frames == true`，前景金标 `(255,214,20)` 不再变青 `(20,214,255)`，首帧 768×480 与 RGBA `43` **0 差异像素且 P6 PPM 逐字节一致**）；
-  - `./tools/compile_shaders.sh --check`：**6/6 PASS**（全部着色器 0 改动）。
-- **诚实边界**：仍为 Lavapipe 软件 Vulkan 离屏目标验证；实体 GPU 硬件性能、真实显示器交换链与 HDR 16-bit 浮点离屏目标留待后续阶段。
-
-#### 2. W1 · [`zil-lang/zui#14`](https://github.com/zil-lang/zui/pull/14)（`cf5722396c6734e8d6bd5600f6c86db89f408ee2`，与 `#12`/`#13` 零重叠）
-- **根因整改**：
-  - **跨消费者兼容（`apps/ts_native_host` + `zui_controls`）**：
-    - `packages/zui_controls/lib.zil` 新增 `ControlNode.new_basic(...)` 与 `ControlTree.append_projected_node(...)`（`UiBuilder.alloc_node` 与 `mount_child_node` 亦复用），将所有内部样式缓存/失效字段封装在 `zui_controls` 内部，外部消费端不再手写 `ControlNode { ... }` 裸字面量；
-    - 新增 O(1) 按索引失效属性更新接口：`update_projected_node_at(...)`、`set_node_children_at(...)`、`set_node_hidden_at(...)`、`set_node_selection_at(...)`、`set_node_text_and_selection_at(...)`——按属性精准 diff、跳过未变更字符串克隆、布局敏感属性（含 `dynamic_style.width`/`height`、`style_tokens`、`hidden`、`text`、`placeholder`、`split_*`）自动标脏样式与 `layout_dirty`，且**绝不覆盖 `resolved_style`**；
-    - `apps/ts_native_host/main.zil` 全量迁移至上述接口（0 裸 `ControlNode {`、0 直接 `nodes.as_mut_slice()` 写、0 覆盖 `resolved_style`）；`packages/zui_inspector_core/lib.zil` 弹层显隐同步改为 `set_node_hidden_at`。
-  - **不同 `StyleRegistry` 同版本号内容指纹（零全局可变状态）**：
-    - `packages/zui_style/lib.zil` 新增 `StyleRegistryStamp { registry_id, rules_rev, rules_fingerprint }`（`add_rule`/`define_recipe` 增量折叠 64 位 FNV-1a 内容指纹，并支持 `StyleRegistry.new_with_id(id)` 与 `identity_stamp()`）；
-    - `packages/zui_controls/lib.zil` 统一使用共享 `StyleGlobalContext` + `compute_style_global_context` + `style_global_context_matches` + `record_tree_style_global_context` + `record_node_style_stamp` + `node_style_stamp_matches`，同时约束 **`update_styles_for_paint` 与 `layout_controls`**。
-- **实测结果**：
-  - `test_w1_switch_same_version_distinct_style_registries_invalidates_paint_and_layout`（`zui_controls` 28/28）：两份独立 `StyleRegistry.new()` 均执行 1 次 `add_rule("accent-pill", ...)`（`rules_rev == 2` 相同但内容分别为 `bg-ok` vs `bg-err`），无需手工标脏，在 `update_styles_for_paint`（`A → B → B[0 eval / 0 cache hit] → A`）和单独 `layout_controls`（`A → B → A`）下均立即正确失效并刷新颜色；
-  - `SettingsWorkbench` 静态二次重绘保持 **`0` 样式查表 / `0` 词串克隆 / `0` 布局**（`zui_settings_panel` 12/12）；
-  - `verify_dual_target.mjs --require-browser`（Real Chrome 158.0.8127.36 + 原生 `apps/ts_native_host`）：**11/11 步全部通过**，`stepper_bar` 宽度 **`200px → 220px → 240px`**（不再停留在 `53.66px`）。
+| **P0-1 · W1 补签（`#14` 同步至 `#13` 新基线）** | [`zil-lang/zui#14`](https://github.com/zil-lang/zui/pull/14) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `449380beb672ee2b3bcdda10a0bc480519326a16` | **`d23edeaf0d2c3eedf2bd5a1d4c75a8a480445ab6`**（与第 22 轮预计算 `#13 + #14` 逐树一致！严格 7 文件，与 `#17/#18/#19/#20/#15` 零重叠） | ✅ **`2/2 PASS`**（[Run #53256335089](https://github.com/zil-lang/zui/actions/runs/53256335089)；原 7 文件补丁未变，沿用 `cf572239` 历史三端 11 步与换表实证） | 单次反向 PR |
+| **P0-2 · Win-1 可复用 Win32 窗口宿主 + 独立起步工程 + 可下载 x64 `.zip`** | [`zil-lang/zui#19`](https://github.com/zil-lang/zui/pull/19) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `02d35cc578d30022fb0691f560c74fa36ebac0b5` | **`f3d8d1f18436beaba7a186927aea702b9deecbea`**（11 文件：`zui_win32_desktop/*`、`apps/win_starter_app/*`、`tools/build_win_starter.ps1`、`docs/guide/windows-quickstart.md`、`.github/workflows/ci.yml`；与其他全部 PR 零重叠） | ✅ **`2/2 PASS`**（[Run #53259633478](https://github.com/zil-lang/zui/actions/runs/53259633478)；Windows x64 真实 runner 构建 O2 `win_starter_app.exe` 跑通 `--smoke-hwnd` 并上传 **Artifact `18450760595` `zui-windows-x64-desktop-kit.zip` (`761,502 B`)**） | 单次反向 PR |
+| **P0-3 · Win-2 Windows 原生 GDI32 真实中英文字形 + `SystemGlyphBackend`** | [`zil-lang/zui#20`](https://github.com/zil-lang/zui/pull/20) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `04bc1542ec799300e3dfe4d01112de191aad240a` | **`fdbb01d78a8fa7340dfabee36db22aec1be7423d`**（6 文件：`zui_text/{lib,test_text}.zil` + 新包 `zui_win32_font/*`；与其他全部 PR 零重叠） | ✅ **`2/2 PASS`**（[Run #53258174233](https://github.com/zil-lang/zui/actions/runs/53258174233)；本地 61/61 O0/O2 PASS + Win64 COFF 验证 8 个 `gdi32.dll` 导入且 0 `dlopen`） | 单次反向 PR |
+| **P0-4 · Win-3 `zui_2d` 真实 RGBA/透明边缘图片图标 + BMP32/PPM + 嵌套裁剪** | [`zil-lang/zui#18`](https://github.com/zil-lang/zui/pull/18) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `80fe78509e57b27dd1e4397fd2db4900bc509f25` | **`f727fee0e50a16631a3cbd77c23a13b4aa3725e1`**（2 文件：`zui_2d/{lib,test_2d}.zil`；与其他全部 PR 零重叠） | ✅ **`2/2 PASS`**（[Run #53257740682](https://github.com/zil-lang/zui/actions/runs/53257740682)；`zui_2d` 16/16 O0/O2 + 下游 54/54 + Win64 COFF 0 `dlopen`） | 单次反向 PR |
+| **P0-5 · W1 `Act=min-w-96→160` 规则驱动同帧重排 + 128 位指纹与私有缓存** | [`zil-lang/zui#16`](https://github.com/zil-lang/zui/pull/16) | `feat/w1-zss-dirty-style-caching` @ `449380beb672ee2b3bcdda10a0bc480519326a16` | `e64ae8ab9daad5be7f8add4eb9099bf830eaccf3` | **`cec9f43d1a2ce7c938bdea4b3fd4036b597866b3`**（相对 `#14` 严格 6 文件：`zui_style/*`、`zui_controls/*`、`zui_settings_panel/*`；待 `#14` 合入后重指向 `main`） | ✅ **`2/2 PASS`**（[Run #53257011853](https://github.com/zil-lang/zui/actions/runs/53257011853)；20/20 目标 **291/291 PASS** + Real Chrome 158 11/11 + Win64 COFF 0 `dlopen`） | 单次反向 PR |
+| **P1-1 · W3 Win32 Live IME/`WM_DPICHANGED`/`CF_UNICODETEXT` + Wayland 剪贴板 + AT-SPI `AF_UNIX`** | [`zil-lang/zui#17`](https://github.com/zil-lang/zui/pull/17) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `52237ffd44ea13ba5c720ba9f2956e120d984ff5` | **`110e0b2299a69075c064c83ec13019af9cde5898`**（5 文件：`zui_platform_linux/*`、`zui_platform_win32/*`、`apps/inspector_win32_live/main.zil`；与其他全部 PR 零重叠） | ✅ **`2/2 PASS`**（[Run #53257485361](https://github.com/zil-lang/zui/actions/runs/53257485361)；20/20 目标 **292/292 PASS** + 实时无头 Weston `wl_data_device_manager v3` + Win64 COFF 0 `dlopen`） | 单次反向 PR |
+| **P2（调整前已完工，暂不占关键人力）· W2 3D 世界空间面板与射线遮挡** | [`zil-lang/zui#15`](https://github.com/zil-lang/zui/pull/15) | `main` @ `88e66a5c509401c343436b0acac08a945fed148f` | `8fa0310a74e9b2f7364ded23960e1801f4220889` | **`c414ff3845831f14bc27474d8d8066692e9f37dd`**（13 文件：`shaders/world_panel_3d.*`、`zui_gfx/*`、`zui_vulkan_backend/*`、`apps/vulkan_world_panel_host/*`；与其他全部 PR 零重叠） | ✅ **`2/2 PASS`**（[Run #53256337478](https://github.com/zil-lang/zui/actions/runs/53256337478)；`compile_shaders.sh --check` 8/8 + O0/O2 Vulkan 43/43 + 4 帧软件 Lavapipe 深度遮挡与射线拾取实证） | 单次反向 PR |
 
 ---
 
-### 三、独立复验命令
+### 二、Windows x64 二维桌面优先首批交付实证与诚实边界
+
+#### 1. Win-1 · [`zil-lang/zui#19`](https://github.com/zil-lang/zui/pull/19)（`02d35cc5` · 可复用 Win32 窗口宿主 + 独立起步工程 + 可下载 Windows x64 `.zip`）
+- **职责拆分与业务代码量**：
+  - `packages/zui_win32_desktop/`：将 `SetProcessDpiAwarenessContext`、`RegisterClassExW`、`CreateWindowExW`、`WndProc`、`StretchDIBits`、UTF-16 代理对、`WM_DPICHANGED`、0% 空闲 CPU `WaitMessage()` 循环及 `--smoke-hwnd` 脚本驱动抽出为泛型 `run_win32_desktop_app<App>`；仅链接系统自带 `user32.dll` / `gdi32.dll` / `kernel32.dll`（**0 `dlopen`**）。
+  - `apps/win_starter_app/`：**0 导入 `zui_inspector_core`**，业务页 `app_page.zil` 含 **0 行 Win32 代码**，入口 `main.zil` 仅 90 行薄 CLI 包装（0 行 Win32 FFI）。单页串联：工具栏（中英搜索、深浅主题、新建任务、弹层入口）+ 7 项筛选/键盘选择列表 + 详情表单（可编辑标题/备注、开关、滑杆、明确标注「当前为内存事务保存，未写磁盘」的保存与撤销）+ `Esc`/取消回焦弹层。
+- **真实 GitHub Actions Windows x64 Runner 实测数据（[Run #53259633478 / Job #164935516587](https://github.com/zil-lang/zui/actions/runs/53259633478/job/164935516587)）**：
+  - Windows x64 单元测试：`zui_win32_desktop` 5/5 + `win_starter_app` 7/7 = **12/12 PASS**；
+  - 首次 O2 编译（`win_starter_app.exe`）：**`6,307 ms`**，产物 **`592,384` bytes**（SHA-256 `c760d2ca97611717491d51311cfffb6bc615c2740725c60e4c9eec515db37430`）；
+  - 真实修改 `app_page.zil` 一行界面文案后增量 O2 再编译：**`5,979 ms`**；
+  - 实窗 `--smoke-hwnd` 实测：**`ZUI_WIN_STARTER_HWND_SMOKE_PASS frames=10 layout_runs=14 saves=1 idle_waits=9 dark_theme=0`**（退出码 `0`，导出 PPM `2,088,976` bytes）；
+  - 可下载便携包 Artifact：**`zui-windows-x64-desktop-kit`**（Artifact ID **`18450760595`**，ZIP **`761,502` bytes**，SHA-256 `3bbd09e35919e19484674aae2b23edf29b32a1c9e158bd624781e4d1b4b7ecf5`），内含 `win_starter_app.exe`、`inspector_win32_live.exe`（`919,552` bytes）、3 份 `.zrec` 样本、`README-WINDOWS.txt` 与 SHA-256 `MANIFEST.json`，无需开发环境即可在干净 Windows 10/11 x64 解压运行；源码一键构建命令 `pwsh -File tools/build_win_starter.ps1 -Run`。
+- **诚实边界**：当前 `.zip` 内两份 `.exe` 尚使用程序化降级字形（待 `#20` 合入后立即接入原生 GDI32 系统字形）；起步工程保存动作明确标注为内存事务，不写磁盘。
+
+#### 2. Win-2 · [`zil-lang/zui#20`](https://github.com/zil-lang/zui/pull/20)（`04bc1542` · 平台无关 `SystemGlyphBackend` + 原生 Windows `gdi32.dll` 真实中英文字形）
+- `packages/zui_text/lib.zil`：新增零平台依赖的 `SystemGlyphBackend`（`Option<extern "C" fn(...)>` 回调：`measure_and_rasterize_fn` / `has_glyph_fn` / `destroy_fn`）与 `FontSourceKind.ExternalSystem`，支持多字体回退、缓冲不足自动扩容重试及按 `(face_id, glyph_id, px_q4)` 的 100%/125%/150% HiDPI O(1) 缓存，保留原有 Linux FreeType/HarfBuzz 与程序化路径且 0 `dlopen`。
+- `packages/zui_win32_font/`：纯跨平台核心（`wingdi.h` 精确 C-ABI `LOGFONTW` 92B / `GLYPHMETRICS` 20B / `TEXTMETRICW` 60B、`GGO_GRAY8_BITMAP` 0..64→0..255 转换、DWORD 行对齐解包、32 槽 LRU `HFONT` 缓存、默认回退链 `Segoe UI → Microsoft YaHei UI → Microsoft YaHei → SimSun → Consolas`）+ Windows 专用薄绑定 `gdi32_win_bindings.zil`（仅导入系统 `gdi32.dll` 8 个函数，零第三方 DLL，Win64 COFF 实测 **0 `dlopen`**）。
+- **验证与边界**：本地 Linux O0/O2 61/61 PASS（含完整 `Gdi32FunctionTable` 端到端中英文回退与 HiDPI 缓存模拟）+ Win64 COFF 8 个 GDI32 导入验证通过；实机 Windows 窗口接入真字形待 `#19` + `#20` 合入后在下一批一键串联并在 Windows Runner 导出中文截图核验。
+
+#### 3. Win-3 · [`zil-lang/zui#18`](https://github.com/zil-lang/zui/pull/18)（`80fe7850` · `zui_2d` 真实 RGBA/透明抗锯齿图片图标与嵌套裁剪）
+- 替换 `DrawOp.ImageRect` 纯色占位：新增纯 ZIL `ImageStore`（`register_rgba`、`register_bmp_rgba32` 32/24 位 BMP 解码、`register_ppm_p6` 解码、`register_antialiased_icon_badge` 抗锯齿透明边缘图标）与 `SoftwareSurface.render_with_images`，实现预乘线性光双线性采样、`src_uv` 钳位（零图集渗边）、HiDPI 缩放、圆角 `PushClip` SDF 裁切、`PushOpacityGroup` 透明组与嵌套滚动视口裁剪叠加；`zui_2d` **16/16**（O0 & O2）+ 下游 54/54 PASS；待 `#18` + `#19` 落地后直接把真实透明图标接入 `win_starter_app` 页面。
+
+#### 4. W1 · [`zil-lang/zui#16`](https://github.com/zil-lang/zui/pull/16)（`e64ae8ab` · `Act=min-w-96→160` 规则驱动同帧重排 + GM ② `dc059c3` 审计项）
+- 在 `zui_style` 补齐 `diff_resolved_style` 的 `has_bg_color`/`has_text_color` 与可选 `min/max` 守卫并升级 128 位 `StyleRegistryStamp`；在 `zui_controls` 新增 `prepare_styles_and_layout_for_paint`（先样式后按需单趟布局，零重复求值）并收口 `ControlNode.style_cache: NodeStyleCache` 为模块私有（若验收希望把字段私有化拆单可按反馈立即拆分，当前全仓 20/20 目标 **291/291 PASS**、零破坏下游）；在 `zui_settings_panel` 实测 GPT-6 同坐标复现：`Act = min-w-96 bg-ok → min-w-160 bg-ok` 无需手工 `pending_layout = true` 首帧宽立即为 `160.0` 且 `(+120, cy)` 命中「保存设置」，纯换色 `bg-ok → bg-err` 保持 0 额外布局，下一静止帧保持 0 查表 / 0 布局。
+
+#### 5. W3 · [`zil-lang/zui#17`](https://github.com/zil-lang/zui/pull/17)（`52237ffd` · Win32 Live IME/`WM_DPICHANGED`/`CF_UNICODETEXT` + Wayland 剪贴板 + AT-SPI `AF_UNIX`）
+- Win32 侧为 `zui_platform_win32` 与 `inspector_win32_live` 接入完整 UTF-16LE↔UTF-8（含 CJK 扩展 B 代理对与孤立代理 `U+FFFD`）、`WM_CHAR` 代理对累加、`WM_IME_COMPOSITION`（`LoadLibraryA("imm32.dll")` 零额外链接项）、`WM_DPICHANGED` 125%/150%/200% 缩放及令牌守卫 `CF_UNICODETEXT` 剪贴板；Linux 侧接入真实 Wayland `wl_data_device`（`pipe2` + `SCM_RIGHTS` + 作用域验活撤销，实时无头 Weston 13.0.0 验证 `wl_data_device_manager v3`）与 AT-SPI2 `AF_UNIX` SASL `EXTERNAL` + `Hello` + 信号实发；20/20 目标 **292/292 PASS**，Windows x64 真实 CI 与 Win64 COFF 0 `dlopen` 全绿。
+
+---
+
+### 三、独立复验命令与下一批计划
 
 ```sh
-# 1. PR #12 (6a09c698, 预计算树 cf9974b6): #9 + #7 + #12 补签
-git fetch origin pull/12/head:pr-12 && git checkout 6a09c698a997d798e38133305fdc7ba440e53035
-git rev-parse HEAD^{tree}   # 预期 cf9974b6481d8c6ce7faabd28262aca19c084445
-
-# 2. PR #13 (c5429d98, 树 4f643a88, 叠层于 #12, 需 zil@ec372719): BGRA 50/44 对齐 & 97/0/999 零句柄拒收
-git fetch origin pull/13/head:pr-13 && git checkout c5429d98bb2a9487c150cd6dce4488dcc416aa55
-./tools/compile_shaders.sh --check
-LP_NUM_THREADS=2 "$ZIL_EC372719" test packages/zui_vulkan_backend --opt O2 --test-timeout-ms 30000 --json
-LP_NUM_THREADS=2 "$ZIL_EC372719" test apps/vulkan_hud_host --opt O2 --test-timeout-ms 30000 --json
-
-# 3. PR #14 (cf572239, 树 5ff58217): 跨消费者 ts_native_host 11 步 + StyleRegistryStamp 同版本号切换
-git fetch origin pull/14/head:pr-14 && git checkout cf5722396c6734e8d6bd5600f6c86db89f408ee2
-"$ZIL" test packages/zui_style --json && "$ZIL" test packages/zui_controls --json && "$ZIL" test packages/zui_settings_panel --json && "$ZIL" test apps/ts_native_host --json
-node tools/ts_dual_target/verify_dual_target.mjs --require-browser --zil "$ZIL"
-
-# 4. 三合一组合验证 (预期合并树 d23edeaf0d2c3eedf2bd5a1d4c75a8a480445ab6)
-git checkout c5429d98bb2a9487c150cd6dce4488dcc416aa55 && git merge --no-edit cf5722396c6734e8d6bd5600f6c86db89f408ee2
+# 1. PR #14 补签校验（预期组合树 d23edeaf0d2c3eedf2bd5a1d4c75a8a480445ab6）
+git fetch origin pull/14/head:pr-14 && git checkout 449380beb672ee2b3bcdda10a0bc480519326a16
 git rev-parse HEAD^{tree}
+
+# 2. PR #19 Windows x64 独立起步工程与便携 .zip（也可直接下载 Run #53259633478 Artifact #18450760595）
+git fetch origin pull/19/head:pr-19 && git checkout 02d35cc578d30022fb0691f560c74fa36ebac0b5
+python3 tools/verify_ci_tests.py --zil "$ZIL_EC372719" --test-timeout-ms 30000 packages/zui_win32_desktop apps/win_starter_app
+
+# 3. PR #20 Windows GDI32 真实系统字形 & PR #18 2D 真实 RGBA 图片/图标
+git fetch origin pull/20/head:pr-20 && git checkout 04bc1542ec799300e3dfe4d01112de191aad240a
+python3 tools/verify_ci_tests.py --zil "$ZIL_EC372719" packages/zui_text packages/zui_win32_font
+git fetch origin pull/18/head:pr-18 && git checkout 80fe78509e57b27dd1e4397fd2db4900bc509f25
+python3 tools/verify_ci_tests.py --zil "$ZIL_EC372719" packages/zui_2d
+
+# 4. PR #16 规则驱动同帧重排（Act=min-w-96 -> min-w-160）
+git fetch origin pull/16/head:pr-16 && git checkout e64ae8ab9daad5be7f8add4eb9099bf830eaccf3
+python3 tools/verify_ci_tests.py --zil "$ZIL_EC372719" packages/zui_style packages/zui_controls packages/zui_settings_panel
 ```
+
+- **下一批（待 `#14/#19/#20/#18` 获准合入后立即联动）**：
+  1. 将 `#20` 原生 `gdi32.dll` 真实中英文字形与 `#18` 真实透明图标、嵌套滚动直接接入 `win_starter_app.exe` 与 `inspector_win32_live.exe`，在 Windows x64 Runner 实窗导出真实中文系统字形 + 125%/150% DPI 截图并随 `.zip` 交付；
+  2. 将 `apps/ts_native_host` 从 Linux 字体/脚本驱动解耦至跨平台字体钩子与 Windows 原生运行，完成 `settings_card.ts` 在浏览器 DOM 与 Windows 原生双端 11 步对照。
