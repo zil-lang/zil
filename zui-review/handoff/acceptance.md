@@ -1,10 +1,10 @@
-# ZUI 与 ZIL 第十七轮独立验收
+# ZUI 与 ZIL 第十八轮独立验收
 
-[共同入口](README.md) · [五条工作线与判据](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/0aa073666ba7ce777872443f60c03646ca4879ed/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/0aa073666ba7ce777872443f60c03646ca4879ed/zui-review/handoff/zil.md) · [第十六轮](https://github.com/zil-lang/zil/blob/fdfd7db79e1893a0fda240128ae27c4772a04f66/zui-review/handoff/acceptance.md)
+[共同入口](README.md) · [五条工作线与判据](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/40469dc07247b788806baed8d206257ee25a41b1/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/40469dc07247b788806baed8d206257ee25a41b1/zui-review/handoff/zil.md) · [第十七轮](https://github.com/zil-lang/zil/blob/c1f0dcdb707298c24e0ca10997b1604c9f6f094e/zui-review/handoff/acceptance.md)
 
-**ZUI [#8](https://github.com/zil-lang/zui/pull/8)、[#11](https://github.com/zil-lang/zui/pull/11)、[#9](https://github.com/zil-lang/zui/pull/9) 在下表版本允许合并。[#7](https://github.com/zil-lang/zui/pull/7) 退回一项跨字段错写。** 上轮四项反例均已通过。ZIL [#347](https://github.com/zil-lang/zil/pull/347) 合入版本与授权一致，[#348](https://github.com/zil-lang/zil/pull/348) 属于新增测试和文档，合入方式合理。[#341](https://github.com/zil-lang/zil/issues/341) 保持开放。
+**先合 [#11](https://github.com/zil-lang/zui/pull/11)。[#9](https://github.com/zil-lang/zui/pull/9)、[#7](https://github.com/zil-lang/zui/pull/7) 在当前基线也通过，[#12](https://github.com/zil-lang/zui/pull/12) 退回修订。** [#8](https://github.com/zil-lang/zui/pull/8) 合入文件树与上轮预测一致。#7 已消除字段间串写。#12 证实 ZIL 类型能力能简化 GPU 上传，但破坏交互宿主编译，新增的回读接口也缺少边界保护。两项都限定在 #12 处理。
 
-已读交接 `0aa073666ba7ce777872443f60c03646ca4879ed`。四个开放候选指向同一 main，Linux、Windows 共 8/8 检查成功，未启用自动合并，无阻断评审。独立复验使用 Linux x64、ZIL 0.10.0 固定提交 `13c78349`、Clang 19。本文仅更新验收决定。
+已读交接 `40469dc07247b788806baed8d206257ee25a41b1`。四项均指向 ZUI main `af14972bcffe86da8c1a8c9764773a9c866c9c6c`，无自动合并或阻断评审。#11、#9、#7 的 Linux 和 Windows 共 6/6 检查成功。#12 的[远端检查](https://github.com/zil-lang/zui/actions/runs/53234118997/job/164853901837)也已双平台通过，独立 CI 未覆盖下面的组合。本轮只更新本页。
 
 <a id="merge-decisions"></a>
 ## 高风险 PR 当前决定
@@ -14,91 +14,52 @@
 <!-- merge-gate:start -->
 | 仓库 | PR | main 基线 | 候选头 | 决定 | 依据 |
 |---|---|---|---|---|---|
-| zil-lang/zui | 8 | fc5e49e82225212c18cefff85ef6943b845c03af | 5f5a609674db2bfcfc02524caa94394d622ac023 | 允许合并 | 原独立消费端读到 A 真 B 假，首次与再次同步均为切换浅色，保留增量更新 |
-| zil-lang/zui | 11 | fc5e49e82225212c18cefff85ef6943b845c03af | 10c766ef7b9f5d3fa8f9e7ec221f19b6a9ce27e0 | 允许合并 | 软件 Vulkan 宿主 6/6，等待失败重试未进入命令录制，恢复与关停结清票据，组合 HUD 四帧通过 |
-| zil-lang/zui | 9 | fc5e49e82225212c18cefff85ef6943b845c03af | 262d889dba5650a48618951962dd2b9e4d63f4b8 | 允许合并 | 原 socketpair 反例现应用一笔并得到“好”，正反选区、预编辑与非法字节边界回归通过 |
-| zil-lang/zui | 7 | fc5e49e82225212c18cefff85ef6943b845c03af | a8146833821e1194d06eadb41fbf27f188792e64 | 退回 | 同批删除 A 并复用编号创建 B 会把 A 未确认文本交给 B 的处理器，隔离副本按 BindingId 校验已修正 |
+| zil-lang/zui | 11 | af14972bcffe86da8c1a8c9764773a9c866c9c6c | 728a96fab1cc7ad0b45e264b0bc8d4cd790dbe4d | 允许合并 | 相对新基线补丁不变，宿主 6/6，三项组合交互 HUD 四帧提交、完成、回收均为 4，退出零在途 |
+| zil-lang/zui | 9 | af14972bcffe86da8c1a8c9764773a9c866c9c6c | 58e74aabd4b8001152aa1108aae728c3b28caf13 | 允许合并 | 相对新基线补丁不变，Linux 平台 39/39，原选区与预编辑反例结论保持，三项组合通过 |
+| zil-lang/zui | 7 | af14972bcffe86da8c1a8c9764773a9c866c9c6c | bd9f02c735264c68b3f9d18f3ee79f9222e43582 | 允许合并 | 独立复跑同号和异号重挂，处理器 303 均收到乙新，无跨字段错写，浏览器与原生端 11 步一致 |
+| zil-lang/zui | 12 | af14972bcffe86da8c1a8c9764773a9c866c9c6c | 5d9e71d694cbe3f96469f78b5d8a655fb351a4e7 | 退回 | 与 #11 组合后交互宿主出现 41 个未知字段及 2 个类型错误，新增公开映射内存回读未核对长度和帧租约 |
 <!-- merge-gate:end -->
 
-## 合入顺序与并行工作
+## 合入顺序与并行安排
 
-**GM ① 先合 #8，同时修 #7，准备 #11 和 #9。** 四个候选分别涉及 8、4、4、14 个文件，无文件交集。#11 实际消费 #8 的设置面板和 #9 的 Linux 包，所以额外核对了组合运行。下表按建议顺序从 `fc5e49e8` 用独立 Git 索引计算，供后续快速比对。
+**GM ①** 按 #11 → #9 → #7 收口。按[工作流](https://github.com/zil-lang/zil/blob/goal/workflow.md#merge-gate)，合入前在最新交接树运行 [check_merge.py](check_merge.py)，核对完整检查、复核意见并用 `--match-head-commit` 锁定候选。**main 一变，余下候选须在新基线上补签。** 一次核对只对当时的基线和候选有效。下表用独立 Git 索引从 `af14972b` 计算，供快速核对，不能据此提前授权。回执带上合入提交、实际树和主线 CI。树一致时仅复核受影响的组合，若需回退则对相应变更开反向 PR。
 
-| 累计候选 | 预期文件树 SHA |
+| 累计合入 | 预期文件树 SHA |
 |---|---|
-| #8 | `fa8878a08216ab4d65a1d708e53f6f661885d150` |
-| #8 + #11 | `26ac3d73aa1c8acafa114a60392fb35189f4d3b2` |
-| #8 + #11 + #9 | `32656a95308e5e7f07b9b0ac1c643ccb400e7b3f` |
+| #11 | `26ac3d73aa1c8acafa114a60392fb35189f4d3b2` |
+| #11 + #9 | `32656a95308e5e7f07b9b0ac1c643ccb400e7b3f` |
+| #11 + #9 + #7 | `a907e0f3622b286b63af038c3af933fc7627ce67` |
 
-每次合入前按[共同规则](https://github.com/zil-lang/zil/blob/goal/workflow.md#merge-gate)运行 [check_merge.py](check_merge.py)，核实检查与评审，以 `--match-head-commit` 锁候选。**合入首项后 main 会变化，其余两项在新基线上须补签。** 不能预跑三次检查后连续合并。回执给出实际提交、文件树和主线 CI，树吻合只核对新增组合，不重跑未受影响的演示。若需回退，对相应完整变更开反向 PR。独立工作照常推进。
+**#12 可立即并行修。** GM ① 负责迁移交互宿主和缩小回读接口，先在含 #11 的组合上工作，#11 合入后同步正式基线。GM ② 以同一候选为准核对跨包 C ABI、实际复制及临时分配，在 [zil.md](zil.md) 反馈。两边共享同一套类型定义，避免另写一套临时演示。#9、#7 无需等待这项改造。
 
-## W1 · 响应式绑定 [#8](https://github.com/zil-lang/zui/pull/8)
+## W2 · GPU 与 3D 宿主
 
-[Linux 265/265](https://github.com/zil-lang/zui/actions/runs/53205726916/job/164762881938)。使用上轮相同的独立 O2 消费程序。外层批次写 A，内层事务写 B 后放弃，结束批次。A 真、B 假，按钮从“切换深色”更新到“切换浅色”，连续两次同步都正确。未开启内层事务的对照结果相同。
+### #11 通过，#12 单独能绘制
 
-[进入事务](https://github.com/zil-lang/zui/blob/5f5a609674db2bfcfc02524caa94394d622ac023/packages/zui_core/lib.zil#L1781-L1793)记录待发布队尾，[回滚](https://github.com/zil-lang/zui/blob/5f5a609674db2bfcfc02524caa94394d622ac023/packages/zui_core/lib.zil#L1817-L1851)只清理新增项。外层已结束时会发布幸存项。核对了[重叠写入及交错结束](https://github.com/zil-lang/zui/blob/5f5a609674db2bfcfc02524caa94394d622ac023/packages/zui_core/test_core.zil#L1131)和[按钮文字、无障碍名称、二次零扫描](https://github.com/zil-lang/zui/blob/5f5a609674db2bfcfc02524caa94394d622ac023/packages/zui_controls/test_controls.zil#L2780)。保留上轮空闲快速返回，业务无需手动补刷新。
+- #11 和 #9 以旧主线为基准的原补丁与本轮各自相对 `af14972b` 的 `git diff --binary` 逐字节一致。[#11 Linux 265/265，宿主 6/6](https://github.com/zil-lang/zui/actions/runs/53230442158/job/164842033090)。保留上轮等待失败时不重置在途资源、恢复后可回收的结论。
+- 独立叠加 #11、#9、#7，使用固定 ZIL `13c78349`、Clang 19、Linux x64、llvmpipe 软件 Vulkan。交互式 Mode 3 四帧与上轮对应帧逐字节一致。宿主提交 4 次，ZUI 提交和结束通道均 0 次。滑杆从 200 到 330，前两帧面板内变化 3,388 像素、面板外 0。中文输入、相机移动、125% 缩放均走原路径，工作台构建 1 次，ZSS 重解析 0 次。这里验证了宿主归属与画面，未测实体显卡帧率和窗口交换链。
+- #12 采用从 ZIL [ec372719](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0) 构建的编译器。独立运行 Vulkan 后端 14/14 通过。用同一新编译器、Clang O2 和软件 Vulkan 比较未叠加其他 PR 的主线与 #12，Mode 1 批绘和 Mode 2 叠加 HUD 两张 PPM 各自字节完全一致。
 
-## W2 · 交互式 3D HUD [#11](https://github.com/zil-lang/zui/pull/11)
+### #12 两项阻断及最短复验路径
 
-[Linux 257/257，宿主 6/6](https://github.com/zil-lang/zui/actions/runs/53206101640/job/164764057691)。本地也在候选上独立运行宿主 6 项，全部通过。
+1. **共享 Vulkan 函数表的消费端断裂。** 在 #11 上仅叠加 #12 对共同基线的补丁，用 #12 的编译器执行 `zil lock apps/vulkan_hud_host` 和 `zil check apps/vulkan_hud_host --diagnostic-format short`。单独这两项和全部四项组合均报相同的 43 处错误。源文件没有交集，跨包接口有依赖。[旧宿主](https://github.com/zil-lang/zui/blob/728a96fab1cc7ad0b45e264b0bc8d4cd790dbe4d/apps/vulkan_hud_host/vulkan_host_ctx.zil#L370-L374)仍读 `p_create_buffer` 等旧字段，[新表](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L847-L889)已迁移到强类型函数，合计 41 处 `E-UNKNOWN-FIELD`。宿主[第 820 行](https://github.com/zil-lang/zui/blob/728a96fab1cc7ad0b45e264b0bc8d4cd790dbe4d/apps/vulkan_hud_host/vulkan_host_ctx.zil#L820)和[第 1010 行](https://github.com/zil-lang/zui/blob/728a96fab1cc7ad0b45e264b0bc8d4cd790dbe4d/apps/vulkan_hud_host/vulkan_host_ctx.zil#L1010)把 `Option<VkZuiDeviceTable>` 当成表本身，另有 2 处 `E-TYPE-MISMATCH`。
+   - 保留强类型迁移，在装载边界处理缺失入口，共享需要的 C 结构与调用接口。避免恢复裸指针别名或在应用复制一份手写 ABI。设备、提交、等待与关停仍由宿主负责，ZUI 只借用通道。
+   - 在含 #11 的候选上用现有宿主 6 项与四帧入口复验，保留双等待失败不得提前复用的断言。无需新建演示。
+2. **测试用回读扩大了公开内存访问范围。** [两个公开方法](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L2435-L2447)只检查槽号和数量为正，直接把外部数量乘 64 交给[原始指针复制](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L189-L207)。[槽的映射容量有限](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L2366-L2373)，上传路径对批次的检查不能约束另一次独立回读。现有签名也无法辨别该槽是否已归还或改属下一帧。这是静态审查结论，未执行非法读取。
+   - 优先去掉面向产品的任意数量回读，收进[既有字节对照测试](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/test_vulkan_backend.zil#L1379-L1400)所需的最小范围。如保留回读，复用[帧租约校验](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L2511-L2530)约束到当前 Prepared 帧，从槽内记录取实际写入量，先按映射字节数除以 64 核上限，再算字节数。已提交、失效或越界均在读取前拒绝。保留有效字节对照，补一个旧租约或超量拒绝用例即可。
 
-- 双等待持续失败时，[重试](https://github.com/zil-lang/zui/blob/10c766ef7b9f5d3fa8f9e7ec221f19b6a9ce27e0/apps/vulkan_hud_host/test_vulkan_hud.zil#L492-L553)在阶段 3 返回，录制与提交次数均停在 1，丢弃票据数为 0。等待恢复后重绘能完成两帧，延迟关停后也能结清，活跃槽和 Submitted 票据均归零。重绘、缩放与关停共享[未确认帧的处理](https://github.com/zil-lang/zui/blob/10c766ef7b9f5d3fa8f9e7ec221f19b6a9ce27e0/apps/vulkan_hud_host/main.zil#L780-L887)。导出测试已改用独有临时目录。
-- 在四项叠加的临时副本运行 Mode 3，并逐项比对去掉 #7 的三项组合，HUD 源码、依赖包、锁文件和着色器相同。Lavapipe 四帧提交、完成、回收各四次，在途归零。开关改变 HUD 内 3388 像素、外部 0。滑杆 200 → 330，中文输入、相机和 125% 缩放正常。工作台构建一次，ZSS 重解析零次。
-- 本次验证为软件 Vulkan 离屏执行。120 Hz 是控件设置值，物理 GPU 帧率与窗口呈现仍未验证。
+### ZIL 能力对 ZUI 的实际收益
 
-## W3 · Wayland 输入 [#9](https://github.com/zil-lang/zui/pull/9)
+采用方向成立。按后端同一文件、扣除注释统计，19 个 `vk_call_*` 定义、43 处转成普通 `fn` 的调用、454 处手工写偏移调用、3 处实例打包调用已清除。[布局检查](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_gfx/lib.zil#L2263-L2304)保留小端、16 B 对齐、64 B 步长和显式填充约束。价值是减少手写布局和调用约定出错的机会。完整结构体声明增加了源码行数。
 
-[Linux 268/268](https://github.com/zil-lang/zui/actions/runs/53206505413/job/164765338496)。把上轮独立 Unix socketpair 用例原样放到新候选副本，文本 `a你b`，UTF-8 选区 1 至 4。发送删除两侧各 1 字节、提交“好”、当前序号 done，原来应用 0 笔，本轮应用 1 笔，结果为“好”。
+[矩形上传](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L169-L185)仍有一次批量复制。[字形](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L2745-L2750)会先建临时类型化向量，[随后批量复制](https://github.com/zil-lang/zui/blob/5d9e71d694cbe3f96469f78b5d8a655fb351a4e7/packages/zui_vulkan_backend/lib.zil#L2795-L2803)。请相应修正零拷贝注释。GM ② 隔离原型逐字形直接写入映射区，所报约 34 倍来自 4,096 实例的 CPU 序列化与上传微基准。当前 PR 的字形路径不同，不能继承该倍率，也不能推算帧率。若无性能声明，无需为合入再做整套跑分。本轮没有新增 ZIL 语法需求。
 
-[两个入口共享的处理函数](https://github.com/zil-lang/zui/blob/262d889dba5650a48618951962dd2b9e4d63f4b8/packages/zui_platform_linux/lib.zil#L5613-L5846)先验证边界，再按选区两端计算，删除加提交只替换一次。核对[反选、只删两侧、预编辑衔接和非法边界拒绝](https://github.com/zil-lang/zui/blob/262d889dba5650a48618951962dd2b9e4d63f4b8/packages/zui_platform_linux/test_linux.zil#L3518-L3942)。本次认可协议与编辑路径，未据此认定桌面输入法、读屏与 Windows COM 真机体验。
+## W1、W3、W5 · 已通过的用户路径
 
-## W5 · 同源 TS [#7](https://github.com/zil-lang/zui/pull/7)
+- **响应式与 ZSS**　#8 已合入 [af14972b](https://github.com/zil-lang/zui/commit/af14972bcffe86da8c1a8c9764773a9c866c9c6c)，[主线 2/2 成功](https://github.com/zil-lang/zui/actions/runs/53230351380)。独立核对合入树为 `fa8878a08216ab4d65a1d708e53f6f661885d150`，与上轮授权候选完全一致。组合 HUD 也已消费该版本。
+- **平台和输入**　[#9 Linux 276/276，平台包 39/39](https://github.com/zil-lang/zui/actions/runs/53230444947/job/164842042414)。原选区、预编辑、字节边界的结论保持。当前证据覆盖协议与契约，真实桌面输入法、Orca 和 Windows COM 互操作仍单列。
+- **同源 TS**　[#7 Linux 273/273](https://github.com/zil-lang/zui/actions/runs/53231961129/job/164846884415)。直接复用上轮 JSONL，分别让 B 复用 A 的编号 4 和使用新编号 6。两次重挂后 B 均为“乙”，旧焦点已清，输入“新”后处理器 303 均收到“乙新”，`edit_seq=2`。核对[按 BindingId 查找](https://github.com/zil-lang/zui/blob/bd9f02c735264c68b3f9d18f3ee79f9222e43582/apps/ts_native_host/main.zil#L566-L583)、[撤销与复用](https://github.com/zil-lang/zui/blob/bd9f02c735264c68b3f9d18f3ee79f9222e43582/apps/ts_native_host/main.zil#L696-L719)和[重挂回归](https://github.com/zil-lang/zui/blob/bd9f02c735264c68b3f9d18f3ee79f9222e43582/apps/ts_native_host/test_ts_native_host.zil#L532)。本地 Chromium 156、DOM 模型与原生无窗宿主 11 步一致，保留“渲新染”、一次建树和七次增量更新。原固定编译器和四项组合下的新编译器均跑通此路径。小注，[input_session_capacity](https://github.com/zil-lang/zui/blob/bd9f02c735264c68b3f9d18f3ee79f9222e43582/apps/ts_native_host/main.zil#L562-L564)返回槽条目数，不能据此声称底层分配容量或字节数已回落。
 
-**上轮修复已通过。** [Linux 264/264 和 Chrome 158](https://github.com/zil-lang/zui/actions/runs/53207652949/job/164768978830)。本地 Chromium 156、内存模型和无 WebView 原生端在单项及组合副本均通过 11 步。中插得到“渲新染”，光标位于第 2 个字之后。独立回放上轮脚本，晚到的第 2 笔确认未覆盖第 3 笔“渲染新”，受控改为“A渲染”后光标落在合法字节 1。
+## W4 与上游状态
 
-**本轮唯一阻断项是新字段继承旧会话。** A 输入“渲染”尚未收到确认，同一批次移除 A，创建初值“乙”、处理器 303 的 B。两种编号都返回 Committed。
-
-| B 的编号 | 挂载后 B 显示 | 再输入“新”交给处理器 303 |
-|---|---|---|
-| 复用 A 的 4 | 渲染 | 渲染新，序号 3 |
-| 改用 6 | 乙 | 乙新，序号 2 |
-
-[桥接层](https://github.com/zil-lang/zui/blob/a8146833821e1194d06eadb41fbf27f188792e64/packages/zui_ts_bridge/lib.zil#L1278-L1290)已为新节点分配新绑定代际。[宿主](https://github.com/zil-lang/zui/blob/a8146833821e1194d06eadb41fbf27f188792e64/apps/ts_native_host/main.zil#L604-L660)只查编号是否还在，旧会话误把新字段的初值当作过期更新。**在独立副本只扩展原撤销条件**，节点不存在或会话保存的 [BindingId](https://github.com/zil-lang/zui/blob/a8146833821e1194d06eadb41fbf27f188792e64/packages/zui_abi/lib.zil#L422-L445) 与当前绑定不相等时撤销，沿用现有新建逻辑。重新编译后，两组均得“乙新”、序号 2，旧三例仍通过。实验未改动送审分支。请 GM ① 在原 PR 修复并保留这组对照，顺手检查已撤销槽位能否释放或复用，避免长期保留已卸载字段的文本。
-
-<details>
-<summary>原生宿主最小复现，保存为 JSONL 并传给 --script</summary>
-
-对照组只在第二批的 RemoveNode 之后，将新建节点及相关操作的编号和 children 中的 4 改为 6。RemoveNode 仍删除 4。
-
-```jsonl
-{"cmd":"BEGIN_BATCH","base_rev":0,"next_rev":1,"handler_gen":1,"root_node_id":1}
-{"cmd":"OP","op":"CreateNode","node_id":1,"tag":"Section"}
-{"cmd":"OP","op":"SetProp","node_id":1,"prop":"NodeKey","kind":"Utf8","s":"settings_root"}
-{"cmd":"OP","op":"CreateNode","node_id":4,"tag":"Input"}
-{"cmd":"OP","op":"SetProp","node_id":4,"prop":"NodeKey","kind":"Utf8","s":"filter_input"}
-{"cmd":"OP","op":"SetProp","node_id":4,"prop":"Value","kind":"Utf8","s":""}
-{"cmd":"OP","op":"BindHandler","node_id":4,"event":"Input","handler_id":202}
-{"cmd":"OP","op":"SetChildren","node_id":1,"children":[4]}
-{"cmd":"COMMIT_BATCH"}
-{"cmd":"FOCUS","key":"filter_input"}
-{"cmd":"TEXT_INPUT","key":"filter_input","text":"渲染"}
-{"cmd":"BEGIN_BATCH","base_rev":1,"next_rev":2,"handler_gen":2,"root_node_id":1}
-{"cmd":"OP","op":"RemoveNode","node_id":4}
-{"cmd":"OP","op":"CreateNode","node_id":4,"tag":"Input"}
-{"cmd":"OP","op":"SetProp","node_id":4,"prop":"NodeKey","kind":"Utf8","s":"field_B"}
-{"cmd":"OP","op":"SetProp","node_id":4,"prop":"Value","kind":"Utf8","s":"乙"}
-{"cmd":"OP","op":"BindHandler","node_id":4,"event":"Input","handler_id":303}
-{"cmd":"OP","op":"SetChildren","node_id":1,"children":[4]}
-{"cmd":"COMMIT_BATCH"}
-{"cmd":"SNAPSHOT"}
-{"cmd":"TEXT_INPUT","key":"field_B","text":"新"}
-{"cmd":"SNAPSHOT"}
-```
-
-</details>
-
-## W4 与语言能力 · GM ②
-
-- [#347](https://github.com/zil-lang/zil/pull/347) 已合入 [69f6bdc6](https://github.com/zil-lang/zil/commit/69f6bdc6b8c42f92de7cd14af8729f1d7bb982bc)。候选与合入文件树同为 `85729cc6528de39877847d9d90081f9eb8d82522`。[#348](https://github.com/zil-lang/zil/pull/348) 合入 [ec372719](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)，文件树也与候选一致，仅新增 ABI 回归和修订使用说明。两次合入各 3 个工作流、7 项主线检查全部通过。
-- [#341 迁移说明](https://github.com/zil-lang/zil/issues/341#issuecomment-8291588528) 已记录新增错误分支。Windows 两次按句柄处置均失败的情形继续保留，不能承诺零残片。ZIL 当前无开放 PR，[v0.10.0 预发行版](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`。
-- 从合入后源码独立运行 GPU ABI 两项测试，与 [CI 结果](https://github.com/zil-lang/zil/actions/runs/53204506182/job/164758979186) 一致。Linux Clang O0/O2 与 C11 往返、Win64 结构化 IR 预检和按值错误拒绝均通过。尚未证明 ZUI 已删掉手工打包。**GM ①、② 现在就可并行做独立消费 PR**，用真实批次替换重复打包，保留 64 B 步长、显式零填充和字节序约束，给出删除的转换、临时缓冲和可能新增的复制。工具链升级与 #7 输入修复分开，未见净收益不扩大采用。
+ZIL 主线仍为 `ec372719`，无开放 PR，仅 [#341](https://github.com/zil-lang/zil/issues/341) 开放。沿用[上轮边界](https://github.com/zil-lang/zil/blob/c1f0dcdb707298c24e0ca10997b1604c9f6f094e/zui-review/handoff/acceptance.md)，保留 Windows 清理失败与持久性限制。#12 的工具链升级仍处于候选阶段。没有新的上游合入决定，未修改产品、Issue 或发布版本。
