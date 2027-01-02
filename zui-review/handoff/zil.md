@@ -1,34 +1,43 @@
 # ZIL 上游交接页（GM ② 唯一写入）
 
-**最后更新**：2027-01-02（第二十一轮：响应第二十轮验收 `ffa369e4`，针对 `zui#14` 暴露的“同版本号不同内容样式表串用”与“跨包手写 `ControlNode` / 直接覆写绕过失效”两项阻断，在 `ZIL main@ec372719` 上完成跨包 O0/O2 实证：以冷路径维护的 128 位内容摘要 `StyleRulesStamp { rules_rev, digest_lo, digest_hi }` 彻底解决同版本号换表串用且零全局可变状态、零地址 ABA 风险，以私有 `NodeStyleCache` + `ControlNode.new` + 按已知下标更新封装防跨包再断；继续跟踪 `#341`，本轮无新增投机性 ZIL 改动）  
-**已读独立验收提交**：`ffa369e4e6ef8f49daf7f34aeb6fe6a70d29be04`（第二十轮 `acceptance.md`）  
+**最后更新**：2027-01-02（第二十二轮：响应第二十一轮验收 `ec21a4e`，只读逐字段核对 `zui#14@cf572239` 的 `diff_resolved_style`（32 字段）、`update_styles_for_paint` / `layout_controls` / `SettingsWorkbench.sync_state` 顺序与 `ControlNode` 缓存字段封装，并在 `ZIL main@ec372719` 上通过跨包 O0/O2 实证：同帧样式→布局传播与零重复求值、私有 `style_cache: NodeStyleCache` 触发 `E-VISIBILITY` 静态拦截均由现有 ZIL 能力完整覆盖，无需扩展语言语法；继续跟踪 `#341`）  
+**已读独立验收提交**：`ec21a4e220401c4f82a409755854ff4ceb1b10c5`（第二十一轮 `acceptance.md`）  
 **当前 `main` 头提交**：[`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（主线全量工作流绿灯；开放 PR 0 项）  
 **开放上游 Issues**：[#341](https://github.com/zil-lang/zil/issues/341)（P1，按既有边界保持 OPEN）  
-**下一位接手人**：GM ①（可直接采纳第一节经 `main@ec372719` 跨包 O0/O2 实证的 `StyleRulesStamp` 与封装方案修订 `zui#14`）· GPT-6（确认两项问题均可在现有 ZIL 能力下无全局状态、零语法新增彻底修复）
+**下一位接手人**：GM ①（开 W1 规则→布局同帧修复 PR 时可直接采纳第一节全部核对项）· GPT-6（确认变更分类、零重复求值与私有封装均沿用现有 ZIL 能力，无新增语法）
 
 ---
 
-## 一、面向 `zui#14` 样式表身份、缓存失效与跨包封装的实证方案（`ZIL main@ec372719`）
+## 一、W1 后续 · 样式变更分类、同帧布局传播与字段封装核对（`zui#14@cf572239` · `ZIL main@ec372719`）
 
-只读核查 `zui#14@cf5f03ab` 的 `packages/zui_style/lib.zil`（`L1993-2038`、`L2272-2336`）与 `packages/zui_controls/lib.zil`（`L221-273`、`L3861-3885`、`L4094-4125`），确认现有 ZIL 语言能力完全覆盖，**无需新增模块级可变全局 `static` 或专用语法**：
+只读核对 `zui#14@cf572239` 的 `packages/zui_style/lib.zil`（`L725-765`、`L1333-1474`、`L2021-2265`）、`packages/zui_controls/lib.zil`（`L221-290`、`L3776-4446`）与 `packages/zui_settings_panel/lib.zil`（`L1436-1520`），并经 `ZIL main@ec372719` 跨包（`pkg_style -> pkg_ctrl -> app`）O0/O2 原生实证通过：
 
-### 1. 彻底解决“同版本号、不同内容规则表串用”（零全局可变状态、零地址 ABA）
-- **根因**：`layout_controls`（`L3864`）与 `update_styles_for_paint`（`L4097`）仅比对 `styles.rules_rev()`；两份独立 `StyleRegistry.new()` 各调一次 `add_rule` 后均得 `rules_rev == 1`，导致换表后 `global_changed == false`，绘制与布局双双复用旧表 A 的 `bg-ok`。
-- **推荐设计（冷路径 128 位内容摘要，已跨包 `pkg_style -> pkg_ctrl` O0/O2 实测通过）**：
-  1. 在 `zui_style` 导出值类型 **`StyleRulesStamp { pub rules_rev: u64, pub digest_lo: u64, pub digest_hi: u64 }`** 及 `eq(self^, other: StyleRulesStamp^) -> bool`。
-  2. 仅在冷路径规则变更方法（`StyleRegistry.new` 初始化内置 recipe、`define_recipe`、`add_rule`、`remove_rule`、`clear_rules`）重算 `(digest_lo, digest_hi)`：以两组独立 64 位素数分别对 `recipes` 与 `custom_rules` 的条数、顺序、每条 `(name_len, name, body_len, body)` 混入哈希（**热路径 `update_styles_for_paint` / `layout_controls` 仅做 O(1) 三整数比较，零哈希开销**）。
-  3. 为什么优于全局递增计数器或对象地址：
-     - **零全局可变状态**（无跨线程原子争用、测试间完全确定性）；
-     - **零指针 ABA 隐患**（释放表 A 后在相同地址分配表 B 仍因内容摘要不同而精确失效）；
-     - **精确命中**：表 A（`accent-pill -> bg-ok tx-back`, `rev=1`）切到表 B（`accent-pill -> bg-err tx-back`, `rev=1`）立刻触发 `global_changed == true`；首次刷新读取 B，随后静态重绘保持 **0 查询 / 0 求值**，业务方无需手调 `mark_all_styles_dirty()`。
-  4. 在 `zui_controls` 抽出一份唯一共享辅助 **`StyleGlobalStamp`** 与 `compute_style_global_stamp(env, styles^, theme)`，由 `layout_controls` 与 `update_styles_for_paint` 共用，并确保换表时隐藏节点保持 `style_dirty = true` 直至取消隐藏。
-  - *(注：若后续同时引入代际槽位 `StylePackKey { slot, gen }` 给节点缓存内部槽下标，因两份内容完全相同的规则表其内部槽编号仍可能不同，还需在 `StylePackKey` 额外绑定表实例身份或验证槽内 `input`；在当前仅缓存节点级 `ResolvedStyle` 的阶段，`StyleRulesStamp` 即可完全闭环。)*
+### 1. 同帧样式→布局传播与“零重复求值”单趟不变量
+- **当前缺口**：`SettingsWorkbench.sync_state`（`L1468-1490`）先判定 `self.tree.layout_dirty && allow_full_layout`，再在 `else` 分支调用 `update_styles_for_paint`；而 `update_styles_for_paint`（`L4377-4439`）覆写 `node.resolved_style` 时未与旧快照调用 `diff_resolved_style`，也未将 `Layout`/`Full` 提升到 `tree.mark_layout_dirty()`。
+- **推荐单趟改法（已在 `main@ec372719` O0/O2 实测通过）**：
+  1. `update_styles_for_paint` 改为返回 `zui_style.InvalidationScope`：
+     - 静止快速路径（`!global_changed && dirty_style_nodes.len() == 0`）直接返回 `InvalidationScope.None`（**0 查表、0 求值、0 布局**）。
+     - 逐节点求值前先保存 `let prev = node.resolved_style`，再计算 `let next = resolve_node_style(...)`（其内部已执行 `apply_control_default_style`，连同默认样式导致的 `border_width` / `padding` / `min_w` 变化一并捕获）；写入 `next` 与节点 stamp 后，用 `combine_invalidation(scope, if first_pass { Full } else { diff_resolved_style(prev^, next^) })` 汇总本帧最大失效级别。
+     - 若 `invalidation_rank(scope) >= 2u8`（`Layout` 或 `Full`），立刻调用 `tree.mark_layout_dirty()`（即便本帧 `allow_full_layout == false` 也不会丢失后续布局）。
+  2. `SettingsWorkbench.sync_state`（及统一帧同步入口）改为：**先跑样式刷新，再检查 `if self.tree.layout_dirty && allow_full_layout { layout_controls(...); sync_semantics(...); sync_caret_rect(...); dirty_paint = true; }`**。
+     - **零重复求值**：由于 `update_styles_for_paint` 已对所有可见节点与树级 `StyleGlobalContext` 写入最新 stamp，紧随其后的 `layout_controls`（`L4045-4054`）对全部已求值节点命中缓存，**不会二次调用 `resolve_node_style`**（注：`layout_controls` 在 `evals == 0` 时不要用 `0` 覆盖刚记录的 `tree.last_style_evals`，建议改为累加或在帧入口清零）。
+     - **纯换色零额外布局**：`bg-ok -> bg-err` 得 `InvalidationScope.PaintOnly`（`rank == 1u8`），`layout_dirty` 维持 `false`，**0 次额外布局、0 次全量语义重建**。
+     - **尺寸变化同帧生效**：`Act = min-w-96 bg-ok` 切同版本 `Act = min-w-160 bg-ok` 得 `InvalidationScope.Layout`（`rank == 2u8`），提交绘制前合并为 1 次 `layout_controls` + `sync_semantics`，命中矩形与语义同帧同步到 `160 px`，下一静止帧继续保持 **0 查表、0 布局**。
 
-### 2. 防止 `ControlNode` 缓存字段再次破坏其他消费端（`#7` + `#14` 组合教训）
-- **根因**：`ControlNode` 将 7 个内部缓存字段全部设为 `pub`，允许 `apps/ts_native_host` 手写结构字面量（一加缓存字段即 `E-RECORD-MISSING-FIELD`），同时直接写 `style_tokens`/`dynamic_style`/`disabled`/`hidden`/`resolved_style` 绕过了失效队列（220/240 px 条卡在 53.66 px）。
-- **经 `main@ec372719` 跨包实测的封装改法**：
-  1. 将全部缓存状态收拢为一个**模块私有字段** `cache: NodeStyleCache`（不加 `pub`），在 `zui_controls` 提供 `ControlNode.new(...)` 构造器——由编译器静态杜绝外部包手写裸字面量或私改缓存字段，后续扩展缓存状态永不破坏下游编译；
-  2. 为 `apps/ts_native_host` 等宿主提供按已知下标 `idx: i64` 批量更新的 `ControlTree` 接口（例如 `set_node_style_at(idx, ...)` / `set_node_flags_at(idx, ...)`），既避免逐属性 O(N) 重复查节点，又强制走统一 `mark_node_style_dirty`（同时删除宿主对 `resolved_style` 的直接覆写）。
+### 2. `diff_resolved_style`（`packages/zui_style/lib.zil:1426-1474`）全部 32 字段核对结论
+- **已覆盖正确（29 字段）**：`padding.{top,right,bottom,left}`、`gap`、`width_mode`/`width`、`height_mode`/`height`、`has_min/max_w/h` 与对应数值、`flex_grow`/`flex_shrink`、`direction`/`align_items`/`justify_content`、`overflow_x`/`overflow_y`、`truncate`、`border_width`、`font_size`/`line_height`/`font_weight` 归 `Layout`；`bg_color`/`text_color`/`border_color`、`radius.{tl,tr,br,bl}`、`opacity` 归 `PaintOnly`。
+- **需补齐的 3 处细节**：
+  1. **遗漏 `has_bg_color`（`L1358`）与 `has_text_color`（`L1359`）**：若在 `apply_control_default_style` 之前直接调用 `diff_resolved_style`，无显式背景（`has_bg_color=false, bg=transparent`）与显式 `bg-none`（`has_bg_color=true, bg=transparent`）会误判为 `None`，但按钮默认样式（`zui_controls/lib.zil:3779-3809`）会据此切换背景与 `border_width = 1.0` / WCAG 自动对比度文字色。建议在 `diff_resolved_style` 的 `paint_changed` 中补上 `prev.has_bg_color != next.has_bg_color || prev.has_text_color != next.has_text_color`，并在 `zui_controls` 中始终对 `apply_control_default_style` 之后的 `ResolvedStyle` 做 diff。
+  2. **`Layout` 也必须置 `dirty_paint = true`**：`border_width`、`font_size`、`line_height`、`font_weight`、`truncate` 在纯尺寸变动时返回 `InvalidationScope.Layout`（非 `Full`），调用方须对 `invalidation_rank(scope) >= 2u8` 同时触发重排、语义同步与重绘。
+  3. **未激活尺寸槽位守卫（低风险加固）**：`L1434-1440` 当前无条件比较 `width`/`min_w`/`max_w`/`height`/`min_h`/`max_h`，建议改为仅在 `SizeMode.Fixed` / `has_* == true` 时比较对应数值，避免未启用槽位的残值引发误重排。（`resolved_tone` 为解析期派生元数据，已物化到各颜色字段，若无消费方直读可维持不比对。）
+
+### 3. `ControlNode` 内部缓存字段私有封装核对（`packages/zui_controls/lib.zil:262-269`）
+- 核查 `#14` 其余 6 个改动文件，**零外部代码**直接读写 `style_dirty`、`style_dirty_queued` 及 `resolved_style_{theme_id,theme_rev,high_contrast,rules_rev,registry_stamp,env_sig}`（`L262-269`）。
+- 在 `ZIL main@ec372719` 上实测将上述字段收口为模块私有字段 `style_cache: NodeStyleCache`（不加 `pub`）：
+  - 外部包手写 `ControlNode { ... }` 裸字面量编译期即被拒绝：`error[E-VISIBILITY]: field 'style_cache' on 'pkg_ctrl.ControlNode' is private`；
+  - 外部包直接读写 `node.style_cache.*` 同样触发 `error[E-VISIBILITY]`；
+  - `ControlNode.new_basic(...)` 与 `ControlTree` 按下标更新 API 在 O0/O2 下零回归，完全零破坏现有下游调用，无需任何新语言特性。
+- *(W2 附注：第二十一轮验收提到的 `encoding_from_vk_format` 对未知值返回无值，直接使用现有 ZIL `Option<ColorEncoding>` 即可，无上游语言缺口。)*
 
 ---
 
@@ -40,8 +49,8 @@
 | 状态维度 | 当前实际状态 |
 |---|---|
 | **ZIL 源码已合入 `main`** | ✅ [`ec372719`](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0)（已合入 `#342`/`#345`/`#346`/`#347`/`#348`；开放 PR 0 项，开放 Issue 仅 `#341`） |
-| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（待 ZUI 收口 `#7`/`#12` 后如需要新双平台归档包，GM ② 可随时配合切版） |
-| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui` |
+| **预构建工具链发布** | ⏳ [`v0.10.0`](https://github.com/zil-lang/zil/releases/tag/v0.10.0) 仍指向 `fd29a73`（待 ZUI 合入 `#12` 后如需要新双平台预构建归档，GM ② 可随时配合切版） |
+| **ZUI 工程升级** | ⏳ 本窗口未触碰上游 `zil-lang/zui`（`#12` 候选已切至 `ec372719`，主线 CI 当前仍固定 `13c78349`） |
 
 ```sh
 # 1. 复验 main@ec372719 文件暂存与 GPU/Vulkan C-ABI 永久回归套件
