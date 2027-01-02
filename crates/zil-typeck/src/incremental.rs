@@ -1194,6 +1194,7 @@ pub(crate) struct ModulePrivateCallees {
     ptr_to_idx: HashMap<usize, usize>,
     scc_of: Vec<usize>,
     scc_digest: Vec<Fingerprint>,
+    name_to_sccs: HashMap<String, Vec<usize>>,
 }
 
 impl ModulePrivateCallees {
@@ -1368,10 +1369,20 @@ impl ModulePrivateCallees {
             scc_digest[scc_id] = hs.digest();
         }
 
+        let mut name_to_sccs: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(name_to_idxs.len());
+        for (name, idxs) in name_to_idxs {
+            let mut scc_ids: Vec<usize> = idxs.into_iter().map(|i| scc_of[i]).collect();
+            scc_ids.sort_unstable_by_key(|&c| scc_min_node[c]);
+            scc_ids.dedup();
+            name_to_sccs.insert(name.to_string(), scc_ids);
+        }
+
         Self {
             ptr_to_idx,
             scc_of,
             scc_digest,
+            name_to_sccs,
         }
     }
 
@@ -1385,6 +1396,24 @@ impl ModulePrivateCallees {
         };
         h.update(b"RC2");
         h.update(&self.scc_digest[self.scc_of[root_idx]].0);
+    }
+
+    fn hash_reachable_callees_from_expr(&self, expr: &ast::Expr, h: &mut FingerprintBuilder) {
+        let mut names = Vec::new();
+        collect_expr_referenced_names(expr, &mut names);
+        let mut sccs = Vec::new();
+        for name in names {
+            if let Some(ids) = self.name_to_sccs.get(name) {
+                sccs.extend_from_slice(ids);
+            }
+        }
+        sccs.sort_unstable();
+        sccs.dedup();
+        h.update(b"RCE1");
+        h.update(&(sccs.len() as u64).to_le_bytes());
+        for scc_id in sccs {
+            h.update(&self.scc_digest[scc_id].0);
+        }
     }
 }
 
@@ -1752,7 +1781,12 @@ fn hash_private_method_shadow_header(h: &mut FingerprintBuilder, f: &ast::Functi
     h.update(&[u8::from(public), u8::from(fn_has_self_param(f))]);
 }
 
-fn hash_field(h: &mut FingerprintBuilder, f: &ast::Field, src: &str) {
+fn hash_field(
+    h: &mut FingerprintBuilder,
+    f: &ast::Field,
+    src: &str,
+    priv_callees: &ModulePrivateCallees,
+) {
     hash_str(h, &f.name);
     h.update(&[u8::from(f.public)]);
     hash_attrs(h, &f.attributes, src);
@@ -1760,6 +1794,7 @@ fn hash_field(h: &mut FingerprintBuilder, f: &ast::Field, src: &str) {
     if let Some(def) = &f.default {
         h.update(b"1");
         hash_span_slice(h, src, def.span);
+        priv_callees.hash_reachable_callees_from_expr(def, h);
     } else {
         h.update(b"0");
     }
@@ -1787,7 +1822,7 @@ fn hash_aggregate(
     let runtime_field_count = agg.fields.iter().filter(|f| !f.ghost).count();
     h.update(&(runtime_field_count as u64).to_le_bytes());
     for f in agg.fields.iter().filter(|f| !f.ghost) {
-        hash_field(h, f, src);
+        hash_field(h, f, src, priv_callees);
     }
     let mut encl = Vec::new();
     collect_type_param_names(&agg.generics, &mut encl);
@@ -1841,6 +1876,7 @@ fn hash_enum(
     public: bool,
     attrs: &[ast::Attribute],
     src: &str,
+    priv_callees: &ModulePrivateCallees,
 ) {
     h.update(b"EN");
     h.update(&[u8::from(public)]);
@@ -1864,7 +1900,7 @@ fn hash_enum(
                 h.update(b"R");
                 h.update(&(fs.len() as u64).to_le_bytes());
                 for f in fs {
-                    hash_field(h, f, src);
+                    hash_field(h, f, src, priv_callees);
                 }
             }
         }
@@ -2126,7 +2162,7 @@ fn module_export_and_decl_fps(
                 );
             }
             ast::ItemKind::Enum(en) => {
-                hash_enum(&mut h, en, item.public, &item.attributes, src);
+                hash_enum(&mut h, en, item.public, &item.attributes, src, priv_callees);
             }
             ast::ItemKind::Trait(tr) => {
                 hash_trait(
@@ -2174,6 +2210,7 @@ fn module_export_and_decl_fps(
                 if let Some(v) = &c.value {
                     h.update(b"1");
                     hash_span_slice(&mut h, src, v.span);
+                    priv_callees.hash_reachable_callees_from_expr(v, &mut h);
                 } else {
                     h.update(b"0");
                 }
@@ -2287,8 +2324,19 @@ pub(crate) fn module_has_comptime(ast_mod: &ast::Module) -> bool {
                     return true;
                 }
             }
+            ast::ItemKind::Enum(en) => {
+                for v in &en.variants {
+                    if let ast::VariantFields::Record(fs) = &v.fields
+                        && fs.iter().any(|f| {
+                            type_ref_mentions_ct_type(&f.ty)
+                                || f.default.as_ref().is_some_and(expr_has_comptime)
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
             ast::ItemKind::Import(_)
-            | ast::ItemKind::Enum(_)
             | ast::ItemKind::TypeAlias(_)
             | ast::ItemKind::Extern { .. } => {}
         }

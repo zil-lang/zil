@@ -143,7 +143,10 @@ pub struct FnCx<'c, 'a, 'e> {
     fn_ref: FnRef,
     decl: &'c FnDecl<'a>,
     current_module: ModIdx,
+    current_self_ty: Option<Ty>,
+    isolated_type_params: Option<Vec<(String, Ty)>>,
     const_eval_stack: Vec<ConstRef>,
+    field_default_eval_stack: Vec<(AdtRef, u32, u32)>,
     opaque_return: Option<ClosureRef>,
     opaque_return_ty: Option<Ty>,
     generic_names: Vec<String>,
@@ -158,6 +161,7 @@ pub struct FnCx<'c, 'a, 'e> {
     in_sync_depth: u32,
     in_serial_depth: u32,
     in_meta_block_depth: u32,
+    in_isolated_expr_depth: u32,
     /// Stack of active default scopes (`§6.2`): function scope, loop iterations, closures, `struct @S` literals.
     scope_frames: Vec<ScopeFrame>,
     /// Stack of active labeled block scopes (`blk: { ... }`), which do not override the default scope.
@@ -443,7 +447,10 @@ fn infer_fn_inner<'a>(
         fn_ref: f,
         decl,
         current_module: decl.module,
+        current_self_ty: decl.self_ty,
+        isolated_type_params: None,
         const_eval_stack: Vec::new(),
+        field_default_eval_stack: Vec::new(),
         opaque_return: None,
         opaque_return_ty: None,
         generic_names: decl.generics.iter().map(|g| g.name.clone()).collect(),
@@ -458,6 +465,7 @@ fn infer_fn_inner<'a>(
         in_sync_depth: 0,
         in_serial_depth: 0,
         in_meta_block_depth: 0,
+        in_isolated_expr_depth: 0,
         scope_frames: Vec::new(),
         named_block_scopes: Vec::new(),
         local_ptr_scopes: HashMap::new(),
@@ -1757,6 +1765,146 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         None
     }
 
+    fn in_isolated_module_context<F>(
+        &mut self,
+        target_mod: ModIdx,
+        target_self_ty: Option<Ty>,
+        target_type_params: Vec<(String, Ty)>,
+        extra_scope_frame: Option<ScopeFrame>,
+        f: F,
+    ) -> Expr
+    where
+        F: FnOnce(&mut Self) -> Expr,
+    {
+        let saved_mod = self.current_module;
+        let saved_self_ty = self.current_self_ty;
+        let saved_isolated_params = self.isolated_type_params.replace(target_type_params);
+        let saved_opaque_return = self.opaque_return.take();
+        let saved_opaque_return_ty = self.opaque_return_ty.take();
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_cap = std::mem::take(&mut self.capture_stack);
+        let saved_break_targets = std::mem::take(&mut self.break_targets);
+        let saved_defer = self.defer_depth;
+        let saved_unsafe = self.in_unsafe;
+        let saved_sync = self.in_sync_depth;
+        let saved_serial = self.in_serial_depth;
+        let saved_meta_block = self.in_meta_block_depth;
+        let saved_select_cand = self.in_select_candidate;
+        let saved_isolated_depth = self.in_isolated_expr_depth;
+        let saved_scope_frames = std::mem::take(&mut self.scope_frames);
+        let saved_named_blocks = std::mem::take(&mut self.named_block_scopes);
+        let saved_override = self.override_target_scope.take();
+        let saved_task_scopes = std::mem::take(&mut self.task_scope_frames);
+        let saved_hidden_pipe = std::mem::take(&mut self.hidden_pipe_locals);
+        let saved_go_parents = std::mem::take(&mut self.go_parent_frames);
+
+        self.current_module = target_mod;
+        self.current_self_ty = target_self_ty;
+        self.scopes.push(Vec::new());
+        self.defer_depth = 0;
+        self.in_unsafe = 0;
+        self.in_sync_depth = 0;
+        self.in_serial_depth = 0;
+        self.in_meta_block_depth = 0;
+        self.in_select_candidate = false;
+        self.in_isolated_expr_depth = saved_isolated_depth + 1;
+        let has_extra_scope = extra_scope_frame.is_some();
+        if let Some(frame) = extra_scope_frame {
+            self.scope_frames.push(frame);
+        } else {
+            self.scope_frames.push(ScopeFrame {
+                label: None,
+                region: None,
+                addr: ScopeAddrSpec::NATIVE,
+                target: None,
+                lazy_arena_local: None,
+                is_loop_iter: false,
+                is_closure_scope: false,
+            });
+        }
+        self.push_default_task_scope(None);
+
+        let mut expr = f(self);
+
+        expr = self.pop_and_wrap_task_scope(expr);
+        if !has_extra_scope
+            && let Some(frame) = self.scope_frames.pop()
+            && let Some(aid) = frame.lazy_arena_local
+        {
+            expr = self.wrap_with_arena_init(aid, frame.addr, expr);
+        }
+
+        self.current_module = saved_mod;
+        self.current_self_ty = saved_self_ty;
+        self.isolated_type_params = saved_isolated_params;
+        self.opaque_return = saved_opaque_return;
+        self.opaque_return_ty = saved_opaque_return_ty;
+        self.scopes = saved_scopes;
+        self.capture_stack = saved_cap;
+        self.break_targets = saved_break_targets;
+        self.defer_depth = saved_defer;
+        self.in_unsafe = saved_unsafe;
+        self.in_sync_depth = saved_sync;
+        self.in_serial_depth = saved_serial;
+        self.in_meta_block_depth = saved_meta_block;
+        self.in_select_candidate = saved_select_cand;
+        self.in_isolated_expr_depth = saved_isolated_depth;
+        self.scope_frames = saved_scope_frames;
+        self.named_block_scopes = saved_named_blocks;
+        self.override_target_scope = saved_override;
+        self.task_scope_frames = saved_task_scopes;
+        self.hidden_pipe_locals = saved_hidden_pipe;
+        self.go_parent_frames = saved_go_parents;
+        expr
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_field_default(
+        &mut self,
+        adt: AdtRef,
+        variant: u32,
+        field_idx: u32,
+        args: &[Ty],
+        adt_ty: Ty,
+        def_expr: &ast::Expr,
+        expected_ty: Ty,
+        extra_scope_frame: Option<ScopeFrame>,
+        callsite_span: Span,
+    ) -> Expr {
+        let key = (adt, variant, field_idx);
+        if self.field_default_eval_stack.contains(&key) {
+            let decl = self.items.adt(adt);
+            let adt_name = decl.name.clone();
+            let field_name = decl.variants[variant as usize].fields[field_idx as usize]
+                .name
+                .clone();
+            self.error(
+                diag::NAME_UNRESOLVED,
+                callsite_span,
+                format!("cyclic default value for field `{adt_name}.{field_name}`"),
+            );
+            return self.err_expr(callsite_span);
+        }
+        let decl = self.items.adt(adt);
+        let target_mod = decl.module;
+        let type_params: Vec<(String, Ty)> = decl
+            .generics
+            .iter()
+            .zip(args.iter().copied())
+            .map(|(name, ty)| (name.clone(), ty))
+            .collect();
+        self.field_default_eval_stack.push(key);
+        let expr = self.in_isolated_module_context(
+            target_mod,
+            Some(adt_ty),
+            type_params,
+            extra_scope_frame,
+            |cx| cx.infer_expected(def_expr, expected_ty),
+        );
+        self.field_default_eval_stack.pop();
+        expr
+    }
+
     fn infer_const_ref(&mut self, cid: ConstRef, span: Span) -> Expr {
         if self.const_eval_stack.contains(&cid) {
             self.error(
@@ -1778,23 +1926,17 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         let target_mod = info.module;
         let expected_ty = info.ty;
         self.const_eval_stack.push(cid);
-        let saved_mod = self.current_module;
-        let saved_scopes = std::mem::take(&mut self.scopes);
-        let saved_cap = std::mem::take(&mut self.capture_stack);
-        self.current_module = target_mod;
-        self.scopes.push(Vec::new());
-        let mut expr = if let Some(ty) = expected_ty {
-            self.infer_expected(value_ast, ty)
-        } else {
-            self.infer(value_ast)
-        };
+        let mut expr = self.in_isolated_module_context(target_mod, None, Vec::new(), None, |cx| {
+            if let Some(ty) = expected_ty {
+                cx.infer_expected(value_ast, ty)
+            } else {
+                cx.infer(value_ast)
+            }
+        });
         if let Some(ty) = expected_ty {
             expr = self.coerce_value(expr, ty, span);
         }
         expr.span = span;
-        self.current_module = saved_mod;
-        self.scopes = saved_scopes;
-        self.capture_stack = saved_cap;
         self.const_eval_stack.pop();
         expr
     }
@@ -3540,7 +3682,10 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                 }
             }
         }
-        for name in self.items.modules[self.decl.module.0 as usize].names.keys() {
+        for name in self.items.modules[self.current_module.0 as usize]
+            .names
+            .keys()
+        {
             candidates.push(name.as_str());
         }
         if let Some(suggestion) = Self::best_did_you_mean(n, candidates) {
@@ -4326,12 +4471,39 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         let bare_scope = self.current_bare_scope();
         let local_scopes = self.local_scope_bindings();
+        if let Some(iso_params) = &self.isolated_type_params {
+            let iso_names: Vec<String> = iso_params.iter().map(|(n, _)| n.clone()).collect();
+            let iso_args: Vec<Ty> = iso_params.iter().map(|(_, t)| *t).collect();
+            let self_placeholder = self
+                .current_self_ty
+                .map(|_| self.types.intern(TyData::SelfParam));
+            return match resolve_type_in_body(
+                t,
+                self.current_module,
+                &iso_names,
+                &[],
+                self_placeholder,
+                bare_scope,
+                &local_scopes,
+                self.items,
+                self.types,
+            ) {
+                Ok(ty) => match self.current_self_ty {
+                    Some(st) => self.types.subst_with_self(ty, &iso_args, st),
+                    None => self.types.subst(ty, &iso_args),
+                },
+                Err(d) => {
+                    self.diags.push(d);
+                    self.types.error()
+                }
+            };
+        }
         match resolve_type_in_body(
             t,
-            self.decl.module,
+            self.current_module,
             &self.generic_names,
             &self.decl.region_params,
-            self.decl.self_ty,
+            self.current_self_ty,
             bare_scope,
             &local_scopes,
             self.items,
@@ -4349,10 +4521,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         if let Some(n) = self.items.eval_const_u32(expr, self.current_module) {
             return self.types.intern(TyData::ConstU32(n));
         }
-        if let ast::ExprKind::Name(cname) = &expr.kind
-            && let Some(idx) = self.generic_names.iter().rposition(|g| g == cname)
-        {
-            return self.types.intern(TyData::ConstParam(idx as u32));
+        if let ast::ExprKind::Name(cname) = &expr.kind {
+            if let Some(iso_params) = &self.isolated_type_params {
+                if let Some((_, ty)) = iso_params.iter().rev().find(|(g, _)| g == cname) {
+                    return *ty;
+                }
+            } else if let Some(idx) = self.generic_names.iter().rposition(|g| g == cname) {
+                return self.types.intern(TyData::ConstParam(idx as u32));
+            }
         }
         self.error(
             diag::ARRAY_LENGTH,
@@ -4812,7 +4988,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         if path.len() == 1
             && path[0] == "Self"
-            && let Some(self_ty) = self.decl.self_ty
+            && let Some(self_ty) = self.current_self_ty
             && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
             && self.items.adt(adt).kind != AdtKind::Enum
         {
@@ -4820,7 +4996,7 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         }
         if let Some(adt) = self
             .items
-            .resolve_adt_of(self.decl.module, path, self.types)
+            .resolve_adt_of(self.current_module, path, self.types)
         {
             if self.items.adt(adt).kind != AdtKind::Enum {
                 return Some((adt, 0));
@@ -4831,14 +5007,14 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
         if path.len() >= 2 {
             let (enum_path, variant) = (&path[..path.len() - 1], &path[path.len() - 1]);
             let resolved_enum = if enum_path == ["Self"]
-                && let Some(self_ty) = self.decl.self_ty
+                && let Some(self_ty) = self.current_self_ty
                 && let TyData::Adt { adt, .. } = *self.types.data(self.types.shallow(self_ty))
                 && self.items.adt(adt).kind == AdtKind::Enum
             {
                 Some(adt)
             } else {
                 self.items
-                    .resolve_adt_of(self.decl.module, enum_path, self.types)
+                    .resolve_adt_of(self.current_module, enum_path, self.types)
                     .filter(|&adt| self.items.adt(adt).kind == AdtKind::Enum)
             };
             if let Some(adt) = resolved_enum {
@@ -4874,13 +5050,15 @@ impl<'c, 'a, 'e> FnCx<'c, 'a, 'e> {
                     }
                 };
             }
-            if let Some(private_item) = self.items.lookup_private_item(self.decl.module, enum_path)
+            if let Some(private_item) = self
+                .items
+                .lookup_private_item(self.current_module, enum_path)
             {
                 self.report_private_item_error(enum_path, private_item, span);
                 return None;
             }
         }
-        if let Some(private_item) = self.items.lookup_private_item(self.decl.module, path) {
+        if let Some(private_item) = self.items.lookup_private_item(self.current_module, path) {
             self.report_private_item_error(path, private_item, span);
             return None;
         }

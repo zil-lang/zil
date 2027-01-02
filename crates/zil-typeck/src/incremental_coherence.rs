@@ -135,6 +135,8 @@ type TypeImplRef = (Option<CanonKey>, Option<String>, Vec<ItemTarget>);
 struct ItemDepGraph {
     /// For each item `(mod_idx, item_name)`: canonical items referenced by its signature/fields.
     item_refs: HashMap<(usize, String), Vec<ItemTarget>>,
+    /// For each item `(mod_idx, item_name)`: member names referenced by default/const expressions.
+    item_members: HashMap<(usize, String), BTreeSet<String>>,
     /// For each nominal type `(mod_idx, type_name)`: `(trait_opt, member_name, referenced_items)`
     /// from inherent and trait impls targeting that type.
     type_impl_refs: HashMap<CanonKey, Vec<TypeImplRef>>,
@@ -515,51 +517,103 @@ impl CoherenceIndex {
 
         // 3. Build compact per-item signature reference graph once for the whole program.
         let mut item_refs: HashMap<(usize, String), Vec<ItemTarget>> = HashMap::new();
+        let mut item_members: HashMap<(usize, String), BTreeSet<String>> = HashMap::new();
         for (mi, m) in modules.iter().enumerate() {
             for item in &m.ast.items {
                 let mut refs = Vec::new();
-                let mut tc = TargetCollector {
-                    mod_idx: mi,
-                    path_to_mod: &path_to_mod,
-                    mod_infos: &mod_infos,
-                    out: &mut refs,
-                };
+                let mut members = BTreeSet::new();
                 let key_name = match &item.kind {
                     ast::ItemKind::Function(f) => {
+                        let mut tc = TargetCollector {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out: &mut refs,
+                        };
                         tc.fn_sig(f);
                         Some(f.name.clone())
                     }
                     ast::ItemKind::Extern { function, .. } => {
+                        let mut tc = TargetCollector {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out: &mut refs,
+                        };
                         tc.fn_sig(function);
                         Some(function.name.clone())
                     }
                     ast::ItemKind::Aggregate(agg) => {
-                        tc.generic_params(&agg.generics);
-                        for fld in &agg.fields {
-                            tc.type_ref(&fld.ty);
+                        {
+                            let mut tc = TargetCollector {
+                                mod_idx: mi,
+                                path_to_mod: &path_to_mod,
+                                mod_infos: &mod_infos,
+                                out: &mut refs,
+                            };
+                            tc.generic_params(&agg.generics);
+                            for fld in &agg.fields {
+                                tc.type_ref(&fld.ty);
+                            }
+                            for mem in &agg.methods {
+                                if mem.public
+                                    && let ast::ItemKind::Function(f) = &mem.kind
+                                {
+                                    tc.fn_sig(f);
+                                }
+                            }
                         }
-                        for mem in &agg.methods {
-                            if mem.public
-                                && let ast::ItemKind::Function(f) = &mem.kind
-                            {
-                                tc.fn_sig(f);
+                        let mut scanner = RefScanner {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out_targets: &mut refs,
+                            out_members: &mut members,
+                        };
+                        for fld in &agg.fields {
+                            if let Some(def) = &fld.default {
+                                scanner.expr(def);
                             }
                         }
                         Some(agg.name.clone())
                     }
                     ast::ItemKind::Enum(en) => {
-                        tc.generic_params(&en.generics);
-                        for v in &en.variants {
-                            match &v.fields {
-                                ast::VariantFields::Unit => {}
-                                ast::VariantFields::Tuple(fs) => {
-                                    for f in fs {
-                                        tc.type_ref(&f.ty);
+                        {
+                            let mut tc = TargetCollector {
+                                mod_idx: mi,
+                                path_to_mod: &path_to_mod,
+                                mod_infos: &mod_infos,
+                                out: &mut refs,
+                            };
+                            tc.generic_params(&en.generics);
+                            for v in &en.variants {
+                                match &v.fields {
+                                    ast::VariantFields::Unit => {}
+                                    ast::VariantFields::Tuple(fs) => {
+                                        for f in fs {
+                                            tc.type_ref(&f.ty);
+                                        }
+                                    }
+                                    ast::VariantFields::Record(fs) => {
+                                        for f in fs {
+                                            tc.type_ref(&f.ty);
+                                        }
                                     }
                                 }
-                                ast::VariantFields::Record(fs) => {
-                                    for f in fs {
-                                        tc.type_ref(&f.ty);
+                            }
+                        }
+                        let mut scanner = RefScanner {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out_targets: &mut refs,
+                            out_members: &mut members,
+                        };
+                        for v in &en.variants {
+                            if let ast::VariantFields::Record(fs) = &v.fields {
+                                for f in fs {
+                                    if let Some(def) = &f.default {
+                                        scanner.expr(def);
                                     }
                                 }
                             }
@@ -567,6 +621,12 @@ impl CoherenceIndex {
                         Some(en.name.clone())
                     }
                     ast::ItemKind::Trait(tr) => {
+                        let mut tc = TargetCollector {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out: &mut refs,
+                        };
                         tc.generic_params(&tr.generics);
                         for b in &tr.bounds {
                             tc.type_ref(b);
@@ -599,6 +659,12 @@ impl CoherenceIndex {
                         Some(tr.name.clone())
                     }
                     ast::ItemKind::TypeAlias(ta) => {
+                        let mut tc = TargetCollector {
+                            mod_idx: mi,
+                            path_to_mod: &path_to_mod,
+                            mod_infos: &mod_infos,
+                            out: &mut refs,
+                        };
                         tc.generic_params(&ta.generics);
                         for b in &ta.bounds {
                             tc.type_ref(b);
@@ -610,7 +676,23 @@ impl CoherenceIndex {
                     }
                     ast::ItemKind::Const(c) => {
                         if let Some(t) = &c.ty {
+                            let mut tc = TargetCollector {
+                                mod_idx: mi,
+                                path_to_mod: &path_to_mod,
+                                mod_infos: &mod_infos,
+                                out: &mut refs,
+                            };
                             tc.type_ref(t);
+                        }
+                        if let Some(v) = &c.value {
+                            let mut scanner = RefScanner {
+                                mod_idx: mi,
+                                path_to_mod: &path_to_mod,
+                                mod_infos: &mod_infos,
+                                out_targets: &mut refs,
+                                out_members: &mut members,
+                            };
+                            scanner.expr(v);
                         }
                         Some(c.name.clone())
                     }
@@ -619,12 +701,16 @@ impl CoherenceIndex {
                     }
                 };
                 if let Some(name) = key_name {
+                    if !members.is_empty() {
+                        item_members.insert((mi, name.clone()), members);
+                    }
                     item_refs.insert((mi, name), refs);
                 }
             }
         }
         let dep_graph = ItemDepGraph {
             item_refs,
+            item_members,
             type_impl_refs,
         };
 
@@ -700,6 +786,9 @@ impl CoherenceIndex {
                             || type_buckets.contains_key(&canon)
                         {
                             ref_types.insert(canon.clone());
+                        }
+                        if let Some(mems) = dep_graph.item_members.get(&(tmod, name.clone())) {
+                            ref_members.extend(mems.iter().cloned());
                         }
                         if let Some(children) = dep_graph.item_refs.get(&(tmod, name.clone())) {
                             for child in children {
@@ -1106,6 +1195,15 @@ impl RefScanner<'_, '_> {
             ast::ItemKind::Enum(en) => {
                 self.out_targets
                     .push(ItemTarget::Local(self.mod_idx, en.name.clone()));
+                for v in &en.variants {
+                    if let ast::VariantFields::Record(fs) = &v.fields {
+                        for f in fs {
+                            if let Some(def) = &f.default {
+                                self.expr(def);
+                            }
+                        }
+                    }
+                }
             }
             ast::ItemKind::Trait(tr) => {
                 self.out_targets
