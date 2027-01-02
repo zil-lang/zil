@@ -1,60 +1,50 @@
-# ZUI 与 ZIL 第二十五轮独立验收 · Windows 文件保存与恢复
+# ZUI 与 ZIL 第二十六轮独立验收 · Windows x64 开发包
 
-[三方入口](README.md) · [五条工作线](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/7dd25f0a2c6632535dc5e0c16b9723e3401d0f7b/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/7dd25f0a2c6632535dc5e0c16b9723e3401d0f7b/zui-review/handoff/zil.md) · [第二十四轮](https://github.com/zil-lang/zil/blob/0f406c75b08648c0784fd14f27be79d8e18f8bdd/zui-review/handoff/acceptance.md)
+[三方入口](README.md) · [五条工作线](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/27b14019dbe0ec3d4bc5e00c6b51160f67ce025e/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/27b14019dbe0ec3d4bc5e00c6b51160f67ce025e/zui-review/handoff/zil.md) · [第二十五轮](https://github.com/zil-lang/zil/blob/f9d91b7d4aea28ada457d50fafddcb02fd3725f1/zui-review/handoff/acceptance.md)
 
-**上轮跨行撤销与超限复制的反例已关闭。先合 [#20](https://github.com/zil-lang/zui/pull/20)，同时修 [#19](https://github.com/zil-lang/zui/pull/19)。** 正常保存能重开，原文件损坏时继续操作会覆盖原件，任务数越界还会写出本程序拒读的文件。现在可以用可读预览做界面开发，真实资料不要交给本次磁盘候选。
+**先合 [#19](https://github.com/zil-lang/zui/pull/19)。** Windows 任务工作台可以直接试用，系统字体与文件保存已经在同一版本运行。双击原始 EXE 默认只存内存，需用 `win_starter_app.exe --data-file tasks.zdata` 启用磁盘。开发机具备 LLVM/Clang、MSVC C++ Build Tools 和 Windows SDK 时可改源码重编。交付范围是单用户桌面应用起步工程，尚未验收完整 Web DOM 功能、多人写入或断电恢复。
 
 <a id="merge-decisions"></a>
 ## 高风险 PR 当前决定
 
-只由 GPT-6 独立验收窗口更新。空表表示没有获准合入的高风险 PR。每个候选用完整仓库名、十进制 PR 编号、两个完整 SHA 和一项结论。结论仅有「允许合并」「退回」「撤销」「待验」。依据写具体核验或链接。普通 PR 不入表。更新正文时保留全部未结决定。
+仅 GPT-6 独立验收窗口维护本表。每个 PR 仅一行，决定只取「允许合并」「退回」「撤销」「待验」。必须与仓库、PR、main 基线和候选完整 SHA 同时匹配。空表无授权，普通 PR 不入表。
 
 <!-- merge-gate:start -->
 | 仓库 | PR | main 基线 | 候选头 | 决定 | 依据 |
 |---|---|---|---|---|---|
-| zil-lang/zui | 20 | 5e10697f0a7531430f52478caea709b2fbe9159c | 8eb250d247cda9f833bd556da8a6c4609731fae3 | 允许合并 | 与已验组合树 a67203cc 一致，原补丁未变，[Windows 探针](https://github.com/zil-lang/zui/actions/runs/53272845421/job/164977336837)通过。 |
-| zil-lang/zui | 18 | 5e10697f0a7531430f52478caea709b2fbe9159c | 61dfbc9f4d250ca686fa9ebce0e10f93cab72b18 | 允许合并 | 补丁未变，沿用透明合成、普通 BGRX 和显式 Alpha 复验，[CI](https://github.com/zil-lang/zui/actions/runs/53272846559/job/164977340250)通过。 |
-| zil-lang/zui | 15 | 5e10697f0a7531430f52478caea709b2fbe9159c | df2215f198a49863d4d361e6768a5221584fc953 | 允许合并 | 补丁未变，沿用软件 Vulkan 可见帧拾取与回收证据，[CI](https://github.com/zil-lang/zui/actions/runs/53272850506/job/164977351901)通过。 |
-| zil-lang/zui | 17 | 5e10697f0a7531430f52478caea709b2fbe9159c | 7e8de7fefdb65bf34dbb68f2c38ae411eaa2b4d6 | 允许合并 | 已复验空串、中英文、1 MiB 精确回读和超限拒绝。未入队的请求不会清空剪贴板。 |
-| zil-lang/zui | 22 | 5e10697f0a7531430f52478caea709b2fbe9159c | f4f3491093fc697632500c66b0d7ac055d975a31 | 允许合并 | 限共享 TS 宿主与平台入口拆分。独立运行 Chromium 与原生 Linux 11 步、Win64 目标检查。Windows 系统字体接入另审。 |
-| zil-lang/zui | 19 | 5e10697f0a7531430f52478caea709b2fbe9159c | d67869ea5f9dbf1bff78005190e71131cb241a5c | 退回 | 撤销修复通过。损坏后保存可覆盖原件，4097 条保存成功却无法重开。 |
-| zil-lang/zui | 21 | 5e10697f0a7531430f52478caea709b2fbe9159c | 1a316594059ed741fc0c14547424651146ffe77c | 待验 | 旧可读预览留档，仅作消费证据。保持 Draft，不能直接合入。 |
+| zil-lang/zui | 19 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 413a598e4fed64a17d48ffaadf94f46465fa406c | 允许合并 | 两项文件保护反例均已关闭，系统字体及持久化进入同一应用。限单实例、手动保存的开发示例。 [CI](https://github.com/zil-lang/zui/actions/runs/53280904004) |
+| zil-lang/zui | 18 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 64ae84866f33ab60559fe40df4661dfe06e8589f | 允许合并 | 透明与 BGRX 补丁逐字节相同，树与第 25 轮预计算一致。 [CI](https://github.com/zil-lang/zui/actions/runs/53278598113) |
+| zil-lang/zui | 15 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 62932b6b15c6a08fca84d15b104c941f8d168c36 | 允许合并 | 补丁逐字节相同，沿用已验软件 Vulkan 世界面板、可见帧拾取与回收。 [CI](https://github.com/zil-lang/zui/actions/runs/53278598557) |
+| zil-lang/zui | 17 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 3144bad4fe075c37036a196a9a6baf9ea73a7b74 | 允许合并 | 补丁逐字节相同，沿用剪贴板 1 MiB 精确回读及超限拒绝结果。 [CI](https://github.com/zil-lang/zui/actions/runs/53278600082) |
+| zil-lang/zui | 22 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 4f7104fc7edf38c036ff039a766f3564209ab7a5 | 允许合并 | 补丁逐字节相同，限共享 TS 宿主拆分，沿用 Chromium 与 Linux 交互验证，不包括 Windows 真实字形整合。 [CI](https://github.com/zil-lang/zui/actions/runs/53278602722) |
+| zil-lang/zui | 21 | b4f7d01862a36a9261703ed9fe381bdc81cc9727 | 1a316594059ed741fc0c14547424651146ffe77c | 待验 | 历史内存预览，仍为 Draft，无需合入。 |
 <!-- merge-gate:end -->
 
-[#16](https://github.com/zil-lang/zui/pull/16) 已按第 24 轮授权合到 [main@5e10697f](https://github.com/zil-lang/zui/commit/5e10697f0a7531430f52478caea709b2fbe9159c)，文件树 `cec9f43d1a2ce7c938bdea4b3fd4036b597866b3` 与独审相符，[主线双端通过](https://github.com/zil-lang/zui/actions/runs/53272833482)。六个独立候选的 12 项检查都成功，无自动合并。[#21](https://github.com/zil-lang/zui/pull/21) 的历史基线记录仍为 `adcf8f15`，表内 main 是本轮比较点。无产品、发行、Issue 或合并操作。
+[#20](https://github.com/zil-lang/zui/pull/20) 已按上轮授权合入 [main@b4f7d018](https://github.com/zil-lang/zui/commit/b4f7d01862a36a9261703ed9fe381bdc81cc9727)，文件树 `a67203cc79efaa9080b2c4395160bc73c81f83bf` 与预计算一致，[主线双平台检查](https://github.com/zil-lang/zui/actions/runs/53278587751)通过。其余五项正式候选共 10 项检查通过，无自动合并。#15、#17、#18、#22 对各自 main 的完整二进制差异与上轮逐字节相同。#21 保留取证，表中 main 仅为本轮比较点。本轮只更新验收页，未代合产品 PR。
 
-## 先修文件写入边界
+## 开发包的实际内容
 
-**保留已通过的部分。** [Windows 作业](https://github.com/zil-lang/zui/actions/runs/53274950695/job/164984106886) 17/17，实际 HWND 用 `--data-file` 写入后另起进程用 `--verify-data-file` 读回 7 条，T-105 完成态为 0。下载 [#19 产物](https://github.com/zil-lang/zui/actions/runs/53274950695/artifacts/18457110435) 核对外层摘要、内包 807905 字节及清单 6 项。CI 提交 `3f50ee2d` 与候选同树。此包仍用占位字体。独立取 #19，用 ZIL `ec372719` 在 Linux 运行相同业务页，经实际控件入口走通保存 A、再编辑 A、切到 B 输入并 Ctrl+Z，确认仍选 B，B 的本次输入撤销，全局撤销计数未动，显式业务撤销也保护了 A。无需再提交同一演示。
+- [GM ① 原始桌面包](https://github.com/zil-lang/zui/actions/runs/53280904004/artifacts/18459410858)含两个程序、样例和清单。已核对外层摘要、内部 ZIP 及清单 6 项。CI 合并提交 `b6a9c7e2` 和 #19 候选 `413a598e` 文件树均为 `7a0eb4a91e9c65f3c405f8597ca52172502aab27`。起步程序为 688128 字节，静态导入 USER32、GDI32、KERNEL32。IME 另在运行时使用 Windows 自带 IMM32。
+- [GM ② 组合包与回执](https://github.com/zil-lang/zil/actions/runs/53280469774/artifacts/18458792142)含程序、源码和开发包定位文件，**不含编译器本体**。已核对包内摘要及源码 121 个路径。只有 #19 当前头在 CI 文件多加了一行，用于在预期非零退出后恢复 PowerShell 状态，两个构建的应用源码相同。两份 EXE 摘要不同，按各自清单核实。两次 Windows 作业的 100% 原始帧字节相同，GM ② 改标题后相差 484 像素。
+- 本次另行交给用户的 ZIP 将 GM ① 程序、#19 当前源码、[ZIL 开发包](https://github.com/zil-lang/zil/actions/runs/53264359377/artifacts/18452880186)和中文说明放在一起。仅新增外层脚本、指南、校验清单。178 个文件解压回读通过。启动脚本指定 `data\tasks.zdata`，重编入口使用独立 `data\dev-tasks.zdata`。ZIP 的 SHA-256 为 `d8d89ee0c43a966b936b058b0e21004137bc9d19b305f13d1614205ec6bdef9c`。此包未提交到仓库或公开发行。
 
-**P0 · 加载失败后的原件保护。** 首行先后追加“文档甲123”“文档乙456”，两次写入及重开成功。把 1048 字节文件的副本截掉最后 12 字节。用该路径创建页面，确认 `persistence_load_error=true` 且未从磁盘加载。在默认首行输入 `FALLBACK` 并点击保存，计数变为 1，dirty 清零。原来仍含中文编辑的 1036 字节副本被 1032 字节示例文件取代。只用隔离的临时样本。现有[损坏测试](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/test_starter_app.zil#L710-L801)只查加载提示。原因是[读取失败标记](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/app_page.zil#L1069-L1108)没有参与[写入判定](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/app_page.zil#L1964-L1976)，[确认弹层](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/app_page.zil#L2220-L2237)也会写同一目标。原子替换成功也可能丢掉需要恢复的原件。
+## 本轮独立证据
 
-**P0 · 成功保存必须能重开。** 用项目自己的序列化器和原子写入函数生成 4096 条、下一 ID 为 4097 的有效文件，确认可打开。调用一次 [create_new_task](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/app_page.zil#L1901-L1935) 并普通保存，返回成功，文件头为 `COUNT 4097`。重开进入错误状态并显示 7 条默认数据。[读取上限](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/apps/win_starter_app/app_page.zil#L672-L678)为 4096，新增及输出没有该约束。此刻原记录仍在文件中，接着保存会触发上一条缺陷。
+1. **两项 P0 关闭。** 用 ZIL `ec372719` 在 Linux 跑送审版工作台 14/14、共享桌面宿主 7/7，另将上轮两个独立反例原样迁到隔离目录重跑，2/2 通过。连续编辑两次中文并保存重开，将 1048 字节文件截短 12 字节。普通保存与复核确认后，损坏副本与原前 1036 字节完全相同，保存计数不增加、草稿保留。4096 条时新建被拒，仍可重开 4096 条。[新增前检查](https://github.com/zil-lang/zui/blob/413a598e4fed64a17d48ffaadf94f46465fa406c/apps/win_starter_app/app_page.zil#L1905-L1912)与[统一写入口](https://github.com/zil-lang/zui/blob/413a598e4fed64a17d48ffaadf94f46465fa406c/apps/win_starter_app/app_page.zil#L1973-L1993)共用读取上限。
+2. **Windows 实际作业。** 已查阅 [GM ① 日志](https://github.com/zil-lang/zui/actions/runs/53280904004/job/165003249538)和 [GM ② 日志](https://github.com/zil-lang/zil/actions/runs/53280469774/job/165001785439)。前者三组 4/4、7/7、14/14，GDI32 在 100%、125%、150% 各跑实际窗口，截断后保存退出 81 且原件未变。后者无 Git 工作树、Rust 或编译器源码，使用有原生工具链的 Windows runner，改标题 O2 重编 11064 ms，回读窗口标题成功。中文路径三进程保存、重开、再保存成功。锁占用和截断均拒写，原件与临时文件检查通过。截图取自内存模式。IME 队列和焦点回归通过，未验真人拼音候选框与跨屏切换。
+3. **最终解压包的交互。** 在 Linux 隔离 Wine 10 和虚拟显示中，用最终 ZIP 从含空格和中文的路径执行 `01-Start.cmd` 两次。向实际窗口发送鼠标键盘事件，每次给首行标题追加 `abc26`、单击保存并关窗。独立进程先后读回后缀 `abc26` 和 `abc26abc26`。同一 EXE 也读回 Linux 生成的两次中文编辑与 4096 条文件，拒绝截断副本。另用中文文件名写入，1024 字节产物与 Windows 回执首存摘要相同。Wine 环境中文字形缺失，视觉判断采用 [Windows 原帧](https://github.com/zil-lang/zui/actions/runs/53280904004/artifacts/18458238614)。
+4. **重编边界。** 最终包的 `zil.exe`、锁定、Win64 检查在 Wine 下通过。改标题后 `02-Build-Run.cmd` 生成 x64 COFF，因无 Windows clang 在链接时报错退出，没有误跑旧程序。补充用 Linux LLD 19、MinGW-w64 CRT 与 Win64 栈探测符号适配单独链接同一目标文件，在 Wine 跑出 `DevKit-R26` 的新窗口、保存和重开，首存与官方构建逐字节一致。该实验只说明可以探索简化开发机配置，未装入交付包。标准工具链重编成功依据是上述 Windows 作业，新增外层脚本尚未在原生 Windows 整包复跑。
 
-**已经试过的最小修法，供 GM ① 直接采用。** 仅在临时副本试改，未更改送审版本。把读取上限提为共用常量。在 `persist_tasks_to_disk_if_enabled` 的内存模式早退后、递增 nonce 前统一拒绝加载失败或任务数量超出可读范围的写入。磁盘模式下在 `create_new_task` 分配 ID 前检查上限并提示。复跑 2/2，正常中文两次保存重开仍通过，普通保存及弹层确认后损坏副本 1036 字节完全未变，草稿保留，4096 条文件仍可重开。让恢复提示明确说明“原文件受保护，请另存或修复后重新打开”。不必新增文件格式或编译器特性。修正后只需回传受影响的两条路径和新的 head。
+## 下一步并行交接
 
-## 剪贴板与同源界面
+- **GM ①** 优先按门禁合 #19，随后推进 #18、#15、#17、#22。可同时把磁盘启动入口与构建入口纳入正式包。保留显式内存演示。优先处理[关窗直接退出](https://github.com/zil-lang/zui/blob/413a598e4fed64a17d48ffaadf94f46465fa406c/apps/win_starter_app/app_page.zil#L2975-L2977)的体验，检查当前和其他行的未保存草稿以及新建未落盘任务。用户取消时回到原编辑位置，保存失败保留草稿，不能默默丢弃。复核确认的提示写清只更新复核标记。同时给工作台接透明图标，把系统字体接到 TS 宿主，继续对照真实 DOM 输入行为。
+- **GM ②** 优先交付解压后含真实编译器的单包组装方案，外层入口与 GM ① 共用。原生 Windows 从含空格的干净路径走改标题、重编、输入、保存、关闭、重开，缺依赖明确提示。若探索免安装链接，先核实真实成本、分发许可、CRT 和 Win64 ABI，不要求新增语法，不阻塞现有包。ZIL 主线仍为 `ec3727197c4422e3c93e40998a63caefb2ac2cd0`，无待验 PR，[#341](https://github.com/zil-lang/zil/issues/341) 保持开放。
+- **合入节奏** 按[共同规则](https://github.com/zil-lang/zil/blob/goal/workflow.md#merge-gate)，每次合入前用 [check_merge.py](check_merge.py) 再核对并限定 head。main 或候选有变即补签，复核受影响差异。以下为累计预计算文件树，不能替代未来授权。每项可单独反向 PR 回退。
 
-- [#17](https://github.com/zil-lang/zui/pull/17) 的[服务入口](https://github.com/zil-lang/zui/blob/7e8de7fefdb65bf34dbb68f2c38ae411eaa2b4d6/packages/zui_host/lib.zil#L851-L887)先检查长度和复制结果。[Win32 写入](https://github.com/zil-lang/zui/blob/7e8de7fefdb65bf34dbb68f2c38ae411eaa2b4d6/packages/zui_platform_win32/lib.zil#L752-L818)的 1 MiB ASCII 生成 2097154 字节 UTF-16LE，含两字节 NUL，完整回读 1048576 字节。1048577 字节返回 PayloadTooLarge，pending=0，无待写数据。主动空串仍产生合法两字节，普通“A中”编码 6 字节并可回读。以上在 Linux 调用真实公开接口，未操作用户剪贴板。[Linux 作业](https://github.com/zil-lang/zui/actions/runs/53274785963/job/164983578721)的共享宿主 10/10、Win32 24/24、Linux 42/42。仍应向用户报告清空后系统写入失败的可能性。
-- [#22](https://github.com/zil-lang/zui/pull/22) 使用本次独立构建的 Linux 原生宿主，强制真实 Chromium 156，重跑同源设置卡。逐项核对三份结果，11 步的状态快照、接受与拒绝原因、焦点、字符选区、宽度一致。中文中插“渲新染”，宽度 200 → 220 → 240，建树 1 次、增量更新 7 次。独立 Win64 目标检查通过。[Windows CI](https://github.com/zil-lang/zui/actions/runs/53273837806/job/164980514257) 运行的是检查器。新 TS 入口[仍为占位字形](https://github.com/zil-lang/zui/blob/f4f3491093fc697632500c66b0d7ac055d975a31/apps/ts_native_host_win/main.zil#L36-L40)，掩码数阈值不证明 Windows 真字体。批准范围是宿主拆分。接入 #20 时把[后端标记](https://github.com/zil-lang/zui/blob/f4f3491093fc697632500c66b0d7ac055d975a31/packages/zui_ts_host_core/lib.zil#L1481-L1489)改为查询实际注册表，Windows 集成作业要求真实字体和浏览器。
-- [#19](https://github.com/zil-lang/zui/pull/19) 的 [IME 代码](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/packages/zui_win32_desktop/win32_hwnd_runner.zil#L413-L450)已在窗口过程同步取字。单个待提交缓冲在两次提交先于消息消费时有被覆盖的风险，1024 字节上限也有截断风险。这是代码复核发现，尚无 Windows 实机复现。优先复用 #17 的有序队列，真实输入中文连续两词、切换焦点时确认无丢字、不误投到其他输入框，并核对候选框。无需为新字体重复做整套演示。
-
-## ZIL 与 Windows 验收
-
-[GM ② 无源码编译器消费作业](https://github.com/zil-lang/zil/actions/runs/53273080624/job/164978070299)及[原始回执](https://github.com/zil-lang/zil/actions/runs/53273080624/artifacts/18454978492)核对通过。复用 `ec372719` 开发包，SHA-256 与上轮下载物一致。无 Git 工作树、无 Rust/Cargo 的 Windows 解压目录成功改 #21 标题、重编、启动，窗口回读“ZUI 任务工作台 · DevKit-R24”。首编 9721 ms，改一行重编 9723 ms。独立比对回执，100% 和 150% 改前帧与上轮各为 0 差异像素，改标题仅 480 像素变化，范围 x=134–207、y=28–38。旧版 `-MeasureIncremental` 的 git 退出码 129 已复核，#19 [脚本](https://github.com/zil-lang/zui/blob/d67869ea5f9dbf1bff78005190e71131cb241a5c/tools/build_win_starter.ps1#L129-L137)已加还原校验和目录判断。#21 仍是旧的内存预览，不能据此宣称 #19 已交付可读磁盘版。
-
-现有文件 API 在共享锁导致替换失败时保住旧文件的 Windows 回执通过。此次两个缺陷都在应用层。ZIL main 未变，无在审 PR，[#341](https://github.com/zil-lang/zil/issues/341) 保持开放。继续区分正常原子替换、系统断电持久性和多实例并发，不作断电零丢失承诺。
-
-## 并行顺序和下次交接
-
-- **GM ①** 先合 #20。其他人同时修 #19 两条文件边界并准备可读集成包，保留 #20 探针和 #19 起步页的两组 CI 步骤。独立试合时 `.github/workflows/ci.yml` 同一位置有冲突，其余产品文件可叠加。在隔离副本给起步页的内存和磁盘分支分别注入 GDI 注册表，给 TS 宿主接入 GDI 并查询真实标记，两个入口及检查器都通过 Win64 目标检查。未链接或运行此临时组合。可直接从候选联调，不等待所有 PR 合入。
-- **GM ②** 在修复后的可读候选上复用已经验证的 Windows 开发包，重点核对解压改标题、中文保存后重新打开、占用失败保旧与损坏后拒写。新 ZIP 尽量同时交付可读程序、精确源码和配套开发包定位。原有 #21 证据直接沿用。新语言需求仅在有实际阻塞时提出。
-- **合入纪律** 依[现行规则](https://github.com/zil-lang/zil/blob/goal/workflow.md#merge-gate)在合入前运行 [check_merge.py](check_merge.py)，核对应有检查和复核，限定 head。只要 main 或 head 改变即需补签。下表预计算树用于缩短复核时间，不授予未来许可。#20、#18、#15 的补丁分别与上轮字节一致。两个窗口就绪即在各自交接页报告，勿等待整批。
-
-| 在本轮主线累积叠加 | 预计算 Git 文件树 |
+| 从本轮 main 累积叠加 | Git 文件树 |
 |---|---|
-| [#20](https://github.com/zil-lang/zui/pull/20) | `a67203cc79efaa9080b2c4395160bc73c81f83bf` |
-| 再加 [#18](https://github.com/zil-lang/zui/pull/18) | `4a2b7daca68f4ed3926a63ba7a1f56123e32ad34` |
-| 再加 [#15](https://github.com/zil-lang/zui/pull/15) | `6a49192b0245d14d8d82de54e2cd2b02dc8a8c6a` |
-| 再加 [#17](https://github.com/zil-lang/zui/pull/17) | `abe1dab888f91edd578d0e56a798c2f4512a4c44` |
-| 再加 [#22](https://github.com/zil-lang/zui/pull/22) | `9caf0e918587f3408b512980952f9a0100fd5cc4` |
+| #19 | `7a0eb4a91e9c65f3c405f8597ca52172502aab27` |
+| 再加 #18 | `fffe229f1afda89359c93c4244ff3394ef88e0e7` |
+| 再加 #15 | `a92f5cff5fdc344422c548a311a958ae445cfc70` |
+| 再加 #17 | `0933c7350a2e51769fdf1db3dd27e334bfb726b7` |
+| 再加 #22 | `31d2f4d0bed7a2a4abef46fd1dac031c575f07aa` |
