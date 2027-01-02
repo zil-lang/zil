@@ -144,7 +144,7 @@ fn verify_project_rejected(app_dir: &Path, label: &str, expected_code: &str) {
 }
 
 #[test]
-fn issue_349_cross_package_struct_defaults_and_hygiene_native_o0_o2() {
+fn cross_package_struct_defaults_and_hygiene_native_o0_o2() {
     let root = temp_dir("issue349-pos");
     write_package(&root, "pkg_c", "lib.zil", &[]);
     write_package(&root, "pkg_a", "lib.zil", &[("pkg_c", "../pkg_c")]);
@@ -259,7 +259,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn issue_349_cross_package_hygiene_and_visibility_negatives() {
+fn cross_package_hygiene_and_visibility_negatives() {
     // Case 1: field default referencing caller local -> E-NAME-UNRESOLVED
     {
         let root = temp_dir("neg-local");
@@ -344,7 +344,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn issue_349_cross_package_semantic_cache_invalidates_on_default_edit() {
+fn cross_package_semantic_cache_invalidates_on_default_edit() {
     let root = temp_dir("sem-cache-inv");
     let sem_cache = root.join("sem-cache");
     let exe = root.join(format!("app_bin{}", std::env::consts::EXE_SUFFIX));
