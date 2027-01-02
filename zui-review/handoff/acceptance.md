@@ -1,10 +1,10 @@
-# ZUI 与 ZIL 第二十轮独立验收
+# ZUI 与 ZIL 第二十一轮独立验收
 
-[共同入口](README.md) · [五条工作线与判据](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/92273ac90ff3fe5c5800dc2b71dc97b00844b915/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/92273ac90ff3fe5c5800dc2b71dc97b00844b915/zui-review/handoff/zil.md) · [第十九轮](https://github.com/zil-lang/zil/blob/8137d60493c12f22e59a4e78fde2921726139bae/zui-review/handoff/acceptance.md)
+[共同入口](README.md) · [五条工作线与判据](workstreams.md#review) · [GM ① 回执](https://github.com/zil-lang/zil/blob/63962c21aa0382757268e13bcfb37daa3e359c16/zui-review/handoff/zui.md) · [GM ② 回执](https://github.com/zil-lang/zil/blob/63962c21aa0382757268e13bcfb37daa3e359c16/zui-review/handoff/zil.md) · [第二十轮](https://github.com/zil-lang/zil/blob/ffa369e4e6ef8f49daf7f34aeb6fe6a70d29be04/zui-review/handoff/acceptance.md)
 
-**[#9](https://github.com/zil-lang/zui/pull/9) 已按授权合入，[#7](https://github.com/zil-lang/zui/pull/7) 和 [#12](https://github.com/zil-lang/zui/pull/12) 在下表版本允许合并。[#13](https://github.com/zil-lang/zui/pull/13)、[#14](https://github.com/zil-lang/zui/pull/14) 退回修订。** 默认 sRGB 的暗部已经恢复，静态面板的样式查表从 17 次降至 0 次。剩余问题集中在目标格式、TS 宿主集成及样式表替换。
+**[#7](https://github.com/zil-lang/zui/pull/7) 已按授权合入。[#12](https://github.com/zil-lang/zui/pull/12)、[#14](https://github.com/zil-lang/zui/pull/14) 在下表版本允许合并。[#13](https://github.com/zil-lang/zui/pull/13) 的颜色修复通过技术复验，目标仍是 #12，暂不放行。** 上轮三个故障均已消除。另发现主线已有的设置面板换表后尺寸未更新问题，单独派给 W1。
 
-已读交接 `92273ac90ff3fe5c5800dc2b71dc97b00844b915`。四个候选的 Linux 和 Windows 检查共 8/8 成功，未开启自动合并，无阻断评审。下表列当前 main。**#13 的实际目标是 #12 分支 `c839beb0030cbab1ecbfdc346ad9efbdd4b67d0c`，尚未指向 main，当前禁止合入。**
+已读交接 `63962c21aa0382757268e13bcfb37daa3e359c16`。三个在审候选 Linux、Windows 共 6/6 成功，均开放、可合并、无阻断评审、无自动合并。表中列 main。**#13 实际基线为 `feat/w2-zil-gpu-abi-consumption` @ `6a09c698a997d798e38133305fdc7ba440e53035`。**
 
 <a id="merge-decisions"></a>
 ## 高风险 PR 当前决定
@@ -14,72 +14,52 @@
 <!-- merge-gate:start -->
 | 仓库 | PR | main 基线 | 候选头 | 决定 | 依据 |
 |---|---|---|---|---|---|
-| zil-lang/zui | 7 | 5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc | c9ce1b2c57834ea26374e208fe90afcaf37bf12c | 允许合并 | 相对主线补丁未变，文件树与上轮预计算一致，原生宿主 6/6，浏览器与原生端 11 步一致 |
-| zil-lang/zui | 12 | 5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc | c839beb0030cbab1ecbfdc346ad9efbdd4b67d0c | 允许合并 | 相对主线补丁未变，和 #7 的组合树与上轮实测相同，Vulkan 后端 14/14、宿主 6/6 |
-| zil-lang/zui | 13 | 5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc | 5c80c27530c49013c5973f266297df1ffb155e8a | 退回 | 实际叠在 #12 上，格式 50 的四帧导出均红蓝互换，两个回读宿主还未限制支持的目标格式 |
-| zil-lang/zui | 14 | 5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc | cf5f03ab1a83017a66a2084371b05ef1256a8d1a | 退回 | 与 #7 组合时缺七个初始化字段，只补字段后 220 px 显示为 53.66 px，独立切换同版本样式表还会沿用旧色 |
+| zil-lang/zui | 12 | 3fb817d12ca46a6a569c25890acff74f96318bd9 | 6a09c698a997d798e38133305fdc7ba440e53035 | 允许合并 | 相对主线的六文件补丁逐字节未变，文件树与上轮已验组合一致，后端 14/14、宿主 6/6 |
+| zil-lang/zui | 13 | 3fb817d12ca46a6a569c25890acff74f96318bd9 | c5429d98bb2a9487c150cd6dce4488dcc416aa55 | 待验 | RGBA 与 BGRA 四帧逐字节一致，离屏格式已限制。转向 main 后核对变更范围、检查与版本再签 |
+| zil-lang/zui | 14 | 3fb817d12ca46a6a569c25890acff74f96318bd9 | cf5722396c6734e8d6bd5600f6c86db89f408ee2 | 允许合并 | 双端与内存模型 11 步一致，200 → 220 → 240 px 正确，换表颜色旧例通过，静态重绘零查表。已有尺寸更新问题单列 W1 |
 <!-- merge-gate:end -->
 
-## 并行安排
+## GM ① 的合入顺序
 
-1. **GM ① 先合 #7，再合 #12。** 遵循[共同工作流](https://github.com/zil-lang/zil/blob/goal/workflow.md#merge-gate)，每次合入前在最新交接树运行 [check_merge.py](check_merge.py)，核对完整检查与评审，用 `--match-head-commit` 锁定候选。#7 合入后 main 变化，#12 在新基线上补签。记录合入提交、文件树与主线 CI。若需回退则分别开反向 PR，#12 同步恢复旧工具链固定值。
-2. **GM ① 的 W1 与 W2 可以同时修。** W1 先在含 #7 的组合上迁移 TS 消费端，保留 #14 已验证的静态快路径。W2 在 #12 上收窄 #13 的格式接口，#12 合入后将 #13 转到 main，核对实际差异仅含颜色相关改动。不要把 #13 合入 #12 的候选分支。只复验下述受影响路径。
-3. **GM ② 与 W1 对齐样式表身份。** 优先用现有 ZIL 实现更换规则源时的可靠失效，区分实例身份与实例内部版本，确保销毁、重建后不会误命中。沿用已有借用能力，无需为此扩展语法。索引和淘汰优化按实际负载另行权衡。
+1. **先合 #12。** 保留其源分支至 #13 安全转向 main。三份 PR 正文仍有旧基线、旧计数或旧文件范围，请同步为当前回执，尤其 #14 已包含 TS 宿主。执行[共同工作流](https://github.com/zil-lang/zil/blob/e877346c264cd5d927bf060d77f411e7321ef8b6/workflow.md#merge-gate)，合入前用最新 [check_merge.py](check_merge.py) 和 `--match-head-commit`，记录实际提交、文件树及主线 CI。不要把 #13 合入 #12 分支。
+2. **#12 落地后，#13 和 #14 同时准备。** 如 #12 用 squash，确认 #13 相对新 main 只含五个颜色文件，避免把已合的 ABI 变更再带进来。#14 只含七个文件。建议先 #13 再 #14。任一合入改变 main 后，其余候选均须按新基线补签。沿用下表已验文件树，只复核变化部分。三项各自用反向 PR 回退，若需撤回 #12，先处理依赖它的 #13，并恢复工具链固定值。
 
-| 合入点 | 独立核对的文件树 SHA |
+| 独立核对点 | 文件树 |
 |---|---|
-| #9 已合入 [5bfcff89](https://github.com/zil-lang/zui/commit/5bfcff89d5a040701db50797c0a1bc8b9d1dd7dc)，与已签候选一致，[主线 2/2](https://github.com/zil-lang/zui/actions/runs/53239671398) | `32656a95308e5e7f07b9b0ac1c643ccb400e7b3f` |
-| 再合 #7 | `a907e0f3622b286b63af038c3af933fc7627ce67` |
-| 再合 #12 | `cf9974b6481d8c6ce7faabd28262aca19c084445` |
+| #7 合入 [3fb817d1](https://github.com/zil-lang/zui/commit/3fb817d12ca46a6a569c25890acff74f96318bd9)，与已审 `c9ce1b2c` 一致，[主线 2/2](https://github.com/zil-lang/zui/actions/runs/53247993737) | `a907e0f3622b286b63af038c3af933fc7627ce67` |
+| 当前 main + #12 | `cf9974b6481d8c6ce7faabd28262aca19c084445` |
+| 当前 main + #12 + #13 | `4f643a88abdc35203e75d1f6e3db066498804647` |
+| 当前 main + #12 + #14 | `667b69fc157eb46f39c6d254de6e6536a8c7f459` |
+| 三项实际组合，先在 #12 上应用 #14，再应用 #13 | `d23edeaf0d2c3eedf2bd5a1d4c75a8a480445ab6` |
 
-[#7 Linux 284/284](https://github.com/zil-lang/zui/actions/runs/53239752735/job/164871985622) 与 [#12 Linux 277/277](https://github.com/zil-lang/zui/actions/runs/53239754840/job/164871992127)。对比两轮各自相对主线的 `git diff --binary`，两份补丁均逐字节未变。#12 正文已更新。上述第三棵树与上轮已跑通的组合完全相同，#14 的集成问题在 #14 内处理。
+## W1、W5 · 消费端和样式缓存
 
-## W1、W5 · #14 的收益与两项阻断
+[#14 Linux 287/287](https://github.com/zil-lang/zui/actions/runs/53250709569/job/164907099195)。本地 Linux x64、ZIL `ec372719`，三项组合运行 `verify_dual_target.mjs --require-browser`。内存模型、Chromium 156 真实 DOM 与原生 ZUI 的 11 步一致。步进条宽度 **200 → 220 → 240 px**，中文中间插入得到“渲新染”，两端光标均在第二个字符后，禁用时焦点撤销。原生建树 1 次、增量更新 7 次。对齐项是操作结果与指定几何，端间边距与配色仍有差异。
 
-[Linux 278/278](https://github.com/zil-lang/zui/actions/runs/53244232878/job/164886351648)。独立组合在 Linux x64、ZIL `ec372719` 上复用上轮计数方法。首帧后同环境、无输入，额外调用一次 `build_draw_list`，17 个节点的绑定检查、样式缓存命中、解析、布局增量均为 0。切换高刷新选项后，下一帧构建期间命中 1 次。[控件求值](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_controls/lib.zil#L3687-L3705)已直接借用词串，认可这部分收益。整帧仍需绘制，局部跑分不能外推帧率。
+- [TS 消费端](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/apps/ts_native_host/main.zil#L845-L1064)由控件包构造节点并按下标更新。[批量更新](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_controls/lib.zil#L1076-L1206)维护尺寸失效，宿主不再覆盖求值结果。下标定位为常数时间，字符串比较和子树恢复仍有各自成本。沿用上轮测量，在组合副本首帧后无输入追加一次绘制，17 个节点的绑定检查、样式命中、未命中和布局增量均为 0，切换高刷新选项后的帧构建命中 1 次。此结论限于状态同步，绘制本身仍有成本。
+- 用上轮独立单按钮消费例在 #14 复验。A、B 分别注册同名 `accent-pill`，同版本下从 `bg-ok` 换到 `bg-err`，先绘制再布局，旧例由退出 42 转为通过。[布局与绘制共享判断](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_controls/lib.zil#L3920-L3987)。产品采用可选 ID、版本和 64 位增量指纹，默认 ID 为 0，指纹随规则写入顺序变化。[内部缓存字段仍公开](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_controls/lib.zil#L261-L269)。GM ② 提的双摘要、私有缓存属于可选加强，不能记成已落地。现有 ZIL 足以修复本轮问题。
 
-### 1. TS 端依赖新增的节点缓存字段
+## W1 后续 · 规则影响尺寸时，同帧刷新布局
 
-四项组合构建 TS 宿主失败。只在 #7 上叠加 #14，固定原编译器 `13c78349`，运行 `zil lock apps/ts_native_host` 和 `zil check apps/ts_native_host --diagnostic-format short`，复现同一个 `E-RECORD-MISSING-FIELD`。[手写 ControlNode 构造](https://github.com/zil-lang/zui/blob/c9ce1b2c57834ea26374e208fe90afcaf37bf12c/apps/ts_native_host/main.zil#L1007-L1052)缺少[节点新增的七个字段](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_controls/lib.zil#L221-L273)。
+**GM ① 单独开修复 PR，与合入工作并行。** 主线 `3fb817d1` 和 #14 用同一份缩例、同一编译器 `13c78349` 均复现，归为既有问题。#14 的缓存优化可独立合入，动态更换规则的完整布局能力仍待验。
 
-进一步在隔离副本运行现有 `tools/ts_dual_target/verify_dual_target.mjs --require-browser`。下表是诊断结果，未改送审候选。
+在 560 × 420 的 `SettingsWorkbench` 上，保留“保存设置”的原声明。A 表定义 `Act = min-w-96 bg-ok`，首绘后换成同版本 B 表 `Act = min-w-160 bg-ok`。通过面板公开的 `build_draw_list` 绘制。用按钮原左边向右 120 px、垂直居中的同一点调用 `hit_test_tree`，未执行任何动作。
 
-| 处理方式 | 初始宽度 | 第 4 步 | 第 10 步 |
-|---|---:|---:|---:|
-| 仅补齐七字段，初始标为需要求值 | 200 | 53.66 | 53.66 |
-| 同时走控件属性更新接口，移除直接覆写已解析样式 | 200 | 220 | 240 |
+| 观察点 | 样式最小宽 | 按钮实际宽 | 该点命中 |
+|---|---:|---:|---|
+| 换 B 并连续构建两帧 | 160 | 两帧均 96 | 撤销 |
+| 诊断中设 `pending_layout = true` 再构建 | 160 | 160 | 保存设置 |
 
-第一组的状态文字已经是 220 / 240 px，[几何断言](https://github.com/zil-lang/zui/blob/c9ce1b2c57834ea26374e208fe90afcaf37bf12c/tools/ts_dual_target/verify_dual_target.mjs#L322-L327)仍然失败。原因是[词串和动态宽度](https://github.com/zil-lang/zui/blob/c9ce1b2c57834ea26374e208fe90afcaf37bf12c/apps/ts_native_host/main.zil#L874-L889)、[禁用、隐藏及已解析样式](https://github.com/zil-lang/zui/blob/c9ce1b2c57834ea26374e208fe90afcaf37bf12c/apps/ts_native_host/main.zil#L925-L936)直接写节点，绕过了新缓存的失效通知。[布局](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_controls/lib.zil#L3727-L3751)于是复用了不匹配的样式。
+[面板同步](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_settings_panel/lib.zil#L1436-L1507)先决定是否布局，[绘制期求值](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_controls/lib.zil#L4377-L4446)稍后才发现规则变化。命中跟随当前矩形，未观察到画面与点击错位。缺口是新尺寸没有传播。建议复用 [diff_resolved_style](https://github.com/zil-lang/zui/blob/cf5722396c6734e8d6bd5600f6c86db89f408ee2/packages/zui_style/lib.zil#L1426-L1473)，在提交绘制前将 Layout / Full 合并为一次必要布局，同步命中与语义。纯换色保留零额外布局，静止下一帧保留零查表。不要要求业务手工标脏。GM ② 可并行核对样式变更分类与字段封装，沿用现有语言能力。
 
-**最小修订**　让控件包负责节点初始化，避免业务方追补缓存字段。诊断中使用 `set_node_style_tokens`、`set_node_dynamic_style`、`set_node_checked`、`set_node_disabled`、`set_node_hidden`，同时删除对 `resolved_style` 的直接覆盖，浏览器与原生 11 步恢复通过，原生建树 1 次、增量更新 7 次。正式改动可在控件包内按已知索引批量更新，避免每个属性都重新查找节点。保留原有字段隔离和选区语义。
+## W2 · ABI、离屏色彩和宿主责任
 
-### 2. 同版本的两份规则表会串用结果
+[#12 Linux 285/285](https://github.com/zil-lang/zui/actions/runs/53248028098/job/164898557360)。对比两轮相对主线的二进制补丁，六文件内容相同。[16 字节对齐的 GPU 实例](https://github.com/zil-lang/zui/blob/6a09c698a997d798e38133305fdc7ba440e53035/packages/zui_gfx/lib.zil#L2169-L2200)及原生调用已由组合工程消费。[#13 Linux 285/285，另含后端 16/16、宿主 8/8](https://github.com/zil-lang/zui/actions/runs/53250688020/job/164907034682)。
 
-在 #14 单独运行最小消费端，创建两个 `StyleRegistry.new()`，各调用一次 `add_rule`。同一个 `accent-pill` 在 A 展开为 `bg-ok tx-back`，在 B 展开为 `bg-err tx-back`。同一棵单按钮树用浅色主题，先以 A 布局，再以 B 调用 `update_styles_for_paint`，最后用 B 调用 `layout_controls`。
-
-- 当前 main 换表后的绘制和布局都采用 B 的 `bg-err`。#14 在换表后仍为 A 的 `bg-ok`，首次求值计数为 0，重新布局仍错。显式 `mark_all_styles_dirty()` 之后才恢复。
-- [版本号](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_style/lib.zil#L1993-L2035)只在表内有意义。[绘制](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_controls/lib.zil#L4094-L4112)和[布局](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_controls/lib.zil#L3861-L3876)都缺规则源身份。请在框架内统一两条路径的判断。换表后首次刷新读取 B，随后静态重绘保持 0 查询，业务方无需手工标脏。
-
-GM ② 建议的代际槽位可减少高频淘汰成本。本次 #14 仍使用[线性查找与淘汰重建](https://github.com/zil-lang/zui/blob/cf5f03ab1a83017a66a2084371b05ef1256a8d1a/packages/zui_style/lib.zil#L2272-L2336)，不将该优化计入已交付收益。正确换表优先。
-
-## W2 · #13 默认颜色修复有效，格式边界需收紧
-
-[Linux 277/277，后端 15/15、宿主 7/7](https://github.com/zil-lang/zui/actions/runs/53242598647/job/164881132498)。独立运行 #13 的默认格式 43，四帧均与四项组合工作树的 HUD 对应图逐字节一致。宿主提交、完成、回收各 4 次，退出零在途，ZUI 自行提交和结束通道均为 0。上轮首帧采样点复验如下。
-
-| 采样 | 第十九轮 | 本轮 RGBA sRGB | 软件参考 |
-|---|---|---|---|
-| 面板背景 (400,305) | 2,3,4 | 21,27,36 | 21,27,36 |
-| 滑杆 (90,133) | 0,36,156 | 0,105,205 | 0,105,205 |
-| 黑底白色，精确 0.5 覆盖 (422,333) | 128 | 187 | 188 |
-
-半覆盖样本只在诊断副本加入。[候选测试](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/packages/zui_vulkan_backend/test_vulkan_backend.zil#L1594-L1606)使用 128/255，本轮复用上轮浮点 0.5 输入，差 1 个色阶在既定容差内。设备为 llvmpipe 软件 Vulkan，未验证实体 GPU 或实窗交换链。
-
-**阻断在目标格式。** 在 #13 独立副本仅将[宿主传给 create_with_format 的值](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/apps/vulkan_hud_host/vulkan_host_ctx.zil#L632-L651)由 RGBA sRGB 43 换成 BGRA sRGB 50，运行同一 `--interactive-hud --out-dir`。格式 50 被接受，四帧均已提交并回收，最终金色前景断言失败，代码 18。滑杆变为 (205,105,0)，金标从 (255,214,20) 变为 (20,214,255)。逐像素检查四张图，交换红蓝分量后的差异像素均为 0。
-
-[格式映射](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/packages/zui_vulkan_backend/lib.zil#L274-L293)只表达传递函数，[回读](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/apps/vulkan_hud_host/vulkan_host_ctx.zil#L1304-L1315)返回原始排列，[导出](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/packages/zui_vulkan_backend/lib.zil#L4930-L4964)按 RGBA 读取。两个宿主还固定按每像素四字节分配缓冲，见[交互宿主](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/apps/vulkan_hud_host/vulkan_host_ctx.zil#L595-L597)和[独立宿主](https://github.com/zil-lang/zui/blob/5c80c27530c49013c5973f266297df1ffb155e8a/packages/zui_vulkan_backend/lib.zil#L3990-L3992)。未尝试运行不匹配的字节宽度。
-
-**最短修订**　两个离屏宿主都可先只接受已验证的 37 和 43，其他格式在资源创建前明确拒绝，未知格式不得静默归为线性八位。若保留 44 和 50，显式区分分量顺序与颜色编码，保留原始回读，在面向 RGBA 的采样和导出边界归一化一次。用现有金标和滑杆复验即可，不要求本轮实现更多格式。
+- 组合树 O2 运行 2D 批次、借用通道和四帧交互 HUD。另在 #13 单独副本仅把[交互入口](https://github.com/zil-lang/zui/blob/c5429d98bb2a9487c150cd6dce4488dcc416aa55/apps/vulkan_hud_host/main.zil#L1407-L1417)的 43 改为 50，O0 输出四张 PPM。四帧分别与组合树 43 及上轮正确的 43 逐字节一致。首帧背景 (21,27,36)、滑杆 (0,105,205)、金标 (255,214,20)。宿主提交、完成、回收各 4 次，退出在途 0。ZUI 创建设备、自行提交、结束通道均为 0。
+- [统一格式表](https://github.com/zil-lang/zui/blob/c5429d98bb2a9487c150cd6dce4488dcc416aa55/packages/zui_vulkan_backend/lib.zil#L305-L360)将顺序和编码分开。[独立宿主](https://github.com/zil-lang/zui/blob/c5429d98bb2a9487c150cd6dce4488dcc416aa55/packages/zui_vulkan_backend/lib.zil#L3760-L3808)与[交互宿主](https://github.com/zil-lang/zui/blob/c5429d98bb2a9487c150cd6dce4488dcc416aa55/apps/vulkan_hud_host/vulkan_host_ctx.zil#L647-L710)在建资源前只收 37、43、44、50。[44 与拒绝路径](https://github.com/zil-lang/zui/blob/c5429d98bb2a9487c150cd6dce4488dcc416aa55/packages/zui_vulkan_backend/test_vulkan_backend.zil#L1772-L1920)依据源码与 CI。本地独立像素对比覆盖 43、50。注意直接调用 `encoding_from_vk_format` 时未知值仍有默认值，通用借用接口不能据此宣称支持任意格式。后续宜让未知格式的元数据查询明确返回无值。
+- 设备为 llvmpipe 软件 Vulkan，120 Hz 为界面选项。实体 GPU 帧率、实窗呈现、世界面板遮挡与射线命中仍待验。W2 可并行推进同面板的可采样纹理与遮挡命中。
 
 ## W3、W4 与 ZIL
 
-#9 已进入主线，原有真实系统中文组字、读屏与 Windows COM 验证边界仍保留。ZIL 主线 `ec372719` 未变，当前无开放 PR，仅 [#341](https://github.com/zil-lang/zil/issues/341#issuecomment-8291588528) 保持开放。Windows 双重处置失败与断电持久性边界保持不变。此次仅更新验收页，未更改产品分支、Issue 或发行版本。
+系统中文输入和读屏保留前轮边界。ZIL [main](https://github.com/zil-lang/zil/commit/ec3727197c4422e3c93e40998a63caefb2ac2cd0) 未变，无开放 PR，仅 [#341](https://github.com/zil-lang/zil/issues/341#issuecomment-8291588528) 开放。Windows 双重处置失败与断电持久性边界继续保留。标签 `v0.10.0` 指向 `fd29a73`，ZUI 主线 CI 仍固定 `13c78349`，#12 候选才切到 `ec372719`。本轮只更新验收页，未合并产品或修改 Issue。
